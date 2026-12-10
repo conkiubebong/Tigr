@@ -5,7 +5,7 @@
 
 A statically typed language with Python-like syntax, ownership and native machine code. The compiler is written in Tigr. The command is `daomai`.
 
-[Download](https://github.com/conkiubebong/Tigr/releases) Â· [Quick start](#quick-start) Â· [Commands](#commands) Â· [Modules](#modules) Â· [Source layout](#source-layout) Â· [Skills](#skills)
+[Download](https://github.com/conkiubebong/Tigr/releases) · [Quick start](#quick-start) · [Commands](#commands) · [Modules](#modules) · [Source layout](#source-layout) · [Skills](#skills)
 </div>
 
 ## Install
@@ -50,7 +50,6 @@ can run or build without `tigr.toml`.
 | --- | --- |
 | `daomai run app.tg` | Run Tigr source in the host VM. |
 | `daomai run --strict app.tg` | Check ownership before running. |
-| `daomai run app.tg -- arg1 arg2` | Pass arguments to the application. |
 | `daomai build app.tg -o app` | Produce a native executable. Use an `.exe` output on Windows. |
 | `daomai build app.tg --release --target linux-x64 -o app-linux` | Build an optimized native executable for an explicit target. |
 | `daomai install tigr-base64` | Install the latest published module. Use `tigr-base64-0.1.3` to select a version. |
@@ -60,6 +59,16 @@ can run or build without `tigr.toml`.
 | `daomai graph app.tg` | Export module and function relationships into a sibling `Tigr-Graph/` directory. |
 | `daomai target list` | List supported output targets. |
 | `daomai build --help`, `daomai run --help`, `daomai install --help` | Show the options for each command. |
+
+### Pass arguments to your app
+
+Place application arguments after `--`. Quote any argument that contains spaces.
+
+```sh
+daomai run app.tg -- alice "two words" --verbose
+```
+
+The app receives three arguments: `alice`, `two words`, and `--verbose`. It uses its own rules for positional arguments and flags. See [application arguments](specs/application-arguments.md) for the `sys.argv` layout in source and native execution.
 
 ## Modules
 
@@ -97,7 +106,7 @@ daomai build app.tg -o app
 ```
 
 For a private module release, set `DAOMAI_GITHUB_AUTH` in the current process to
-an `Authorization: Bearer â€¦` header for a token with read access to the module
+an `Authorization: Bearer <token>` header for a token with read access to the module
 repository. Keep the credential outside project files. DaoMai also imports
 modules manually extracted under the project's `modules/` directory. Library
 authors can expose either `example.tg` or `example/__init__.tg`. See the
