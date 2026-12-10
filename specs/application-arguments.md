@@ -1,10 +1,12 @@
 # Application arguments
 
-`daomai run entry.tg -- NAME` passes `NAME` to the program as its first positional argument. The separator belongs to DaoMai. Arguments following it are passed to the application, including strings starting with a dash.
+With a source file, `daomai run entry.tg NAME` and `daomai run entry.tg -- NAME` pass the same argument. All tokens after the file are application arguments, including `-s` and `--verbose`. DaoMai consumes one `--` if it appears directly after the file. To pass `--` as the first application argument, use `daomai run entry.tg -- --`. A `--` after another application argument is forwarded as written.
+
+Put DaoMai options before the file, as in `daomai run --strict entry.tg NAME`. In project mode with no explicit source file, use `--` to separate project selectors from application arguments, as in `daomai run --bin app -- NAME`.
 
 After `daomai build entry.tg -o app`, invoke the resulting binary as `./app NAME` on Linux or macOS, or build with `-o app.exe` and use `.\app.exe NAME` on Windows.
 
-`import sys` exposes `sys.argv` as a list of strings. DaoMai 0.1.0 uses these layouts on Windows x64 and Linux x64.
+`import sys` exposes `sys.argv` as a list of strings. DaoMai 0.2.0 uses these layouts on Windows x64 and Linux x64.
 
 | Execution mode | Contents of `sys.argv` |
 | --- | --- |

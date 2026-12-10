@@ -6,7 +6,7 @@ Map the entry points, packages, public signatures, dependencies and observable e
 | --- | --- |
 | `app.py` | `app.tg`. Keep a small entry point and put reusable functions in importable modules. |
 | `pkg/__init__.py` | `pkg/__init__.tg`. Export the public names explicitly. A small module can be `pkg.tg`. |
-| `python app.py args` | `daomai run app.tg -- args`. Check [argument indexing](../../../specs/application-arguments.md) in source and native modes. |
+| `python app.py args` | `daomai run app.tg args`. A separator immediately after the source file is optional. Check [argument indexing](../../../specs/application-arguments.md) in source and native modes. |
 | `pip install NAME` | Find a compatible Tigr module, install using its documented `daomai install tigr-NAME` ID and use the module's documented import and API names. |
 | Untyped function and mixed list | Specify parameter, result and element types. Bind loop input lists to a local before iterating in strict ownership mode. Test empty collections and rejected inputs. |
 | `int`, `float`, `//`, `%` | Python integers have arbitrary precision. Check Tigr's accepted range, overflow, rounding and behavior with negative operands. |

@@ -9,7 +9,7 @@ daomai build app.tg --release -o app
 ./app
 ```
 
-On Windows, build with `-o app.exe` and run `./app.exe`. Pass arguments after `--` for `daomai run`, or directly to the executable. Exercise cleanup of files, handles and sockets on both success and failure.
+On Windows, build with `-o app.exe` and run `./app.exe`. Pass arguments after the source file for `daomai run`, or directly to the executable. See [application arguments](../../../specs/application-arguments.md) for separator rules. Exercise cleanup of files, handles and sockets on both success and failure.
 
 - Compare equivalent inputs, output quality and safety semantics. Report elapsed time, CPU, peak application memory and binary size. For interactive or sustained workloads, add throughput, frame pacing or tail latency as applicable. Measure startup separately.
 - Profile before changing an algorithm or data layout. Attribute costs to calculation, allocation, memory copies, I/O or synchronization. Prefer buffer reuse where ownership and lifetime permit it. Check allocation and memory traffic in hot loops.

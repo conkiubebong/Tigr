@@ -62,13 +62,15 @@ can run or build without `tigr.toml`.
 
 ### Pass arguments to your app
 
-Place application arguments after `--`. Quote any argument that contains spaces.
+Pass application arguments after the source file. The separator `--` is optional for a direct source invocation.
 
 ```sh
-daomai run app.tg -- alice "two words" --verbose
+daomai run app.tg arg1 arg2
+daomai run app.tg -s SERIAL
+daomai run app.tg -- arg1 arg2
 ```
 
-The app receives three arguments: `alice`, `two words`, and `--verbose`. It uses its own rules for positional arguments and flags. See [application arguments](specs/application-arguments.md) for the `sys.argv` layout in source and native execution.
+The first and third commands pass the same two arguments. The second passes `-s` and `SERIAL` to the app. The code in `app.tg` decides how many arguments to accept and how to interpret them. Put DaoMai options, such as `--strict`, before the source file. See [application arguments](specs/application-arguments.md) for `sys.argv` and the project-mode syntax.
 
 ## Modules
 
