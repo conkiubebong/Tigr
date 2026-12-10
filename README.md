@@ -20,6 +20,12 @@ name `daomai.exe` on Windows or `daomai` on other hosts.
 daomai target list
 ```
 
+The current release is [v0.2.2](https://github.com/conkiubebong/Tigr/releases/tag/v0.2.2).
+The Windows setup can optionally register the per-user PATH entry; open a new
+Command Prompt after installation before invoking `daomai`. Every release also
+contains portable Linux, macOS Intel/Apple Silicon and Android ARM archives,
+source archives and `SHA256SUMS`.
+
 ## Quick start
 
 Save this program as `hello.tg`.
