@@ -1,0 +1,129 @@
+import fs
+from byteints import u16le_at, u32le_at
+from install_release import install_safe_ascii
+from pipeline_v2 import path_join
+from __rt_host_lock import host_install_path, host_lock_remove
+
+
+def install_dir_operation(path: str, mode: int, windows: bool) -> bool:
+    """Create or remove a private installation directory on the host."""
+    result: int = host_install_path(path, "", mode)
+    return result != 0 if windows else result == 0
+
+
+def install_zip_component(name: str) -> bool:
+    """Validate a ZIP component before it becomes a native path."""
+    if not install_safe_ascii(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_ ."):
+        return False
+    if name[0] == "." or name[0] == " " or name[len(name) - 1] in ". ":
+        return False
+    if len(name) > 100:
+        return False
+    stem: str = name.split(".")[0].upper()
+    if stem in ["CON", "PRN", "AUX", "NUL"]:
+        return False
+    if len(stem) == 4 and stem[0:3] in ["COM", "LPT"] and stem[3] in "0123456789":
+        return False
+    return True
+
+
+class InstallZip:
+    """Bounded stored-ZIP reader that extracts strictly inside a fresh directory."""
+
+    files: list[str]
+    directories: list[str]
+    existing: list[str]
+
+    def __init__(self) -> None:
+        self.files = []
+        self.directories = []
+        self.existing = []
+
+    def cleanup(self, stage: str, windows: bool) -> None:
+        """Remove only the files and directories created by this extraction."""
+        for file in self.files:
+            host_lock_remove(file)
+        index: int = len(self.directories) - 1
+        while index >= 0:
+            install_dir_operation(self.directories[index], 3, windows)
+            index -= 1
+        install_dir_operation(stage, 3, windows)
+
+    def extract(self, data: list[int], stage: str, windows: bool) -> str:
+        """Validate native paths and extract a ZIP_STORED release payload."""
+        size: int = len(data)
+        end: int = size - 22
+        minimum: int = size - 65557
+        while end >= 0 and end >= minimum:
+            if u32le_at(data, end) == 0x06054b50 and end + 22 + u16le_at(data, end + 20) == size:
+                break
+            end -= 1
+        if end < 0 or end < minimum:
+            return "missing ZIP central directory"
+        count: int = u16le_at(data, end + 10)
+        offset: int = u32le_at(data, end + 16)
+        central_size: int = u32le_at(data, end + 12)
+        if count < 1 or count > 2048 or u32le_at(data, end + 4) != 0 or u16le_at(data, end + 8) != count:
+            return "unsupported ZIP directory"
+        if offset + central_size != end:
+            return "invalid ZIP directory bounds"
+        pos: int = offset
+        for index in range(count):
+            if pos + 46 > end or u32le_at(data, pos) != 0x02014b50:
+                return "invalid ZIP directory entry"
+            flags: int = u16le_at(data, pos + 8)
+            method: int = u16le_at(data, pos + 10)
+            packed: int = u32le_at(data, pos + 20)
+            unpacked: int = u32le_at(data, pos + 24)
+            name_size: int = u16le_at(data, pos + 28)
+            next: int = pos + 46 + name_size + u16le_at(data, pos + 30) + u16le_at(data, pos + 32)
+            local: int = u32le_at(data, pos + 42)
+            attrs: int = u16le_at(data, pos + 40)
+            if method != 0 or packed != unpacked or (flags & 63487) != 0 or (attrs & 61440) == 40960:
+                return "ZIP must use stored, unencrypted regular files"
+            if name_size < 1 or name_size > 512 or next > end or local + 30 > offset:
+                return "invalid ZIP entry bounds"
+            if u32le_at(data, local) != 0x04034b50 or u16le_at(data, local + 6) != flags or u16le_at(data, local + 8) != 0:
+                return "invalid ZIP local header"
+            start: int = local + 30 + name_size + u16le_at(data, local + 28)
+            if u16le_at(data, local + 26) != name_size or start + packed > offset:
+                return "invalid ZIP payload bounds"
+            name: str = ""
+            for i in range(name_size):
+                code: int = data[pos + 46 + i]
+                if code < 32 or code > 126 or data[local + 30 + i] != code:
+                    return "invalid ZIP entry name"
+                name += chr(code)
+            problem: str = self.write_entry(stage, name, data[start:start + packed], windows)
+            if problem != "":
+                return problem
+            pos = next
+        if pos != end or len(self.files) == 0:
+            return "invalid or empty ZIP payload"
+        return ""
+
+    def write_entry(self, stage: str, name: str, bytes: list[int], windows: bool) -> str:
+        """Create only portable paths and avoid name collisions across hosts."""
+        parts: list[str] = name.split("/")
+        path: str = stage
+        directory: bool = name[len(name) - 1] == "/"
+        total: int = len(parts) - 1 if directory else len(parts)
+        for i in range(total):
+            part: str = parts[i]
+            if not install_zip_component(part):
+                return "unsafe ZIP entry name: " + name
+            path = path_join(path, part)
+            key: str = path.lower()
+            if i + 1 < total or directory:
+                if path not in self.directories:
+                    if key in self.existing or not install_dir_operation(path, 2, windows):
+                        return "cannot create ZIP directory: " + name
+                    self.existing.append(key)
+                    self.directories.append(path)
+            else:
+                if key in self.existing:
+                    return "duplicate ZIP entry: " + name
+                fs.write_bytes(path, bytes)
+                self.existing.append(key)
+                self.files.append(path)
+        return ""

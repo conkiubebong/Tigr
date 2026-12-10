@@ -1,0 +1,886 @@
+"""Tigr type checker — stage 2 self-hosting (task ONO-0122).
+
+Reads a JSON array of AST nodes on stdin and writes a JSON array of diagnostic
+objects to stdout.
+
+Input (stdin): JSON array of AST nodes produced by the stage-1 parser or any
+  richer AST that includes sub-expression fields.  Nodes use a 'kind' field
+  (or 'type' as a fallback) to identify their kind.
+
+Output (stdout): JSON array of diagnostic objects:
+    [{"code": "E0001", "message": "undefined name 'x'", "line": 0, "col": 0}]
+
+Error codes emitted:
+    E0001  undefined name (unresolved identifier)
+    E0002  type mismatch (binary op or return type annotation violation)
+    E0003  duplicate definition (same name bound twice in one scope)
+
+Exit code: always 0.  Errors are reported as JSON diagnostics, not via exit
+  code or stderr.
+
+This is stage 2 of the Tigr self-hosting plan (compiler/README.md).
+
+SPEC-QUESTION(ONO-0122): The JSON AST format consumed here uses the richer
+  representation with sub-expression children (left/right for BinOp, body
+  lists for FuncDef/ClassDef/If/For/While, etc.).  The stage-1 parser
+  (compiler/parser/main.tg) currently omits these; a future revision
+  of the parser should emit the full tree so the pipeline can be chained.
+"""
+
+import sys
+
+# ---------------------------------------------------------------------------
+# Builtin names (always in scope)
+# ---------------------------------------------------------------------------
+
+BUILTINS: list = [
+    "print", "range", "len", "int", "str", "float", "bool", "list", "dict",
+    "type", "enumerate", "zip", "map", "filter", "sorted", "reversed",
+    "min", "max", "sum", "abs", "round", "input", "open",
+    "True", "False", "None",
+    "isinstance", "issubclass", "hasattr", "getattr", "setattr", "delattr",
+    "id", "hash", "repr", "chr", "ord", "hex", "bin", "oct",
+    "vars", "dir", "callable", "iter", "next",
+    "tuple", "set", "frozenset", "object", "super",
+    "property", "staticmethod", "classmethod",
+    "Exception", "ValueError", "TypeError", "KeyError", "IndexError",
+    "AttributeError", "RuntimeError", "StopIteration", "NotImplementedError",
+    "AssertionError", "OverflowError", "ZeroDivisionError",
+    "any", "all", "format", "divmod", "pow", "slice", "complex",
+    "bytes", "bytearray", "memoryview", "breakpoint",
+    "compile", "eval", "exec", "globals", "locals",
+    "exit", "quit",
+]
+
+
+def is_builtin(name: str) -> bool:
+    """Return True when name is a known built-in identifier."""
+    i = 0
+    n = len(BUILTINS)
+    while i < n:
+        if BUILTINS[i] == name:
+            return True
+        i += 1
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Scope (symbol table)
+# ---------------------------------------------------------------------------
+
+
+class Scope:
+    """One frame of the lexical scope chain.
+
+    Functions and classes create new frames.  if/for/while bodies share the
+    enclosing frame (Python-style flat scoping for block statements).
+    """
+
+    parent: object    # Scope or None
+    names: dict       # name -> type_str
+
+    def __init__(self, parent: object) -> None:
+        self.parent = parent
+        self.names = {}
+
+    def define(self, name: str, type_str: str) -> bool:
+        """Define name in this frame.
+
+        Returns True on success; False when name is already bound in this
+        frame (duplicate definition).
+        """
+        if name in self.names:
+            return False
+        self.names[name] = type_str
+        return True
+
+    def lookup(self, name: str) -> str:
+        """Look up name in this frame and all enclosing frames.
+
+        Returns the type string, or None when not found.
+        """
+        if name in self.names:
+            return self.names[name]
+        if self.parent is not None:
+            return self.parent.lookup(name)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# JSON parser
+# ---------------------------------------------------------------------------
+
+
+class JsonParser:
+    """Minimal recursive-descent JSON parser.
+
+    Handles: null, true, false, strings (with common escapes), integers,
+    floats, arrays, and objects.  Sufficient for parsing the JSON AST
+    produced by the stage-1 self-hosting parser.
+    """
+
+    text: str
+    pos: int
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pos = 0
+
+    def skip_ws(self) -> None:
+        """Skip whitespace characters."""
+        n = len(self.text)
+        while self.pos < n and self.text[self.pos] in " \t\n\r":
+            self.pos += 1
+
+    def parse_string(self) -> str:
+        """Parse a JSON string literal (the opening quote is current)."""
+        self.pos += 1  # consume opening '"'
+        result: str = ""
+        n = len(self.text)
+        while self.pos < n:
+            ch = self.text[self.pos]
+            if ch == '"':
+                self.pos += 1
+                return result
+            elif ch == "\\":
+                self.pos += 1
+                if self.pos < n:
+                    ec = self.text[self.pos]
+                    if ec == '"':
+                        result = result + '"'
+                    elif ec == "\\":
+                        result = result + "\\"
+                    elif ec == "/":
+                        result = result + "/"
+                    elif ec == "n":
+                        result = result + "\n"
+                    elif ec == "r":
+                        result = result + "\r"
+                    elif ec == "t":
+                        result = result + "\t"
+                    elif ec == "b":
+                        result = result + "\x08"
+                    elif ec == "f":
+                        result = result + "\x0c"
+                    elif ec == "u":
+                        # Skip 4 hex digits (simplified: just advance past them).
+                        self.pos += 4
+                    else:
+                        result = result + ec
+                    self.pos += 1
+            else:
+                result = result + ch
+                self.pos += 1
+        return result
+
+    def parse_number(self) -> object:
+        """Parse a JSON number (integer or float)."""
+        start = self.pos
+        n = len(self.text)
+        if self.pos < n and self.text[self.pos] == "-":
+            self.pos += 1
+        while self.pos < n and self.text[self.pos] in "0123456789":
+            self.pos += 1
+        is_float: bool = False
+        if self.pos < n and self.text[self.pos] == ".":
+            is_float = True
+            self.pos += 1
+            while self.pos < n and self.text[self.pos] in "0123456789":
+                self.pos += 1
+        if self.pos < n and self.text[self.pos] in "eE":
+            is_float = True
+            self.pos += 1
+            if self.pos < n and self.text[self.pos] in "+-":
+                self.pos += 1
+            while self.pos < n and self.text[self.pos] in "0123456789":
+                self.pos += 1
+        num_str = self.text[start:self.pos]
+        if is_float:
+            return float(num_str)
+        return int(num_str)
+
+    def parse_array(self) -> list:
+        """Parse a JSON array (the '[' is current)."""
+        self.pos += 1  # consume '['
+        result: list = []
+        self.skip_ws()
+        n = len(self.text)
+        if self.pos < n and self.text[self.pos] == "]":
+            self.pos += 1
+            return result
+        while self.pos < n:
+            self.skip_ws()
+            val = self.parse_value()
+            result.append(val)
+            self.skip_ws()
+            if self.pos < n and self.text[self.pos] == ",":
+                self.pos += 1
+            elif self.pos < n and self.text[self.pos] == "]":
+                self.pos += 1
+                break
+            else:
+                break
+        return result
+
+    def parse_object(self) -> dict:
+        """Parse a JSON object (the '{' is current)."""
+        self.pos += 1  # consume '{'
+        result: dict = {}
+        self.skip_ws()
+        n = len(self.text)
+        if self.pos < n and self.text[self.pos] == "}":
+            self.pos += 1
+            return result
+        while self.pos < n:
+            self.skip_ws()
+            if self.pos >= n:
+                break
+            if self.text[self.pos] != '"':
+                break
+            key = self.parse_string()
+            self.skip_ws()
+            if self.pos < n and self.text[self.pos] == ":":
+                self.pos += 1
+            self.skip_ws()
+            val = self.parse_value()
+            result[key] = val
+            self.skip_ws()
+            if self.pos < n and self.text[self.pos] == ",":
+                self.pos += 1
+            elif self.pos < n and self.text[self.pos] == "}":
+                self.pos += 1
+                break
+            else:
+                break
+        return result
+
+    def parse_value(self) -> object:
+        """Parse a JSON value (string, number, array, object, null, true, false)."""
+        self.skip_ws()
+        n = len(self.text)
+        if self.pos >= n:
+            return None
+        c = self.text[self.pos]
+        if c == '"':
+            return self.parse_string()
+        elif c == "[":
+            return self.parse_array()
+        elif c == "{":
+            return self.parse_object()
+        elif self.text[self.pos:self.pos + 4] == "null":
+            self.pos += 4
+            return None
+        elif self.text[self.pos:self.pos + 4] == "true":
+            self.pos += 4
+            return True
+        elif self.text[self.pos:self.pos + 5] == "false":
+            self.pos += 5
+            return False
+        elif c in "0123456789-":
+            return self.parse_number()
+        else:
+            # Skip one unknown character and return None.
+            self.pos += 1
+            return None
+
+
+def parse_json(text: str) -> object:
+    """Parse a JSON string and return the value."""
+    p = JsonParser(text)
+    p.skip_ws()
+    return p.parse_value()
+
+
+# ---------------------------------------------------------------------------
+# JSON encoder (for diagnostics output)
+# ---------------------------------------------------------------------------
+
+
+def json_escape(s: str) -> str:
+    """Escape a string for embedding inside a JSON string literal."""
+    out: str = ""
+    for ch in s:
+        if ch == '"':
+            out = out + '\\"'
+        elif ch == "\\":
+            out = out + "\\\\"
+        elif ch == "\n":
+            out = out + "\\n"
+        elif ch == "\r":
+            out = out + "\\r"
+        elif ch == "\t":
+            out = out + "\\t"
+        else:
+            out = out + ch
+    return out
+
+
+def json_str(s: str) -> str:
+    """Encode s as a JSON string literal."""
+    return '"' + json_escape(s) + '"'
+
+
+def json_int(n: int) -> str:
+    """Encode n as a JSON number."""
+    return str(n)
+
+
+def join_items(items: list, sep: str) -> str:
+    """Join items with sep."""
+    result: str = ""
+    i = 0
+    n = len(items)
+    while i < n:
+        if i > 0:
+            result = result + sep
+        result = result + items[i]
+        i += 1
+    return result
+
+
+def encode_diag(d: dict) -> str:
+    """Encode a diagnostic dict as a JSON object string."""
+    code: str = d.get("code", "")
+    message: str = d.get("message", "")
+    line: int = d.get("line", 0)
+    col: int = d.get("col", 0)
+    return ("{" + json_str("code") + ": " + json_str(code)
+            + ", " + json_str("message") + ": " + json_str(message)
+            + ", " + json_str("line") + ": " + json_int(line)
+            + ", " + json_str("col") + ": " + json_int(col) + "}")
+
+
+def encode_diag_list(diags: list) -> str:
+    """Encode a list of diagnostics as a JSON array string."""
+    parts: list = []
+    i = 0
+    n = len(diags)
+    while i < n:
+        parts.append(encode_diag(diags[i]))
+        i += 1
+    return "[" + join_items(parts, ", ") + "]"
+
+
+# ---------------------------------------------------------------------------
+# Node accessors
+# ---------------------------------------------------------------------------
+
+
+def node_kind(node: dict) -> str:
+    """Return the kind string of a node.
+
+    Checks both 'kind' (stage-1 parser format) and 'type' (alternative
+    format) so both representations are supported.
+    """
+    if node is None:
+        return ""
+    k = node.get("kind")
+    if k is not None:
+        return k
+    k = node.get("type")
+    if k is not None:
+        return k
+    return ""
+
+
+def node_start(node: dict) -> int:
+    """Return the byte offset (or line number) of a node."""
+    if node is None:
+        return 0
+    s = node.get("start")
+    if s is not None:
+        return s
+    s = node.get("line")
+    if s is not None:
+        return s
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Type inference
+# ---------------------------------------------------------------------------
+
+
+def infer_type(node: dict, scope: Scope) -> str:
+    """Infer the type string of an expression node.
+
+    Returns:
+        A type string ("int", "float", "str", "bool", "None", "Any",
+        "function", "class"), or None when the name is undefined.
+        Returns "__MISMATCH__" when a binary operation mixes incompatible
+        types.
+    """
+    if node is None:
+        return "Any"
+    k = node_kind(node)
+
+    if k == "Int":
+        return "int"
+    elif k == "Float":
+        return "float"
+    elif k in ("Str", "FStr"):
+        return "str"
+    elif k == "Bool":
+        return "bool"
+    elif k == "None_":
+        return "None"
+    elif k == "Const":
+        # Richer AST format: value is a Python value, not always a string.
+        v = node.get("value")
+        if v is None:
+            return "None"
+        # Check bool before int (bool is a subtype of int in Python).
+        if type(v) == bool:
+            return "bool"
+        if type(v) == int:
+            return "int"
+        if type(v) == float:
+            return "float"
+        if type(v) == str:
+            return "str"
+        return "Any"
+
+    elif k == "Ident":
+        name = node.get("name", "")
+        if is_builtin(name):
+            return "Any"
+        t = scope.lookup(name)
+        if t is not None:
+            return t
+        return None   # undefined — caller emits E0001
+
+    elif k in ("BinOp", "BinaryOp"):
+        left = node.get("left")
+        right = node.get("right")
+        if left is None or right is None:
+            return "Any"
+        lt = infer_type(left, scope)
+        rt = infer_type(right, scope)
+        if (lt is not None and rt is not None
+                and lt != "Any" and rt != "Any"
+                and lt != rt):
+            return "__MISMATCH__"
+        if lt is not None and lt != "Any":
+            return lt
+        if rt is not None and rt != "Any":
+            return rt
+        return "Any"
+
+    elif k in ("Call", "Subscript", "Attr", "Tuple", "List", "Dict",
+               "Lambda", "UnaryOp", "Cmp", "CmpChain", "Error"):
+        return "Any"
+
+    return "Any"
+
+
+# ---------------------------------------------------------------------------
+# Expression checker — emits E0001 (undefined name) and E0002 (type mismatch)
+# ---------------------------------------------------------------------------
+
+
+def check_expr(node: dict, scope: Scope, diags: list) -> None:
+    """Recursively check an expression node for semantic errors."""
+    if node is None:
+        return
+    k = node_kind(node)
+    line = node_start(node)
+    col = node.get("col", 0)
+
+    if k == "Ident":
+        name = node.get("name", "")
+        if name != "" and not is_builtin(name) and scope.lookup(name) is None:
+            d: dict = {}
+            d["code"] = "E0001"
+            d["message"] = "undefined name '" + name + "'"
+            d["line"] = line
+            d["col"] = col
+            diags.append(d)
+
+    elif k in ("BinOp", "BinaryOp"):
+        left = node.get("left")
+        right = node.get("right")
+        if left is not None:
+            check_expr(left, scope, diags)
+        if right is not None:
+            check_expr(right, scope, diags)
+        # Type-mismatch check only when both operands are present.
+        if left is not None and right is not None:
+            lt = infer_type(left, scope)
+            rt = infer_type(right, scope)
+            if (lt is not None and rt is not None
+                    and lt != "Any" and rt != "Any"
+                    and lt != rt):
+                d2: dict = {}
+                d2["code"] = "E0002"
+                d2["message"] = "type mismatch: expected " + lt + ", got " + rt
+                d2["line"] = line
+                d2["col"] = col
+                diags.append(d2)
+
+    elif k == "Call":
+        func = node.get("func")
+        if func is not None:
+            check_expr(func, scope, diags)
+        args = node.get("args")
+        if type(args) == list:
+            i = 0
+            while i < len(args):
+                check_expr(args[i], scope, diags)
+                i += 1
+
+    elif k == "Subscript":
+        idx = node.get("index")
+        if idx is not None:
+            check_expr(idx, scope, diags)
+
+    elif k == "Attr":
+        base = node.get("base")
+        if base is not None:
+            check_expr(base, scope, diags)
+
+    elif k == "UnaryOp":
+        operand = node.get("operand")
+        if operand is not None:
+            check_expr(operand, scope, diags)
+        # Stage-1 parser doesn't store the operand — skip gracefully.
+
+    elif k in ("Cmp", "CmpChain"):
+        left = node.get("left")
+        right = node.get("right")
+        if left is not None:
+            check_expr(left, scope, diags)
+        if right is not None:
+            check_expr(right, scope, diags)
+        comparators = node.get("comparators")
+        if type(comparators) == list:
+            i = 0
+            while i < len(comparators):
+                check_expr(comparators[i], scope, diags)
+                i += 1
+
+    elif k == "Tuple":
+        elts = node.get("elts")
+        if type(elts) == list:
+            i = 0
+            while i < len(elts):
+                check_expr(elts[i], scope, diags)
+                i += 1
+
+    elif k == "List":
+        elts = node.get("elts")
+        if type(elts) == list:
+            i = 0
+            while i < len(elts):
+                check_expr(elts[i], scope, diags)
+                i += 1
+
+    elif k == "Dict":
+        keys = node.get("keys")
+        values = node.get("values")
+        if type(keys) == list:
+            i = 0
+            while i < len(keys):
+                if keys[i] is not None:
+                    check_expr(keys[i], scope, diags)
+                i += 1
+        if type(values) == list:
+            i = 0
+            while i < len(values):
+                check_expr(values[i], scope, diags)
+                i += 1
+
+    # For all other node kinds (Int, Float, Str, Bool, None_, Lambda, Error,
+    # etc.) there are no sub-expressions to check.
+
+
+# ---------------------------------------------------------------------------
+# Return-collection helper
+# ---------------------------------------------------------------------------
+
+
+def collect_returns(stmts: list) -> list:
+    """Collect all Return nodes in a statement list.
+
+    Does NOT recurse into nested FuncDef or ClassDef bodies (each function
+    is responsible for its own return type).  Does recurse into if/for/while
+    bodies.
+    """
+    result: list = []
+    if stmts is None:
+        return result
+    if type(stmts) != list:
+        return result
+    i = 0
+    n = len(stmts)
+    while i < n:
+        s = stmts[i]
+        if s is not None:
+            k = node_kind(s)
+            if k == "Return":
+                result.append(s)
+            elif k not in ("FuncDef", "ClassDef"):
+                # Recurse into sub-bodies.
+                for field in ["body", "orelse"]:
+                    sub = s.get(field)
+                    if type(sub) == list:
+                        inner = collect_returns(sub)
+                        j = 0
+                        while j < len(inner):
+                            result.append(inner[j])
+                            j += 1
+        i += 1
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Statement checker — emits E0001, E0002, E0003
+# ---------------------------------------------------------------------------
+
+
+def check_stmt(node: dict, scope: Scope, diags: list) -> None:
+    """Check a statement node for semantic errors.
+
+    Emits diagnostics into diags.  Returns None.
+    """
+    if node is None:
+        return
+    k = node_kind(node)
+    line = node_start(node)
+    col = node.get("col", 0)
+
+    if k == "FuncDef":
+        name: str = node.get("name", "")
+        if name != "":
+            if not scope.define(name, "function"):
+                d: dict = {}
+                d["code"] = "E0003"
+                d["message"] = "duplicate definition '" + name + "'"
+                d["line"] = line
+                d["col"] = col
+                diags.append(d)
+        # Create a new child scope for the function body.
+        inner: Scope = Scope(parent=scope)
+        # Register parameters in the inner scope.
+        args = node.get("args")
+        if type(args) == list:
+            i = 0
+            while i < len(args):
+                arg = args[i]
+                if type(arg) == str:
+                    inner.define(arg, "Any")
+                elif type(arg) == dict:
+                    aname = arg.get("name", "")
+                    if aname != "":
+                        inner.define(aname, "Any")
+                i += 1
+        body = node.get("body")
+        if type(body) == list:
+            # Return-type annotation check.
+            returns_ann = node.get("returns")
+            if type(returns_ann) == str and returns_ann != "":
+                returns_list = collect_returns(body)
+                j = 0
+                while j < len(returns_list):
+                    ret_node = returns_list[j]
+                    val = ret_node.get("value")
+                    if val is not None:
+                        actual = infer_type(val, inner)
+                        if (actual is not None and actual != "Any"
+                                and actual != "__MISMATCH__"
+                                and actual != returns_ann):
+                            de: dict = {}
+                            de["code"] = "E0002"
+                            de["message"] = ("type mismatch: expected "
+                                             + returns_ann + ", got " + actual)
+                            de["line"] = node_start(ret_node)
+                            de["col"] = ret_node.get("col", 0)
+                            diags.append(de)
+                    j += 1
+            # Check each statement in the body.
+            i = 0
+            while i < len(body):
+                check_stmt(body[i], inner, diags)
+                i += 1
+
+    elif k == "ClassDef":
+        name2: str = node.get("name", "")
+        if name2 != "":
+            if not scope.define(name2, "class"):
+                dc: dict = {}
+                dc["code"] = "E0003"
+                dc["message"] = "duplicate definition '" + name2 + "'"
+                dc["line"] = line
+                dc["col"] = col
+                diags.append(dc)
+        inner2: Scope = Scope(parent=scope)
+        body2 = node.get("body")
+        if type(body2) == list:
+            i = 0
+            while i < len(body2):
+                check_stmt(body2[i], inner2, diags)
+                i += 1
+
+    elif k in ("Assign", "AnnAssign"):
+        # Check the RHS value expression.
+        value = node.get("value")
+        if value is not None:
+            check_expr(value, scope, diags)
+        # Infer type of RHS for use in LHS definition.
+        rhs_type: str = "Any"
+        if value is not None:
+            inferred = infer_type(value, scope)
+            if inferred is not None and inferred != "__MISMATCH__":
+                rhs_type = inferred
+        # Bind LHS names from the 'targets' list (rich format).
+        targets = node.get("targets")
+        if type(targets) == list:
+            i = 0
+            while i < len(targets):
+                t = targets[i]
+                if t is not None and type(t) == dict:
+                    tk = node_kind(t)
+                    if tk == "Ident":
+                        tname: str = t.get("name", "")
+                        if tname != "":
+                            if not scope.define(tname, rhs_type):
+                                dd: dict = {}
+                                dd["code"] = "E0003"
+                                dd["message"] = "duplicate definition '" + tname + "'"
+                                dd["line"] = line
+                                dd["col"] = col
+                                diags.append(dd)
+                i += 1
+        # Sparse format (stage-1 parser): 'target' is a plain string.
+        else:
+            target_str = node.get("target")
+            if type(target_str) == str and target_str != "":
+                if not scope.define(target_str, rhs_type):
+                    dt: dict = {}
+                    dt["code"] = "E0003"
+                    dt["message"] = "duplicate definition '" + target_str + "'"
+                    dt["line"] = line
+                    dt["col"] = col
+                    diags.append(dt)
+
+    elif k == "AugAssign":
+        # Augmented assignment: check the RHS but don't re-define the target.
+        value3 = node.get("value")
+        if value3 is not None:
+            check_expr(value3, scope, diags)
+
+    elif k == "Return":
+        val4 = node.get("value")
+        if val4 is not None:
+            check_expr(val4, scope, diags)
+
+    elif k == "If":
+        # Condition.
+        test = node.get("test")
+        if test is not None:
+            check_expr(test, scope, diags)
+        # if-body — SAME scope (Python-style flat scoping).
+        body3 = node.get("body")
+        if type(body3) == list:
+            i = 0
+            while i < len(body3):
+                check_stmt(body3[i], scope, diags)
+                i += 1
+        # else/elif body — SAME scope.
+        orelse = node.get("orelse")
+        if type(orelse) == list:
+            i = 0
+            while i < len(orelse):
+                check_stmt(orelse[i], scope, diags)
+                i += 1
+
+    elif k == "While":
+        # Condition.
+        test2 = node.get("test")
+        if test2 is not None:
+            check_expr(test2, scope, diags)
+        # body — SAME scope.
+        body4 = node.get("body")
+        if type(body4) == list:
+            i = 0
+            while i < len(body4):
+                check_stmt(body4[i], scope, diags)
+                i += 1
+        orelse2 = node.get("orelse")
+        if type(orelse2) == list:
+            i = 0
+            while i < len(orelse2):
+                check_stmt(orelse2[i], scope, diags)
+                i += 1
+
+    elif k == "For":
+        # Bind the loop variable in the CURRENT scope (Python-style).
+        target_for = node.get("target")
+        if type(target_for) == str and target_for != "":
+            # Stage-1 parser emits target as a plain string.
+            scope.define(target_for, "Any")
+        elif type(target_for) == dict:
+            tk2 = node_kind(target_for)
+            if tk2 == "Ident":
+                tname2: str = target_for.get("name", "")
+                if tname2 != "":
+                    scope.define(tname2, "Any")
+        # Iterable expression.
+        iter_expr = node.get("iter")
+        if iter_expr is not None:
+            check_expr(iter_expr, scope, diags)
+        # body — SAME scope.
+        body5 = node.get("body")
+        if type(body5) == list:
+            i = 0
+            while i < len(body5):
+                check_stmt(body5[i], scope, diags)
+                i += 1
+        orelse3 = node.get("orelse")
+        if type(orelse3) == list:
+            i = 0
+            while i < len(orelse3):
+                check_stmt(orelse3[i], scope, diags)
+                i += 1
+
+    elif k == "Expr":
+        val5 = node.get("value")
+        if val5 is not None:
+            check_expr(val5, scope, diags)
+
+    elif k in ("Import", "FromImport"):
+        # Import statements are skipped at this stage.
+        pass
+
+    elif k in ("Pass", "Break", "Continue"):
+        pass
+
+    # All other node kinds are silently ignored (graceful degradation).
+
+
+# ---------------------------------------------------------------------------
+# Main driver
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    """Read JSON AST from stdin, type-check it, and write diagnostics JSON to stdout."""
+    text: str = sys.stdin.read()
+    ast_nodes = parse_json(text)
+
+    if type(ast_nodes) != list:
+        print("[]")
+        return
+
+    scope = Scope(parent=None)
+    diags: list = []
+
+    i = 0
+    n = len(ast_nodes)
+    while i < n:
+        check_stmt(ast_nodes[i], scope, diags)
+        i += 1
+
+    print(encode_diag_list(diags))
+
+
+main()

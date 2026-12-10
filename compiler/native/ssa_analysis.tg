@@ -1,0 +1,326 @@
+# compiler/native/ssa_analysis.tg
+#
+# Read-only analyses of one SSA function on top of the block graph of
+# ssa_cfg.tg (SSA-01, research pack 01_SSA_ANALYSIS.md section A):
+#
+#   SsaDomTree   the dominator tree of SsaCfg.idom (Cooper-Harvey-Kennedy, computed by
+#                ssa_cfg_build) with preorder intervals: ssa_dt_dom(t, a, b) answers
+#                "does a dominate b" in O(1) instead of walking idom chains
+#   SsaLoops     the natural loops of SsaCfg (headers, membership, nesting) with what the
+#                passes need on top: the latches of every loop, its dedicated preheader,
+#                its exit edges and size, and a conservative mark of every block that lies
+#                in an irreducible cycle (a cycle with more than one entry, which has no
+#                natural-loop header: loop passes must leave those blocks alone)
+#   ssa_an_critical_edges   the number of critical edges (from a block with two
+#                successors to a block with two or more predecessors)
+#
+# Nothing here changes the function or the SsaCfg it reads. A pass that changes the
+# block graph builds a new SsaCfg and new analyses afterwards (the facts are a snapshot,
+# as in ssa_cfg.tg). Blocks the entry does not reach have no dominator-tree position
+# (pre = -1), are in no loop and are never "dominated".
+#
+# Nothing runs at import time. Top-level names start with `ssa_dt_` / `ssa_lp_` /
+# `ssa_an_` / `Ssa`.
+
+from ssa_cfg import SsaCfg, ssa_cfg_in_loop
+
+class SsaDomTree:
+    """The dominator tree of the reachable blocks, numbered in preorder."""
+
+    nb: int
+    kid_at: list[int]     # children of b: kids[kid_at[b] .. + kid_n[b]], in reverse post-order
+    kid_n: list[int]
+    kids: list[int]
+    pre: list[int]        # preorder number of b, -1 = unreachable
+    last: list[int]       # the largest preorder number in the subtree of b
+    order: list[int]      # the reachable blocks in preorder
+    depth: list[int]      # 0 for the entry, idom depth + 1 below it; -1 = unreachable
+
+    def __init__(self) -> None:
+        self.nb = 0
+        self.kid_at = []
+        self.kid_n = []
+        self.kids = []
+        self.pre = []
+        self.last = []
+        self.order = []
+        self.depth = []
+
+def ssa_dt_build(c: SsaCfg, t: SsaDomTree) -> None:
+    """Fills `t` from the immediate dominators of `c`."""
+    nb: int = c.nb
+    t.nb = nb
+    b: int = 0
+    while b < nb:
+        t.kid_at.append(0)
+        t.kid_n.append(0)
+        t.pre.append(-1)
+        t.last.append(-1)
+        t.depth.append(-1)
+        b += 1
+    n: int = len(c.rpo)
+    if n == 0:
+        return
+    entry: int = c.rpo[0]
+    # Children lists (counted, then placed), each in reverse post-order.
+    r: int = 1
+    while r < n:
+        x: int = c.rpo[r]
+        if c.idom[x] >= 0 and c.idom[x] != x:
+            t.kid_n[c.idom[x]] = t.kid_n[c.idom[x]] + 1
+        r += 1
+    total: int = 0
+    b = 0
+    while b < nb:
+        t.kid_at[b] = total
+        total += t.kid_n[b]
+        t.kid_n[b] = 0
+        b += 1
+    k: int = 0
+    while k < total:
+        t.kids.append(-1)
+        k += 1
+    r = 1
+    while r < n:
+        x2: int = c.rpo[r]
+        p: int = c.idom[x2]
+        if p >= 0 and p != x2:
+            t.kids[t.kid_at[p] + t.kid_n[p]] = x2
+            t.kid_n[p] = t.kid_n[p] + 1
+        r += 1
+    # Depth-first walk of the tree: preorder numbers, and on the way back the last
+    # preorder number of each subtree.
+    stack: list[int] = []
+    turn: list[int] = []
+    stack.append(entry)
+    turn.append(0)
+    t.pre[entry] = 0
+    t.depth[entry] = 0
+    t.order.append(entry)
+    while len(stack) > 0:
+        top: int = len(stack) - 1
+        y: int = stack[top]
+        j: int = turn[top]
+        if j < t.kid_n[y]:
+            turn[top] = j + 1
+            z: int = t.kids[t.kid_at[y] + j]
+            t.pre[z] = len(t.order)
+            t.depth[z] = t.depth[y] + 1
+            t.order.append(z)
+            stack.append(z)
+            turn.append(0)
+        else:
+            t.last[y] = len(t.order) - 1
+            stack.pop()
+            turn.pop()
+
+def ssa_dt_dom(t: SsaDomTree, a: int, b: int) -> bool:
+    """True when block `a` dominates block `b` (a block dominates itself). O(1)."""
+    pa: int = t.pre[a]
+    pb: int = t.pre[b]
+    if pa < 0 or pb < 0:
+        return False
+    return pa <= pb and pb <= t.last[a]
+
+def ssa_dt_sdom(t: SsaDomTree, a: int, b: int) -> bool:
+    """True when block `a` strictly dominates block `b`."""
+    return a != b and ssa_dt_dom(t, a, b)
+
+def ssa_dt_reachable(t: SsaDomTree, b: int) -> bool:
+    return t.pre[b] >= 0
+
+# ------------------------------------------------------------------- loops
+
+class SsaLoops:
+    """The natural loops of SsaCfg, numbered in the order of SsaCfg.headers (inner loops
+    before the loops around them), plus irreducible-cycle marks."""
+
+    n: int
+    head: list[int]       # header block of loop i
+    parent: list[int]     # the loop around loop i, -1 = outermost
+    depth: list[int]      # 1 for an outermost loop
+    latch_at: list[int]   # latches of loop i: latches[latch_at[i] .. + latch_n[i]]
+    latch_n: list[int]
+    latches: list[int]
+    pre: list[int]        # dedicated preheader of loop i (the only entering block, which
+                          # has the header as its only successor), -1 = none
+    size: list[int]       # number of blocks in loop i (inner loops included)
+    exit_n: list[int]     # number of edges from loop i to a block outside it
+    loop_ix: list[int]    # per block: the innermost loop around it, -1 = none
+    irr: list[int]        # per block: 1 = in a cycle with more than one entry
+    n_irr_edges: int      # retreating edges whose target does not dominate their source
+    irreducible: bool
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.head = []
+        self.parent = []
+        self.depth = []
+        self.latch_at = []
+        self.latch_n = []
+        self.latches = []
+        self.pre = []
+        self.size = []
+        self.exit_n = []
+        self.loop_ix = []
+        self.irr = []
+        self.n_irr_edges = 0
+        self.irreducible = False
+
+def ssa_lp_succ(c: SsaCfg, b: int, k: int) -> int:
+    """Successor k (0 or 1) of block b, or -1."""
+    if k == 0:
+        return c.s0[b]
+    return c.s1[b]
+
+def ssa_lp_build(c: SsaCfg, t: SsaDomTree, lp: SsaLoops) -> None:
+    """Fills `lp` from `c` (its natural loops) and `t` (dominance)."""
+    nb: int = c.nb
+    hix: list[int] = []
+    b: int = 0
+    while b < nb:
+        hix.append(-1)
+        lp.loop_ix.append(-1)
+        lp.irr.append(0)
+        b += 1
+    nh: int = len(c.headers)
+    lp.n = nh
+    i: int = 0
+    while i < nh:
+        hix[c.headers[i]] = i
+        i += 1
+    i = 0
+    while i < nh:
+        h: int = c.headers[i]
+        lp.head.append(h)
+        up: int = c.loop_up[h]
+        if up >= 0:
+            lp.parent.append(hix[up])
+        else:
+            lp.parent.append(-1)
+        lp.depth.append(c.depth[h])
+        # Latches: the predecessors the header dominates (the sources of back edges).
+        lp.latch_at.append(len(lp.latches))
+        nl: int = 0
+        outside: int = 0
+        enter: int = -1
+        j: int = 0
+        while j < c.pr_n[h]:
+            q: int = c.prs[c.pr_at[h] + j]
+            if ssa_dt_dom(t, h, q):
+                lp.latches.append(q)
+                nl += 1
+            else:
+                outside += 1
+                enter = q
+            j += 1
+        lp.latch_n.append(nl)
+        pre: int = -1
+        if outside == 1 and c.s1[enter] < 0 and c.s0[enter] == h:
+            pre = enter
+        lp.pre.append(pre)
+        lp.size.append(0)
+        lp.exit_n.append(0)
+        i += 1
+    # Membership, sizes and exits; the innermost loop of every block.
+    r: int = 0
+    while r < len(c.rpo):
+        x: int = c.rpo[r]
+        if c.loop_of[x] >= 0:
+            lp.loop_ix[x] = hix[c.loop_of[x]]
+        li: int = lp.loop_ix[x]
+        while li >= 0:
+            lp.size[li] = lp.size[li] + 1
+            k: int = 0
+            while k < 2:
+                s: int = ssa_lp_succ(c, x, k)
+                if s >= 0 and not ssa_cfg_in_loop(c, s, lp.head[li]):
+                    lp.exit_n[li] = lp.exit_n[li] + 1
+                k += 1
+            li = lp.parent[li]
+        r += 1
+    ssa_lp_irreducible(c, t, lp)
+
+def ssa_lp_irreducible(c: SsaCfg, t: SsaDomTree, lp: SsaLoops) -> None:
+    """Marks the blocks of every cycle that has a retreating edge u -> v (v not after u in
+    the depth-first reverse post-order of ssa_cfg_build, so v is an ancestor of u in the
+    walk) whose target v does not dominate u: such a cycle can be entered at more than one
+    block. The mark covers the whole strongly connected part around v (the blocks v
+    reaches that also reach v), which is conservative: a pass that skips marked blocks
+    never treats part of an irreducible cycle as a loop body or a straight path."""
+    nb: int = c.nb
+    fwd: list[int] = []
+    b: int = 0
+    while b < nb:
+        fwd.append(0)
+        b += 1
+    stamp: int = 0
+    r: int = 0
+    while r < len(c.rpo):
+        u: int = c.rpo[r]
+        k: int = 0
+        while k < 2:
+            v: int = ssa_lp_succ(c, u, k)
+            if v >= 0 and c.rpo_ix[v] >= 0 and c.rpo_ix[v] <= c.rpo_ix[u] and not ssa_dt_dom(t, v, u):
+                lp.n_irr_edges += 1
+                lp.irreducible = True
+                # Forward from v (stamp), then backward from v over stamped blocks.
+                stamp += 1
+                work: list[int] = []
+                fwd[v] = stamp
+                work.append(v)
+                while len(work) > 0:
+                    y: int = work.pop()
+                    m: int = 0
+                    while m < 2:
+                        z: int = ssa_lp_succ(c, y, m)
+                        if z >= 0 and fwd[z] != stamp:
+                            fwd[z] = stamp
+                            work.append(z)
+                        m += 1
+                stamp += 1
+                back: list[int] = []
+                fwd[v] = stamp
+                lp.irr[v] = 1
+                back.append(v)
+                while len(back) > 0:
+                    y2: int = back.pop()
+                    m2: int = 0
+                    while m2 < c.pr_n[y2]:
+                        q: int = c.prs[c.pr_at[y2] + m2]
+                        if fwd[q] == stamp - 1:
+                            fwd[q] = stamp
+                            lp.irr[q] = 1
+                            back.append(q)
+                        m2 += 1
+            k += 1
+        r += 1
+
+def ssa_lp_in(c: SsaCfg, lp: SsaLoops, b: int, li: int) -> bool:
+    """True when block `b` is inside loop number `li`."""
+    return ssa_cfg_in_loop(c, b, lp.head[li])
+
+def ssa_lp_is_latch(lp: SsaLoops, li: int, b: int) -> bool:
+    k: int = 0
+    while k < lp.latch_n[li]:
+        if lp.latches[lp.latch_at[li] + k] == b:
+            return True
+        k += 1
+    return False
+
+# ---------------------------------------------------------------- edges
+
+def ssa_an_critical_edges(c: SsaCfg) -> int:
+    """The number of critical edges among the reachable blocks: from a block with two
+    different successors to a block with more than one predecessor."""
+    count: int = 0
+    r: int = 0
+    while r < len(c.rpo):
+        x: int = c.rpo[r]
+        if c.s0[x] >= 0 and c.s1[x] >= 0 and c.s0[x] != c.s1[x]:
+            if c.pr_n[c.s0[x]] > 1:
+                count += 1
+            if c.pr_n[c.s1[x]] > 1:
+                count += 1
+        r += 1
+    return count

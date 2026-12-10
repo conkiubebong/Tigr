@@ -1,0 +1,743 @@
+# DaomaiUI text, phase T1: TrueType (.ttf, `glyf` outlines) font parser.
+# Pure Tigr, integer math only, no platform calls except `fs.read_bytes` in
+# `dui_ttf_load_file`. Importing this module runs nothing.
+#
+# Tables read: table directory, head, maxp, hhea, hmtx, cmap (formats 4 and
+# 12), loca, glyf (simple and composite glyphs), kern (version 0, format 0).
+# Not read: CFF/CFF2 (.otf), font collections (.ttc), GSUB/GPOS/GDEF, hinting
+# programs (fpgm/prep/cvt and glyph instructions are skipped), OS/2, name,
+# colour tables. See TEXT_NOTES.md.
+#
+# Robustness: every read goes through `_dui_ttf_u8/u16/i16/u32`, which return
+# 0 for any offset outside the file, and every count read from the file is
+# checked against the table it indexes before it drives a loop. A font that
+# fails validation gets `err != TTF_OK`; every query on such a font returns 0
+# or False. A glyph whose data is malformed gives an empty outline and False
+# from `dui_ttf_outline`; the font stays usable for its other glyphs.
+#
+# Font bytes are a `list[int]` (one int per byte), the representation
+# `fs.read_bytes` returns.
+
+import fs as dui_ttf_fs
+
+TTF_OK = 0
+TTF_ERR_NO_FILE = 1          # the file does not exist
+TTF_ERR_TRUNCATED = 2        # shorter than its own header / directory says
+TTF_ERR_NOT_TRUETYPE = 3     # unknown sfnt version
+TTF_ERR_CFF = 4              # 'OTTO': OpenType with CFF outlines (later phase)
+TTF_ERR_COLLECTION = 5       # 'ttcf': font collection (later phase)
+TTF_ERR_MISSING_TABLE = 6    # a required table is absent
+TTF_ERR_BAD_TABLE = 7        # a required table is out of bounds or inconsistent
+TTF_ERR_NO_CMAP = 8          # no Unicode cmap subtable in format 4 or 12
+
+_TTF_TAG_HEAD = 0x68656164
+_TTF_TAG_MAXP = 0x6D617870
+_TTF_TAG_HHEA = 0x68686561
+_TTF_TAG_HMTX = 0x686D7478
+_TTF_TAG_CMAP = 0x636D6170
+_TTF_TAG_LOCA = 0x6C6F6361
+_TTF_TAG_GLYF = 0x676C7966
+_TTF_TAG_KERN = 0x6B65726E
+_TTF_VER_1 = 0x00010000
+_TTF_VER_TRUE = 0x74727565
+_TTF_VER_OTTO = 0x4F54544F
+_TTF_VER_TTCF = 0x74746366
+_TTF_HEAD_MAGIC = 0x5F0F3CF5
+
+# Limits that keep malformed composite glyphs from running away.
+_TTF_MAX_DEPTH = 8
+_TTF_MAX_COMPONENTS = 256
+_TTF_MAX_POINTS = 65536
+
+
+class TtfFont:
+    data: list[int]
+    n: int                   # len(data)
+    err: int                 # TTF_OK or a TTF_ERR_* code
+    off_head: int
+    len_head: int
+    off_maxp: int
+    len_maxp: int
+    off_hhea: int
+    len_hhea: int
+    off_hmtx: int
+    len_hmtx: int
+    off_cmap: int
+    len_cmap: int
+    off_loca: int
+    len_loca: int
+    off_glyf: int
+    len_glyf: int
+    off_kern: int
+    len_kern: int
+    units_per_em: int
+    loc_format: int          # 0: loca holds u16 offsets / 2, 1: u32 offsets
+    num_glyphs: int
+    ascent: int              # hhea, font units, positive above the baseline
+    descent: int             # hhea, font units, negative below the baseline
+    line_gap: int            # hhea, font units
+    num_hmetrics: int
+    x_min: int               # head: bounding box of all glyphs, font units
+    y_min: int
+    x_max: int
+    y_max: int
+    cmap4: int               # absolute offset of the format 4 subtable, 0 = none
+    cmap4_segx2: int
+    cmap12: int              # absolute offset of the format 12 subtable, 0 = none
+    cmap12_groups: int
+    kern_pairs: int          # absolute offset of the first kern pair, 0 = none
+    kern_count: int
+
+    def __init__(self):
+        self.data = []
+        self.n = 0
+        self.err = 0
+        self.off_head = 0
+        self.len_head = 0
+        self.off_maxp = 0
+        self.len_maxp = 0
+        self.off_hhea = 0
+        self.len_hhea = 0
+        self.off_hmtx = 0
+        self.len_hmtx = 0
+        self.off_cmap = 0
+        self.len_cmap = 0
+        self.off_loca = 0
+        self.len_loca = 0
+        self.off_glyf = 0
+        self.len_glyf = 0
+        self.off_kern = 0
+        self.len_kern = 0
+        self.units_per_em = 0
+        self.loc_format = 0
+        self.num_glyphs = 0
+        self.ascent = 0
+        self.descent = 0
+        self.line_gap = 0
+        self.num_hmetrics = 0
+        self.x_min = 0
+        self.y_min = 0
+        self.x_max = 0
+        self.y_max = 0
+        self.cmap4 = 0
+        self.cmap4_segx2 = 0
+        self.cmap12 = 0
+        self.cmap12_groups = 0
+        self.kern_pairs = 0
+        self.kern_count = 0
+
+
+class TtfOutline:
+    """One glyph's outline in font units (y up), composites already resolved.
+
+    The contours are stored flat: point i is (xs[i], ys[i]); on[i] is 1 for an
+    on-curve point and 0 for a quadratic control point; contour c covers the
+    points (ends[c-1], ends[c]] (ends[-1] taken as -1). Two consecutive
+    off-curve points imply an on-curve point at their midpoint (TrueType
+    rule); `dui_glyph.tg` expands that when it flattens the curves."""
+    xs: list[int]
+    ys: list[int]
+    on: list[int]
+    ends: list[int]
+    components: int          # components visited (0 for a simple glyph)
+
+    def __init__(self):
+        self.xs = []
+        self.ys = []
+        self.on = []
+        self.ends = []
+        self.components = 0
+
+
+# ------------------------------------------------------- checked readers ---
+
+def _dui_ttf_u8(f: TtfFont, o: int) -> int:
+    if o < 0 or o >= f.n:
+        return 0
+    return f.data[o]
+
+
+def _dui_ttf_u16(f: TtfFont, o: int) -> int:
+    if o < 0 or o + 2 > f.n:
+        return 0
+    return f.data[o] * 256 + f.data[o + 1]
+
+
+def _dui_ttf_i16(f: TtfFont, o: int) -> int:
+    if o < 0 or o + 2 > f.n:
+        return 0
+    v = f.data[o] * 256 + f.data[o + 1]
+    if v >= 32768:
+        v -= 65536
+    return v
+
+
+def _dui_ttf_u32(f: TtfFont, o: int) -> int:
+    if o < 0 or o + 4 > f.n:
+        return 0
+    return f.data[o] * 16777216 + f.data[o + 1] * 65536 + f.data[o + 2] * 256 + f.data[o + 3]
+
+
+# ---------------------------------------------------------------- loading ---
+
+def _dui_ttf_parse_cmap(f: TtfFont):
+    """Pick the Unicode subtables. Format 12 (full repertoire) is preferred
+    for lookup when present; format 4 (BMP) is the fallback."""
+    base = f.off_cmap
+    end = base + f.len_cmap
+    if f.len_cmap < 4:
+        return
+    count = _dui_ttf_u16(f, base + 2)
+    if 4 + 8 * count > f.len_cmap:
+        return
+    i = 0
+    while i < count:
+        rec = base + 4 + 8 * i
+        plat = _dui_ttf_u16(f, rec)
+        enc = _dui_ttf_u16(f, rec + 2)
+        sub = base + _dui_ttf_u32(f, rec + 4)
+        unicode = False
+        if plat == 0:
+            unicode = True
+        if plat == 3 and (enc == 1 or enc == 10):
+            unicode = True
+        if unicode and sub + 16 <= end:
+            fmt = _dui_ttf_u16(f, sub)
+            if fmt == 4 and f.cmap4 == 0:
+                segx2 = _dui_ttf_u16(f, sub + 6)
+                if (segx2 & 1) == 0 and segx2 > 0 and sub + 16 + 4 * segx2 <= end:
+                    f.cmap4 = sub
+                    f.cmap4_segx2 = segx2
+            if fmt == 12 and f.cmap12 == 0:
+                groups = _dui_ttf_u32(f, sub + 12)
+                if groups > 0 and sub + 16 + 12 * groups <= end:
+                    f.cmap12 = sub
+                    f.cmap12_groups = groups
+        i += 1
+
+
+def _dui_ttf_parse_kern(f: TtfFont):
+    """Find the first horizontal format 0 subtable of a version 0 `kern`
+    table. Anything unexpected leaves the font without kerning."""
+    base = f.off_kern
+    end = base + f.len_kern
+    if f.len_kern < 4:
+        return
+    if _dui_ttf_u16(f, base) != 0:
+        return
+    tables = _dui_ttf_u16(f, base + 2)
+    p = base + 4
+    t = 0
+    while t < tables and p + 14 <= end:
+        length = _dui_ttf_u16(f, p + 2)
+        coverage = _dui_ttf_u16(f, p + 4)
+        fmt = coverage >> 8
+        # bit 0 horizontal, bit 1 minimum, bit 2 cross-stream
+        if fmt == 0 and (coverage & 7) == 1:
+            pairs = _dui_ttf_u16(f, p + 6)
+            # The 16-bit `length` field overflows in large tables, so trust
+            # the pair count checked against the table end instead.
+            if p + 14 + 6 * pairs <= end:
+                f.kern_pairs = p + 14
+                f.kern_count = pairs
+            return
+        if length < 6:
+            return
+        p += length
+        t += 1
+
+
+def _dui_ttf_parse(f: TtfFont):
+    f.n = len(f.data)
+    if f.n < 12:
+        f.err = TTF_ERR_TRUNCATED
+        return
+    ver = _dui_ttf_u32(f, 0)
+    if ver == _TTF_VER_OTTO:
+        f.err = TTF_ERR_CFF
+        return
+    if ver == _TTF_VER_TTCF:
+        f.err = TTF_ERR_COLLECTION
+        return
+    if ver != _TTF_VER_1 and ver != _TTF_VER_TRUE:
+        f.err = TTF_ERR_NOT_TRUETYPE
+        return
+    tables = _dui_ttf_u16(f, 4)
+    if 12 + 16 * tables > f.n:
+        f.err = TTF_ERR_TRUNCATED
+        return
+    i = 0
+    while i < tables:
+        rec = 12 + 16 * i
+        tag = _dui_ttf_u32(f, rec)
+        off = _dui_ttf_u32(f, rec + 8)
+        ln = _dui_ttf_u32(f, rec + 12)
+        inside = off + ln <= f.n
+        if tag == _TTF_TAG_KERN:
+            if inside:
+                f.off_kern = off
+                f.len_kern = ln
+        elif tag == _TTF_TAG_HEAD or tag == _TTF_TAG_MAXP or tag == _TTF_TAG_HHEA or tag == _TTF_TAG_HMTX or tag == _TTF_TAG_CMAP or tag == _TTF_TAG_LOCA or tag == _TTF_TAG_GLYF:
+            if not inside:
+                f.err = TTF_ERR_BAD_TABLE
+                return
+            if tag == _TTF_TAG_HEAD:
+                f.off_head = off
+                f.len_head = ln
+            elif tag == _TTF_TAG_MAXP:
+                f.off_maxp = off
+                f.len_maxp = ln
+            elif tag == _TTF_TAG_HHEA:
+                f.off_hhea = off
+                f.len_hhea = ln
+            elif tag == _TTF_TAG_HMTX:
+                f.off_hmtx = off
+                f.len_hmtx = ln
+            elif tag == _TTF_TAG_CMAP:
+                f.off_cmap = off
+                f.len_cmap = ln
+            elif tag == _TTF_TAG_LOCA:
+                f.off_loca = off
+                f.len_loca = ln
+            else:
+                f.off_glyf = off
+                f.len_glyf = ln
+        i += 1
+    if f.off_head == 0 or f.off_maxp == 0 or f.off_hhea == 0 or f.off_hmtx == 0 or f.off_cmap == 0 or f.off_loca == 0 or f.off_glyf == 0:
+        f.err = TTF_ERR_MISSING_TABLE
+        return
+    if f.len_head < 54 or f.len_maxp < 6 or f.len_hhea < 36:
+        f.err = TTF_ERR_BAD_TABLE
+        return
+    if _dui_ttf_u32(f, f.off_head + 12) != _TTF_HEAD_MAGIC:
+        f.err = TTF_ERR_BAD_TABLE
+        return
+    f.units_per_em = _dui_ttf_u16(f, f.off_head + 18)
+    f.x_min = _dui_ttf_i16(f, f.off_head + 36)
+    f.y_min = _dui_ttf_i16(f, f.off_head + 38)
+    f.x_max = _dui_ttf_i16(f, f.off_head + 40)
+    f.y_max = _dui_ttf_i16(f, f.off_head + 42)
+    f.loc_format = _dui_ttf_i16(f, f.off_head + 50)
+    f.num_glyphs = _dui_ttf_u16(f, f.off_maxp + 4)
+    f.ascent = _dui_ttf_i16(f, f.off_hhea + 4)
+    f.descent = _dui_ttf_i16(f, f.off_hhea + 6)
+    f.line_gap = _dui_ttf_i16(f, f.off_hhea + 8)
+    f.num_hmetrics = _dui_ttf_u16(f, f.off_hhea + 34)
+    if f.units_per_em < 16 or f.units_per_em > 16384:
+        f.err = TTF_ERR_BAD_TABLE
+        return
+    if f.loc_format != 0 and f.loc_format != 1:
+        f.err = TTF_ERR_BAD_TABLE
+        return
+    if f.num_glyphs < 1 or f.num_hmetrics < 1 or f.num_hmetrics > f.num_glyphs:
+        f.err = TTF_ERR_BAD_TABLE
+        return
+    if f.len_hmtx < 4 * f.num_hmetrics:
+        f.err = TTF_ERR_BAD_TABLE
+        return
+    loca_need = (f.num_glyphs + 1) * 2
+    if f.loc_format == 1:
+        loca_need = (f.num_glyphs + 1) * 4
+    if f.len_loca < loca_need:
+        f.err = TTF_ERR_BAD_TABLE
+        return
+    _dui_ttf_parse_cmap(f)
+    if f.cmap4 == 0 and f.cmap12 == 0:
+        f.err = TTF_ERR_NO_CMAP
+        return
+    if f.off_kern != 0:
+        _dui_ttf_parse_kern(f)
+
+
+def dui_ttf_load(data: list[int]) -> TtfFont:
+    """Parse a font from bytes (one int 0..255 per byte). The bytes are
+    copied; the caller keeps `data`. Check `.err` on the result."""
+    f = TtfFont()
+    for b in data:
+        f.data.append(b & 255)
+    _dui_ttf_parse(f)
+    return f
+
+
+def dui_ttf_load_file(path: str) -> TtfFont:
+    """Read and parse a .ttf file. A missing file gives err TTF_ERR_NO_FILE
+    (no trap). The bytes are not copied."""
+    f = TtfFont()
+    if not dui_ttf_fs.exists(path):
+        f.err = TTF_ERR_NO_FILE
+        return f
+    f.data = dui_ttf_fs.read_bytes(path)
+    _dui_ttf_parse(f)
+    return f
+
+
+def dui_ttf_error_text(err: int) -> str:
+    if err == TTF_OK:
+        return "ok"
+    if err == TTF_ERR_NO_FILE:
+        return "file not found"
+    if err == TTF_ERR_TRUNCATED:
+        return "truncated file"
+    if err == TTF_ERR_NOT_TRUETYPE:
+        return "not a TrueType font"
+    if err == TTF_ERR_CFF:
+        return "OpenType/CFF outlines are not supported"
+    if err == TTF_ERR_COLLECTION:
+        return "font collections (.ttc) are not supported"
+    if err == TTF_ERR_MISSING_TABLE:
+        return "a required table is missing"
+    if err == TTF_ERR_BAD_TABLE:
+        return "a required table is malformed"
+    if err == TTF_ERR_NO_CMAP:
+        return "no Unicode cmap (format 4 or 12)"
+    return "unknown error"
+
+
+# ----------------------------------------------------------------- cmap ---
+
+def _dui_ttf_cmap4(f: TtfFont, cp: int) -> int:
+    if cp > 0xFFFF:
+        return 0
+    segx2 = f.cmap4_segx2
+    segs = segx2 // 2
+    end_base = f.cmap4 + 14
+    start_base = end_base + segx2 + 2
+    delta_base = start_base + segx2
+    ro_base = delta_base + segx2
+    # First segment whose endCode >= cp.
+    lo = 0
+    hi = segs
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _dui_ttf_u16(f, end_base + 2 * mid) < cp:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo >= segs:
+        return 0
+    start = _dui_ttf_u16(f, start_base + 2 * lo)
+    if start > cp:
+        return 0
+    delta = _dui_ttf_u16(f, delta_base + 2 * lo)
+    ro = _dui_ttf_u16(f, ro_base + 2 * lo)
+    if ro == 0:
+        return (cp + delta) & 0xFFFF
+    g = _dui_ttf_u16(f, ro_base + 2 * lo + ro + 2 * (cp - start))
+    if g == 0:
+        return 0
+    return (g + delta) & 0xFFFF
+
+
+def _dui_ttf_cmap12(f: TtfFont, cp: int) -> int:
+    base = f.cmap12 + 16
+    lo = 0
+    hi = f.cmap12_groups
+    # First group whose endCharCode >= cp.
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if _dui_ttf_u32(f, base + 12 * mid + 4) < cp:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo >= f.cmap12_groups:
+        return 0
+    start = _dui_ttf_u32(f, base + 12 * lo)
+    if start > cp:
+        return 0
+    return _dui_ttf_u32(f, base + 12 * lo + 8) + (cp - start)
+
+
+def dui_ttf_glyph_index(f: TtfFont, cp: int) -> int:
+    """Glyph index for a Unicode code point; 0 (.notdef) when the font has
+    no glyph for it or the font is in an error state."""
+    if f.err != TTF_OK or cp < 0:
+        return 0
+    g = 0
+    if f.cmap12 != 0:
+        g = _dui_ttf_cmap12(f, cp)
+    else:
+        g = _dui_ttf_cmap4(f, cp)
+    if g < 0 or g >= f.num_glyphs:
+        return 0
+    return g
+
+
+# -------------------------------------------------------------- metrics ---
+
+def dui_ttf_advance(f: TtfFont, gid: int) -> int:
+    """Advance width of a glyph in font units."""
+    if f.err != TTF_OK or gid < 0 or gid >= f.num_glyphs:
+        return 0
+    if gid < f.num_hmetrics:
+        return _dui_ttf_u16(f, f.off_hmtx + 4 * gid)
+    return _dui_ttf_u16(f, f.off_hmtx + 4 * (f.num_hmetrics - 1))
+
+
+def dui_ttf_left_bearing(f: TtfFont, gid: int) -> int:
+    """Left side bearing of a glyph in font units."""
+    if f.err != TTF_OK or gid < 0 or gid >= f.num_glyphs:
+        return 0
+    if gid < f.num_hmetrics:
+        return _dui_ttf_i16(f, f.off_hmtx + 4 * gid + 2)
+    return _dui_ttf_i16(f, f.off_hmtx + 4 * f.num_hmetrics + 2 * (gid - f.num_hmetrics))
+
+
+def dui_ttf_kern(f: TtfFont, left: int, right: int) -> int:
+    """Kerning adjustment in font units between two glyph indices (usually
+    negative or 0), from the `kern` table. 0 when the font has none."""
+    if f.err != TTF_OK or f.kern_count == 0:
+        return 0
+    key = left * 65536 + right
+    lo = 0
+    hi = f.kern_count
+    while lo < hi:
+        mid = (lo + hi) // 2
+        k = _dui_ttf_u32(f, f.kern_pairs + 6 * mid)
+        if k < key:
+            lo = mid + 1
+        elif k > key:
+            hi = mid
+        else:
+            return _dui_ttf_i16(f, f.kern_pairs + 6 * mid + 4)
+    return 0
+
+
+def dui_ttf_text_advance(f: TtfFont, s: str) -> int:
+    """Advance of a single-line run in font units: the sum of the glyph
+    advances plus pair kerning. One glyph per code point (no shaping)."""
+    total = 0
+    prev = -1
+    for ch in s:
+        g = dui_ttf_glyph_index(f, ord(ch))
+        if prev >= 0:
+            total += dui_ttf_kern(f, prev, g)
+        total += dui_ttf_advance(f, g)
+        prev = g
+    return total
+
+
+# -------------------------------------------------------------- outlines ---
+
+def _dui_ttf_glyph_start(f: TtfFont, gid: int) -> int:
+    """Offset of a glyph's data relative to the glyf table, from loca."""
+    if f.loc_format == 0:
+        return _dui_ttf_u16(f, f.off_loca + 2 * gid) * 2
+    return _dui_ttf_u32(f, f.off_loca + 4 * gid)
+
+
+def _dui_ttf_load_glyph(f: TtfFont, gid: int, out: TtfOutline, depth: int) -> bool:
+    """Append glyph `gid` to `out`. False on malformed data (the caller
+    discards whatever was appended)."""
+    if gid < 0 or gid >= f.num_glyphs:
+        return False
+    o0 = _dui_ttf_glyph_start(f, gid)
+    o1 = _dui_ttf_glyph_start(f, gid + 1)
+    if o1 < o0 or o1 > f.len_glyf:
+        return False
+    if o1 == o0:
+        return True                      # empty glyph (space)
+    if o1 - o0 < 10:
+        return False
+    g = f.off_glyf + o0
+    gend = f.off_glyf + o1
+    contours = _dui_ttf_i16(f, g)
+    p = g + 10
+    if contours >= 0:
+        if contours == 0:
+            return True
+        if p + 2 * contours + 2 > gend:
+            return False
+        base = len(out.xs)
+        last = -1
+        c = 0
+        while c < contours:
+            e = _dui_ttf_u16(f, p)
+            if e <= last:
+                return False
+            out.ends.append(base + e)
+            last = e
+            p += 2
+            c += 1
+        npts = last + 1
+        if base + npts > _TTF_MAX_POINTS:
+            return False
+        p += 2 + _dui_ttf_u16(f, p)      # skip the hinting instructions
+        if p > gend:
+            return False
+        flags: list[int] = []
+        while len(flags) < npts:
+            if p >= gend:
+                return False
+            fl = _dui_ttf_u8(f, p)
+            p += 1
+            flags.append(fl)
+            if (fl & 8) != 0:
+                rep = _dui_ttf_u8(f, p)
+                p += 1
+                if len(flags) + rep > npts:
+                    return False
+                while rep > 0:
+                    flags.append(fl)
+                    rep -= 1
+        v = 0
+        for fl in flags:
+            if (fl & 2) != 0:
+                d = _dui_ttf_u8(f, p)
+                p += 1
+                if (fl & 16) != 0:
+                    v += d
+                else:
+                    v -= d
+            elif (fl & 16) == 0:
+                v += _dui_ttf_i16(f, p)
+                p += 2
+            out.xs.append(v)
+            out.on.append(fl & 1)
+        if p > gend:
+            return False
+        v = 0
+        for fl in flags:
+            if (fl & 4) != 0:
+                d = _dui_ttf_u8(f, p)
+                p += 1
+                if (fl & 32) != 0:
+                    v += d
+                else:
+                    v -= d
+            elif (fl & 32) == 0:
+                v += _dui_ttf_i16(f, p)
+                p += 2
+            out.ys.append(v)
+        if p > gend:
+            return False
+        return True
+    # Composite glyph.
+    if depth >= _TTF_MAX_DEPTH:
+        return False
+    comp_base = len(out.xs)
+    more = True
+    while more:
+        if p + 4 > gend:
+            return False
+        out.components += 1
+        if out.components > _TTF_MAX_COMPONENTS:
+            return False
+        cflags = _dui_ttf_u16(f, p)
+        child = _dui_ttf_u16(f, p + 2)
+        p += 4
+        a1 = 0
+        a2 = 0
+        xy = (cflags & 2) != 0
+        if (cflags & 1) != 0:
+            if xy:
+                a1 = _dui_ttf_i16(f, p)
+                a2 = _dui_ttf_i16(f, p + 2)
+            else:
+                a1 = _dui_ttf_u16(f, p)
+                a2 = _dui_ttf_u16(f, p + 2)
+            p += 4
+        else:
+            a1 = _dui_ttf_u8(f, p)
+            a2 = _dui_ttf_u8(f, p + 1)
+            if xy:
+                if a1 >= 128:
+                    a1 -= 256
+                if a2 >= 128:
+                    a2 -= 256
+            p += 2
+        # 2x2 matrix in 2.14 fixed point: x' = a x + c y, y' = b x + d y.
+        ma = 16384
+        mb = 0
+        mc = 0
+        md = 16384
+        if (cflags & 0x08) != 0:
+            ma = _dui_ttf_i16(f, p)
+            md = ma
+            p += 2
+        elif (cflags & 0x40) != 0:
+            ma = _dui_ttf_i16(f, p)
+            md = _dui_ttf_i16(f, p + 2)
+            p += 4
+        elif (cflags & 0x80) != 0:
+            ma = _dui_ttf_i16(f, p)
+            mb = _dui_ttf_i16(f, p + 2)
+            mc = _dui_ttf_i16(f, p + 4)
+            md = _dui_ttf_i16(f, p + 6)
+            p += 8
+        if p > gend:
+            return False
+        base = len(out.xs)
+        ok = _dui_ttf_load_glyph(f, child, out, depth + 1)
+        if not ok:
+            return False
+        end = len(out.xs)
+        if len(out.ys) != end or len(out.on) != end:
+            return False
+        if ma != 16384 or mb != 0 or mc != 0 or md != 16384:
+            i = base
+            while i < end:
+                x = out.xs[i]
+                y = out.ys[i]
+                out.xs[i] = (ma * x + mc * y + 8192) >> 14
+                out.ys[i] = (mb * x + md * y + 8192) >> 14
+                i += 1
+        dx = a1
+        dy = a2
+        if not xy:
+            # Point matching: move the child so that its point a2 lands on
+            # point a1 of the composite built so far.
+            pi = comp_base + a1
+            ci = base + a2
+            if pi >= base or ci >= end:
+                return False
+            dx = out.xs[pi] - out.xs[ci]
+            dy = out.ys[pi] - out.ys[ci]
+        if dx != 0 or dy != 0:
+            i = base
+            while i < end:
+                out.xs[i] += dx
+                out.ys[i] += dy
+                i += 1
+        more = (cflags & 0x20) != 0
+    return True
+
+
+def _dui_ttf_outline_reset(out: TtfOutline):
+    ex: list[int] = []
+    ey: list[int] = []
+    eo: list[int] = []
+    ee: list[int] = []
+    out.xs = ex
+    out.ys = ey
+    out.on = eo
+    out.ends = ee
+    out.components = 0
+
+
+def dui_ttf_outline(f: TtfFont, gid: int, out: TtfOutline) -> bool:
+    """Replace `out` with the outline of glyph `gid` in font units.
+
+    Returns True on success; an empty glyph (space) succeeds with zero
+    points. Returns False, leaving `out` empty, when the font is in an error
+    state, `gid` is out of range, or the glyph data is malformed."""
+    _dui_ttf_outline_reset(out)
+    if f.err != TTF_OK:
+        return False
+    ok = _dui_ttf_load_glyph(f, gid, out, 0)
+    if ok:
+        n = len(out.xs)
+        if len(out.ys) != n or len(out.on) != n:
+            ok = False
+        if len(out.ends) > 0 and out.ends[len(out.ends) - 1] != n - 1:
+            ok = False
+    if not ok:
+        _dui_ttf_outline_reset(out)
+    return ok
+
+
+def dui_ttf_contour_count(out: TtfOutline) -> int:
+    return len(out.ends)
+
+
+def dui_ttf_point_count(out: TtfOutline) -> int:
+    return len(out.xs)

@@ -1,0 +1,168 @@
+# compiler/tests/linux_elf2_layout_check.tg
+#
+# LINUXSSA-05 standalone verification: builds a real two-segment ELF64
+# image (linux_elf2.tg) carrying the Linux entry stub (linux_entry.tg) and
+# every routine linux_runtime2.tg (LINUXSSA-03) implements so far, then
+# decodes the produced bytes field-by-field the way objdump/readelf would,
+# and asserts every value matches what the layout math predicts.
+#
+# This machine cannot execute an ELF64 binary (Windows host) -- see
+# LINUXSSA-05's completion report. This is the static-verification
+# substitute: it proves the writer and the entry stub produce a
+# spec-compliant image (sane ELF identification, two PT_LOAD segments with
+# the right flags/alignment/file-offset-vs-vaddr congruence, a non-exec
+# PT_GNU_STACK, an entry point inside the RX segment, and bss globals that
+# land inside the RW segment at the addresses the generated code's
+# store_rip/load_rip instructions actually reference) without being able to
+# run the result.
+#
+# Run: tigr run compiler/tests/linux_elf2_layout_check.tg
+# (needs --path to compiler/native on TIGR_PATH or passed explicitly;
+# see this task's completion report for the exact command used.)
+
+import sys
+from win_x64 import X64Asm, X64_RAX
+from win_runtime import TargetEnv
+from linux_elf2 import elf_new, elf_add_rdata, elf_rdata_rva, elf_add_bss, elf_layout, elf_text_rva, elf_bss_rva, elf_emit, ELF_PAGE
+from linux_runtime2 import LINUX_RAW_POOL_HEAD_BYTES, linux_rt_declare, linux_rt_emit_all
+from linux_entry import linux_rt_emit_entry
+
+def u16le(b: list[int], i: int) -> int:
+    return b[i] + b[i + 1] * 256
+
+def u32le(b: list[int], i: int) -> int:
+    return b[i] + b[i + 1] * 256 + b[i + 2] * 65536 + b[i + 3] * 16777216
+
+def u64le(b: list[int], i: int) -> int:
+    lo: int = u32le(b, i)
+    hi: int = u32le(b, i + 4)
+    return lo + hi * 4294967296
+
+class LayoutChecks:
+    """Track header and segment assertions without global mutation."""
+
+    fails: int
+
+    def __init__(self) -> None:
+        self.fails = 0
+
+    def equal(self, name: str, got: int, want: int) -> None:
+        """Record a failure when a decoded field disagrees with the layout."""
+        if got != want:
+            print("FAIL " + name + ": got " + str(got) + " want " + str(want))
+            self.fails += 1
+
+    def require(self, name: str, cond: bool) -> None:
+        """Record a failed relationship between ELF fields."""
+        if not cond:
+            print("FAIL " + name)
+            self.fails += 1
+
+
+def main() -> int:
+    checks = LayoutChecks()
+    elf = elf_new()
+    argc_off = elf_add_bss(elf, 8, 8)
+    argv_off = elf_add_bss(elf, 8, 8)
+    cursor_off = elf_add_bss(elf, 8, 8)
+    limit_off = elf_add_bss(elf, 8, 8)
+    raw_heads_off = elf_add_bss(elf, LINUX_RAW_POOL_HEAD_BYTES, 8)
+    marker_off = elf_add_rdata(elf, [65, 66, 67], 8)
+    elf_layout(elf, 65536)
+    checks.require("elf_layout ok", elf.error == "")
+
+    e = TargetEnv()
+    e.g_argc = elf_bss_rva(elf, argc_off)
+    e.g_argv = elf_bss_rva(elf, argv_off)
+
+    a = X64Asm(elf_text_rva(elf))
+    linux_rt_declare(a, e)
+    toplevel = a.new_label()
+    linux_rt_emit_entry(a, e, toplevel)
+    linux_rt_emit_all(a, e, elf_bss_rva(elf, cursor_off), elf_bss_rva(elf, limit_off), elf_bss_rva(elf, raw_heads_off))
+    a.bind(toplevel)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+    a.resolve()
+    checks.require("assembler resolve ok (every label bound)", a.error == "")
+
+    image = elf_emit(elf, a.code, 0)
+    checks.require("elf_emit ok", elf.error == "")
+    if elf.error != "" or a.error != "":
+        print("ABORT: " + elf.error + a.error)
+        return 1
+
+    # ---- Ehdr
+    checks.require("ELF magic", image[0] == 127 and image[1] == 69 and image[2] == 76 and image[3] == 70)
+    checks.equal("EI_CLASS (ELFCLASS64)", image[4], 2)
+    checks.equal("EI_DATA (little endian)", image[5], 1)
+    checks.equal("e_type (ET_EXEC)", u16le(image, 16), 2)
+    checks.equal("e_machine (EM_X86_64)", u16le(image, 18), 62)
+    checks.equal("e_version", u32le(image, 20), 1)
+    entry_va = u64le(image, 24)
+    checks.equal("e_phoff", u64le(image, 32), 64)
+    checks.equal("e_shoff (none)", u64le(image, 40), 0)
+    checks.equal("e_ehsize", u16le(image, 52), 64)
+    checks.equal("e_phentsize", u16le(image, 54), 56)
+    checks.equal("e_phnum", u16le(image, 56), 3)
+
+    # ---- Phdr 1 (RX: headers + code + rodata)
+    ph1 = 64
+    checks.equal("phdr1 p_type (PT_LOAD)", u32le(image, ph1), 1)
+    checks.equal("phdr1 p_flags (R+X)", u32le(image, ph1 + 4), 5)
+    p1_offset = u64le(image, ph1 + 8)
+    p1_vaddr = u64le(image, ph1 + 16)
+    p1_paddr = u64le(image, ph1 + 24)
+    p1_filesz = u64le(image, ph1 + 32)
+    p1_memsz = u64le(image, ph1 + 40)
+    checks.equal("phdr1 p_offset", p1_offset, 0)
+    checks.equal("phdr1 p_vaddr == p_paddr", p1_paddr, p1_vaddr)
+    checks.equal("phdr1 p_vaddr page-aligned", p1_vaddr % ELF_PAGE, 0)
+    checks.equal("phdr1 p_filesz == p_memsz (no RX bss)", p1_filesz, p1_memsz)
+    checks.require("entry point inside the RX segment", entry_va >= p1_vaddr and entry_va < p1_vaddr + p1_filesz)
+    checks.require("entry point == elf_text_rva (offset 0)", entry_va == elf_text_rva(elf))
+    checks.equal("RX file ends after emitted instructions", p1_filesz, entry_va - p1_vaddr + len(a.code))
+    marker = elf_rdata_rva(elf, marker_off) - p1_vaddr
+    checks.require("rodata is placed before the entry point", marker + 3 <= entry_va - p1_vaddr)
+    checks.require("rodata marker is mapped at its address", image[marker] == 65 and image[marker + 2] == 67)
+
+    # ---- Phdr 2 (RW: g_argc/g_argv bss)
+    ph2 = 120
+    checks.equal("phdr2 p_type (PT_LOAD)", u32le(image, ph2), 1)
+    checks.equal("phdr2 p_flags (R+W)", u32le(image, ph2 + 4), 6)
+    p2_offset = u64le(image, ph2 + 8)
+    p2_vaddr = u64le(image, ph2 + 16)
+    p2_filesz = u64le(image, ph2 + 32)
+    p2_memsz = u64le(image, ph2 + 40)
+    checks.equal("phdr2 p_vaddr page-aligned", p2_vaddr % ELF_PAGE, 0)
+    checks.require("RW segment starts after the RX segment ends", p2_vaddr >= p1_vaddr + p1_filesz)
+    checks.equal("phdr2 p_filesz == p_memsz", p2_filesz, p2_memsz)
+    checks.require("RW file offset follows RX by less than one page", p2_offset >= p1_filesz and p2_offset - p1_filesz < ELF_PAGE)
+    checks.require("code capacity is not written to the file", p2_offset < p2_vaddr - p1_vaddr)
+    checks.require("phdr2 holds at least 16 bytes (g_argc + g_argv)", p2_filesz >= 16)
+    # file-offset/vaddr congruence the kernel's ELF loader requires:
+    # p_offset % p_align == p_vaddr % p_align
+    checks.equal("phdr1/2 offset-vaddr congruence (mod page)", (p2_vaddr - p2_offset) % ELF_PAGE, (p1_vaddr - p1_offset) % ELF_PAGE)
+
+    # ---- Phdr 3 (PT_GNU_STACK, non-executable)
+    ph3 = 176
+    checks.equal("phdr3 p_type (PT_GNU_STACK)", u32le(image, ph3), 1685382481)
+    checks.equal("phdr3 p_flags (R+W, no X)", u32le(image, ph3 + 4), 6)
+
+    # ---- g_argc/g_argv land inside the RW segment, and the entry stub's
+    # own store_rip instructions reference exactly those addresses
+    checks.require("g_argc inside the RW segment", e.g_argc >= p2_vaddr and e.g_argc < p2_vaddr + p2_memsz)
+    checks.require("g_argv inside the RW segment", e.g_argv >= p2_vaddr and e.g_argv < p2_vaddr + p2_memsz)
+    checks.require("g_argc != g_argv", e.g_argc != e.g_argv)
+
+    # ---- the file is exactly as long as the RW segment's end (no extra
+    # trailing/missing bytes)
+    checks.equal("final image length", len(image), p2_offset + p2_filesz)
+
+    if checks.fails == 0:
+        print("LINUXSSA-05 layout check: PASS (" + str(len(image)) + " bytes, entry=" + str(entry_va) + ")")
+        return 0
+    print("LINUXSSA-05 layout check: FAIL (" + str(checks.fails) + " assertion(s))")
+    return 1
+
+sys.exit(main())

@@ -1,0 +1,1736 @@
+# compiler/native/linux_runtime2.tg
+#
+# LINUXSSA-03/04: the Linux counterpart of win_runtime.tg's routine bodies,
+# emitted through X64Asm (labeled, relocatable machine code) instead of as
+# the hand-assembled byte blobs linux_runtime.tg uses -- so these routines
+# can sit beside x64_emit.tg's SSA-pipeline-generated code and be extended
+# incrementally, exactly like Windows's runtime.
+#
+# Scope of this file:
+#   LINUXSSA-FILEIO-1 (latest) adds real file I/O: file_open/file_write/
+#   fs_read_text/fs_read_bytes/fs_write_text/fs_write_bytes/fs_exists, via
+#   raw open(2)/read(2)/write(2)/close(2)/lseek(2) syscalls -- no libc,
+#   same no-libc approach every other routine in this file already uses.
+#   This is the gap that blocked the Linux self-hosting fixed-point proof
+#   (tigrc.tg itself needs to read/write .tg source files): previously
+#   this file had write(2) (stdout only) but no open/read/close at all.
+#   See linux_rt_emit_files's own docstring for the routine-by-routine
+#   design (lseek-for-size instead of fstat, the NUL-terminated-cstr-copy
+#   step open(2) needs that no other syscall here does, and the l_free
+#   ABI note fs_write_bytes has to account for, like linux_rt_grow does).
+#   LINUX_SSA_OPS / linux_ssa_call_allowed in linux_codegen.tg also had to
+#   be updated to actually dispatch `fs.*` calls to these new routines --
+#   see that file's own diff.
+#   LINUXSSA-03 landed fail / write / print_int / print_str / alloc / free /
+#   alloc_obj / sys_exit / argv.
+#   LINUXSSA-04 (this change) adds the OS-independent string/list/dict family
+#   win_runtime.tg already has for Windows -- str_concat/str_eq/str_cmp/
+#   str_repeat/str_contains/str_index/str_slice/str_ord/str_chr, list_new/
+#   append/get/set/pop/slice/contains/contains_str, dict_new/find/get/set/
+#   contains -- ported with the same logic (none of these touch the OS at
+#   all; the only OS-touching primitives anywhere in this family are the
+#   l_alloc/l_alloc_obj/l_free calls they make, which LINUXSSA-03 already
+#   provides). LINUXSSA-04 also replaces l_argv's own inline list-header/
+#   slots-array construction (LINUXSSA-03's documented gap, called out in
+#   its own completion report) with real calls to the new l_list_new/
+#   l_list_append, exactly mirroring win_rt_emit_argv's own
+#   l_list_new(0)+l_list_append pattern (win_runtime.tg:1693-1741) -- Windows
+#   argv also builds each str element inline (there is no shared "str from
+#   raw C bytes" routine on either target), so only the list-construction
+#   half changes, not the per-element str construction.
+#
+#   The shared x64 emitters implement code-point offsets, indexed reads and
+#   slices. The Linux scalar routines use the same string layout and keep
+#   the optional Windows memory instrumentation disabled.
+
+# Target class: per LINUXSSA-02 (commit "rename WinEnv -> TargetEnv"), there is
+# only ONE env class, TargetEnv (win_runtime.tg), shared by both targets --
+# not a separate LinuxEnv. A Linux image constructs one TargetEnv instance and
+# fills only the fields these routines use (the l_* labels below, plus
+# g_argc/g_argv); the Windows-only fields (iat_*, msg_*, the IAT-era globals)
+# stay at their zero default and are simply never read by Linux code, exactly
+# as Linux-only fields stay unread on the Windows side. ssa_driver.tg /
+# x64_emit.tg / ssa_build.tg need no changes (LINUXSSA-01 confirmed they only
+# read TargetEnv's fields, never branch on which target built the instance).
+#
+# Calling convention for every routine below: args in rcx, rdx, r8, r9,
+# result in rax, rbx/rsi/rdi/r12/r13/r14 callee-saved -- the SSA pipeline's
+# OWN internal convention (README_WIN.md:1285-1298), reused verbatim per the
+# design doc's S3 decision 1 ("this convention does not need to be
+# parametrized for Linux... nothing outside the compiled program ever
+# observes it"). This is deliberately NOT linux_x64.tg's push/pop stack
+# convention -- these are two independent back ends sharing only the value
+# model (str/list/dict memory layout) and some ported logic, per the design
+# doc's S1/S4.
+#
+# What is reused rather than re-derived: win_rt_enter/win_rt_leave (the
+# fixed-frame prologue/epilogue, pure CPU-level, no OS dependency) and
+# win_rt_format_int (decimal formatting, no OS dependency) are imported
+# directly from win_runtime.tg instead of copied, per the "eliminate
+# duplicate infrastructure" principle. The str/list tag constants
+# (WIN_TAG_STR, WIN_TAG_LIST, WIN_OBJ_HEADER) are reused for the same reason:
+# the value model is OS-independent (win_runtime.tg's own header comment).
+#
+# What is new, Linux-specific logic: raw `syscall` sequences for write(2)/
+# mmap(2)/munmap(2)/exit(2), with the same syscall numbers, EINTR-retry and
+# short-write-retry behavior as linux_x64.tg's existing hand-assembled
+# x64_print_i64/x64_print_string/x64_concat_strings templates
+# (compiler/native/linux_x64.tg:85-146,266-343) -- ported to X64Asm
+# encoding here, not copied as bytes.
+#
+# NOT verified by executing a Linux binary: this development machine is
+# Windows and cannot run ELF64 executables. Every routine here is reviewed
+# against win_runtime.tg's equivalent and against linux_x64.tg's existing,
+# already-shipped syscall sequences, and the file type-checks/compiles
+# through the Tigr self-hosted front end, but no instruction sequence in
+# this file has been executed. Real execution needs LINUXSSA-05 (an ELF
+# writer that can place code at a loadable VA and provide an entry stub
+# that fills g_argc/g_argv) and LINUXSSA-06 (the driver that calls these
+# routines from compiled Tigr code) first; this task's acceptance is
+# necessarily static (type-checking, review, Windows non-regression) until
+# then -- see the completion report.
+#
+# Known limitations (acceptable at this scope, called out so LINUXSSA-05/06
+# don't have to rediscover them):
+#   - A process-lifetime arena packs small managed objects and small raw
+#     buffers. Raw buffers return to an exact size class when released.
+#     Large buffers and objects keep their own anonymous mappings.
+#   - l_free takes (rcx = pointer, rdx = length) to select a raw size
+#     class or pass the correct length to munmap.
+#     LINUXSSA-04's own collection-growth routine (linux_rt_grow, below) is
+#     NOT a verbatim reuse of win_rt_grow for exactly this reason: it
+#     recomputes the freed block's byte length (the collection's OLD
+#     capacity, read before it is overwritten with the doubled value) and
+#     passes it as rdx to e.l_free, which win_rt_grow's own Windows-ABI call
+#     does not do. This is the one piece of LINUXSSA-03's documented l_free
+#     ABI difference that LINUXSSA-04 actually had to account for in new
+#     code rather than being able to reuse Windows's logic unmodified.
+#   - l_fail/l_alloc's out-of-memory path, and now also list/dict
+#     index-out-of-range and dict-missing-key traps (linux_rt_fail_trap),
+#     cannot print a message object yet (no rodata/static-string segment
+#     exists for Linux before LINUXSSA-05) -- they just exit with status 70
+#     silently, unlike Windows's win_rt_fail_with(e, msg_rva) which writes a
+#     static message first. Once LINUXSSA-05 provides rodata, these call
+#     sites are where a real message string would be wired in.
+
+#   - `--mem-stats` instrumentation (win_mem_kind and the WinMemStats hooks
+#     win_rt_grow/win_rt_emit_alloc call on Windows) is not emitted for any
+#     Linux routine; e.ms exists (always constructed by TargetEnv.__init__)
+#     but Linux code never sets e.ms.on, so the hooks would be no-ops anyway
+#     if called -- omitting the calls is observably identical to Windows
+#     running with `--mem-stats` off, not a behavior change for Linux.
+#   - l_argv (LINUXSSA-03) no longer does its own inline list-header/
+#     slots-array construction -- LINUXSSA-04 fixed this, the gap LINUXSSA-03's
+#     own completion report flagged -- it now calls e.l_list_new(0) and
+#     e.l_list_append per element, like Windows's own argv does. Each str
+#     element is still built inline (alloc_obj + a byte-copy loop), matching
+#     win_rt_emit_argv, since neither target has a shared "str from raw C
+#     bytes" routine.
+
+from win_x64 import X64Asm
+from posix_x64 import PosixX64, posix_x64_call
+from posix_x64 import POSIX_READ, POSIX_WRITE, POSIX_OPEN, POSIX_CLOSE, POSIX_LSEEK, POSIX_FCHMOD
+from posix_x64 import POSIX_MMAP, POSIX_MUNMAP, POSIX_MREMAP, POSIX_EXIT
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RBX, X64_RSP, X64_RBP, X64_RSI, X64_RDI
+from win_x64 import X64_R8, X64_R9, X64_R10, X64_R11, X64_R12, X64_R13, X64_R14
+from win_x64 import X64_ADD, X64_SUB, X64_TEST, X64_CMP, X64_OR, X64_AND, X64_XOR
+from win_x64 import X64_I_ADD, X64_I_SUB, X64_I_AND, X64_I_CMP, X64_I_OR
+from win_x64 import X64_S_SHL, X64_S_SHR
+from win_x64 import X64_ADD_RM, X64_SUB_RM, X64_CMP_RM
+from win_x64 import X64_CC_E, X64_CC_NE, X64_CC_GE, X64_CC_L, X64_CC_G, X64_CC_AE, X64_CC_NS, X64_CC_A, X64_CC_B, X64_CC_BE
+from win_runtime import TargetEnv, win_rt_enter, win_rt_leave, win_rt_format_int, win_rt_emit_concat_list
+from win_runtime import WIN_FLAG_REFS, win_rt_emit_list_pop_string
+from win_runtime import win_rt_collection_new, win_rt_clamp, win_rt_index_check, win_rt_emit_append_in_capacity
+from win_runtime import win_rt_utf8_byte, win_str_store_one_char_tag
+from win_runtime import win_rt_emit_cp_off, win_rt_emit_cp_at, win_rt_emit_str_index, win_rt_emit_str_slice, win_rt_emit_ord_index
+from win_runtime import WIN_TAG_STR, WIN_TAG_LIST, WIN_TAG_DICT, WIN_OBJ_HEADER, WIN_STR_ASCII, WIN_STR_COUNTED
+
+# Linux x86-64 syscall numbers (System V ABI); the same numbers
+# linux_x64.tg/linux_runtime.tg already use in hand-assembled form
+# (linux_x64.tg:87 SYS_exit=60; linux_runtime.tg's $rt_alloc region uses
+# SYS_mmap=9, SYS_munmap via syscall 11 per the standard table).
+LINUX_MREMAP_MAYMOVE: int = 1
+LINUX_SYS_CLOSE: int = POSIX_CLOSE  # Also used by the Linux-only socket runtime.
+
+# A raw slot or temporary buffer at most 1 KiB uses its rounded 16-byte
+# size class. Larger buffers retain the Linux mapping grow/free path.
+LINUX_RAW_POOL_LIMIT: int = 1024
+LINUX_RAW_POOL_HEAD_BYTES: int = (LINUX_RAW_POOL_LIMIT // 16) * 8
+# The private size word precedes the existing reference-count word.
+LINUX_MANAGED_HEADER: int = 8 + WIN_OBJ_HEADER
+# Decimal strings have immutable byte length and are always ASCII.
+LINUX_STR_EXACT_SIZE: int = 1024
+LINUX_EINTR: int = -4  # -EINTR
+
+# open(2) flags (System V x86-64 ABI, same bit values the Linux kernel's
+# <asm-generic/fcntl.h> defines, which is what glibc/musl both use on this
+# architecture -- matches the GENERIC_READ/GENERIC_WRITE/OPEN_EXISTING/
+# CREATE_ALWAYS pairing win_runtime.tg's win_rt_emit_files e.l_file_open
+# uses for the same two modes).
+LINUX_O_RDONLY: int = 0
+LINUX_O_WRONLY: int = 1
+LINUX_O_CREAT: int = 64
+LINUX_O_TRUNC: int = 512
+LINUX_FILE_MODE_RW: int = 420  # 0644, used only with O_CREAT
+
+# lseek(2) whence values.
+LINUX_SEEK_SET: int = 0
+LINUX_SEEK_END: int = 2
+
+LINUX_PROT_READ: int = 1
+LINUX_PROT_WRITE: int = 2
+LINUX_MAP_PRIVATE: int = 2
+LINUX_MAP_ANONYMOUS: int = 32
+
+LINUX_FD_STDOUT: int = 1
+LINUX_FD_STDERR: int = 2
+
+LINUX_EXIT_TRAP: int = 70  # matches linux_x64.tg's x64_trap_overflow/x64_print_i64 status
+LINUX_EXIT_OOM: int = 71  # matches win_runtime.tg's HeapAlloc-failure status
+
+
+def linux_rt_declare(a: X64Asm, e: TargetEnv) -> None:
+    """Create the labels of the Linux runtime routines implemented so far.
+    Reuses TargetEnv's existing l_* fields -- the same fields win_rt_declare
+    fills in for Windows -- rather than a parallel label set, per
+    LINUXSSA-02's TargetEnv unification. A single TargetEnv instance is
+    either a Windows one (win_rt_declare) or a Linux one (this function),
+    never both."""
+    e.l_fail = a.new_label()
+    e.l_fail1 = a.new_label()
+    e.l_write = a.new_label()
+    e.l_print_int = a.new_label()
+    e.l_print_str = a.new_label()
+    e.l_eprint_str = a.new_label()
+    e.l_print_raw = a.new_label()
+    e.l_print_bool = a.new_label()
+    e.l_alloc = a.new_label()
+    e.l_free = a.new_label()
+    e.l_alloc_obj = a.new_label()
+    e.l_sys_exit = a.new_label()
+    e.l_argv = a.new_label()
+    # LINUXSSA-04: string/list/dict family (same l_* fields win_rt_declare
+    # fills for Windows -- TargetEnv is the one shared class, LINUXSSA-02).
+    e.l_int_to_str = a.new_label()
+    e.l_str_concat = a.new_label()
+    e.l_str_concat_list = a.new_label()
+    e.l_str_eq = a.new_label()
+    e.l_str_cmp = a.new_label()
+    e.l_str_repeat = a.new_label()
+    e.l_str_contains = a.new_label()
+    e.l_str_index = a.new_label()
+    e.l_str_index_valid = a.new_label()
+    if e.rf.chars != 0:
+        e.rf.l_str_ord_index_valid = a.new_label()
+        e.rf.l_str_ord_index_checked = a.new_label()
+    e.l_str_slice = a.new_label()
+    e.l_str_ord = a.new_label()
+    e.l_str_chr = a.new_label()
+    # LINUXSSA-10: UTF-8 code-point str_len/str_byte, ported from
+    # win_runtime.tg's ONO-0439 routines. These live on e.rf (WinRtFix),
+    # the one shared sub-struct TargetEnv already carries for both targets
+    # (LINUXSSA-02) -- the same fields win_rt_declare_0439 fills for Windows,
+    # not a parallel Linux-only label set.
+    e.rf.l_str_len = a.new_label()
+    e.rf.l_str_cp_off = a.new_label()
+    e.rf.l_str_cp_at = a.new_label()
+    e.l_list_new = a.new_label()
+    e.l_list_append = a.new_label()
+    e.l_list_get = a.new_label()
+    e.l_list_set = a.new_label()
+    e.l_list_pop = a.new_label()
+    e.l_list_pop_string = a.new_label()
+    e.l_list_slice = a.new_label()
+    e.l_list_contains = a.new_label()
+    e.l_list_contains_str = a.new_label()
+    e.l_dict_new = a.new_label()
+    e.l_dict_find = a.new_label()
+    e.l_dict_get = a.new_label()
+    e.l_dict_set = a.new_label()
+    e.l_dict_contains = a.new_label()
+    # LINUXSSA-FILEIO-1: file I/O, via raw open(2)/read(2)/write(2, already
+    # declared above)/close(2)/lseek(2) syscalls -- no libc, same approach
+    # as every other routine in this file. Same l_* fields win_rt_declare
+    # fills for Windows's file family (TargetEnv is the one shared class,
+    # LINUXSSA-02); e.l_fail_file/e.l_wide are Windows-UTF16-specific
+    # (there is no wide-string conversion on Linux, paths are used as raw
+    # UTF-8/ASCII bytes) so only e.l_fail_file is declared here, not e.l_wide.
+    e.l_fail_file = a.new_label()
+    e.l_file_open = a.new_label()
+    e.l_file_write = a.new_label()
+    e.l_fs_read_text = a.new_label()
+    e.l_fs_read_bytes = a.new_label()
+    e.l_fs_write_text = a.new_label()
+    e.l_fs_write_bytes = a.new_label()
+    e.l_fs_exists = a.new_label()
+
+
+def linux_rt_inline_strlen(a: X64Asm) -> None:
+    """Inline: rdx = length of the NUL-terminated byte string at rcx (a
+    plain C string, as argv[i] is). Clobbers rax; rcx is left unchanged.
+    Leaf, no frame needed."""
+    scan: int = a.new_label()
+    stop: int = a.new_label()
+    a.mov_ri(X64_RDX, 0)
+    a.bind(scan)
+    a.load_bytex(X64_RAX, X64_RCX, X64_RDX, 0)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, stop)
+    a.alu_ri(X64_I_ADD, X64_RDX, 1)
+    a.jmp(scan)
+    a.bind(stop)
+
+
+def linux_rt_emit_write_loop(a: X64Asm, ops: PosixX64, fd: int) -> None:
+    """Emits, at the current position: write(fd, rsi, rdx) with retry on
+    EINTR and on a short write (rsi = cursor, rdx = remaining byte count,
+    both set by the caller before this runs). Falls through normally once
+    every byte is written; any other negative syscall result exits with
+    status 70, same as linux_x64.tg's x64_trap_overflow.
+
+    This is the EINTR/short-write retry logic from linux_x64.tg's
+    x64_print_i64/x64_print_string byte templates (linux_x64.tg:100-146,
+    266-299), re-encoded through X64Asm and written once so l_write and
+    l_fail's own stderr write both call it instead of duplicating it."""
+    retry: int = a.new_label()
+    not_eintr: int = a.new_label()
+    advance: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(retry)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, done)
+    a.mov_ri(X64_RDI, fd)
+    posix_x64_call(a, ops, POSIX_WRITE)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, advance)
+    a.alu_ri(X64_I_CMP, X64_RAX, LINUX_EINTR)
+    a.jcc(X64_CC_E, retry)
+    a.mov_ri(X64_RDI, LINUX_EXIT_TRAP)
+    posix_x64_call(a, ops, POSIX_EXIT)
+    a.int3()
+    a.bind(advance)
+    a.alu_rr(X64_ADD, X64_RSI, X64_RAX)
+    a.alu_rr(X64_SUB, X64_RDX, X64_RAX)
+    a.jmp(retry)
+    a.bind(done)
+
+
+def linux_rt_emit_write_loop_dyn(a: X64Asm, ops: PosixX64, fdreg: int) -> None:
+    """Like linux_rt_emit_write_loop, but the fd is read at the top of each
+    retry from register `fdreg` instead of a literal baked in at emit time
+    -- used by file_write, where the fd comes from a dynamic file_open
+    result rather than the fixed stdout/stderr constant print/fail use.
+    Caller sets rsi = cursor and rdx = remaining byte count before this
+    runs, same as linux_rt_emit_write_loop; `fdreg` must be a register the
+    loop itself does not otherwise touch (rbx/r12/r13/r14 -- any of
+    win_rt_enter's callee-saved set other than rsi/rdi/rax/rcx/r11, the
+    last two being clobbered by the `syscall` instruction itself)."""
+    retry: int = a.new_label()
+    advance: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(retry)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, done)
+    a.mov_rr(X64_RDI, fdreg)
+    posix_x64_call(a, ops, POSIX_WRITE)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, advance)
+    a.alu_ri(X64_I_CMP, X64_RAX, LINUX_EINTR)
+    a.jcc(X64_CC_E, retry)
+    a.mov_ri(X64_RDI, LINUX_EXIT_TRAP)
+    posix_x64_call(a, ops, POSIX_EXIT)
+    a.int3()
+    a.bind(advance)
+    a.alu_rr(X64_ADD, X64_RSI, X64_RAX)
+    a.alu_rr(X64_SUB, X64_RDX, X64_RAX)
+    a.jmp(retry)
+    a.bind(done)
+
+
+def linux_rt_emit_io(a: X64Asm, e: TargetEnv) -> None:
+    """Emit the Linux I/O routines. Fatal traps exit 70 and uncaught exceptions exit 1."""
+    write_failure: int = a.new_label()
+    a.bind(e.l_fail)
+    a.mov_ri(X64_R12, LINUX_EXIT_TRAP)
+    a.jmp(write_failure)
+    a.bind(e.l_fail1)
+    a.mov_ri(X64_R12, 1)
+    a.bind(write_failure)
+    a.alu_ri(X64_I_AND, X64_RSP, -16)
+    a.alu_ri(X64_I_SUB, X64_RSP, 64)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.load(X64_RDX, X64_RBX, 8)
+    linux_rt_emit_write_loop(a, e.posix, LINUX_FD_STDERR)
+    a.mov_rr(X64_RDI, X64_R12)
+    posix_x64_call(a, e.posix, POSIX_EXIT)
+    a.int3()
+
+
+    # write(rcx = bytes, rdx = count): to standard output.
+    a.bind(e.l_write)
+    win_rt_enter(a)
+    a.mov_rr(X64_RSI, X64_RCX)
+    linux_rt_emit_write_loop(a, e.posix, LINUX_FD_STDOUT)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # print_int(rcx = value): decimal text and a newline. Returns None.
+    # Identical to win_rt_emit_io's e.l_print_int (win_rt_format_int is
+    # OS-independent and reused as-is) except that e.l_write now ends in a
+    # syscall instead of WriteFile.
+    a.bind(e.l_print_int)
+    win_rt_enter(a)
+    win_rt_format_int(a)
+    a.store_byte_imm(X64_RBP, -64, 10)
+    a.mov_rr(X64_RCX, X64_RSI)
+    a.lea(X64_RDX, X64_RBP, -63)
+    a.alu_rr(X64_SUB, X64_RDX, X64_RSI)
+    a.call(e.l_write)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # Both string print instructions append a newline. The shared writer keeps the
+    # selected file descriptor in r12 across partial writes and interruptions.
+    print_string: int = a.new_label()
+    write_string_bytes: int = a.new_label()
+    a.bind(e.l_print_str)
+    a.mov_ri(X64_RDX, LINUX_FD_STDOUT)
+    a.jmp(print_string)
+    a.bind(e.l_eprint_str)
+    a.mov_ri(X64_RDX, LINUX_FD_STDERR)
+    a.bind(print_string)
+    win_rt_enter(a)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.lea(X64_RSI, X64_RCX, 16)
+    a.load(X64_RDX, X64_RCX, 8)
+    a.call(write_string_bytes)
+    a.store_byte_imm(X64_RBP, -64, 10)
+    a.lea(X64_RSI, X64_RBP, -64)
+    a.mov_ri(X64_RDX, 1)
+    a.call(write_string_bytes)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    a.bind(write_string_bytes)
+    linux_rt_emit_write_loop_dyn(a, e.posix, X64_R12)
+    a.ret()
+
+    # Print the canonical boolean text through the string routine.
+    a.bind(e.l_print_bool)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.lea_rip(X64_RCX, e.msg_false)
+    a.jcc(X64_CC_E, e.l_print_str)
+    a.lea_rip(X64_RCX, e.msg_true)
+    a.jmp(e.l_print_str)
+
+    # print_raw(str) writes the string bytes to stdout without a newline.
+    a.bind(e.l_print_raw)
+    win_rt_enter(a)
+    a.load(X64_RDX, X64_RCX, 8)
+    a.alu_ri(X64_I_ADD, X64_RCX, 16)
+    a.call(e.l_write)
+    win_rt_leave(a)
+
+    # sys_exit(rcx = status): exit(2). Never returns.
+    a.bind(e.l_sys_exit)
+    a.mov_rr(X64_RDI, X64_RCX)
+    posix_x64_call(a, e.posix, POSIX_EXIT)
+    a.int3()
+
+
+def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, cursor: int, limit: int, raw_heads: int) -> None:
+    """Emit a zero-filled Linux allocator using volatile registers for pooled blocks.
+
+    Managed blocks store their size before the existing count word. A fresh
+    arena region is already zeroed, and a recycled slot must be cleared.
+    """
+    large: int = a.new_label()
+    fallback: int = a.new_label()
+    have_space: int = a.new_label()
+    unused_class: int = a.new_label()
+    finish: int = a.new_label()
+    oom: int = a.new_label()
+    a.bind(label)
+    if header == 0:
+        a.alu_ri(X64_I_CMP, X64_RCX, 0)
+        a.jcc(X64_CC_E, large)
+    else:
+        a.alu_ri(X64_I_ADD, X64_RCX, header)
+        a.jcc(X64_CC_B, oom)
+    a.alu_ri(X64_I_CMP, X64_RCX, LINUX_RAW_POOL_LIMIT)
+    a.jcc(X64_CC_A, large)
+    a.lea(X64_R9, X64_RCX, 15)
+    a.alu_ri(X64_I_AND, X64_R9, -16)
+    a.lea_rip(X64_R10, raw_heads)
+    a.mov_rr(X64_R8, X64_R9)
+    a.shift_ri(X64_S_SHR, X64_R8, 4)
+    a.loadx(X64_R11, X64_R10, X64_R8, 3, -8)
+    a.alu_ri(X64_I_CMP, X64_R11, 0)
+    a.jcc(X64_CC_E, unused_class)
+    a.load(X64_RAX, X64_R11, 0)
+    a.storex(X64_R10, X64_R8, 3, -8, X64_RAX)
+    a.push(X64_RDI)
+    a.mov_rr(X64_RDI, X64_R11)
+    a.mov_rr(X64_RCX, X64_R9)
+    a.shift_ri(X64_S_SHR, X64_RCX, 3)
+    a.mov_ri(X64_RAX, 0)
+    a.b(0xFC)  # cld
+    a.b(0xF3)  # rep stosq
+    a.b(0x48)
+    a.b(0xAB)
+    a.pop(X64_RDI)
+    a.mov_rr(X64_RAX, X64_R11)
+    a.jmp(finish)
+    a.bind(unused_class)
+    a.load_rip(X64_RAX, cursor)
+    a.leax(X64_R8, X64_RAX, X64_R9, 0, 0)
+    a.load_rip(X64_RDX, limit)
+    a.alu_rr(X64_CMP, X64_R8, X64_RDX)
+    a.jcc(X64_CC_BE, have_space)
+
+    # The Linux syscall uses RDI and RSI, which generated callers expect to
+    # survive. Preserve the size in R9 across the mmap argument setup.
+    a.push(X64_RDI)
+    a.push(X64_RSI)
+    a.push(X64_R9)
+    a.mov_ri(X64_RDI, 0)
+    a.mov_ri(X64_RSI, 1048576)
+    a.mov_ri(X64_RDX, LINUX_PROT_READ + LINUX_PROT_WRITE)
+    a.mov_ri(X64_R10, LINUX_MAP_PRIVATE + LINUX_MAP_ANONYMOUS)
+    a.mov_ri(X64_R8, -1)
+    a.mov_ri(X64_R9, 0)
+    posix_x64_call(a, ops, POSIX_MMAP)
+    a.pop(X64_R9)
+    a.pop(X64_RSI)
+    a.pop(X64_RDI)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, fallback)
+    a.lea(X64_RDX, X64_RAX, 1048576)
+    a.store_rip(limit, X64_RDX)
+    a.leax(X64_R8, X64_RAX, X64_R9, 0, 0)
+    a.bind(have_space)
+    a.store_rip(cursor, X64_R8)
+    a.bind(finish)
+    if header != 0:
+        a.store(X64_RAX, 0, X64_R9)
+        a.alu_ri(X64_I_ADD, X64_RAX, header)
+    a.ret()
+
+    a.bind(fallback)
+    # Reserve a page for a managed fallback so free can distinguish it from
+    # an arena slot. The raw fallback keeps the original rounded length.
+    if header != 0:
+        a.mov_ri(X64_RCX, 4096)
+    else:
+        a.mov_rr(X64_RCX, X64_R9)
+    a.bind(large)
+    a.push(X64_RDI)
+    a.push(X64_RSI)
+    a.mov_rr(X64_RSI, X64_RCX)
+    a.mov_ri(X64_RDI, 0)
+    a.mov_ri(X64_RDX, LINUX_PROT_READ + LINUX_PROT_WRITE)
+    a.mov_ri(X64_R10, LINUX_MAP_PRIVATE + LINUX_MAP_ANONYMOUS)
+    a.mov_ri(X64_R8, -1)
+    a.mov_ri(X64_R9, 0)
+    posix_x64_call(a, ops, POSIX_MMAP)
+    a.mov_rr(X64_R9, X64_RSI)
+    a.pop(X64_RSI)
+    a.pop(X64_RDI)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, finish)
+    a.bind(oom)
+    a.mov_ri(X64_RDI, LINUX_EXIT_OOM)
+    posix_x64_call(a, ops, POSIX_EXIT)
+    a.int3()
+
+def linux_rt_emit_heap(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_heads: int) -> None:
+    """Emit the Linux allocators and the size-aware raw deallocator."""
+    # alloc(rcx = size) returns a zero-filled block, or exits 71.
+    linux_rt_emit_alloc_body(a, e.posix, e.l_alloc, 0, cursor, limit, raw_heads)
+    # The runtime-private size precedes the count at p - 8. The public
+    # managed pointer layout matches the Windows runtime.
+    linux_rt_emit_alloc_body(a, e.posix, e.l_alloc_obj, LINUX_MANAGED_HEADER, cursor, limit, raw_heads)
+
+    # free(rcx = block, rdx = original length): recycle a raw slot or unmap.
+    unmap: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_free)
+    a.alu_ri(X64_I_CMP, X64_RCX, 0)
+    a.jcc(X64_CC_E, done)
+    a.alu_ri(X64_I_CMP, X64_RDX, 0)
+    a.jcc(X64_CC_E, unmap)
+    a.alu_ri(X64_I_CMP, X64_RDX, LINUX_RAW_POOL_LIMIT)
+    a.jcc(X64_CC_A, unmap)
+    a.alu_ri(X64_I_ADD, X64_RDX, 15)
+    a.shift_ri(X64_S_SHR, X64_RDX, 4)
+    a.lea_rip(X64_R8, raw_heads)
+    a.loadx(X64_RAX, X64_R8, X64_RDX, 3, -8)
+    a.store(X64_RCX, 0, X64_RAX)
+    a.storex(X64_R8, X64_RDX, 3, -8, X64_RCX)
+    a.jmp(done)
+    a.bind(unmap)
+    a.push(X64_RDI)
+    a.push(X64_RSI)
+    a.mov_rr(X64_RDI, X64_RCX)
+    a.mov_rr(X64_RSI, X64_RDX)
+    posix_x64_call(a, e.posix, POSIX_MUNMAP)
+    a.pop(X64_RSI)
+    a.pop(X64_RDI)
+    a.bind(done)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+
+def linux_rt_emit_free_managed(a: X64Asm, e: TargetEnv, label: int) -> None:
+    """Return managed storage after shared destruction has finished with it."""
+    exact: int = a.new_label()
+    a.bind(label)
+    # The shared destructor passes the count word, just before the tag.
+    a.load(X64_RDX, X64_RCX, WIN_OBJ_HEADER)
+    a.alu_ri(X64_I_AND, X64_RDX, 255 + LINUX_STR_EXACT_SIZE)
+    a.alu_ri(X64_I_CMP, X64_RDX, WIN_TAG_STR + LINUX_STR_EXACT_SIZE)
+    a.jcc(X64_CC_E, exact)
+    a.alu_ri(X64_I_SUB, X64_RCX, 8)
+    a.load(X64_RDX, X64_RCX, 0)
+    a.jmp(e.l_free)
+
+    a.bind(exact)
+    # For exact-length strings the count word is the start of the raw slot.
+    a.load(X64_RDX, X64_RCX, WIN_OBJ_HEADER + 8)
+    a.alu_ri(X64_I_ADD, X64_RDX, WIN_OBJ_HEADER + 16)
+    a.jmp(e.l_free)
+
+
+def linux_rt_emit_free_slots(a: X64Asm, e: TargetEnv, label: int) -> None:
+    """Release a destroyed list or dict's backing slots using its final capacity."""
+    free: int = a.new_label()
+    a.bind(label)
+    a.load(X64_R8, X64_RDX, 0)
+    a.alu_ri(X64_I_AND, X64_R8, 0xFF)
+    a.load(X64_RDX, X64_RDX, 16)
+    a.shift_ri(X64_S_SHL, X64_RDX, 3)
+    a.alu_ri(X64_I_CMP, X64_R8, WIN_TAG_DICT)
+    a.jcc(X64_CC_NE, free)
+    a.shift_ri(X64_S_SHL, X64_RDX, 1)
+    a.bind(free)
+    a.jmp(e.l_free)
+
+
+# SPEC-QUESTION(ONO-0507): Align Linux argv[0] with stdlib-g3 and Windows once the compatibility decision is recorded.
+def linux_rt_emit_argv(a: X64Asm, e: TargetEnv, include_executable: bool = False) -> None:
+    """argv() -> list[str], no arguments (matches the call sites that use
+    e.l_argv on both targets: win_codegen.tg:1772, ssa_build.tg:712, both
+    `argc=0`). Reads argc/argv off e.g_argc/e.g_argv, two RW globals the
+    Linux entry stub fills once at process start from the initial process
+    stack ([rsp]=argc, [rsp+8]=argv[0]) -- writing that stub is
+    LINUXSSA-05/06's job (the image/entry layer), not this file's. Skips
+    argv[0] (the program name) by default for the Linux ABI. The macOS
+    entry retains argv[0] to expose the complete native argument vector.
+
+    LINUXSSA-04: now builds the result list via e.l_list_new(0) +
+    e.l_list_append per element -- the fix LINUXSSA-03's own completion
+    report flagged as needed, replacing that version's inline list-header/
+    slots-array construction. This exactly mirrors win_rt_emit_argv's own
+    l_list_new(0)/l_list_append pattern (win_runtime.tg:1693-1741): each str
+    element is still built inline (alloc_obj + a byte-copy loop), because
+    neither target has (or needs) a separate "str from raw C bytes" routine
+    -- only the list side changes.
+
+    Register plan (all of rbx/r12/r13/r14 are win_rt_enter's callee-saved
+    set, so each survives every `call` below, including calls into
+    e.l_list_new/e.l_list_append/e.l_alloc_obj, which themselves preserve
+    them via their own win_rt_enter/win_rt_leave frames):
+      rbx = element count            r12 = result list (from l_list_new)
+      r13 = argv base (char**)       r14 = loop index i (source = argv[i+1])
+    rsi/rdi are used as the OTHER two callee-saved scratch slots, each
+    holding a per-element value (source pointer, byte length) across the
+    one alloc_obj call per element -- see the inline comments."""
+    clamp_zero: int = a.new_label()
+    loop_top: int = a.new_label()
+    loop_done: int = a.new_label()
+    a.bind(e.l_argv)
+    win_rt_enter(a)
+    a.load_rip(X64_RAX, e.g_argc)
+    if not include_executable:
+        a.alu_ri(X64_I_SUB, X64_RAX, 1)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, clamp_zero)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(clamp_zero)
+    a.mov_rr(X64_RBX, X64_RAX)  # rbx = element count
+    a.load_rip(X64_R13, e.g_argv)  # r13 = argv base (char**)
+
+    a.mov_ri(X64_RCX, 0)
+    a.call(e.l_list_new)  # rax = new, empty list
+    a.mov_rr(X64_R12, X64_RAX)  # r12 = result list
+
+    a.mov_ri(X64_R14, 0)
+    a.bind(loop_top)
+    a.alu_rr(X64_CMP, X64_R14, X64_RBX)
+    a.jcc(X64_CC_GE, loop_done)
+    a.loadx(X64_RCX, X64_R13, X64_R14, 3, 0 if include_executable else 8)
+    a.mov_rr(X64_RSI, X64_RCX)  # stash the source pointer across the call
+    linux_rt_inline_strlen(a)  # rdx = length; rcx left unchanged by this helper
+    a.mov_rr(X64_RDI, X64_RDX)  # stash the length across the call
+    a.lea(X64_RCX, X64_RDI, 16)  # size = length + 16
+    a.call(e.l_alloc_obj)
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR)
+    a.store(X64_RAX, 8, X64_RDI)
+    a.mov_rr(X64_RCX, X64_RDI)  # rep_movsb's count
+    a.lea(X64_RDI, X64_RAX, 16)  # rep_movsb's dest (length already consumed above)
+    a.rep_movsb()  # copies rcx bytes rsi -> rdi (rsi is still the source pointer)
+    a.mov_rr(X64_RCX, X64_R12)  # list_append(list, new str)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.call(e.l_list_append)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.jmp(loop_top)
+    a.bind(loop_done)
+    a.store_imm(X64_R12, 0, WIN_TAG_LIST + WIN_FLAG_REFS)
+    a.mov_rr(X64_RAX, X64_R12)
+    win_rt_leave(a)
+
+
+def linux_rt_fail_trap(a: X64Asm, e: TargetEnv) -> None:
+    """Exit with status 70 for Linux traps that have no diagnostic payload."""
+    a.mov_ri(X64_RCX, LINUX_EXIT_TRAP)
+    a.jmp(e.l_sys_exit)
+
+
+def linux_rt_grow(a: X64Asm, e: TargetEnv, shift: int) -> None:
+    """Grow a full slot buffer and publish its new base.
+
+    A small slot or failed remap uses allocate, copy and release. The owning
+    collection in rbx remains valid throughout. Slots contain words; aliases
+    reload the backing pointer from the owner. The stride is 2**shift.
+    """
+    room: int = a.new_label()
+    a.load(X64_RAX, X64_RBX, 8)
+    a.op_rm(X64_CMP_RM, X64_RAX, X64_RBX, 16)
+    a.jcc(X64_CC_L, room)
+    # Only the owner holds the slot address. Aliases resolve through the
+    # owner after a move. Only dedicated mappings can be passed to mremap.
+    ready: int = a.new_label()
+    copy: int = a.new_label()
+    a.load(X64_RDI, X64_RBX, 24)
+    a.load(X64_RSI, X64_RBX, 16)
+    a.shift_ri(X64_S_SHL, X64_RSI, shift)
+    a.alu_ri(X64_I_CMP, X64_RSI, LINUX_RAW_POOL_LIMIT)
+    a.jcc(X64_CC_BE, copy)
+    a.mov_rr(X64_RDX, X64_RSI)
+    a.shift_ri(X64_S_SHL, X64_RDX, 1)
+    a.mov_ri(X64_R10, LINUX_MREMAP_MAYMOVE)
+    posix_x64_call(a, e.posix, POSIX_MREMAP)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, ready)
+    a.bind(copy)
+    a.load(X64_RCX, X64_RBX, 16)  # old capacity
+    a.shift_ri(X64_S_SHL, X64_RCX, shift + 1)  # new byte size (doubled)
+    a.call(e.l_alloc)
+    a.mov_rr(X64_R14, X64_RAX)  # new block ptr
+    a.mov_rr(X64_RDI, X64_RAX)  # dest
+    a.load(X64_RSI, X64_RBX, 24)  # src = old slots ptr
+    a.load(X64_RCX, X64_RBX, 8)  # length (only live elements, not full old capacity)
+    a.shift_ri(X64_S_SHL, X64_RCX, shift)
+    a.rep_movsb()
+    a.load(X64_RCX, X64_RBX, 24)  # old slots ptr, to free
+    a.load(X64_RDX, X64_RBX, 16)  # old capacity -- STILL unchanged here
+    a.shift_ri(X64_S_SHL, X64_RDX, shift)  # -> byte length, for Linux's l_free
+    a.call(e.l_free)
+    a.mov_rr(X64_RAX, X64_R14)
+    a.bind(ready)
+    a.store(X64_RBX, 24, X64_RAX)
+    a.load(X64_RAX, X64_RBX, 16)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RAX)
+    a.store(X64_RBX, 16, X64_RAX)
+    a.bind(room)
+
+
+def linux_rt_emit_str(a: X64Asm, e: TargetEnv) -> None:
+    """str_concat/str_eq/str_cmp/str_repeat/str_contains: ported directly
+    from win_runtime.tg's win_rt_emit_str/win_rt_emit_str2 -- none of these
+    touch the OS, only e.l_alloc_obj (already Linux-syscall-backed). The
+    Linux allocation and destruction share the same managed pointer layout.
+    Decimal strings use their known byte length to recover the slot size."""
+    # int_to_str(rcx = value) -> str. The signed 64-bit formatter emits at
+    # most 20 ASCII bytes. Reserve exactly the count, tag, length and bytes.
+    # The ASCII bit keeps length queries on the path that preserves the tag.
+    a.bind(e.l_int_to_str)
+    win_rt_enter(a)
+    win_rt_format_int(a)
+    a.lea(X64_R12, X64_RBP, -64)
+    a.alu_rr(X64_SUB, X64_R12, X64_RSI)
+    a.lea(X64_RCX, X64_R12, WIN_OBJ_HEADER + 16)
+    a.call(e.l_alloc)
+    a.alu_ri(X64_I_ADD, X64_RAX, WIN_OBJ_HEADER)
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR + WIN_STR_ASCII + LINUX_STR_EXACT_SIZE)
+    a.store(X64_RAX, 8, X64_R12)
+    a.lea(X64_RDI, X64_RAX, 16)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.rep_movsb()
+    win_rt_leave(a)
+
+    win_rt_emit_concat_list(a, e)
+
+    # str_concat(rcx = a, rdx = b) -> new str.
+    a.bind(e.l_str_concat)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.load(X64_R13, X64_RBX, 8)
+    a.op_rm(X64_ADD_RM, X64_R13, X64_R12, 8)
+    a.lea(X64_RCX, X64_R13, 16)
+    a.call(e.l_alloc_obj)
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR)
+    a.store(X64_RAX, 8, X64_R13)
+    a.lea(X64_RDI, X64_RAX, 16)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.rep_movsb()
+    a.lea(X64_RSI, X64_R12, 16)
+    a.load(X64_RCX, X64_R12, 8)
+    a.rep_movsb()
+    win_rt_leave(a)
+
+    # str_eq(rcx = a, rdx = b) -> 1 when the bytes are equal. Leaf.
+    again: int = a.new_label()
+    yes: int = a.new_label()
+    no: int = a.new_label()
+    a.bind(e.l_str_eq)
+    a.load(X64_R8, X64_RCX, 8)
+    a.op_rm(X64_CMP_RM, X64_R8, X64_RDX, 8)
+    a.jcc(X64_CC_NE, no)
+    a.mov_ri(X64_R9, 0)
+    a.bind(again)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, yes)
+    a.load_bytex(X64_RAX, X64_RCX, X64_R9, 16)
+    a.load_bytex(X64_R10, X64_RDX, X64_R9, 16)
+    a.alu_rr(X64_CMP, X64_RAX, X64_R10)
+    a.jcc(X64_CC_NE, no)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(again)
+    a.bind(yes)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+    a.bind(no)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # str_cmp(rcx = a, rdx = b) -> -1, 0 or 1: byte-wise order, a proper
+    # prefix sorts first. Leaf.
+    c_loop: int = a.new_label()
+    c_tail: int = a.new_label()
+    c_less: int = a.new_label()
+    c_greater: int = a.new_label()
+    a.bind(e.l_str_cmp)
+    a.load(X64_R8, X64_RCX, 8)
+    a.load(X64_R9, X64_RDX, 8)
+    a.mov_ri(X64_R11, 0)
+    a.bind(c_loop)
+    a.alu_rr(X64_CMP, X64_R11, X64_R8)
+    a.jcc(X64_CC_AE, c_tail)
+    a.alu_rr(X64_CMP, X64_R11, X64_R9)
+    a.jcc(X64_CC_AE, c_tail)
+    a.load_bytex(X64_RAX, X64_RCX, X64_R11, 16)
+    a.load_bytex(X64_R10, X64_RDX, X64_R11, 16)
+    a.alu_ri(X64_I_ADD, X64_R11, 1)
+    a.alu_rr(X64_CMP, X64_RAX, X64_R10)
+    a.jcc(X64_CC_E, c_loop)
+    a.jcc(X64_CC_L, c_less)
+    a.jmp(c_greater)
+    a.bind(c_tail)
+    a.alu_rr(X64_CMP, X64_R8, X64_R9)
+    a.jcc(X64_CC_L, c_less)
+    a.jcc(X64_CC_G, c_greater)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+    a.bind(c_greater)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+    a.bind(c_less)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+    # str_repeat(rcx = s, rdx = count) -> s repeated; a count below 1 gives "".
+    r_nonneg: int = a.new_label()
+    r_again: int = a.new_label()
+    r_done: int = a.new_label()
+    a.bind(e.l_str_repeat)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_NS, r_nonneg)
+    a.mov_ri(X64_R12, 0)
+    a.bind(r_nonneg)
+    a.load(X64_R13, X64_RBX, 8)
+    a.imul_rr(X64_R13, X64_R12)
+    a.lea(X64_RCX, X64_R13, 16)
+    a.call(e.l_alloc_obj)
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR)
+    a.store(X64_RAX, 8, X64_R13)
+    a.lea(X64_RDI, X64_RAX, 16)
+    a.bind(r_again)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_E, r_done)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.rep_movsb()
+    a.alu_ri(X64_I_SUB, X64_R12, 1)
+    a.jmp(r_again)
+    a.bind(r_done)
+    win_rt_leave(a)
+
+    # str_contains(rcx = needle, rdx = haystack) -> 1 when needle occurs in haystack.
+    s_outer: int = a.new_label()
+    s_inner: int = a.new_label()
+    s_next: int = a.new_label()
+    s_yes: int = a.new_label()
+    s_no: int = a.new_label()
+    s_out: int = a.new_label()
+    a.bind(e.l_str_contains)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.load(X64_R13, X64_R12, 8)
+    a.op_rm(X64_SUB_RM, X64_R13, X64_RBX, 8)
+    a.mov_ri(X64_R14, 0)
+    a.bind(s_outer)
+    a.alu_rr(X64_CMP, X64_R14, X64_R13)
+    a.jcc(X64_CC_G, s_no)
+    a.mov_ri(X64_R9, 0)
+    a.leax(X64_R10, X64_R12, X64_R14, 0, 16)
+    a.bind(s_inner)
+    a.op_rm(X64_CMP_RM, X64_R9, X64_RBX, 8)
+    a.jcc(X64_CC_AE, s_yes)
+    a.load_bytex(X64_RAX, X64_R10, X64_R9, 0)
+    a.load_bytex(X64_R8, X64_RBX, X64_R9, 16)
+    a.alu_rr(X64_CMP, X64_RAX, X64_R8)
+    a.jcc(X64_CC_NE, s_next)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(s_inner)
+    a.bind(s_next)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.jmp(s_outer)
+    a.bind(s_yes)
+    a.mov_ri(X64_RAX, 1)
+    a.jmp(s_out)
+    a.bind(s_no)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(s_out)
+    win_rt_leave(a)
+
+
+def linux_rt_emit_str_scalars(a: X64Asm, e: TargetEnv) -> None:
+    """Emit Unicode ord and chr with the shared string layout and error ABI."""
+    # SPEC-QUESTION(ONO-0507): the text spec says ValueError for ord length,
+    # while the evaluator and PE report TypeError. Preserve oracle parity.
+    o_bad: int = a.new_label()
+    o_t3: int = a.new_label()
+    o_t4: int = a.new_label()
+    o_cont: int = a.new_label()
+    o_loop: int = a.new_label()
+    o_done: int = a.new_label()
+    a.bind(e.l_str_ord)
+    a.load(X64_R8, X64_RCX, 8)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_E, o_bad)
+    a.load_byte(X64_RAX, X64_RCX, 16)
+    a.alu_ri(X64_I_CMP, X64_R8, 1)
+    a.jcc(X64_CC_E, o_done)
+    a.mov_rr(X64_R9, X64_RAX)
+    a.alu_ri(X64_I_CMP, X64_R8, 2)
+    a.jcc(X64_CC_NE, o_t3)
+    a.alu_ri(X64_I_AND, X64_R9, 0xE0)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xC0)
+    a.jcc(X64_CC_NE, o_bad)
+    a.alu_ri(X64_I_AND, X64_RAX, 0x1F)
+    a.jmp(o_cont)
+    a.bind(o_t3)
+    a.alu_ri(X64_I_CMP, X64_R8, 3)
+    a.jcc(X64_CC_NE, o_t4)
+    a.alu_ri(X64_I_AND, X64_R9, 0xF0)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xE0)
+    a.jcc(X64_CC_NE, o_bad)
+    a.alu_ri(X64_I_AND, X64_RAX, 0x0F)
+    a.jmp(o_cont)
+    a.bind(o_t4)
+    a.alu_ri(X64_I_CMP, X64_R8, 4)
+    a.jcc(X64_CC_NE, o_bad)
+    a.alu_ri(X64_I_AND, X64_R9, 0xF8)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xF0)
+    a.jcc(X64_CC_NE, o_bad)
+    a.alu_ri(X64_I_AND, X64_RAX, 0x07)
+    a.bind(o_cont)
+    a.mov_ri(X64_R10, 1)
+    a.bind(o_loop)
+    a.alu_rr(X64_CMP, X64_R10, X64_R8)
+    a.jcc(X64_CC_AE, o_done)
+    a.load_bytex(X64_R11, X64_RCX, X64_R10, 16)
+    a.shift_ri(X64_S_SHL, X64_RAX, 6)
+    a.alu_ri(X64_I_AND, X64_R11, 0x3F)
+    a.alu_rr(X64_OR, X64_RAX, X64_R11)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.jmp(o_loop)
+    a.bind(o_done)
+    a.ret()
+    a.bind(o_bad)
+    # ONO-0439: one character that is not well-formed UTF-8 (text read from a file
+    # that is not UTF-8) is U+FFFD, as a decoder would make it; several are an error.
+    o_fail: int = a.new_label()
+    a.call(e.rf.l_str_len)
+    a.alu_ri(X64_I_CMP, X64_RAX, 1)
+    a.jcc(X64_CC_NE, o_fail)
+    a.mov_ri(X64_RAX, 0xFFFD)
+    a.ret()
+    a.bind(o_fail)
+    a.lea_rip(X64_RCX, e.msg_ord)
+    a.jmp(e.l_fail1)
+
+    # str_chr(rcx = code) -> the UTF-8 encoding of the code point (1..4 bytes).
+    # Negative codes, codes above 0x10FFFF and surrogates are a runtime error.
+    h_bad: int = a.new_label()
+    h_two: int = a.new_label()
+    h_three: int = a.new_label()
+    a.bind(e.l_str_chr)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.alu_ri(X64_I_CMP, X64_RBX, 128)
+    a.jcc(X64_CC_AE, h_two)
+    a.mov_ri(X64_RCX, 17)
+    a.call(e.l_alloc_obj)
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR)
+    a.store_imm(X64_RAX, 8, 1)
+    a.store_byte(X64_RAX, 16, X64_RBX)
+    win_rt_leave(a)
+    a.bind(h_two)
+    # (Unsigned: a negative code is a huge number here.)
+    a.alu_ri(X64_I_CMP, X64_RBX, 0x110000)
+    a.jcc(X64_CC_AE, h_bad)
+    a.alu_ri(X64_I_CMP, X64_RBX, 0x800)
+    a.jcc(X64_CC_AE, h_three)
+    a.mov_ri(X64_RCX, 18)
+    a.call(e.l_alloc_obj)  # ONO-0494
+    win_str_store_one_char_tag(a, X64_RAX, X64_RCX)  # ONO-0439
+    a.store_imm(X64_RAX, 8, 2)
+    win_rt_utf8_byte(a, 0, 6, 0x1F, 0xC0)
+    win_rt_utf8_byte(a, 1, 0, 0x3F, 0x80)
+    win_rt_leave(a)
+    h_four: int = a.new_label()
+    a.bind(h_three)
+    a.alu_ri(X64_I_CMP, X64_RBX, 0x10000)
+    a.jcc(X64_CC_AE, h_four)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.alu_ri(X64_I_AND, X64_RCX, -2048)
+    a.alu_ri(X64_I_CMP, X64_RCX, 0xD800)
+    a.jcc(X64_CC_E, h_bad)
+    a.mov_ri(X64_RCX, 19)
+    a.call(e.l_alloc_obj)  # ONO-0494
+    win_str_store_one_char_tag(a, X64_RAX, X64_RCX)  # ONO-0439
+    a.store_imm(X64_RAX, 8, 3)
+    win_rt_utf8_byte(a, 0, 12, 0x0F, 0xE0)
+    win_rt_utf8_byte(a, 1, 6, 0x3F, 0x80)
+    win_rt_utf8_byte(a, 2, 0, 0x3F, 0x80)
+    win_rt_leave(a)
+    a.bind(h_four)
+    a.mov_ri(X64_RCX, 20)
+    a.call(e.l_alloc_obj)  # ONO-0494
+    win_str_store_one_char_tag(a, X64_RAX, X64_RCX)  # ONO-0439
+    a.store_imm(X64_RAX, 8, 4)
+    win_rt_utf8_byte(a, 0, 18, 0x07, 0xF0)
+    win_rt_utf8_byte(a, 1, 12, 0x3F, 0x80)
+    win_rt_utf8_byte(a, 2, 6, 0x3F, 0x80)
+    win_rt_utf8_byte(a, 3, 0, 0x3F, 0x80)
+    win_rt_leave(a)
+    a.bind(h_bad)
+    a.lea_rip(X64_RCX, e.msg_chr)
+    a.jmp(e.l_fail1)
+
+
+def linux_rt_emit_str_len_ops(a: X64Asm, e: TargetEnv) -> None:
+    """Emit cached Unicode length and the shared code-point offset and read routines."""
+    # str_len(rcx = s) -> number of code points. Leaf; clobbers rax, rdx, r8-r11.
+    not_ascii: int = a.new_label()
+    scan: int = a.new_label()
+    word_loop: int = a.new_label()
+    next_word: int = a.new_label()
+    loop: int = a.new_label()
+    count: int = a.new_label()
+    nxt: int = a.new_label()
+    ended: int = a.new_label()
+    wide: int = a.new_label()
+    a.bind(e.rf.l_str_len)
+    a.load(X64_RAX, X64_RCX, 0)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RDX, WIN_STR_ASCII)
+    a.jcc(X64_CC_E, not_ascii)
+    a.load(X64_RAX, X64_RCX, 8)
+    a.ret()
+    a.bind(not_ascii)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RDX, WIN_STR_COUNTED)
+    a.jcc(X64_CC_E, scan)
+    a.shift_ri(X64_S_SHR, X64_RAX, 32)
+    a.ret()
+    # Not known yet: count once, store the answer in the tag.
+    a.bind(scan)
+    a.load(X64_R8, X64_RCX, 8)
+    a.mov_ri(X64_R9, 0)
+    a.mov_ri(X64_R10, 0)
+    a.mov_ri(X64_R11, 0)
+    a.alu_ri(X64_I_CMP, X64_R8, 8)
+    a.jcc(X64_CC_B, loop)
+    a.push(X64_R12)
+    a.push(X64_R13)
+    a.push(X64_R14)
+    a.mov_ri(X64_R12, -9187201950435737472)  # 0x8080808080808080
+    a.mov_ri(X64_R13, 72340172838076673)    # 0x0101010101010101
+    a.mov_rr(X64_R14, X64_R8)
+    a.alu_ri(X64_I_AND, X64_R14, -8)
+    # Like the scalar loop, count an initial stray continuation byte as a character.
+    a.load_bytex(X64_RDX, X64_RCX, X64_R9, 16)
+    a.alu_ri(X64_I_AND, X64_RDX, 0xC0)
+    a.alu_ri(X64_I_CMP, X64_RDX, 0x80)
+    a.jcc(X64_CC_NE, word_loop)
+    a.mov_ri(X64_R10, 1)
+    a.bind(word_loop)
+    a.loadx(X64_RAX, X64_RCX, X64_R9, 0, 16)
+    a.alu_ri(X64_I_ADD, X64_R10, 8)
+    a.alu_rr(X64_TEST, X64_RAX, X64_R12)
+    a.jcc(X64_CC_E, next_word)
+    a.alu_rr(X64_OR, X64_R11, X64_RAX)
+    # Keep byte lanes whose top two bits are 10, then sum the eight 0/1 lanes.
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.shift_ri(X64_S_SHL, X64_RDX, 1)
+    a.alu_rr(X64_XOR, X64_RDX, X64_R12)
+    a.alu_rr(X64_AND, X64_RDX, X64_RAX)
+    a.alu_rr(X64_AND, X64_RDX, X64_R12)
+    a.shift_ri(X64_S_SHR, X64_RDX, 7)
+    a.imul_rr(X64_RDX, X64_R13)
+    a.shift_ri(X64_S_SHR, X64_RDX, 56)
+    a.alu_rr(X64_SUB, X64_R10, X64_RDX)
+    a.bind(next_word)
+    a.alu_ri(X64_I_ADD, X64_R9, 8)
+    a.alu_rr(X64_CMP, X64_R9, X64_R14)
+    a.jcc(X64_CC_B, word_loop)
+    a.alu_rr(X64_AND, X64_R11, X64_R12)
+    a.pop(X64_R14)
+    a.pop(X64_R13)
+    a.pop(X64_R12)
+    a.bind(loop)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, ended)
+    a.load_bytex(X64_RAX, X64_RCX, X64_R9, 16)
+    a.alu_rr(X64_OR, X64_R11, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RAX, 0xC0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0x80)
+    a.jcc(X64_CC_NE, count)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_NE, nxt)
+    a.bind(count)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.bind(nxt)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(loop)
+    a.bind(ended)
+    a.alu_ri(X64_I_CMP, X64_R11, 0x80)
+    a.jcc(X64_CC_AE, wide)
+    a.store_imm(X64_RCX, 0, WIN_TAG_STR + WIN_STR_ASCII)
+    a.mov_rr(X64_RAX, X64_R8)
+    a.ret()
+    a.bind(wide)
+    a.mov_rr(X64_RAX, X64_R10)
+    a.shift_ri(X64_S_SHL, X64_RAX, 32)
+    a.alu_ri(X64_I_OR, X64_RAX, WIN_TAG_STR + WIN_STR_COUNTED)
+    a.store(X64_RCX, 0, X64_RAX)
+    a.mov_rr(X64_RAX, X64_R10)
+    a.ret()
+
+    win_rt_emit_cp_off(a, e)
+    win_rt_emit_cp_at(a, e)
+
+
+def linux_rt_emit_list(a: X64Asm, e: TargetEnv) -> None:
+    """list_new/append/get/set/pop/slice/contains/contains_str: ported
+    directly from win_runtime.tg's win_rt_emit_list (none touch the OS),
+    reusing win_rt_collection_new/win_rt_clamp/win_rt_index_check verbatim
+    (they only call e.l_alloc/e.l_alloc_obj, already Linux-syscall-backed,
+    never e.l_free) and linux_rt_grow in place of win_rt_grow (see its own
+    docstring for why -- the l_free ABI difference)."""
+    # list_new(rcx = count) -> list whose `count` slots the caller fills.
+    a.bind(e.l_list_new)
+    win_rt_collection_new(a, e, 2, 3)
+
+    # list_append(rcx = list, rdx = value). Returns None.
+    a.bind(e.l_list_append)
+    win_rt_emit_append_in_capacity(a)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    linux_rt_grow(a, e, 3)
+    a.load(X64_RAX, X64_RBX, 8)
+    a.load(X64_RCX, X64_RBX, 24)
+    a.storex(X64_RCX, X64_RAX, 3, 0, X64_R12)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store(X64_RBX, 8, X64_RAX)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # list_get(rcx = list, rdx = index) -> element. Leaf.
+    bad: int = a.new_label()
+    a.bind(e.l_list_get)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.loadx(X64_RAX, X64_RAX, X64_RDX, 3, 0)
+    a.ret()
+
+    # list_set(rcx = list, rdx = index, r8 = value). Leaf.
+    a.bind(e.l_list_set)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.storex(X64_RAX, X64_RDX, 3, 0, X64_R8)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # list_pop(rcx = list) -> the removed last element. Leaf.
+    win_rt_emit_list_pop_string(a, e)
+    a.bind(e.l_list_pop)
+    a.load(X64_RAX, X64_RCX, 8)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, bad)
+    a.alu_ri(X64_I_SUB, X64_RAX, 1)
+    a.store(X64_RCX, 8, X64_RAX)
+    a.load(X64_RDX, X64_RCX, 24)
+    a.loadx(X64_RAX, X64_RDX, X64_RAX, 3, 0)
+    a.ret()
+
+    a.bind(bad)
+    linux_rt_fail_trap(a, e)
+
+    # list_slice(rcx = list, rdx = low, r8 = high) -> new list (Python clamping).
+    l_ordered: int = a.new_label()
+    a.bind(e.l_list_slice)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.load(X64_R14, X64_RBX, 8)
+    win_rt_clamp(a, X64_R12)
+    win_rt_clamp(a, X64_R13)
+    a.alu_rr(X64_CMP, X64_R13, X64_R12)
+    a.jcc(X64_CC_GE, l_ordered)
+    a.mov_rr(X64_R13, X64_R12)
+    a.bind(l_ordered)
+    a.alu_rr(X64_SUB, X64_R13, X64_R12)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.call(e.l_list_new)
+    a.load(X64_RDI, X64_RAX, 24)
+    a.load(X64_RSI, X64_RBX, 24)
+    a.leax(X64_RSI, X64_RSI, X64_R12, 3, 0)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.shift_ri(X64_S_SHL, X64_RCX, 3)
+    a.rep_movsb()
+    win_rt_leave(a)
+
+    # list_contains(rcx = value, rdx = list) -> 1 when an element is the
+    # same word (ints, bools). Leaf.
+    k_loop: int = a.new_label()
+    k_yes: int = a.new_label()
+    k_no: int = a.new_label()
+    a.bind(e.l_list_contains)
+    a.load(X64_R8, X64_RDX, 8)
+    a.load(X64_R9, X64_RDX, 24)
+    a.mov_ri(X64_R10, 0)
+    a.bind(k_loop)
+    a.alu_rr(X64_CMP, X64_R10, X64_R8)
+    a.jcc(X64_CC_AE, k_no)
+    a.loadx(X64_RAX, X64_R9, X64_R10, 3, 0)
+    a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
+    a.jcc(X64_CC_E, k_yes)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.jmp(k_loop)
+    a.bind(k_yes)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+    a.bind(k_no)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # list_contains_str(rcx = str, rdx = list of str) -> 1 when an element
+    # has the same bytes.
+    t_scan: int = a.new_label()
+    t_found: int = a.new_label()
+    t_none: int = a.new_label()
+    t_out: int = a.new_label()
+    a.bind(e.l_list_contains_str)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.load(X64_R13, X64_RDX, 8)
+    a.load(X64_R14, X64_RDX, 24)
+    a.bind(t_scan)
+    a.alu_rr(X64_TEST, X64_R13, X64_R13)
+    a.jcc(X64_CC_E, t_none)
+    a.load(X64_RCX, X64_R14, 0)
+    a.mov_rr(X64_RDX, X64_RBX)
+    a.call(e.l_str_eq)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, t_found)
+    a.alu_ri(X64_I_ADD, X64_R14, 8)
+    a.alu_ri(X64_I_SUB, X64_R13, 1)
+    a.jmp(t_scan)
+    a.bind(t_found)
+    a.mov_ri(X64_RAX, 1)
+    a.jmp(t_out)
+    a.bind(t_none)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(t_out)
+    win_rt_leave(a)
+
+
+def linux_rt_emit_dict(a: X64Asm, e: TargetEnv) -> None:
+    """dict_new/find/get/set/contains: ported directly from
+    win_runtime.tg's win_rt_emit_dict (none touch the OS). dict_set uses
+    linux_rt_grow in place of win_rt_grow for the same l_free-ABI reason as
+    list_append."""
+    # dict_new(rcx = pair count) -> dict whose entries the caller fills.
+    a.bind(e.l_dict_new)
+    win_rt_collection_new(a, e, 3, 4)
+
+    # dict_find(rcx = dict, rdx = key str) -> address of the entry, or 0.
+    scan: int = a.new_label()
+    found: int = a.new_label()
+    none: int = a.new_label()
+    out: int = a.new_label()
+    a.bind(e.l_dict_find)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.load(X64_R13, X64_RBX, 8)
+    a.load(X64_R14, X64_RBX, 24)
+    a.bind(scan)
+    a.alu_rr(X64_TEST, X64_R13, X64_R13)
+    a.jcc(X64_CC_E, none)
+    a.load(X64_RCX, X64_R14, 0)
+    a.mov_rr(X64_RDX, X64_R12)
+    a.call(e.l_str_eq)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, found)
+    a.alu_ri(X64_I_ADD, X64_R14, 16)
+    a.alu_ri(X64_I_SUB, X64_R13, 1)
+    a.jmp(scan)
+    a.bind(found)
+    a.mov_rr(X64_RAX, X64_R14)
+    a.jmp(out)
+    a.bind(none)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(out)
+    win_rt_leave(a)
+
+    # dict_get(rcx = dict, rdx = key) -> value; a missing key traps.
+    missing: int = a.new_label()
+    a.bind(e.l_dict_get)
+    win_rt_enter(a)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, missing)
+    a.load(X64_RAX, X64_RAX, 8)
+    win_rt_leave(a)
+    a.bind(missing)
+    linux_rt_fail_trap(a, e)
+
+    # dict_set(rcx = dict, rdx = key, r8 = value). Returns None.
+    insert: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_dict_set)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, insert)
+    a.store(X64_RAX, 8, X64_R13)
+    a.jmp(done)
+    a.bind(insert)
+    linux_rt_grow(a, e, 4)
+    a.load(X64_RAX, X64_RBX, 8)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.shift_ri(X64_S_SHL, X64_RCX, 4)
+    a.op_rm(X64_ADD_RM, X64_RCX, X64_RBX, 24)
+    a.store(X64_RCX, 0, X64_R12)
+    a.store(X64_RCX, 8, X64_R13)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store(X64_RBX, 8, X64_RAX)
+    a.bind(done)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # dict_contains(rcx = key str, rdx = dict) -> 1 when the key is present.
+    a.bind(e.l_dict_contains)
+    win_rt_enter(a)
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.mov_rr(X64_RCX, X64_RDX)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.setcc(X64_CC_NE, X64_RAX)
+    win_rt_leave(a)
+
+
+def linux_rt_file_path(a: X64Asm, e: TargetEnv) -> None:
+    """Copy the string in rbx to a NUL-terminated path. Return its byte length
+    in r13 and the address in r14. Paths up to 255 bytes occupy one local stack
+    block. Longer paths own a raw mapping until linux_rt_file_path_release."""
+    mapped: int = a.new_label()
+    copy: int = a.new_label()
+    a.load(X64_R13, X64_RBX, 8)
+    a.alu_ri(X64_I_CMP, X64_R13, 255)
+    a.jcc(X64_CC_A, mapped)
+    a.alu_ri(X64_I_SUB, X64_RSP, 256)
+    a.mov_rr(X64_R14, X64_RSP)
+    a.jmp(copy)
+    a.bind(mapped)
+    a.lea(X64_RCX, X64_R13, 1)
+    a.call(e.l_alloc)
+    a.mov_rr(X64_R14, X64_RAX)
+    a.bind(copy)
+    a.mov_rr(X64_RDI, X64_R14)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.rep_movsb()
+    a.mov_ri(X64_RAX, 0)
+    a.store_byte(X64_RDI, 0, X64_RAX)
+
+def linux_rt_file_path_release(a: X64Asm, e: TargetEnv) -> None:
+    """Release the path's raw mapping if present. Preserve the open result in
+    r12. The enclosing frame releases the short-path stack block."""
+    done: int = a.new_label()
+    a.alu_ri(X64_I_CMP, X64_R13, 255)
+    a.jcc(X64_CC_BE, done)
+    a.mov_rr(X64_RCX, X64_R14)
+    a.lea(X64_RDX, X64_R13, 1)
+    a.call(e.l_free)
+    a.bind(done)
+
+def linux_rt_emit_files(a: X64Asm, e: TargetEnv) -> None:
+    """LINUXSSA-FILEIO-1: file_open/file_write/fs_read_text/fs_read_bytes/
+    fs_write_text/fs_write_bytes/fs_exists -- the Linux counterpart of
+    win_runtime.tg's win_rt_emit_files/win_rt_emit_files2, via raw
+    open(2)/read(2)/write(2)/close(2)/lseek(2) syscalls instead of
+    CreateFileW/ReadFile/WriteFile/CloseHandle/GetFileSizeEx. Paths and
+    file contents are used as raw bytes (no UTF-16 conversion -- there is
+    no `l_wide`/MultiByteToWideChar equivalent or need for one on Linux).
+
+    fs_read_text gets the file's size via lseek(fd, 0, SEEK_END) then
+    seeks back to the start with lseek(fd, 0, SEEK_SET), instead of
+    Windows's GetFileSizeEx -- both just read the byte length of a regular
+    file without needing a fstat(2) struct layout. A short read (read(2)
+    returning fewer bytes than asked, which is legal and not an error) is
+    retried in a loop exactly like Windows's own fs_read_text t_loop; an
+    EINTR (-4) on read is also retried, matching linux_rt_emit_write_loop's
+    EINTR handling for write.
+
+    KNOWN LIMITATION (same shape as every other trap in this file, see the
+    file header): a failure -- file not found, a short/erroring read, an
+    out-of-range byte in fs_write_bytes -- exits with status 70 but cannot
+    print a message with the path, because there is still no static
+    rodata message infrastructure wired into this file's own routines
+    (linux_codegen.tg's driver DOES now add some rodata strings for other
+    traps, LINUXSSA-09, but wiring a per-call-site file path into that is
+    future work, not attempted here). l_fail_file at least writes the RAW
+    PATH BYTES themselves to stderr before exiting -- strictly more
+    information than the other traps in this file (which print nothing),
+    even without the "trap: cannot open file: " prefix text win_runtime.tg's
+    own l_fail_file has (that text would need a static string, not needed
+    for correctness).
+
+    NUL-terminated paths use the current stack frame for short names and
+    a raw mapping for long names. Each mapping is released after open(2).
+    Linux's l_free ABI takes the raw buffer's length as well as its address."""
+    # fail_file(rcx = path str): write its raw bytes to stderr, then
+    # exit(70). Reached by jmp from file_open's own open(2) failure path.
+    a.bind(e.l_fail_file)
+    a.alu_ri(X64_I_AND, X64_RSP, -16)
+    a.alu_ri(X64_I_SUB, X64_RSP, 64)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.load(X64_RDX, X64_RBX, 8)
+    linux_rt_emit_write_loop(a, e.posix, LINUX_FD_STDERR)
+    a.mov_ri(X64_RDI, LINUX_EXIT_TRAP)
+    posix_x64_call(a, e.posix, POSIX_EXIT)
+    a.int3()
+
+    # file_open(rcx = path str, rdx = 0 read / 1 write / 2 nontrapping read)
+    # returns the fd, or a negative error in nontrapping mode. Builds a
+    # NUL-terminated copy of the path bytes
+    # first (open(2) needs a C string; str objects are length-prefixed,
+    # not NUL-terminated).
+    o_write: int = a.new_label()
+    o_go: int = a.new_label()
+    o_ok: int = a.new_label()
+    a.bind(e.l_file_open)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)  # rbx = path str (kept for the error path)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.store(X64_RBP, -56, X64_R12)
+    linux_rt_file_path(a, e)
+    a.mov_rr(X64_RDI, X64_R14)
+    a.alu_ri(X64_I_CMP, X64_R12, 1)
+    a.jcc(X64_CC_E, o_write)
+    a.mov_ri(X64_RSI, LINUX_O_RDONLY)
+    a.mov_ri(X64_RDX, 0)
+    a.jmp(o_go)
+    a.bind(o_write)
+    a.mov_ri(X64_RSI, LINUX_O_WRONLY + LINUX_O_CREAT + LINUX_O_TRUNC)
+    a.mov_ri(X64_RDX, LINUX_FILE_MODE_RW)
+    a.bind(o_go)
+    posix_x64_call(a, e.posix, POSIX_OPEN)
+    a.mov_rr(X64_R12, X64_RAX)
+    linux_rt_file_path_release(a, e)
+    a.mov_rr(X64_RAX, X64_R12)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, o_ok)
+    a.load(X64_RCX, X64_RBP, -56)
+    a.alu_ri(X64_I_CMP, X64_RCX, 2)
+    a.jcc(X64_CC_E, o_ok)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.jmp(e.l_fail_file)
+    a.bind(o_ok)
+    win_rt_leave(a)
+
+    # file_write(rcx = path, rdx = bytes, r8 = byte count, r9 = executable):
+    # Write the payload, apply the executable mode on this descriptor, and close.
+    a.bind(e.l_file_write)
+    win_rt_enter(a)
+    if e.l_fs_write_executable != 0:
+        a.store(X64_RBP, -56, X64_R9)
+        a.mov_rr(X64_R14, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)  # r12 = data pointer
+    a.mov_rr(X64_R13, X64_R8)  # r13 = byte count
+    a.mov_ri(X64_RDX, 1)
+    a.call(e.l_file_open)  # rcx (path) is still the original argument here
+    a.mov_rr(X64_RBX, X64_RAX)  # rbx = fd
+    a.mov_rr(X64_RSI, X64_R12)
+    a.mov_rr(X64_RDX, X64_R13)
+    linux_rt_emit_write_loop_dyn(a, e.posix, X64_RBX)
+    if e.l_fs_write_executable != 0:
+        skip_mode: int = a.new_label()
+        a.load(X64_RAX, X64_RBP, -56)
+        a.alu_ri(X64_I_CMP, X64_RAX, 0)
+        a.jcc(X64_CC_E, skip_mode)
+        a.mov_rr(X64_RDI, X64_RBX)
+        a.mov_ri(X64_RSI, 448)  # 0700: private executable.
+        posix_x64_call(a, e.posix, POSIX_FCHMOD)
+        a.alu_ri(X64_I_CMP, X64_RAX, 0)
+        a.jcc(X64_CC_E, skip_mode)
+        a.mov_rr(X64_RDI, X64_RBX)
+        posix_x64_call(a, e.posix, POSIX_CLOSE)
+        a.mov_rr(X64_RCX, X64_R14)
+        a.jmp(e.l_fail_file)
+        a.bind(skip_mode)
+    a.mov_rr(X64_RDI, X64_RBX)
+    posix_x64_call(a, e.posix, POSIX_CLOSE)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # fs_read_text(rcx = path str) -> str holding the bytes of the file.
+    # File size via lseek(fd, 0, SEEK_END)/lseek(fd, 0, SEEK_SET) instead
+    # of Windows's GetFileSizeEx (see this function's own docstring).
+    t_loop: int = a.new_label()
+    t_adv: int = a.new_label()
+    t_done: int = a.new_label()
+    t_bad: int = a.new_label()
+    a.bind(e.l_fs_read_text)
+    win_rt_enter(a)
+    a.mov_ri(X64_RDX, 0)
+    a.call(e.l_file_open)
+    a.mov_rr(X64_RBX, X64_RAX)  # rbx = fd
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.mov_ri(X64_RSI, 0)
+    a.mov_ri(X64_RDX, LINUX_SEEK_END)
+    posix_x64_call(a, e.posix, POSIX_LSEEK)
+    a.mov_rr(X64_R12, X64_RAX)  # r12 = file size (lseek's return value)
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.mov_ri(X64_RSI, 0)
+    a.mov_ri(X64_RDX, LINUX_SEEK_SET)
+    posix_x64_call(a, e.posix, POSIX_LSEEK)
+    a.lea(X64_RCX, X64_R12, 16)
+    a.call(e.l_alloc_obj)
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR)
+    a.store(X64_RAX, 8, X64_R12)
+    a.mov_rr(X64_R14, X64_RAX)  # r14 = result str object
+    a.mov_ri(X64_R13, 0)  # r13 = bytes read so far
+    a.bind(t_loop)
+    a.alu_rr(X64_CMP, X64_R13, X64_R12)
+    a.jcc(X64_CC_AE, t_done)
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.leax(X64_RSI, X64_R14, X64_R13, 0, 16)  # dest = result + 16 + bytes_read
+    a.mov_rr(X64_RDX, X64_R12)
+    a.alu_rr(X64_SUB, X64_RDX, X64_R13)  # remaining
+    posix_x64_call(a, e.posix, POSIX_READ)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_G, t_adv)
+    a.jcc(X64_CC_E, t_bad)  # 0: unexpected EOF before the lseek'd size
+    a.alu_ri(X64_I_CMP, X64_RAX, LINUX_EINTR)
+    a.jcc(X64_CC_E, t_loop)  # EINTR: retry (rsi/rdx are recomputed above)
+    a.jmp(t_bad)
+    a.bind(t_adv)
+    a.alu_rr(X64_ADD, X64_R13, X64_RAX)
+    a.jmp(t_loop)
+    a.bind(t_done)
+    a.mov_rr(X64_RDI, X64_RBX)
+    posix_x64_call(a, e.posix, POSIX_CLOSE)
+    a.mov_rr(X64_RAX, X64_R14)
+    win_rt_leave(a)
+    a.bind(t_bad)
+    linux_rt_fail_trap(a, e)
+
+    # fs_read_bytes(rcx = path str) -> list of the bytes of the file (ints
+    # 0..255). Ported verbatim from win_runtime.tg's e.l_fs_read_bytes --
+    # it only calls e.l_fs_read_text/e.l_list_new, both already
+    # Linux-syscall-backed above/in linux_rt_emit_list.
+    b_loop: int = a.new_label()
+    b_done: int = a.new_label()
+    a.bind(e.l_fs_read_bytes)
+    win_rt_enter(a)
+    a.call(e.l_fs_read_text)
+    a.mov_rr(X64_RBX, X64_RAX)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.call(e.l_list_new)
+    a.load(X64_RDX, X64_RAX, 24)
+    a.load(X64_R8, X64_RBX, 8)
+    a.mov_ri(X64_R9, 0)
+    a.bind(b_loop)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, b_done)
+    a.load_bytex(X64_RCX, X64_RBX, X64_R9, 16)
+    a.storex(X64_RDX, X64_R9, 3, 0, X64_RCX)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(b_loop)
+    a.bind(b_done)
+    # The bytes were copied by value, so the private read buffer has no owners.
+    a.mov_rr(X64_R12, X64_RAX)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.call(e.gc.l_destroy)
+    a.mov_rr(X64_RAX, X64_R12)
+    win_rt_leave(a)
+
+    # fs_write_text(rcx = path str, rdx = text str). Returns None. A tail
+    # call, ported verbatim from win_runtime.tg (OS-independent shape).
+    a.bind(e.l_fs_write_text)
+    a.load(X64_R8, X64_RDX, 8)
+    a.alu_ri(X64_I_ADD, X64_RDX, 16)
+    if e.l_fs_write_executable != 0:
+        a.mov_ri(X64_R9, 0)
+    a.jmp(e.l_file_write)
+
+    # fs_write_bytes(rcx = path str, rdx = list of ints 0..255). Returns
+    # None; an element outside 0..255 is a runtime error. ABI NOTE (see
+    # the file header): unlike win_rt_emit_files2's Windows version, the
+    # e.l_free call at the end passes the byte length too (Linux's l_free
+    # needs it).
+    y_loop: int = a.new_label()
+    y_done: int = a.new_label()
+    y_bad: int = a.new_label()
+    y_nonempty: int = a.new_label()
+    a.bind(e.l_fs_write_bytes)
+    if e.l_fs_write_executable != 0:
+        bytes_entry: int = a.new_label()
+        a.mov_ri(X64_R9, 0)
+        a.jmp(bytes_entry)
+        a.bind(e.l_fs_write_executable)
+        a.mov_ri(X64_R9, 1)
+        a.bind(bytes_entry)
+    a.load(X64_R8, X64_RDX, 8)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_NE, y_nonempty)
+    # An empty list still creates or truncates the file. The zero-count
+    # file writer never dereferences the pointer or calls write.
+    a.mov_ri(X64_RDX, 0)
+    a.jmp(e.l_file_write)
+    a.bind(y_nonempty)
+    win_rt_enter(a)
+    if e.l_fs_write_executable != 0:
+        a.store(X64_RBP, -56, X64_R9)
+    a.mov_rr(X64_RBX, X64_RCX)  # path
+    a.mov_rr(X64_R12, X64_RDX)  # list
+    a.load(X64_RCX, X64_R12, 8)
+    a.call(e.l_alloc)
+    a.mov_rr(X64_RSI, X64_RAX)  # scratch byte buffer
+    a.load(X64_R8, X64_R12, 8)  # element count == byte count
+    a.load(X64_RDX, X64_R12, 24)
+    a.mov_ri(X64_R9, 0)
+    a.bind(y_loop)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, y_done)
+    a.loadx(X64_RAX, X64_RDX, X64_R9, 3, 0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 255)
+    a.jcc(X64_CC_A, y_bad)
+    a.leax(X64_R10, X64_RSI, X64_R9, 0, 0)
+    a.store_byte(X64_R10, 0, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(y_loop)
+    a.bind(y_done)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_rr(X64_RDX, X64_RSI)
+    a.load(X64_R8, X64_R12, 8)
+    if e.l_fs_write_executable != 0:
+        a.load(X64_R9, X64_RBP, -56)
+    a.call(e.l_file_write)
+    a.mov_rr(X64_RCX, X64_RSI)
+    a.load(X64_RDX, X64_R12, 8)  # Linux's l_free needs (ptr, length)
+    a.call(e.l_free)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+    a.bind(y_bad)
+    linux_rt_fail_trap(a, e)
+
+    # fs_exists(rcx = path str) -> 1 when the path can be open(2)'d for
+    # reading (a plain existence probe -- no stat(2) struct parsing, so
+    # this cannot (and does not try to) distinguish "exists but no
+    # permission" from "does not exist", both report 0, same ballpark
+    # simplification as this file's other byte-level-only string ops).
+    e_no: int = a.new_label()
+    e_out: int = a.new_label()
+    a.bind(e.l_fs_exists)
+    win_rt_enter(a)
+    a.mov_ri(X64_RDX, 2)
+    a.call(e.l_file_open)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, e_no)
+    a.mov_rr(X64_RDI, X64_RAX)
+    posix_x64_call(a, e.posix, POSIX_CLOSE)
+    a.mov_ri(X64_RAX, 1)
+    a.jmp(e_out)
+    a.bind(e_no)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(e_out)
+    win_rt_leave(a)
+
+
+def linux_rt_emit_all(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_heads: int,
+                      include_executable: bool = False) -> None:
+    """Emits every routine this file implements, in the order
+    linux_codegen.tg (LINUXSSA-06) should call them after linux_rt_declare.
+    Mirrors win_rt_emit_io/win_rt_emit_heap/win_rt_emit_str*/win_rt_emit_list/
+    win_rt_emit_dict/win_rt_emit_argv's grouping. str/list/dict (LINUXSSA-04)
+    are emitted before argv because argv now calls e.l_list_new/
+    e.l_list_append -- X64Asm's labels are forward-referenceable (bind can
+    happen later than use, per win_x64.tg's own label/resolve model used
+    throughout win_runtime.tg's emit order too), but keeping definition order
+    matching call-dependency order here is clearer to read."""
+    linux_rt_emit_io(a, e)
+    linux_rt_emit_heap(a, e, cursor, limit, raw_heads)
+    linux_rt_emit_str(a, e)
+    linux_rt_emit_str_scalars(a, e)
+    if e.rf.chars != 0:
+        win_rt_emit_str_index(a, e)
+        win_rt_emit_ord_index(a, e, e.rf.l_str_ord_index_valid, e.l_str_index_valid, False)
+        win_rt_emit_ord_index(a, e, e.rf.l_str_ord_index_checked, e.l_str_index, True)
+        win_rt_emit_str_slice(a, e)
+    linux_rt_emit_str_len_ops(a, e)
+    linux_rt_emit_list(a, e)
+    linux_rt_emit_dict(a, e)
+    linux_rt_emit_files(a, e)  # LINUXSSA-FILEIO-1: needs l_alloc/l_alloc_obj/l_free/l_list_new above
+    linux_rt_emit_argv(a, e, include_executable)

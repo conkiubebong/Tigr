@@ -1,0 +1,644 @@
+# DaomaiUI dirty rectangles [ONO-0407]: which pixels can differ between the
+# frame on screen and the next one, and a renderer that repaints only those.
+# Pure Tigr, no platform calls; the Win32 back end uses it and so do the
+# headless tests. Importing this module runs nothing. DESIGN.md 6.6.
+#
+#     rep = UiRepaint()
+#     ...every frame, after ui.end_frame():
+#     if rep.prepare(ui.draw, images, w, h):     # False: nothing changed
+#         rep.render(fb, ui.draw, images, w, h, False)  # fb keeps the last frame; gpu=False, see that method's note
+#         present rep.rects (or all of fb when rep.full)
+#
+# How damage is found. Each frame's draw list is flattened into a sequence
+# of painting commands (`DuiDrawSeq`): per command a key (its fields, the
+# clip in force, the contents of its parameter blocks and gradient, the
+# image version stamped by UiImages.stamp, its string) and the pixels it
+# can touch (`dui_cmd_bounds` intersected with its clip). CLIP commands and
+# commands that touch nothing are left out. The previous and the current
+# sequence are aligned in order (equal keys are matched, a small look-ahead
+# resynchronises after insertions and removals); every command left
+# unmatched on either side adds its bounds to the damage. That is enough
+# for pixel-exact partial repaint: a pixel outside every unmatched command's
+# bounds is covered, in both frames, by the same commands in the same order,
+# so it has the same value. The damage is merged into at most `max_rects`
+# rectangles; above `full_permille` of the surface (and on the first frame
+# or a size change) the whole surface is repainted. A theme change changes
+# the background command, whose bounds are the whole surface, so it comes
+# out as a full repaint without a special case.
+#
+# Debug mode (`check = True`): every frame is also rendered completely into
+# a second framebuffer and compared pixel by pixel; `mismatch_px` and
+# `bad_frames` count the differences (both must stay 0).
+
+from dui_types import UiDrawList, DUI_CMD_STRIDE, DUI_CMD_CLIP, DUI_CMD_RECT, DUI_CMD_LINE, DUI_CMD_TEXT, DUI_CMD_IMAGE, DUI_CMD_RRECT, DUI_CMD_RRECT_STROKE, DUI_CMD_SHADOW, DUI_CMD_ELLIPSE, DUI_CMD_ARC, DUI_CMD_SWEEP, DUI_CMD_PATH
+from dui_raster import UiFramebuffer, DuiBox, dui_cmd_bounds, dui_render_images, dui_render_region
+from dui_image import UiImages, DUI_IMG_EXT
+# --- ONO-0444: commands under a transform (DESIGN.md 3.13) ---
+from dui_raster import dui_xform_bounds
+from dui_paint import DUI_CMD_XFORM
+# --- end ONO-0444 ---
+
+DUI_DAMAGE_LOOKAHEAD = 48    # commands searched ahead to resynchronise
+
+
+class DuiDrawSeq:
+    """The painting commands of one frame, flattened for comparison."""
+
+    n: int
+    hs: list[int]            # per command: hash of its key and string
+    ko: list[int]            # offset of its key in `keys`
+    kn: list[int]            # length of its key
+    keys: list[int]
+    ss: list[str]            # its string ("" unless TEXT)
+    bx0: list[int]           # pixels it can touch, clipped, half-open
+    by0: list[int]
+    bx1: list[int]
+    by1: list[int]
+
+    def __init__(self):
+        self.n = 0
+        self.hs = []
+        self.ko = []
+        self.kn = []
+        self.keys = []
+        self.ss = []
+        self.bx0 = []
+        self.by0 = []
+        self.bx1 = []
+        self.by1 = []
+
+    def clear(self):
+        self.n = 0
+        a: list[int] = []
+        self.hs = a
+        b: list[int] = []
+        self.ko = b
+        c: list[int] = []
+        self.kn = c
+        d: list[int] = []
+        self.keys = d
+        e: list[str] = []
+        self.ss = e
+        f: list[int] = []
+        self.bx0 = f
+        g: list[int] = []
+        self.by0 = g
+        h: list[int] = []
+        self.bx1 = h
+        k: list[int] = []
+        self.by1 = k
+
+
+def _dui_mix(h: int, v: int) -> int:
+    # (integer overflow traps: keep the product below 2^63)
+    return (((h & 0xFFFFFFFFFF) * 1000003) ^ (v & 0xFFFFFFFFFFFF)) & 0x3FFFFFFFFFFFFFFF
+
+
+def _dui_ext_len(draw: UiDrawList, kind: int, p1: int) -> int:
+    """Ints of the parameter block of a painter / image command at p1."""
+    if p1 <= 0:
+        return 0
+    if kind == DUI_CMD_RRECT:
+        return 4
+    if kind == DUI_CMD_RRECT_STROKE:
+        return 6
+    if kind == DUI_CMD_SHADOW:
+        return 8
+    if kind == DUI_CMD_ARC:
+        return 3
+    if kind == DUI_CMD_SWEEP:
+        return 5
+    if kind == DUI_CMD_IMAGE:
+        return DUI_IMG_EXT
+    if kind == DUI_CMD_PATH:
+        if p1 + 2 < len(draw.ext):
+            return 3 + 2 * draw.ext[p1 + 2]
+    return 0
+
+
+def dui_seq_build(s: DuiDrawSeq, draw: UiDrawList, sw: int, sh: int):
+    """Flatten `draw` (for a sw x sh surface) into `s`."""
+    s.clear()
+    cx0 = 0
+    cy0 = 0
+    cx1 = sw
+    cy1 = sh
+    b = DuiBox()
+    n = len(draw.cmds)
+    ne = len(draw.ext)
+    i = 0
+    # --- ONO-0444: the transform in force: bounds and clips are mapped through
+    # it (as the rasterizer does) and its matrix is part of every key ---
+    xf = 0
+    xb0 = 0
+    yb0 = 0
+    xb1 = sw
+    yb1 = sh
+    # --- end ONO-0444 ---
+    while i < n:
+        kind = draw.cmds[i]
+        if kind == DUI_CMD_XFORM:        # --- ONO-0444 ---
+            xf = draw.cmds[i + 6]
+            if xf <= 0 or xf + 12 > ne:
+                xf = 0
+            xb0 = draw.cmds[i + 1]
+            yb0 = draw.cmds[i + 2]
+            xb1 = xb0 + draw.cmds[i + 3]
+            yb1 = yb0 + draw.cmds[i + 4]
+        elif kind == DUI_CMD_CLIP:
+            cx0 = draw.cmds[i + 1]
+            cy0 = draw.cmds[i + 2]
+            cx1 = cx0 + draw.cmds[i + 3]
+            cy1 = cy0 + draw.cmds[i + 4]
+            if xf > 0:                   # --- ONO-0444 ---
+                b.set(cx0, cy0, cx1, cy1)
+                dui_xform_bounds(draw, xf, b)
+                cx0 = b.x0
+                cy0 = b.y0
+                cx1 = b.x1
+                cy1 = b.y1
+                if cx0 < xb0:
+                    cx0 = xb0
+                if cy0 < yb0:
+                    cy0 = yb0
+                if cx1 > xb1:
+                    cx1 = xb1
+                if cy1 > yb1:
+                    cy1 = yb1
+            if cx0 < 0:
+                cx0 = 0
+            if cy0 < 0:
+                cy0 = 0
+            if cx1 > sw:
+                cx1 = sw
+            if cy1 > sh:
+                cy1 = sh
+        else:
+            dui_cmd_bounds(draw, i, b)
+            if xf > 0:                   # --- ONO-0444 ---
+                dui_xform_bounds(draw, xf, b)
+            x0 = b.x0
+            y0 = b.y0
+            x1 = b.x1
+            y1 = b.y1
+            if x0 < cx0:
+                x0 = cx0
+            if y0 < cy0:
+                y0 = cy0
+            if x1 > cx1:
+                x1 = cx1
+            if y1 > cy1:
+                y1 = cy1
+            if x1 > x0 and y1 > y0:
+                p1 = draw.cmds[i + 6]
+                p2 = draw.cmds[i + 7]
+                ko = len(s.keys)
+                s.keys.append(kind)
+                s.keys.append(draw.cmds[i + 1])
+                s.keys.append(draw.cmds[i + 2])
+                s.keys.append(draw.cmds[i + 3])
+                s.keys.append(draw.cmds[i + 4])
+                s.keys.append(draw.cmds[i + 5])
+                s.keys.append(cx0)
+                s.keys.append(cy0)
+                s.keys.append(cx1)
+                s.keys.append(cy1)
+                if xf > 0:               # --- ONO-0444 ---
+                    k = 0
+                    while k < 6:
+                        s.keys.append(draw.ext[xf + k])
+                        k += 1
+                st = ""
+                if kind == DUI_CMD_TEXT:
+                    s.keys.append(p2)
+                    st = draw.strs[p1]
+                elif kind == DUI_CMD_RECT or kind == DUI_CMD_LINE:
+                    s.keys.append(p1)
+                    s.keys.append(p2)
+                else:
+                    if kind == DUI_CMD_ELLIPSE:
+                        s.keys.append(p1)
+                    if kind == DUI_CMD_SHADOW or kind == DUI_CMD_IMAGE:
+                        s.keys.append(p2)
+                    el = _dui_ext_len(draw, kind, p1)
+                    if p1 + el > ne:
+                        el = 0
+                    k = 0
+                    while k < el:
+                        s.keys.append(draw.ext[p1 + k])
+                        k += 1
+                    if (kind == DUI_CMD_RRECT or kind == DUI_CMD_RRECT_STROKE or kind == DUI_CMD_ELLIPSE) and p2 > 0 and p2 + 6 <= ne:
+                        gl = 6 + 2 * draw.ext[p2 + 5]
+                        if p2 + gl > ne:
+                            gl = ne - p2
+                        s.keys.append(gl)
+                        k = 0
+                        while k < gl:
+                            s.keys.append(draw.ext[p2 + k])
+                            k += 1
+                kn = len(s.keys) - ko
+                h = 7
+                k = ko
+                while k < ko + kn:
+                    h = _dui_mix(h, s.keys[k])
+                    k += 1
+                if kind == DUI_CMD_TEXT:
+                    for ch in st:
+                        h = _dui_mix(h, ord(ch))
+                s.hs.append(h)
+                s.ko.append(ko)
+                s.kn.append(kn)
+                s.ss.append(st)
+                s.bx0.append(x0)
+                s.by0.append(y0)
+                s.bx1.append(x1)
+                s.by1.append(y1)
+                s.n += 1
+        i += DUI_CMD_STRIDE
+
+
+def dui_seq_equal(a: DuiDrawSeq, i: int, b: DuiDrawSeq, j: int) -> bool:
+    """Command i of `a` and command j of `b` paint the same pixels."""
+    if a.hs[i] != b.hs[j]:
+        return False
+    n = a.kn[i]
+    if n != b.kn[j]:
+        return False
+    oa = a.ko[i]
+    ob = b.ko[j]
+    k = 0
+    while k < n:
+        if a.keys[oa + k] != b.keys[ob + k]:
+            return False
+        k += 1
+    return a.ss[i] == b.ss[j]
+
+
+class DuiRects:
+    """A small set of rectangles (edges, half-open) that grows by merging."""
+
+    xs0: list[int]
+    ys0: list[int]
+    xs1: list[int]
+    ys1: list[int]
+    limit: int
+
+    def __init__(self):
+        self.xs0 = []
+        self.ys0 = []
+        self.xs1 = []
+        self.ys1 = []
+        self.limit = 8
+
+    def clear(self):
+        a: list[int] = []
+        self.xs0 = a
+        b: list[int] = []
+        self.ys0 = b
+        c: list[int] = []
+        self.xs1 = c
+        d: list[int] = []
+        self.ys1 = d
+
+    def count(self) -> int:
+        return len(self.xs0)
+
+    def set_limit(self, n: int):
+        self.limit = n
+
+    def as_list(self) -> list[int]:
+        """The rectangles as x, y, w, h each."""
+        r: list[int] = []
+        i = 0
+        while i < len(self.xs0):
+            r.append(self.xs0[i])
+            r.append(self.ys0[i])
+            r.append(self.xs1[i] - self.xs0[i])
+            r.append(self.ys1[i] - self.ys0[i])
+            i += 1
+        return r
+
+    def area(self) -> int:
+        t = 0
+        i = 0
+        while i < len(self.xs0):
+            t += (self.xs1[i] - self.xs0[i]) * (self.ys1[i] - self.ys0[i])
+            i += 1
+        return t
+
+    def add(self, x0: int, y0: int, x1: int, y1: int):
+        if x1 <= x0 or y1 <= y0:
+            return
+        n = len(self.xs0)
+        i = 0
+        while i < n:
+            if x0 >= self.xs0[i] and y0 >= self.ys0[i] and x1 <= self.xs1[i] and y1 <= self.ys1[i]:
+                return
+            i += 1
+        self.xs0.append(x0)
+        self.ys0.append(y0)
+        self.xs1.append(x1)
+        self.ys1.append(y1)
+        if n + 1 > self.limit * 4:
+            self.reduce(self.limit)
+
+    def _merge(self, i: int, j: int):
+        """Rectangle i becomes the union of i and j; j is removed."""
+        if self.xs0[j] < self.xs0[i]:
+            self.xs0[i] = self.xs0[j]
+        if self.ys0[j] < self.ys0[i]:
+            self.ys0[i] = self.ys0[j]
+        if self.xs1[j] > self.xs1[i]:
+            self.xs1[i] = self.xs1[j]
+        if self.ys1[j] > self.ys1[i]:
+            self.ys1[i] = self.ys1[j]
+        last = len(self.xs0) - 1
+        self.xs0[j] = self.xs0[last]
+        self.ys0[j] = self.ys0[last]
+        self.xs1[j] = self.xs1[last]
+        self.ys1[j] = self.ys1[last]
+        self.xs0.pop()
+        self.ys0.pop()
+        self.xs1.pop()
+        self.ys1.pop()
+
+    def _cost(self, i: int, j: int) -> int:
+        """Pixels the union of i and j has beyond the two (may be < 0 when
+        they overlap)."""
+        ux0 = self.xs0[i]
+        if self.xs0[j] < ux0:
+            ux0 = self.xs0[j]
+        uy0 = self.ys0[i]
+        if self.ys0[j] < uy0:
+            uy0 = self.ys0[j]
+        ux1 = self.xs1[i]
+        if self.xs1[j] > ux1:
+            ux1 = self.xs1[j]
+        uy1 = self.ys1[i]
+        if self.ys1[j] > uy1:
+            uy1 = self.ys1[j]
+        u = (ux1 - ux0) * (uy1 - uy0)
+        a = (self.xs1[i] - self.xs0[i]) * (self.ys1[i] - self.ys0[i])
+        b = (self.xs1[j] - self.xs0[j]) * (self.ys1[j] - self.ys0[j])
+        return u - a - b
+
+    def reduce(self, limit: int):
+        """Merge until at most `limit` rectangles remain and no two overlap
+        or touch with a union that costs (almost) nothing: always the pair
+        whose union adds the fewest pixels."""
+        going = True
+        while going:
+            n = len(self.xs0)
+            if n < 2:
+                return
+            best = 0
+            bi = -1
+            bj = -1
+            i = 0
+            while i < n:
+                j = i + 1
+                while j < n:
+                    c = self._cost(i, j)
+                    if bi < 0 or c < best:
+                        best = c
+                        bi = i
+                        bj = j
+                    j += 1
+                i += 1
+            # Overlapping (cost < 0 means shared pixels) or nearly free
+            # unions are always taken: every region is a pass over the
+            # command list, so a few spare pixels are cheaper than one more.
+            if n > limit or best <= 1024:
+                self._merge(bi, bj)
+            else:
+                going = False
+
+
+def dui_damage(prev: DuiDrawSeq, cur: DuiDrawSeq, out: DuiRects):
+    """Add to `out` the bounds of every command of `prev` and `cur` that the
+    in-order alignment of the two sequences leaves unmatched."""
+    i = 0
+    j = 0
+    np = prev.n
+    nc = cur.n
+    # Local copy: a module constant in a loop condition inside a branch can
+    # be zeroed by native builds (repros/wall_global_in_branch_loop.tg).
+    look = DUI_DAMAGE_LOOKAHEAD
+    while i < np and j < nc:
+        if dui_seq_equal(prev, i, cur, j):
+            i += 1
+            j += 1
+        else:
+            # Where does cur[j] come back in prev, and prev[i] in cur?
+            a = -1
+            k = 1
+            while a < 0 and k <= look and i + k < np:
+                if dui_seq_equal(prev, i + k, cur, j):
+                    a = k
+                k += 1
+            b = -1
+            k = 1
+            while b < 0 and k <= look and j + k < nc:
+                if dui_seq_equal(prev, i, cur, j + k):
+                    b = k
+                k += 1
+            if a > 0 and (b < 0 or a <= b):
+                # prev[i .. i+a) were removed.
+                k = 0
+                while k < a:
+                    out.add(prev.bx0[i + k], prev.by0[i + k], prev.bx1[i + k], prev.by1[i + k])
+                    k += 1
+                i += a
+            elif b > 0:
+                # cur[j .. j+b) were inserted.
+                k = 0
+                while k < b:
+                    out.add(cur.bx0[j + k], cur.by0[j + k], cur.bx1[j + k], cur.by1[j + k])
+                    k += 1
+                j += b
+            else:
+                # Changed in place.
+                out.add(prev.bx0[i], prev.by0[i], prev.bx1[i], prev.by1[i])
+                out.add(cur.bx0[j], cur.by0[j], cur.bx1[j], cur.by1[j])
+                i += 1
+                j += 1
+    while i < np:
+        out.add(prev.bx0[i], prev.by0[i], prev.bx1[i], prev.by1[i])
+        i += 1
+    while j < nc:
+        out.add(cur.bx0[j], cur.by0[j], cur.bx1[j], cur.by1[j])
+        j += 1
+
+
+def _dui_count_diff(a: list[int], b: list[int]) -> int:
+    n = len(a)
+    if len(b) != n:
+        return n + 1
+    c = 0
+    i = 0
+    while i < n:
+        if a[i] != b[i]:
+            c += 1
+        i += 1
+    return c
+
+
+class UiRepaint:
+    """Partial repaint state of one surface: the sequence of the frame on
+    screen, the damage of the next one, and the debug comparison."""
+
+    seq_a: DuiDrawSeq
+    seq_b: DuiDrawSeq
+    prev_is_a: bool          # which of the two holds the frame on screen
+    have_prev: bool
+    prev_w: int
+    prev_h: int
+    dmg: DuiRects
+
+    enabled: bool            # False: every changed frame is repainted whole
+    max_rects: int           # regions per frame at most (default 8)
+    full_permille: int       # damage above this share of the surface: repaint all (default 600)
+    check: bool              # debug: also render whole and compare
+
+    # Result of `prepare` (valid until the next call).
+    changed: bool            # something on screen must change
+    full: bool               # repaint (and present) the whole surface
+    rects: list[int]         # otherwise: the regions, x, y, w, h each
+    area: int                # pixels repainted (w * h when full)
+
+    # Debug comparison and statistics.
+    ref: UiFramebuffer
+    check_frames: int
+    mismatch_px: int
+    bad_frames: int
+    frames_full: int
+    frames_partial: int
+
+    # GPU opt-in flag (scaffolding only -- see dui_raster.tg's module note
+    # and CHANGELOG.md): the last `gpu=` value `render` was asked for.
+    gpu_requested: bool
+
+    def __init__(self):
+        self.seq_a = DuiDrawSeq()
+        self.seq_b = DuiDrawSeq()
+        self.prev_is_a = True
+        self.have_prev = False
+        self.prev_w = 0
+        self.prev_h = 0
+        self.dmg = DuiRects()
+        self.enabled = True
+        self.max_rects = 8
+        self.full_permille = 600
+        self.check = False
+        self.changed = False
+        self.full = True
+        self.rects = []
+        self.area = 0
+        self.ref = UiFramebuffer()
+        self.check_frames = 0
+        self.mismatch_px = 0
+        self.bad_frames = 0
+        self.frames_full = 0
+        self.frames_partial = 0
+        self.gpu_requested = False
+
+    def set_enabled(self, on: bool):
+        self.enabled = on
+
+    def set_check(self, on: bool):
+        self.check = on
+
+    def invalidate(self):
+        """Forget the frame on screen: the next changed frame is repainted
+        whole (after drawing something else into the framebuffer, or when
+        the surface lost its contents)."""
+        self.have_prev = False
+
+    def rect_count(self) -> int:
+        return len(self.rects) // 4
+
+    def prepare(self, draw: UiDrawList, images: UiImages, w: int, h: int) -> bool:
+        """Stamp the image versions into `draw` and work out what the next
+        frame must repaint on a w x h surface. False: nothing changed (the
+        frame can be skipped entirely)."""
+        images.stamp(draw)
+        if self.prev_is_a:
+            dui_seq_build(self.seq_b, draw, w, h)
+        else:
+            dui_seq_build(self.seq_a, draw, w, h)
+        r: list[int] = []
+        self.rects = r
+        if not self.have_prev or w != self.prev_w or h != self.prev_h or not self.enabled:
+            self.changed = True
+            self.full = True
+            self.area = w * h
+            return True
+        self.dmg.clear()
+        lim = self.max_rects
+        self.dmg.set_limit(lim)
+        if self.prev_is_a:
+            dui_damage(self.seq_a, self.seq_b, self.dmg)
+        else:
+            dui_damage(self.seq_b, self.seq_a, self.dmg)
+        self.dmg.reduce(self.max_rects)
+        n = self.dmg.count()
+        if n == 0:
+            self.changed = False
+            self.full = False
+            self.area = 0
+            return False
+        self.changed = True
+        a = self.dmg.area()
+        if a * 1000 > w * h * self.full_permille:
+            self.full = True
+            self.area = w * h
+            return True
+        self.full = False
+        self.area = a
+        rr = self.dmg.as_list()
+        self.rects = rr
+        return True
+
+    def render(self, fb: UiFramebuffer, draw: UiDrawList, images: UiImages, w: int, h: int, gpu: bool):
+        """Rasterize what `prepare` decided into `fb`, which must hold the
+        previous frame (it is resized, and repainted whole, when its size
+        is not w x h). The frame then counts as the one on screen.
+
+        `gpu`: opt-in flag, threaded straight into `dui_render_images` /
+        `dui_render_region` (dui_raster.tg). Scaffolding only today -- both
+        values rasterize identically; see that module's note. Required
+        (not defaulted) here: method parameter defaults are not supported
+        yet by this compiler (E0390, planned for G2); callers pass `False`
+        explicitly for the old behaviour."""
+        self.gpu_requested = gpu
+        if fb.w != w or fb.h != h:
+            fb.resize(w, h)
+            self.full = True
+            self.area = w * h
+        if self.full:
+            dui_render_images(fb, draw, images, gpu)
+            self.frames_full += 1
+        else:
+            k = 0
+            while k + 3 < len(self.rects):
+                dui_render_region(fb, draw, images, self.rects[k], self.rects[k + 1], self.rects[k + 2], self.rects[k + 3], gpu)
+                k += 4
+            self.frames_partial += 1
+        if self.check:
+            if self.ref.w != w or self.ref.h != h:
+                self.ref.resize(w, h)
+            dui_render_images(self.ref, draw, images, gpu)
+            d = _dui_count_diff(fb.pix, self.ref.pix)
+            self.check_frames += 1
+            if d > 0:
+                self.mismatch_px += d
+                self.bad_frames += 1
+        self.commit(w, h)
+
+    def commit(self, w: int, h: int):
+        """The sequence built by `prepare` is now the one on screen (`render`
+        calls this; a caller that rasterizes by itself calls it too)."""
+        self.prev_is_a = not self.prev_is_a
+        self.have_prev = True
+        self.prev_w = w
+        self.prev_h = h

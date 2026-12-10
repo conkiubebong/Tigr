@@ -1,0 +1,204 @@
+"""Native ARM64 host services for the self-hosted compiler."""
+
+from arm64_asm import Arm64Asm, ARM64_SP, ARM64_XZR, ARM64_EQ, ARM64_HS, ARM64_LE, ARM64_NE
+from arm64_ssa import arm64_frame_adjust
+from arm64_heap import arm64_save_frame, arm64_restore_frame
+from win_runtime import WIN_TAG_STR
+
+ARM64_CWD_BUFFER: int = 4096
+ARM64_AT_FDCWD: u64 = u64(18446744073709551516)
+
+
+def arm64_emit_monotonic_ms(a: Arm64Asm, entry: int, code: int, slot: int, macos: bool) -> None:
+    """Read monotonic milliseconds or return -1 when the host call fails."""
+    failed: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(entry)
+    arm64_save_frame(a, 32)
+    a.mov_u64(0, u64(6 if macos else 1))  # Darwin and Linux clock IDs differ.
+    a.alu_imm(1, ARM64_SP, 16, False, False)
+    if slot != 0:
+        _call(a, code, slot)
+        a.extend(0, 32, True)
+    else:
+        a.mov_u64(8, u64(113))  # Linux ARM64 clock_gettime.
+        a.svc(0)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(failed, ARM64_NE)
+    a.mem64(9, ARM64_SP, 16, False)  # timespec.tv_sec
+    a.mem64(10, ARM64_SP, 24, False)  # timespec.tv_nsec
+    a.mov_u64(11, u64(1000))
+    a.mul(9, 9, 11)
+    a.mov_u64(11, u64(1000000))
+    a.udiv(10, 10, 11)
+    a.alu_reg(0, 9, 10, False, False)
+    a.branch(done)
+    a.bind(failed)
+    a.mov_u64(0, u64(18446744073709551615))
+    a.bind(done)
+    arm64_restore_frame(a, 32)
+    a.ret()
+
+
+def arm64_emit_host_cwd(a: Arm64Asm, entry: int, code: int, slot: int, build: int) -> None:
+    """Copy the working directory into an owned string, or return an empty string."""
+    empty: int = a.new_label()
+    scan: int = a.new_label()
+    ready: int = a.new_label()
+    a.bind(entry)
+    arm64_save_frame(a, 16)
+    arm64_frame_adjust(a, ARM64_CWD_BUFFER, True)
+    a.alu_imm(0, ARM64_SP, 0, False, False)
+    a.mov_u64(1, u64(ARM64_CWD_BUFFER))
+    if slot != 0:
+        _call(a, code, slot)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.branch_if(empty, ARM64_EQ)
+    else:
+        a.mov_u64(8, u64(17))  # Linux getcwd returns a byte count or negative errno.
+        a.svc(0)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.branch_if(empty, ARM64_LE)
+    a.alu_imm(9, ARM64_SP, 0, False, False)
+    a.mov_u64(1, u64(0))
+    a.mov_u64(10, u64(ARM64_CWD_BUFFER))
+    a.bind(scan)
+    a.alu_reg(ARM64_XZR, 1, 10, True, True)
+    a.branch_if(empty, ARM64_EQ)
+    a.load8(11, 9, 0)
+    a.alu_imm(ARM64_XZR, 11, 0, True, True)
+    a.branch_if(ready, ARM64_EQ)
+    a.alu_imm(1, 1, 1, False, False)
+    a.alu_imm(9, 9, 1, False, False)
+    a.branch(scan)
+    a.bind(empty)
+    a.mov_u64(1, u64(0))
+    a.bind(ready)
+    a.alu_imm(0, ARM64_SP, 0, False, False)
+    a.mov_u64(2, u64(WIN_TAG_STR))
+    a.branch(build, True)
+    arm64_frame_adjust(a, ARM64_CWD_BUFFER, False)
+    arm64_restore_frame(a, 16)
+    a.ret()
+
+
+def arm64_emit_host_pid(a: Arm64Asm, entry: int, code: int, slot: int) -> None:
+    """Return the current process ID using the target's ABI."""
+    a.bind(entry)
+    if slot != 0:
+        arm64_save_frame(a, 16)
+        _call(a, code, slot)
+        a.extend(0, 32, False)
+        arm64_restore_frame(a, 16)
+    else:
+        a.mov_u64(8, u64(172))  # Linux getpid.
+        a.svc(0)
+    a.ret()
+
+
+def arm64_emit_host_stdout_ansi(a: Arm64Asm, entry: int, code: int, slot: int) -> None:
+    """Return whether descriptor 1 refers to a terminal."""
+    a.bind(entry)
+    a.mov_u64(0, u64(1))
+    if slot != 0:
+        arm64_save_frame(a, 16)
+        _call(a, code, slot)
+        a.extend(0, 32, False)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.cset(0, ARM64_NE)
+        arm64_restore_frame(a, 16)
+    else:
+        arm64_save_frame(a, 80)
+        a.mov_u64(1, u64(0x5401))  # Linux TCGETS.
+        a.alu_imm(2, ARM64_SP, 16, False, False)
+        a.mov_u64(8, u64(29))  # Linux ioctl.
+        a.svc(0)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.cset(0, ARM64_EQ)
+        arm64_restore_frame(a, 80)
+    a.ret()
+
+
+def arm64_emit_host_replace(a: Arm64Asm, entry: int, code: int, rename: int, unlink: int) -> None:
+    """Rename or remove a compiler staging path. Return 0 or -1."""
+    invalid: int = a.new_label()
+    remove: int = a.new_label()
+    result: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(entry)
+    arm64_save_frame(a, 16)
+    arm64_frame_adjust(a, ARM64_CWD_BUFFER * 2, True)
+    a.alu_imm(13, ARM64_SP, 0, False, False)
+    arm64_copy_path(a, 0, 13, invalid)
+    a.alu_imm(ARM64_XZR, 2, 0, True, True)
+    a.branch_if(remove, ARM64_EQ)
+    a.alu_imm(ARM64_XZR, 2, 1, True, True)
+    a.branch_if(invalid, ARM64_NE)
+    a.alu_imm(14, ARM64_SP, ARM64_CWD_BUFFER - 16, False, False)
+    a.alu_imm(14, 14, 16, False, False)
+    arm64_copy_path(a, 1, 14, invalid)
+    if rename != 0:
+        a.alu_imm(0, 13, 0, False, False)
+        a.alu_imm(1, 14, 0, False, False)
+        _call(a, code, rename)
+    else:
+        a.mov_u64(0, ARM64_AT_FDCWD)
+        a.alu_imm(1, 13, 0, False, False)
+        a.mov_u64(2, ARM64_AT_FDCWD)
+        a.alu_imm(3, 14, 0, False, False)
+        a.mov_u64(8, u64(38))  # Linux renameat.
+        a.svc(0)
+    a.branch(result)
+    a.bind(remove)
+    if unlink != 0:
+        a.alu_imm(0, 13, 0, False, False)
+        _call(a, code, unlink)
+    else:
+        a.mov_u64(0, ARM64_AT_FDCWD)
+        a.alu_imm(1, 13, 0, False, False)
+        a.mov_u64(2, u64(0))
+        a.mov_u64(8, u64(35))  # Linux unlinkat.
+        a.svc(0)
+    a.bind(result)
+    a.extend(0, 32, True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    a.bind(invalid)
+    a.mov_u64(0, u64(18446744073709551615))
+    a.bind(done)
+    arm64_frame_adjust(a, ARM64_CWD_BUFFER * 2, False)
+    arm64_restore_frame(a, 16)
+    a.ret()
+
+
+def arm64_copy_path(a: Arm64Asm, source: int, target: int, invalid: int) -> None:
+    """Copy a length-prefixed path to a 4096-byte C buffer using x9-x12."""
+    loop: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_imm(ARM64_XZR, source, 0, True, True)
+    a.branch_if(invalid, ARM64_EQ)
+    a.mem64(9, source, 8, False)
+    a.mov_u64(10, u64(ARM64_CWD_BUFFER))
+    a.alu_reg(ARM64_XZR, 9, 10, True, True)
+    a.branch_if(invalid, ARM64_HS)
+    a.alu_imm(10, source, 16, False, False)
+    a.alu_imm(11, target, 0, False, False)
+    a.bind(loop)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    a.load8(12, 10, 0)
+    a.alu_imm(ARM64_XZR, 12, 0, True, True)
+    a.branch_if(invalid, ARM64_EQ)
+    a.store8(12, 11, 0)
+    a.alu_imm(9, 9, 1, True, False)
+    a.alu_imm(10, 10, 1, False, False)
+    a.alu_imm(11, 11, 1, False, False)
+    a.branch(loop)
+    a.bind(done)
+    a.store8(ARM64_XZR, 11, 0)
+
+
+def _call(a: Arm64Asm, code: int, slot: int) -> None:
+    a.address(16, code, slot)
+    a.mem64(16, 16, 0, False)
+    a.call_register(16)

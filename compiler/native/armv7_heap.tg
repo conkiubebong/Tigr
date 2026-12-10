@@ -1,0 +1,267 @@
+"""A32 target allocation and shared ownership counts for strings and lists."""
+
+from armv7_asm import Armv7Asm, ARM32_AL, ARM32_EQ, ARM32_HI, ARM32_HS, ARM32_LT, ARM32_NE
+from armv7_asm import ARM32_ADD, ARM32_AND, ARM32_OR, ARM32_SUB
+from win_runtime import TargetEnv, WIN_TAG_LIST, WIN_TAG_STR, WIN_TAG_OBJECT, WIN_FLAG_REFS
+from win_gc import WIN_GC_TAG_TUPLE
+
+ARM32_ALLOC_MAX: int = 2147483631
+
+
+class Armv7Heap:
+    """Target allocator slots and private labels for heap objects and slot buffers."""
+
+    code: int
+    calloc_slot: int
+    free_slot: int
+    alloc: int
+    try_alloc: int
+    free: int
+    fail: int
+    class_table: int
+    class_count: int
+
+    def __init__(self, a: Armv7Asm, code: int, fail: int) -> None:
+        """Reserve heap entry points and default to Linux syscalls."""
+        self.code = code
+        self.calloc_slot = 0
+        self.free_slot = 0
+        self.alloc = a.new_label()
+        self.try_alloc = a.new_label()
+        self.free = a.new_label()
+        self.fail = fail
+        self.class_table = 0
+        self.class_count = 0
+
+
+def armv7_emit_heap(a: Armv7Asm, e: TargetEnv, heap: Armv7Heap) -> None:
+    """Emit zeroed allocation, raw free, and count-aware release and destruction."""
+    _allocate(a, heap)
+    _free(a, heap)
+    _references(a, e, heap)
+
+
+def _allocate(a: Armv7Asm, heap: Armv7Heap) -> None:
+    # The first two words store the allocation size. The second pair holds
+    # the shared owner count, so literals still use their original header.
+    allocate: int = a.new_label()
+    a.bind(heap.alloc)
+    a.mov_byte(2, 1)
+    a.branch(allocate)
+    a.bind(heap.try_alloc)
+    a.mov_byte(2, 0)
+    a.bind(allocate)
+    a.enter(24)
+    a.mem32(2, 13, 4, True)
+    failed: int = a.new_label()
+    a.mov_byte(12, 0)
+    a.cmp(1, 12)
+    a.branch(failed, ARM32_NE)
+    a.mov_bits(12, u32(ARM32_ALLOC_MAX))
+    a.cmp(0, 12)
+    a.branch(failed, ARM32_HI)
+    a.alu_byte(ARM32_ADD, 1, 0, 16)
+    a.mem32(1, 13, 0, True)
+    if heap.calloc_slot != 0:
+        a.mov_byte(0, 1)
+        a.call_slot(heap.code, heap.calloc_slot)
+        a.mov_byte(12, 0)
+        a.cmp(0, 12)
+        a.branch(failed, ARM32_EQ)
+    else:
+        a.mem32(4, 13, 8, True)
+        a.mem32(5, 13, 12, True)
+        a.mem32(7, 13, 16, True)
+        a.mov_byte(0, 0)
+        a.mov_byte(2, 3)  # PROT_READ | PROT_WRITE
+        a.mov_byte(3, 34)  # MAP_PRIVATE | MAP_ANONYMOUS
+        a.mov_bits(4, u32(4294967295))
+        a.mov_byte(5, 0)
+        a.mov_byte(7, 192)  # mmap2
+        a.svc(0)
+        a.mem32(4, 13, 8, False)
+        a.mem32(5, 13, 12, False)
+        a.mem32(7, 13, 16, False)
+        a.mov_bits(12, u32(4294963201))  # Linux -4095, the first error value.
+        a.cmp(0, 12)
+        a.branch(failed, ARM32_HS)
+    a.mem32(1, 13, 0, False)
+    a.mem32(1, 0, 0, True)
+    a.alu_byte(ARM32_ADD, 0, 0, 16)
+    a.mov_byte(1, 0)
+    a.leave()
+    a.bind(failed)
+    a.mem32(2, 13, 4, False)
+    a.alu_byte(ARM32_SUB, 12, 2, 0, True)
+    a.branch(heap.fail, ARM32_NE)
+    a.mov_byte(0, 0)
+    a.mov_byte(1, 0)
+    a.leave()
+
+
+def _free(a: Armv7Asm, heap: Armv7Heap) -> None:
+    a.bind(heap.free)
+    a.enter(8)
+    a.alu_byte(ARM32_SUB, 0, 0, 16)
+    if heap.free_slot != 0:
+        a.call_slot(heap.code, heap.free_slot)
+    else:
+        a.mem32(7, 13, 0, True)
+        a.mem32(1, 0, 0, False)
+        a.mov_byte(7, 91)  # munmap
+        a.svc(0)
+        a.mem32(7, 13, 0, False)
+        a.mov_byte(12, 0)
+        a.cmp(0, 12)
+        a.branch(heap.fail, ARM32_NE)
+    a.leave()
+
+
+def _owner_address(a: Armv7Asm, done: int) -> None:
+    # r0 is the object, r2 is the address of its count, r12 is zero.
+    a.mov_byte(12, 0)
+    a.cmp(0, 12)
+    a.branch(done, ARM32_EQ)
+    a.alu_byte(ARM32_SUB, 2, 0, 8)
+    a.mem32(3, 2, 4, False)
+    a.cmp(3, 12)
+    a.branch(done, ARM32_LT)  # the shared immortal bit
+
+
+def _references(a: Armv7Asm, e: TargetEnv, heap: Armv7Heap) -> None:
+    done: int = a.new_label()
+    class_object: int = a.new_label()
+    tuple_object: int = a.new_label()
+    masked: int = a.new_label()
+    a.bind(e.gc.l_retain)
+    _owner_address(a, done)
+    a.mem32(3, 2, 0, False)
+    a.alu_byte(ARM32_ADD, 3, 3, 1, True)
+    a.branch(heap.fail, ARM32_HS)  # overflow of the 32-bit native count
+    a.mem32(3, 2, 0, True)
+    a.branch(done)
+
+    a.bind(e.gc.l_release)
+    _owner_address(a, done)
+    a.mem32(3, 2, 0, False)
+    a.cmp(3, 12)
+    a.branch(e.gc.l_destroy, ARM32_EQ)
+    a.alu_byte(ARM32_SUB, 3, 3, 1)
+    a.mem32(3, 2, 0, True)
+    a.branch(done)
+
+    a.bind(e.gc.l_destroy)
+    _owner_address(a, done)
+    a.mem32(3, 2, 0, False)
+    a.cmp(3, 12)
+    a.branch(heap.fail, ARM32_NE)
+    a.mem32(3, 0, 0, False)
+    a.alu_byte(ARM32_AND, 2, 3, 255)
+    a.mov_byte(12, WIN_TAG_STR)
+    a.cmp(2, 12)
+    a.branch(heap.free, ARM32_EQ)
+    a.mov_byte(12, WIN_TAG_OBJECT)
+    a.cmp(2, 12)
+    a.branch(class_object, ARM32_EQ)
+    a.mov_byte(12, WIN_GC_TAG_TUPLE)
+    a.cmp(2, 12)
+    a.branch(tuple_object, ARM32_EQ)
+    a.mov_byte(12, WIN_TAG_LIST)
+    a.cmp(2, 12)
+    a.branch(heap.fail, ARM32_NE)
+    _drop_list(a, e, heap)
+
+    a.bind(class_object)
+    a.mem32(2, 0, 8, False)
+    a.mov_bits(12, u32(heap.class_count))
+    a.cmp(2, 12)
+    a.branch(heap.fail, ARM32_HS)
+    a.address(12, heap.code, heap.class_table)
+    a.lsl(2, 2, 3)
+    a.add(12, 12, 2)
+    a.pair32(2, 12, 0, False)
+    a.branch(masked)
+
+    a.bind(tuple_object)
+    a.mem32(2, 0, 4, False)
+    a.mov_byte(3, 0)
+    a.bind(masked)
+    _drop_fields(a, e, heap)
+
+    a.bind(done)
+    a.mov_byte(1, 0)
+    a.ret()
+
+
+def _drop_list(a: Armv7Asm, e: TargetEnv, heap: Armv7Heap) -> None:
+    next_element: int = a.new_label()
+    release_storage: int = a.new_label()
+    release_header: int = a.new_label()
+    a.enter(16)
+    a.mem32(0, 13, 0, True)
+    a.mov_bits(12, u32(WIN_FLAG_REFS))
+    a.alu(ARM32_AND, 3, 3, 12, True)
+    a.branch(release_storage, ARM32_EQ)
+    a.mem32(2, 0, 24, False)
+    a.mem32(3, 0, 8, False)
+    a.bind(next_element)
+    a.mov_byte(12, 0)
+    a.cmp(3, 12)
+    a.branch(release_storage, ARM32_EQ)
+    a.mem32(0, 2, 0, False)
+    a.alu_byte(ARM32_ADD, 2, 2, 8)
+    a.alu_byte(ARM32_SUB, 3, 3, 1)
+    a.mem32(2, 13, 4, True)
+    a.mem32(3, 13, 8, True)
+    a.branch(e.gc.l_release, ARM32_AL, True)
+    a.mem32(2, 13, 4, False)
+    a.mem32(3, 13, 8, False)
+    a.branch(next_element)
+
+    a.bind(release_storage)
+    a.mem32(0, 13, 0, False)
+    a.mem32(2, 0, 24, False)
+    a.alu_byte(ARM32_ADD, 3, 0, 32)
+    a.cmp(2, 3)
+    a.branch(release_header, ARM32_EQ)
+    a.alu_byte(ARM32_ADD, 0, 2, 0)
+    a.branch(heap.free, ARM32_AL, True)
+    a.mem32(0, 13, 0, False)
+    a.bind(release_header)
+    a.branch(heap.free, ARM32_AL, True)
+    a.leave()
+
+
+def _drop_fields(a: Armv7Asm, e: TargetEnv, heap: Armv7Heap) -> None:
+    # r2:r3 is the reference mask, in field order. Scalar fields and unset
+    # reference slots must not be released as pointers.
+    loop: int = a.new_label()
+    next_field: int = a.new_label()
+    release_object: int = a.new_label()
+    a.alu(ARM32_OR, 12, 2, 3, True)
+    a.branch(heap.free, ARM32_EQ)
+    a.enter(16)
+    a.mem32(0, 13, 0, True)
+    a.alu_byte(ARM32_ADD, 1, 0, 16)
+    a.bind(loop)
+    a.alu_byte(ARM32_AND, 12, 2, 1, True)
+    a.lsl(12, 3, 31)
+    a.lsr(2, 2, 1)
+    a.alu(ARM32_OR, 2, 2, 12, False)
+    a.lsr(3, 3, 1)
+    a.branch(next_field, ARM32_EQ)
+    a.mem32(0, 1, 0, False)
+    a.mem32(1, 13, 4, True)
+    a.pair32(2, 13, 8, True)
+    a.branch(e.gc.l_release, ARM32_AL, True)
+    a.mem32(1, 13, 4, False)
+    a.pair32(2, 13, 8, False)
+    a.bind(next_field)
+    a.alu(ARM32_OR, 12, 2, 3, True)
+    a.branch(release_object, ARM32_EQ)
+    a.alu_byte(ARM32_ADD, 1, 1, 8)
+    a.branch(loop)
+    a.bind(release_object)
+    a.mem32(0, 13, 0, False)
+    a.branch(heap.free, ARM32_AL, True)
+    a.leave()

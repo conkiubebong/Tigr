@@ -1,0 +1,216 @@
+# tigr-pe / pe_demos.tg
+#
+# Demo programs for pe_writer.tg. Each `pe_demo_*` function returns the
+# bytes of a complete .exe; an empty list means the writer reported an
+# error (printed). The machine code is hand-assembled x86-64 for the
+# Windows x64 ABI:
+#   - at the entry point RSP is 8 mod 16 (the caller's return address), so
+#     `sub rsp, 0x28` / `sub rsp, 0x38` makes it 16-byte aligned again;
+#   - the lowest 32 bytes of that area are the shadow space every callee
+#     may use; a fifth argument goes to [rsp+0x20];
+#   - arguments go in RCX, RDX, R8, R9; the result comes back in RAX;
+#   - an imported function is called through its import address table
+#     slot: `call qword ptr [rip+disp32]` (FF 15 disp32).
+# test_pe_writer.tg checks the images and writes them to out\*.exe;
+# run_tests.ps1 runs them.
+
+from pe_writer import PeImage, pe_new, pe_add_import, pe_add_rdata, pe_add_rdata_ascii
+from pe_writer import pe_add_data, pe_add_bss, pe_layout, pe_text_rva, pe_iat_rva
+from pe_writer import pe_rdata_rva, pe_data_rva, pe_bss_rva, pe_va, pe_add_reloc64
+from pe_writer import pe_patch_data_u64, pe_emit, pe_code_hex, pe_code_rel32
+from pe_writer import pe_append_u64le, PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_GUI
+from byteints import append_u32le
+
+PE_DEMO_HELLO_TEXT: str = "Hello from a PE image written in Tigr!\n"
+PE_DEMO_RELOC_TEXT: str = "reached through a relocated pointer\n"
+
+def pe_demo_finish(pe: PeImage, code: list[int], name: str) -> list[int]:
+    image = pe_emit(pe, code, 0)
+    if pe.error != "":
+        print("pe_demos: " + name + ": " + pe.error)
+        empty: list[int] = []
+        return empty
+    return image
+
+def pe_demo_exit_code(exit_code: int, subsystem: int, dynamic_base: bool, dos_stub: bool) -> list[int]:
+    """ExitProcess(exit_code) through one kernel32 import."""
+    pe = pe_new(subsystem)
+    pe.dynamic_base = dynamic_base
+    pe.dos_stub = dos_stub
+    exit_process = pe_add_import(pe, "KERNEL32.dll", "ExitProcess")
+    pe_layout(pe, 32)
+    text = pe_text_rva(pe)
+    code: list[int] = []
+    pe_code_hex(code, "48 83 ec 28")                    # sub  rsp, 0x28
+    pe_code_hex(code, "b9")                             # mov  ecx, exit_code
+    append_u32le(exit_code, code)
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+ExitProcess]
+    pe_code_rel32(code, text, pe_iat_rva(pe, exit_process), 0)
+    pe_code_hex(code, "cc")                             # int3 (never reached)
+    return pe_demo_finish(pe, code, "exit_code")
+
+def pe_demo_exit42() -> list[int]:
+    """Demo 1: console image, ASLR on, exit code 42."""
+    return pe_demo_exit_code(42, PE_SUBSYSTEM_CONSOLE, True, True)
+
+def pe_demo_gui_fixed() -> list[int]:
+    """Demo 6: GUI subsystem, fixed base (no .reloc), no DOS stub, exit code 7."""
+    return pe_demo_exit_code(7, PE_SUBSYSTEM_GUI, False, False)
+
+def pe_demo_hello() -> list[int]:
+    """Demo 2: GetStdHandle + WriteFile print a line, then ExitProcess(0)."""
+    pe = pe_new(PE_SUBSYSTEM_CONSOLE)
+    exit_process = pe_add_import(pe, "KERNEL32.dll", "ExitProcess")
+    get_std_handle = pe_add_import(pe, "KERNEL32.dll", "GetStdHandle")
+    write_file = pe_add_import(pe, "KERNEL32.dll", "WriteFile")
+    message = pe_add_rdata_ascii(pe, PE_DEMO_HELLO_TEXT)
+    pe_layout(pe, 128)
+    text = pe_text_rva(pe)
+    code: list[int] = []
+    pe_code_hex(code, "48 83 ec 38")                    # sub  rsp, 0x38
+    pe_code_hex(code, "b9 f5 ff ff ff")                 # mov  ecx, -11        ; STD_OUTPUT_HANDLE
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+GetStdHandle]
+    pe_code_rel32(code, text, pe_iat_rva(pe, get_std_handle), 0)
+    pe_code_hex(code, "48 89 c1")                       # mov  rcx, rax        ; hFile
+    pe_code_hex(code, "48 8d 15")                       # lea  rdx, [rip+message] ; lpBuffer
+    pe_code_rel32(code, text, pe_rdata_rva(pe, message), 0)
+    pe_code_hex(code, "41 b8")                          # mov  r8d, length     ; nNumberOfBytesToWrite
+    append_u32le(len(PE_DEMO_HELLO_TEXT), code)
+    pe_code_hex(code, "4c 8d 4c 24 28")                 # lea  r9, [rsp+0x28]  ; lpNumberOfBytesWritten
+    pe_code_hex(code, "48 c7 44 24 20 00 00 00 00")     # mov  qword ptr [rsp+0x20], 0 ; lpOverlapped
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+WriteFile]
+    pe_code_rel32(code, text, pe_iat_rva(pe, write_file), 0)
+    pe_code_hex(code, "31 c9")                          # xor  ecx, ecx
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+ExitProcess]
+    pe_code_rel32(code, text, pe_iat_rva(pe, exit_process), 0)
+    pe_code_hex(code, "cc")                             # int3
+    return pe_demo_finish(pe, code, "hello")
+
+def pe_demo_multi_dll() -> list[int]:
+    """Demo 3: three DLLs, several functions each (some never called).
+    Exit code = user32!GetSystemMetrics(SM_CXSCREEN) + msvcrt!abs(-5).
+    The code capacity is 0x2800, far more than the code needs, so .text
+    reserves three pages."""
+    pe = pe_new(PE_SUBSYSTEM_CONSOLE)
+    exit_process = pe_add_import(pe, "KERNEL32.dll", "ExitProcess")
+    unused_a = pe_add_import(pe, "KERNEL32.dll", "GetStdHandle")
+    get_system_metrics = pe_add_import(pe, "USER32.dll", "GetSystemMetrics")
+    unused_b = pe_add_import(pe, "KERNEL32.dll", "WriteFile")
+    unused_c = pe_add_import(pe, "USER32.dll", "GetDesktopWindow")
+    c_abs = pe_add_import(pe, "msvcrt.dll", "abs")
+    unused_d = pe_add_import(pe, "msvcrt.dll", "strlen")
+    again = pe_add_import(pe, "USER32.dll", "GetSystemMetrics")
+    if again != get_system_metrics or unused_a + unused_b + unused_c + unused_d < 0:
+        print("pe_demos: multi_dll: duplicate import was not folded")
+    pe_layout(pe, 0x2800)
+    text = pe_text_rva(pe)
+    code: list[int] = []
+    pe_code_hex(code, "48 83 ec 28")                    # sub  rsp, 0x28
+    pe_code_hex(code, "31 c9")                          # xor  ecx, ecx        ; SM_CXSCREEN
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+GetSystemMetrics]
+    pe_code_rel32(code, text, pe_iat_rva(pe, get_system_metrics), 0)
+    pe_code_hex(code, "89 c3")                          # mov  ebx, eax
+    pe_code_hex(code, "b9 fb ff ff ff")                 # mov  ecx, -5
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+abs]
+    pe_code_rel32(code, text, pe_iat_rva(pe, c_abs), 0)
+    pe_code_hex(code, "8d 0c 03")                       # lea  ecx, [rbx+rax]
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+ExitProcess]
+    pe_code_rel32(code, text, pe_iat_rva(pe, exit_process), 0)
+    pe_code_hex(code, "cc")                             # int3
+    return pe_demo_finish(pe, code, "multi_dll")
+
+def pe_demo_data() -> list[int]:
+    """Demo 4: read and write .data and the zero-filled area.
+    counter (initialised 100) += 23; exit code = counter + zero_a (never
+    written, must read 0) + zero_b (written 7, two pages further) = 130."""
+    pe = pe_new(PE_SUBSYSTEM_CONSOLE)
+    exit_process = pe_add_import(pe, "KERNEL32.dll", "ExitProcess")
+    filler: list[int] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE]
+    filler_offset = pe_add_data(pe, filler, 1)
+    hundred: list[int] = [100, 0, 0, 0]
+    counter = pe_add_data(pe, hundred, 4)
+    zero_a = pe_add_bss(pe, 4, 4)
+    gap = pe_add_bss(pe, 0x2000, 16)
+    zero_b = pe_add_bss(pe, 4, 4)
+    if filler_offset != 0 or counter != 8 or gap != 16:
+        print("pe_demos: data: unexpected offsets")
+    pe_layout(pe, 64)
+    text = pe_text_rva(pe)
+    code: list[int] = []
+    pe_code_hex(code, "48 83 ec 28")                    # sub  rsp, 0x28
+    pe_code_hex(code, "83 05")                          # add  dword ptr [rip+counter], 23
+    pe_code_rel32(code, text, pe_data_rva(pe, counter), 1)
+    pe_code_hex(code, "17")
+    pe_code_hex(code, "8b 0d")                          # mov  ecx, dword ptr [rip+counter]
+    pe_code_rel32(code, text, pe_data_rva(pe, counter), 0)
+    pe_code_hex(code, "03 0d")                          # add  ecx, dword ptr [rip+zero_a]
+    pe_code_rel32(code, text, pe_bss_rva(pe, zero_a), 0)
+    pe_code_hex(code, "c7 05")                          # mov  dword ptr [rip+zero_b], 7
+    pe_code_rel32(code, text, pe_bss_rva(pe, zero_b), 4)
+    pe_code_hex(code, "07 00 00 00")
+    pe_code_hex(code, "03 0d")                          # add  ecx, dword ptr [rip+zero_b]
+    pe_code_rel32(code, text, pe_bss_rva(pe, zero_b), 0)
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+ExitProcess]
+    pe_code_rel32(code, text, pe_iat_rva(pe, exit_process), 0)
+    pe_code_hex(code, "cc")                             # int3
+    return pe_demo_finish(pe, code, "data")
+
+def pe_demo_reloc() -> list[int]:
+    """Demo 5: a base relocation. An 8-byte slot in .data holds the
+    absolute address of a string in .rdata; the program prints the string
+    through that pointer. Exit code: 0 = pointer correct and the image was
+    moved by ASLR (the loader applied the relocation), 1 = pointer correct,
+    image at its preferred base, 3 = pointer wrong."""
+    pe = pe_new(PE_SUBSYSTEM_CONSOLE)
+    exit_process = pe_add_import(pe, "KERNEL32.dll", "ExitProcess")
+    get_std_handle = pe_add_import(pe, "KERNEL32.dll", "GetStdHandle")
+    write_file = pe_add_import(pe, "KERNEL32.dll", "WriteFile")
+    message = pe_add_rdata_ascii(pe, PE_DEMO_RELOC_TEXT)
+    zeros: list[int] = [0, 0, 0, 0, 0, 0, 0, 0]
+    slot = pe_add_data(pe, zeros, 8)
+    pe_layout(pe, 256)
+    text = pe_text_rva(pe)
+    message_rva = pe_rdata_rva(pe, message)
+    slot_rva = pe_data_rva(pe, slot)
+    pe_patch_data_u64(pe, slot, pe_va(pe, message_rva))
+    pe_add_reloc64(pe, slot_rva)
+    code: list[int] = []
+    pe_code_hex(code, "48 83 ec 38")                    # sub  rsp, 0x38
+    pe_code_hex(code, "b9 f5 ff ff ff")                 # mov  ecx, -11        ; STD_OUTPUT_HANDLE
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+GetStdHandle]
+    pe_code_rel32(code, text, pe_iat_rva(pe, get_std_handle), 0)
+    pe_code_hex(code, "48 89 c1")                       # mov  rcx, rax
+    pe_code_hex(code, "48 8b 15")                       # mov  rdx, qword ptr [rip+slot]
+    pe_code_rel32(code, text, slot_rva, 0)
+    pe_code_hex(code, "41 b8")                          # mov  r8d, length
+    append_u32le(len(PE_DEMO_RELOC_TEXT), code)
+    pe_code_hex(code, "4c 8d 4c 24 28")                 # lea  r9, [rsp+0x28]
+    pe_code_hex(code, "48 c7 44 24 20 00 00 00 00")     # mov  qword ptr [rsp+0x20], 0
+    pe_code_hex(code, "ff 15")                          # call qword ptr [rip+WriteFile]
+    pe_code_rel32(code, text, pe_iat_rva(pe, write_file), 0)
+    pe_code_hex(code, "48 8b 15")                       # mov  rdx, qword ptr [rip+slot]
+    pe_code_rel32(code, text, slot_rva, 0)
+    pe_code_hex(code, "48 8d 05")                       # lea  rax, [rip+message]
+    pe_code_rel32(code, text, message_rva, 0)
+    pe_code_hex(code, "b9 03 00 00 00")                 # mov  ecx, 3
+    pe_code_hex(code, "48 39 c2")                       # cmp  rdx, rax
+    pe_code_hex(code, "75 13")                          # jne  done            ; +19 bytes
+    pe_code_hex(code, "48 b9")                          # mov  rcx, preferred address of message
+    pe_append_u64le(pe_va(pe, message_rva), code)
+    pe_code_hex(code, "48 39 c8")                       # cmp  rax, rcx
+    pe_code_hex(code, "0f 94 c1")                       # sete cl
+    pe_code_hex(code, "0f b6 c9")                       # movzx ecx, cl
+    pe_code_hex(code, "ff 15")                          # done: call qword ptr [rip+ExitProcess]
+    pe_code_rel32(code, text, pe_iat_rva(pe, exit_process), 0)
+    pe_code_hex(code, "cc")                             # int3
+    return pe_demo_finish(pe, code, "reloc")
+
+def pe_demo_no_import() -> list[int]:
+    """Demo 7: no imports, no data: only .text and .reloc. Returning from
+    the entry point ends the process with EAX as the exit code (9)."""
+    pe = pe_new(PE_SUBSYSTEM_CONSOLE)
+    pe_layout(pe, 16)
+    code: list[int] = []
+    pe_code_hex(code, "b8 09 00 00 00")                 # mov  eax, 9
+    pe_code_hex(code, "c3")                             # ret
+    return pe_demo_finish(pe, code, "no_import")

@@ -1,0 +1,1345 @@
+"""Tigr parser — stage 1 self-hosting (task ONO-0109).
+
+Reads a token stream from stdin (or a file given as the first argument) in the
+tab-separated format produced by compiler/lexer/main.tg:
+
+    <kind>\t<offset>\t<text>
+
+For example:
+
+    Kw\t0\tdef
+    Ident\t4\tadd
+    Op\t7\t(
+    Ident\t8\tx
+    Op\t9\t,
+    Ident\t11\ty
+    Op\t12\t)
+    Op\t13\t:
+    Newline\t14\t
+    Indent\t15\t
+    Kw\t15\treturn
+    Ident\t22\tx
+    Newline\t23\t
+    Dedent\t24\t
+    Eof\t24\t
+
+Writes a JSON array to stdout where each element is a top-level declaration
+AST node.  Each node is a JSON object with at minimum:
+
+    {"kind": "<node-kind>", "name": "<identifier>", "start": <offset>}
+
+Node kinds emitted for top-level declarations:
+    FuncDef     — `def` with args, optional return annotation
+    ClassDef    — `class` with optional bases
+    Import      — `import name[, name]`
+    FromImport  — `from module import name[, name]`
+    Assign      — simple assignment
+    AnnAssign   — annotated assignment
+    AugAssign   — augmented assignment (+=, -=, …)
+    Expr        — bare expression statement
+
+Expression node kinds (embedded in some statements):
+    Int, Float, Str, FStr, Bool, None_
+    Ident, UnaryOp, BinOp, Cmp, CmpChain
+    Call, Subscript, Attr
+    Tuple, List, Dict, Lambda
+    Error (parse failure)
+
+Usage:
+    tigr run compiler/parser/main.tg -- tokens.txt
+    tigr run compiler/parser/main.tg              # reads stdin
+
+This file is stage 1 of the Tigr self-hosting plan (compiler/README.md).
+It faithfully ports the recursive-descent logic of crates/tigr_parser/src/ to
+idiomatic Tigr.
+
+SPEC-QUESTION(ONO-0109): The token stream format produced by main.tg (the
+Tigr lexer) uses tab-separated fields with byte offsets.  `tigr dev tokens`
+produces JSON-line objects with the same information.  This parser handles only
+the tab-separated format; a future revision should auto-detect and accept both.
+"""
+
+import sys
+from io import read_text
+
+# ---------------------------------------------------------------------------
+# Token-kind constants  (must match compiler/lexer/main.tg)
+# ---------------------------------------------------------------------------
+
+KIND_IDENT   = "Ident"
+KIND_KW      = "Kw"
+KIND_INT     = "Int"
+KIND_FLOAT   = "Float"
+KIND_STR     = "Str"
+KIND_FSTR    = "FStr"
+KIND_OP      = "Op"
+KIND_NEWLINE = "Newline"
+KIND_INDENT  = "Indent"
+KIND_DEDENT  = "Dedent"
+KIND_EOF     = "Eof"
+KIND_ERROR   = "ERROR"
+
+# ---------------------------------------------------------------------------
+# Token class
+# ---------------------------------------------------------------------------
+
+class Token:
+    """One token from the lexer output."""
+
+    kind: str
+    start: int   # byte offset
+    text: str    # source text (empty for zero-width tokens)
+
+    def __init__(self, kind: str, start: int, text: str) -> None:
+        self.kind = kind
+        self.start = start
+        self.text = text
+
+
+# ---------------------------------------------------------------------------
+# Parse error record
+# ---------------------------------------------------------------------------
+
+class ParseError:
+    """One recoverable parse error."""
+
+    start: int    # byte offset where the error was detected
+    message: str
+
+    def __init__(self, start: int, message: str) -> None:
+        self.start = start
+        self.message = message
+
+
+# ---------------------------------------------------------------------------
+# String helpers (avoid str.split and int() which may not be available yet)
+# ---------------------------------------------------------------------------
+
+def str_to_int(s: str) -> int:
+    """Convert a decimal digit string to int.
+
+    Scans left to right; stops at the first non-digit character.
+    Returns 0 for an empty string.
+    """
+    n = 0
+    zero = ord("0")
+    for ch in s:
+        d = ord(ch) - zero
+        if d < 0 or d > 9:
+            break
+        n = n * 10 + d
+    return n
+
+
+def find_char(s: str, ch: str, start: int) -> int:
+    """Return the index of the first occurrence of ch in s at or after start.
+
+    Returns len(s) when ch is not found.
+    """
+    n = len(s)
+    i = start
+    while i < n and s[i] != ch:
+        i += 1
+    return i
+
+
+def join_with(items: list[str], sep: str) -> str:
+    """Join items list with sep separator."""
+    result = ""
+    i = 0
+    n = len(items)
+    while i < n:
+        if i > 0:
+            result = result + sep
+        result = result + items[i]
+        i += 1
+    return result
+
+
+# ---------------------------------------------------------------------------
+# JSON helpers  (all values are pre-serialised strings)
+# ---------------------------------------------------------------------------
+
+def json_escape(s: str) -> str:
+    """Escape s for embedding in a JSON string literal."""
+    out = ""
+    for ch in s:
+        if ch == '"':
+            out = out + '\\"'
+        elif ch == "\\":
+            out = out + "\\\\"
+        elif ch == "\n":
+            out = out + "\\n"
+        elif ch == "\r":
+            out = out + "\\r"
+        elif ch == "\t":
+            out = out + "\\t"
+        else:
+            out = out + ch
+    return out
+
+
+def json_str(s: str) -> str:
+    """Encode s as a JSON string literal (quoted and escaped)."""
+    return '"' + json_escape(s) + '"'
+
+
+def json_int(n: int) -> str:
+    """Encode n as a JSON number."""
+    return str(n)
+
+
+def json_bool(b: bool) -> str:
+    """Encode b as a JSON boolean."""
+    if b:
+        return "true"
+    return "false"
+
+
+def json_null() -> str:
+    """Return the JSON null literal."""
+    return "null"
+
+
+def json_list(items: list[str]) -> str:
+    """Encode a list of already-serialised JSON value strings as a JSON array."""
+    return "[" + join_with(items, ", ") + "]"
+
+
+def json_obj2(k1: str, v1: str, k2: str, v2: str) -> str:
+    """Build a 2-field JSON object."""
+    return "{" + json_str(k1) + ": " + v1 + ", " + json_str(k2) + ": " + v2 + "}"
+
+
+def json_kv(k: str, v: str) -> str:
+    """Format one JSON key-value pair (without braces)."""
+    return json_str(k) + ": " + v
+
+
+def join_kv(pairs: list[str]) -> str:
+    """Join a list of already-formatted key: value strings as a JSON object."""
+    return "{" + join_with(pairs, ", ") + "}"
+
+
+# ---------------------------------------------------------------------------
+# Token-line parsing
+# ---------------------------------------------------------------------------
+
+def parse_token_line(line: str) -> Token:
+    """Parse one tab-separated line from the lexer output.
+
+    Format: <kind>\\t<offset>\\t<text>
+    Returns a Token, or None for malformed lines and error records.
+    The Token is None when the line is empty or begins with ERROR.
+    """
+    n = len(line)
+    if n == 0:
+        return None
+
+    # Find first tab → kind
+    tab1 = find_char(line, "\t", 0)
+    if tab1 >= n:
+        return None
+    kind = line[0:tab1]
+
+    if kind == KIND_ERROR:
+        return None
+
+    # Find second tab → start offset string
+    tab2 = find_char(line, "\t", tab1 + 1)
+    start_str = line[tab1 + 1:tab2]
+    start = str_to_int(start_str)
+
+    # Everything after the second tab is the text
+    text = ""
+    if tab2 < n:
+        text = line[tab2 + 1:]
+
+    return Token(kind, start, text)
+
+
+def read_tokens(source: str) -> list[Token]:
+    """Parse all tokens from a multi-line lexer output string.
+
+    Lines that are empty or represent errors are skipped.  An Eof token is
+    appended if the stream does not already end with one.
+    """
+    tokens: list[Token] = []
+    start = 0
+    n = len(source)
+    while start < n:
+        end = find_char(source, "\n", start)
+        # Trim trailing CR
+        line_end = end
+        if line_end > start and source[line_end - 1] == "\r":
+            line_end -= 1
+        line = source[start:line_end]
+        tok = parse_token_line(line)
+        if tok is not None:
+            tokens.append(tok)
+        start = end + 1
+
+    # Ensure the stream ends with Eof.
+    if len(tokens) == 0 or tokens[-1].kind != KIND_EOF:
+        last_start = 0
+        if len(tokens) > 0:
+            last_start = tokens[-1].start
+        tokens.append(Token(KIND_EOF, last_start, ""))
+
+    return tokens
+
+
+# ---------------------------------------------------------------------------
+# Parser
+# ---------------------------------------------------------------------------
+
+class Parser:
+    """Recursive-descent parser over a token stream from the Tigr lexer.
+
+    Each parse method returns a serialised JSON string representing one AST
+    node, or an empty string when nothing was consumed (e.g., the error path).
+
+    Call parse_module() to parse the whole token stream.
+    """
+
+    tokens: list[Token]
+    pos: int
+    errors: list[ParseError]
+
+    def __init__(self, tokens: list[Token]) -> None:
+        self.tokens = tokens
+        self.pos = 0
+        self.errors = []
+
+    # ---- low-level token access ------------------------------------------------
+
+    def peek(self) -> Token:
+        """Return the current token without consuming it."""
+        return self.tokens[self.pos]
+
+    def peek2(self) -> Token:
+        """Return the token one position ahead, or the last Eof."""
+        idx = self.pos + 1
+        if idx < len(self.tokens):
+            return self.tokens[idx]
+        return self.tokens[-1]
+
+    def advance(self) -> Token:
+        """Consume and return the current token.
+
+        Never advances past the final Eof.
+        """
+        tok = self.tokens[self.pos]
+        if self.pos + 1 < len(self.tokens):
+            self.pos += 1
+        return tok
+
+    def expect(self, kind: str) -> Token:
+        """Consume a token of kind or record an error and return a dummy."""
+        tok = self.peek()
+        if tok.kind == kind:
+            return self.advance()
+        self.errors.append(ParseError(tok.start,
+            "expected " + kind + " but got " + tok.kind
+            + " `" + tok.text + "`"))
+        return Token(kind, tok.start, "")
+
+    def expect_op(self, op: str) -> Token:
+        """Consume an Op with text op or record an error and return a dummy."""
+        tok = self.peek()
+        if tok.kind == KIND_OP and tok.text == op:
+            return self.advance()
+        self.errors.append(ParseError(tok.start,
+            "expected `" + op + "` but got " + tok.kind
+            + " `" + tok.text + "`"))
+        return Token(KIND_OP, tok.start, op)
+
+    def expect_kw(self, kw: str) -> Token:
+        """Consume a Kw with text kw or record an error and return a dummy."""
+        tok = self.peek()
+        if tok.kind == KIND_KW and tok.text == kw:
+            return self.advance()
+        self.errors.append(ParseError(tok.start,
+            "expected keyword `" + kw + "` but got " + tok.kind
+            + " `" + tok.text + "`"))
+        return Token(KIND_KW, tok.start, kw)
+
+    def expect_ident(self) -> Token:
+        """Consume an Ident token or record an error and return a dummy."""
+        tok = self.peek()
+        if tok.kind == KIND_IDENT:
+            return self.advance()
+        self.errors.append(ParseError(tok.start,
+            "expected identifier but got " + tok.kind
+            + " `" + tok.text + "`"))
+        return Token(KIND_IDENT, tok.start, "")
+
+    def at(self, kind: str) -> bool:
+        """True when the current token has the given kind."""
+        return self.peek().kind == kind
+
+    def at_kw(self, kw: str) -> bool:
+        """True when the current token is a keyword with the given spelling."""
+        tok = self.peek()
+        return tok.kind == KIND_KW and tok.text == kw
+
+    def at_op(self, op: str) -> bool:
+        """True when the current token is an operator with the given spelling."""
+        tok = self.peek()
+        return tok.kind == KIND_OP and tok.text == op
+
+    def eat_kw(self, kw: str) -> bool:
+        """Consume the keyword kw and return True; else return False."""
+        if self.at_kw(kw):
+            self.advance()
+            return True
+        return False
+
+    def eat_op(self, op: str) -> bool:
+        """Consume the operator op and return True; else return False."""
+        if self.at_op(op):
+            self.advance()
+            return True
+        return False
+
+    def skip_newlines(self) -> None:
+        """Skip consecutive Newline tokens."""
+        while self.peek().kind == KIND_NEWLINE:
+            self.advance()
+
+    def skip_to_newline(self) -> None:
+        """Skip tokens until Newline, Dedent, Indent, or EOF (error recovery)."""
+        while (not self.at(KIND_NEWLINE) and not self.at(KIND_EOF)
+               and not self.at(KIND_DEDENT) and not self.at(KIND_INDENT)):
+            self.advance()
+
+    # ---- module ---------------------------------------------------------------
+
+    def parse_module(self) -> list:
+        """Parse the top-level statement list.
+
+        Returns a list of JSON object strings, one per top-level declaration.
+        Statements that produce no output (e.g., bare pass) are omitted.
+        """
+        nodes: list = []
+        self.skip_newlines()
+        while not self.at(KIND_EOF):
+            node = self.parse_toplevel_stmt()
+            if node != "":
+                nodes.append(node)
+            self.skip_newlines()
+        return nodes
+
+    # ---- top-level statements ------------------------------------------------
+
+    def parse_toplevel_stmt(self) -> str:
+        """Parse one top-level statement; return its JSON string."""
+        tok = self.peek()
+        if tok.kind == KIND_KW:
+            if tok.text == "def":
+                return self.parse_funcdef()
+            if tok.text == "class":
+                return self.parse_classdef()
+            if tok.text == "import":
+                return self.parse_import()
+            if tok.text == "from":
+                return self.parse_from_import()
+            if tok.text == "pass":
+                self.advance()
+                self.skip_to_newline()
+                return ""
+        return self.parse_assign_or_expr()
+
+    # ---- function definition --------------------------------------------------
+
+    def parse_funcdef(self) -> str:
+        """Parse `def name(params) [-> annotation]: block`.
+
+        Returns a FuncDef JSON object.
+        """
+        start_tok = self.advance()   # consume 'def'
+        start = start_tok.start
+
+        name_tok = self.expect_ident()
+        name = name_tok.text
+
+        self.expect_op("(")
+        params_json = self.parse_params()
+        self.expect_op(")")
+
+        # Optional return annotation.
+        returns_json = json_null()
+        if self.eat_op("->"):
+            ann = self.parse_type_annotation()
+            if ann != "":
+                returns_json = json_str(ann)
+
+        self.expect_op(":")
+        self.skip_to_newline()
+        self.skip_newlines()
+
+        # Consume the indented body (we record it but do not emit it in the
+        # top-level output to keep the JSON compact).
+        body_count = 0
+        if self.at(KIND_INDENT):
+            body_stmts = self.parse_block()
+            body_count = len(body_stmts)
+
+        pairs: list = [
+            json_kv("kind", json_str("FuncDef")),
+            json_kv("name", json_str(name)),
+            json_kv("start", json_int(start)),
+            json_kv("args", params_json),
+            json_kv("returns", returns_json),
+            json_kv("body_count", json_int(body_count)),
+        ]
+        return join_kv(pairs)
+
+    # ---- class definition ----------------------------------------------------
+
+    def parse_classdef(self) -> str:
+        """Parse `class name[(bases)]: block`.
+
+        Returns a ClassDef JSON object.
+        """
+        start_tok = self.advance()   # consume 'class'
+        start = start_tok.start
+
+        name_tok = self.expect_ident()
+        name = name_tok.text
+
+        # Optional base list in parentheses.
+        bases: list = []
+        if self.eat_op("("):
+            while not self.at_op(")") and not self.at(KIND_EOF):
+                if self.at(KIND_IDENT):
+                    bases.append(json_str(self.advance().text))
+                elif self.at_op(","):
+                    self.advance()
+                else:
+                    self.advance()   # skip unexpected token
+            self.expect_op(")")
+
+        self.expect_op(":")
+        self.skip_to_newline()
+        self.skip_newlines()
+
+        body_count = 0
+        if self.at(KIND_INDENT):
+            body_stmts = self.parse_block()
+            body_count = len(body_stmts)
+
+        pairs: list = [
+            json_kv("kind", json_str("ClassDef")),
+            json_kv("name", json_str(name)),
+            json_kv("start", json_int(start)),
+            json_kv("bases", json_list(bases)),
+            json_kv("body_count", json_int(body_count)),
+        ]
+        return join_kv(pairs)
+
+    # ---- import statements ---------------------------------------------------
+
+    def parse_import(self) -> str:
+        """Parse `import name[.name][, name]`.
+
+        Returns an Import JSON object.
+        """
+        start_tok = self.advance()   # consume 'import'
+        start = start_tok.start
+
+        names: list = []
+        while not self.at(KIND_NEWLINE) and not self.at(KIND_EOF):
+            if self.at(KIND_IDENT):
+                names.append(json_str(self.advance().text))
+            elif self.at_op("."):
+                self.advance()
+            elif self.at_op(","):
+                self.advance()
+            else:
+                break
+
+        primary = json_str("") if len(names) == 0 else names[0]
+        pairs: list = [
+            json_kv("kind", json_str("Import")),
+            json_kv("name", primary),
+            json_kv("start", json_int(start)),
+            json_kv("names", json_list(names)),
+        ]
+        return join_kv(pairs)
+
+    def parse_from_import(self) -> str:
+        """Parse `from module import name[, name]` or `from module import (names)`.
+
+        Returns a FromImport JSON object.
+        """
+        start_tok = self.advance()   # consume 'from'
+        start = start_tok.start
+
+        # Module path (may contain dots).
+        module = ""
+        while not self.at_kw("import") and not self.at(KIND_EOF):
+            tok = self.peek()
+            if tok.kind == KIND_IDENT:
+                module = module + self.advance().text
+            elif tok.kind == KIND_OP and tok.text == ".":
+                module = module + "."
+                self.advance()
+            else:
+                break
+
+        self.expect_kw("import")
+
+        names: list = []
+        if self.eat_op("("):
+            while not self.at_op(")") and not self.at(KIND_EOF):
+                if self.at(KIND_IDENT):
+                    names.append(json_str(self.advance().text))
+                elif self.at_op(","):
+                    self.advance()
+                else:
+                    break
+            self.eat_op(")")
+        else:
+            if self.at_op("*"):
+                self.advance()
+                names.append(json_str("*"))
+            else:
+                while not self.at(KIND_NEWLINE) and not self.at(KIND_EOF):
+                    if self.at(KIND_IDENT):
+                        names.append(json_str(self.advance().text))
+                    elif self.at_op(","):
+                        self.advance()
+                    else:
+                        break
+
+        primary = json_str(module) if len(names) == 0 else names[0]
+        pairs: list = [
+            json_kv("kind", json_str("FromImport")),
+            json_kv("name", primary),
+            json_kv("start", json_int(start)),
+            json_kv("module", json_str(module)),
+            json_kv("names", json_list(names)),
+        ]
+        return join_kv(pairs)
+
+    # ---- simple and compound statements in function bodies -------------------
+
+    def parse_stmt(self) -> str:
+        """Parse one statement; return its JSON string."""
+        tok = self.peek()
+        if tok.kind == KIND_KW:
+            if tok.text == "def":
+                return self.parse_funcdef()
+            if tok.text == "class":
+                return self.parse_classdef()
+            if tok.text == "import":
+                return self.parse_import()
+            if tok.text == "from":
+                return self.parse_from_import()
+            if tok.text == "return":
+                return self.parse_return()
+            if tok.text == "if":
+                return self.parse_if()
+            if tok.text == "while":
+                return self.parse_while()
+            if tok.text == "for":
+                return self.parse_for()
+            if tok.text == "pass":
+                start = tok.start
+                self.advance()
+                return join_kv([json_kv("kind", json_str("Pass")),
+                                 json_kv("start", json_int(start))])
+            if tok.text == "break":
+                start = tok.start
+                self.advance()
+                return join_kv([json_kv("kind", json_str("Break")),
+                                 json_kv("start", json_int(start))])
+            if tok.text == "continue":
+                start = tok.start
+                self.advance()
+                return join_kv([json_kv("kind", json_str("Continue")),
+                                 json_kv("start", json_int(start))])
+        return self.parse_assign_or_expr()
+
+    def parse_return(self) -> str:
+        """Parse `return [expr]`; return a Return JSON object."""
+        start_tok = self.advance()   # consume 'return'
+        start = start_tok.start
+        value_json = json_null()
+        if not self.at(KIND_NEWLINE) and not self.at(KIND_EOF) and not self.at(KIND_DEDENT):
+            value_json = self.parse_expr()
+        pairs: list = [
+            json_kv("kind", json_str("Return")),
+            json_kv("start", json_int(start)),
+            json_kv("value", value_json),
+        ]
+        return join_kv(pairs)
+
+    def parse_if(self) -> str:
+        """Parse `if expr: block [elif expr: block]* [else: block]`."""
+        start_tok = self.advance()   # consume 'if'
+        start = start_tok.start
+
+        self.parse_expr()   # condition (consumed but not stored in output)
+        self.expect_op(":")
+        self.skip_to_newline()
+        self.skip_newlines()
+
+        body_count = 0
+        if self.at(KIND_INDENT):
+            body_stmts = self.parse_block()
+            body_count = len(body_stmts)
+
+        elif_count = 0
+        while self.at_kw("elif"):
+            self.advance()
+            self.parse_expr()
+            self.expect_op(":")
+            self.skip_to_newline()
+            self.skip_newlines()
+            if self.at(KIND_INDENT):
+                self.parse_block()
+            elif_count += 1
+
+        else_count = 0
+        if self.at_kw("else"):
+            self.advance()
+            self.expect_op(":")
+            self.skip_to_newline()
+            self.skip_newlines()
+            if self.at(KIND_INDENT):
+                eb = self.parse_block()
+                else_count = len(eb)
+
+        pairs: list = [
+            json_kv("kind", json_str("If")),
+            json_kv("start", json_int(start)),
+            json_kv("body_count", json_int(body_count)),
+            json_kv("elif_count", json_int(elif_count)),
+            json_kv("else_count", json_int(else_count)),
+        ]
+        return join_kv(pairs)
+
+    def parse_while(self) -> str:
+        """Parse `while expr: block [else: block]`."""
+        start_tok = self.advance()   # consume 'while'
+        start = start_tok.start
+
+        self.parse_expr()   # condition
+        self.expect_op(":")
+        self.skip_to_newline()
+        self.skip_newlines()
+
+        body_count = 0
+        if self.at(KIND_INDENT):
+            body_stmts = self.parse_block()
+            body_count = len(body_stmts)
+
+        if self.at_kw("else"):
+            self.advance()
+            self.expect_op(":")
+            self.skip_to_newline()
+            self.skip_newlines()
+            if self.at(KIND_INDENT):
+                self.parse_block()
+
+        pairs: list = [
+            json_kv("kind", json_str("While")),
+            json_kv("start", json_int(start)),
+            json_kv("body_count", json_int(body_count)),
+        ]
+        return join_kv(pairs)
+
+    def parse_for(self) -> str:
+        """Parse `for target in expr: block [else: block]`."""
+        start_tok = self.advance()   # consume 'for'
+        start = start_tok.start
+
+        target_tok = self.expect_ident()
+        target_name = target_tok.text
+        self.expect_kw("in")
+        self.parse_expr()   # iterable
+        self.expect_op(":")
+        self.skip_to_newline()
+        self.skip_newlines()
+
+        body_count = 0
+        if self.at(KIND_INDENT):
+            body_stmts = self.parse_block()
+            body_count = len(body_stmts)
+
+        if self.at_kw("else"):
+            self.advance()
+            self.expect_op(":")
+            self.skip_to_newline()
+            self.skip_newlines()
+            if self.at(KIND_INDENT):
+                self.parse_block()
+
+        pairs: list = [
+            json_kv("kind", json_str("For")),
+            json_kv("start", json_int(start)),
+            json_kv("target", json_str(target_name)),
+            json_kv("body_count", json_int(body_count)),
+        ]
+        return join_kv(pairs)
+
+    def parse_assign_or_expr(self) -> str:
+        """Parse an assignment or bare expression statement.
+
+        Handles `target = expr`, `target: ann [= expr]`,
+        `target op= expr` (augmented), and bare expressions.
+        """
+        start = self.peek().start
+        lhs = self.parse_expr()
+
+        # Simple assignment.
+        if self.at_op("="):
+            self.advance()
+            rhs = self.parse_expr()
+            # Extract a name from the lhs JSON for the 'name' field.
+            target_name = ""
+            pairs: list = [
+                json_kv("kind", json_str("Assign")),
+                json_kv("start", json_int(start)),
+                json_kv("value", rhs),
+            ]
+            return join_kv(pairs)
+
+        # Augmented assignment: +=, -=, etc.
+        aug_ops: list = ["+=", "-=", "*=", "/=", "//=", "%=", "**=",
+                         "&=", "|=", "^=", "<<=", ">>=", "@="]
+        i = 0
+        while i < len(aug_ops):
+            if self.at_op(aug_ops[i]):
+                op = aug_ops[i]
+                self.advance()
+                rhs = self.parse_expr()
+                pairs2: list = [
+                    json_kv("kind", json_str("AugAssign")),
+                    json_kv("start", json_int(start)),
+                    json_kv("op", json_str(op)),
+                    json_kv("value", rhs),
+                ]
+                return join_kv(pairs2)
+            i += 1
+
+        # Annotated assignment: target: Type [= expr].
+        if self.at_op(":"):
+            nxt = self.peek2()
+            if nxt.kind != KIND_NEWLINE and nxt.kind != KIND_EOF:
+                self.advance()   # consume ':'
+                ann = self.parse_type_annotation()
+                has_value = self.eat_op("=")
+                if has_value:
+                    self.parse_expr()
+                pairs3: list = [
+                    json_kv("kind", json_str("AnnAssign")),
+                    json_kv("start", json_int(start)),
+                    json_kv("annotation", json_str(ann)),
+                ]
+                return join_kv(pairs3)
+
+        pairs4: list = [
+            json_kv("kind", json_str("Expr")),
+            json_kv("start", json_int(start)),
+            json_kv("value", lhs),
+        ]
+        return join_kv(pairs4)
+
+    # ---- block parsing -------------------------------------------------------
+
+    def parse_block(self) -> list:
+        """Parse an indented block of statements.
+
+        The current token must be Indent on entry.  Consumes the matching
+        Dedent before returning.  Returns a list of JSON strings.
+        """
+        self.advance()   # consume Indent
+
+        stmts: list = []
+        while not self.at(KIND_DEDENT) and not self.at(KIND_EOF):
+            self.skip_newlines()
+            if self.at(KIND_DEDENT) or self.at(KIND_EOF):
+                break
+            stmt = self.parse_stmt()
+            if stmt != "":
+                stmts.append(stmt)
+            if self.at(KIND_NEWLINE):
+                self.advance()
+
+        if self.at(KIND_DEDENT):
+            self.advance()   # consume Dedent
+
+        return stmts
+
+    # ---- parameter list parsing ---------------------------------------------
+
+    def parse_params(self) -> str:
+        """Parse a function parameter list between the parentheses.
+
+        Returns a JSON array string of parameter objects:
+            [{"name": "x", "annotation": "int"}, ...]
+        """
+        params: list = []
+        while not self.at_op(")") and not self.at(KIND_EOF):
+            tok = self.peek()
+
+            if tok.kind == KIND_OP and tok.text == ",":
+                self.advance()
+                continue
+
+            # *args or **kwargs
+            if tok.kind == KIND_OP and (tok.text == "*" or tok.text == "**"):
+                prefix = tok.text
+                self.advance()
+                if self.at(KIND_IDENT):
+                    pname = self.advance().text
+                    p_pairs: list = [
+                        json_kv("name", json_str(prefix + pname)),
+                        json_kv("annotation", json_null()),
+                    ]
+                    params.append(join_kv(p_pairs))
+                continue
+
+            if tok.kind != KIND_IDENT:
+                self.advance()   # skip unexpected token
+                continue
+
+            name_tok = self.advance()
+            pname = name_tok.text
+            ann = ""
+            if self.at_op(":"):
+                self.advance()
+                ann = self.parse_type_annotation()
+            if self.eat_op("="):
+                self.parse_expr()   # consume default expression
+
+            ann_json = json_null() if ann == "" else json_str(ann)
+            p_pairs2: list = [
+                json_kv("name", json_str(pname)),
+                json_kv("annotation", ann_json),
+            ]
+            params.append(join_kv(p_pairs2))
+
+        return json_list(params)
+
+    # ---- type annotation parsing ---------------------------------------------
+
+    def parse_type_annotation(self) -> str:
+        """Parse a type annotation; return it as a plain string.
+
+        Handles: simple names, dotted names, subscripts `list[int]`,
+        optional `int | str`, and `None`.
+        """
+        parts: list = []
+        while True:
+            tok = self.peek()
+            if tok.kind == KIND_IDENT:
+                parts.append(self.advance().text)
+            elif tok.kind == KIND_KW and tok.text == "None":
+                parts.append(self.advance().text)
+            elif tok.kind == KIND_OP and tok.text == ".":
+                parts.append(".")
+                self.advance()
+            elif tok.kind == KIND_OP and tok.text == "[":
+                parts.append("[")
+                self.advance()
+                inner = self.parse_type_annotation()
+                parts.append(inner)
+                self.eat_op("]")
+                parts.append("]")
+            elif tok.kind == KIND_OP and tok.text == "|":
+                parts.append(" | ")
+                self.advance()
+            elif tok.kind == KIND_OP and tok.text == ",":
+                # Comma inside a subscript type, e.g. dict[str, int]
+                parts.append(", ")
+                self.advance()
+            else:
+                break
+        return join_with(parts, "")
+
+    # ---- expression parsing --------------------------------------------------
+
+    def parse_expr(self) -> str:
+        """Parse one expression; return its JSON object string.
+
+        Implements a simplified precedence-climbing parser for the expression
+        grammar of Tigr 0.2.
+        """
+        return self.parse_or_expr()
+
+    def parse_or_expr(self) -> str:
+        """Parse `and_expr { 'or' and_expr }`."""
+        left = self.parse_and_expr()
+        while self.at_kw("or"):
+            start = self.peek().start
+            self.advance()
+            right = self.parse_and_expr()
+            left = join_kv([json_kv("kind", json_str("BinOp")),
+                             json_kv("op", json_str("or")),
+                             json_kv("start", json_int(start))])
+        return left
+
+    def parse_and_expr(self) -> str:
+        """Parse `not_expr { 'and' not_expr }`."""
+        left = self.parse_not_expr()
+        while self.at_kw("and"):
+            start = self.peek().start
+            self.advance()
+            right = self.parse_not_expr()
+            left = join_kv([json_kv("kind", json_str("BinOp")),
+                             json_kv("op", json_str("and")),
+                             json_kv("start", json_int(start))])
+        return left
+
+    def parse_not_expr(self) -> str:
+        """Parse `'not' not_expr | cmp_expr`."""
+        if self.at_kw("not"):
+            start = self.peek().start
+            self.advance()
+            operand = self.parse_not_expr()
+            return join_kv([json_kv("kind", json_str("UnaryOp")),
+                             json_kv("op", json_str("not")),
+                             json_kv("start", json_int(start))])
+        return self.parse_cmp_expr()
+
+    def parse_cmp_expr(self) -> str:
+        """Parse comparison chains: `add_expr { cmp_op add_expr }`."""
+        left = self.parse_add_expr()
+        ops: list = []
+
+        while True:
+            tok = self.peek()
+            op = ""
+            if tok.kind == KIND_OP and tok.text in ("==", "!=", "<", ">", "<=", ">="):
+                op = self.advance().text
+            elif tok.kind == KIND_KW and tok.text in ("in", "is"):
+                op = self.advance().text
+                # 'is not'
+                if op == "is" and self.at_kw("not"):
+                    self.advance()
+                    op = "is not"
+            elif tok.kind == KIND_KW and tok.text == "not":
+                # 'not in'
+                self.advance()
+                self.expect_kw("in")
+                op = "not in"
+            else:
+                break
+            ops.append(op)
+            right = self.parse_add_expr()
+
+        if len(ops) == 0:
+            return left
+        start = self.peek().start
+        if len(ops) == 1:
+            return join_kv([json_kv("kind", json_str("Cmp")),
+                             json_kv("op", json_str(ops[0])),
+                             json_kv("start", json_int(start))])
+        ops_json: list = []
+        for op in ops:
+            ops_json.append(json_str(op))
+        return join_kv([json_kv("kind", json_str("CmpChain")),
+                         json_kv("ops", json_list(ops_json)),
+                         json_kv("start", json_int(start))])
+
+    def parse_add_expr(self) -> str:
+        """Parse `mul_expr { ('+' | '-' | '|' | '^' | '<<' | '>>') mul_expr }`."""
+        left = self.parse_mul_expr()
+        add_ops: list = ["+", "-", "|", "^", "<<", ">>", "@"]
+        while True:
+            tok = self.peek()
+            if tok.kind != KIND_OP:
+                break
+            found = False
+            i = 0
+            while i < len(add_ops):
+                if tok.text == add_ops[i]:
+                    found = True
+                    break
+                i += 1
+            if not found:
+                break
+            start = tok.start
+            op = self.advance().text
+            right = self.parse_mul_expr()
+            left = join_kv([json_kv("kind", json_str("BinOp")),
+                             json_kv("op", json_str(op)),
+                             json_kv("start", json_int(start))])
+        return left
+
+    def parse_mul_expr(self) -> str:
+        """Parse `unary_expr { ('*' | '/' | '//' | '%' | '&') unary_expr }`."""
+        left = self.parse_unary_expr()
+        mul_ops: list = ["*", "/", "//", "%", "&"]
+        while True:
+            tok = self.peek()
+            if tok.kind != KIND_OP:
+                break
+            found = False
+            i = 0
+            while i < len(mul_ops):
+                if tok.text == mul_ops[i]:
+                    found = True
+                    break
+                i += 1
+            if not found:
+                break
+            start = tok.start
+            op = self.advance().text
+            right = self.parse_unary_expr()
+            left = join_kv([json_kv("kind", json_str("BinOp")),
+                             json_kv("op", json_str(op)),
+                             json_kv("start", json_int(start))])
+        return left
+
+    def parse_unary_expr(self) -> str:
+        """Parse `('+' | '-' | '~') unary_expr | power_expr`."""
+        tok = self.peek()
+        if tok.kind == KIND_OP and (tok.text == "+" or tok.text == "-" or tok.text == "~"):
+            start = tok.start
+            op = self.advance().text
+            operand = self.parse_unary_expr()
+            return join_kv([json_kv("kind", json_str("UnaryOp")),
+                             json_kv("op", json_str(op)),
+                             json_kv("start", json_int(start))])
+        return self.parse_power_expr()
+
+    def parse_power_expr(self) -> str:
+        """Parse `postfix_expr ['**' unary_expr]`."""
+        left = self.parse_postfix_expr()
+        if self.at_op("**"):
+            start = self.peek().start
+            self.advance()
+            right = self.parse_unary_expr()
+            return join_kv([json_kv("kind", json_str("BinOp")),
+                             json_kv("op", json_str("**")),
+                             json_kv("start", json_int(start))])
+        return left
+
+    def parse_postfix_expr(self) -> str:
+        """Parse primary followed by calls `(...)`, subscripts `[...]`, and attribute access `.name`."""
+        left = self.parse_primary()
+        while True:
+            if self.at_op("("):
+                start = self.peek().start
+                args_json = self.parse_call_args()
+                left = join_kv([json_kv("kind", json_str("Call")),
+                                 json_kv("start", json_int(start)),
+                                 json_kv("args", args_json)])
+                continue
+            if self.at_op("["):
+                start = self.peek().start
+                self.advance()
+                index = self.parse_expr()
+                self.expect_op("]")
+                left = join_kv([json_kv("kind", json_str("Subscript")),
+                                 json_kv("start", json_int(start)),
+                                 json_kv("index", index)])
+                continue
+            if self.at_op("."):
+                start = self.peek().start
+                self.advance()
+                attr_tok = self.expect_ident()
+                left = join_kv([json_kv("kind", json_str("Attr")),
+                                 json_kv("start", json_int(start)),
+                                 json_kv("attr", json_str(attr_tok.text))])
+                continue
+            break
+        return left
+
+    def parse_primary(self) -> str:
+        """Parse a primary expression: literal, identifier, or parenthesised expr."""
+        tok = self.peek()
+        start = tok.start
+
+        if tok.kind == KIND_INT:
+            self.advance()
+            return join_kv([json_kv("kind", json_str("Int")),
+                             json_kv("value", json_str(tok.text)),
+                             json_kv("start", json_int(start))])
+
+        if tok.kind == KIND_FLOAT:
+            self.advance()
+            return join_kv([json_kv("kind", json_str("Float")),
+                             json_kv("value", json_str(tok.text)),
+                             json_kv("start", json_int(start))])
+
+        if tok.kind == KIND_STR:
+            self.advance()
+            return join_kv([json_kv("kind", json_str("Str")),
+                             json_kv("start", json_int(start))])
+
+        if tok.kind == KIND_FSTR:
+            self.advance()
+            return join_kv([json_kv("kind", json_str("FStr")),
+                             json_kv("start", json_int(start))])
+
+        if tok.kind == KIND_IDENT:
+            self.advance()
+            return join_kv([json_kv("kind", json_str("Ident")),
+                             json_kv("name", json_str(tok.text)),
+                             json_kv("start", json_int(start))])
+
+        if tok.kind == KIND_KW:
+            if tok.text == "True":
+                self.advance()
+                return join_kv([json_kv("kind", json_str("Bool")),
+                                 json_kv("value", json_bool(True)),
+                                 json_kv("start", json_int(start))])
+            if tok.text == "False":
+                self.advance()
+                return join_kv([json_kv("kind", json_str("Bool")),
+                                 json_kv("value", json_bool(False)),
+                                 json_kv("start", json_int(start))])
+            if tok.text == "None":
+                self.advance()
+                return join_kv([json_kv("kind", json_str("None_")),
+                                 json_kv("start", json_int(start))])
+            if tok.text == "lambda":
+                return self.parse_lambda()
+
+        if tok.kind == KIND_OP:
+            if tok.text == "(":
+                self.advance()
+                if self.at_op(")"):
+                    self.advance()
+                    return join_kv([json_kv("kind", json_str("Tuple")),
+                                     json_kv("count", json_int(0)),
+                                     json_kv("start", json_int(start))])
+                inner = self.parse_expr()
+                # Detect tuple: comma after first element.
+                count = 1
+                if self.at_op(","):
+                    self.advance()
+                    while not self.at_op(")") and not self.at(KIND_EOF):
+                        self.parse_expr()
+                        count += 1
+                        if not self.at_op(","):
+                            break
+                        self.advance()
+                    self.expect_op(")")
+                    return join_kv([json_kv("kind", json_str("Tuple")),
+                                     json_kv("count", json_int(count)),
+                                     json_kv("start", json_int(start))])
+                self.expect_op(")")
+                return inner
+
+            if tok.text == "[":
+                self.advance()
+                count = 0
+                while not self.at_op("]") and not self.at(KIND_EOF):
+                    self.parse_expr()
+                    count += 1
+                    if not self.at_op(","):
+                        break
+                    self.advance()
+                self.eat_op("]")
+                return join_kv([json_kv("kind", json_str("List")),
+                                 json_kv("count", json_int(count)),
+                                 json_kv("start", json_int(start))])
+
+            if tok.text == "{":
+                self.advance()
+                count = 0
+                while not self.at_op("}") and not self.at(KIND_EOF):
+                    self.parse_expr()
+                    if self.at_op(":"):
+                        self.advance()
+                        self.parse_expr()
+                    count += 1
+                    if not self.at_op(","):
+                        break
+                    self.advance()
+                self.eat_op("}")
+                return join_kv([json_kv("kind", json_str("Dict")),
+                                 json_kv("count", json_int(count)),
+                                 json_kv("start", json_int(start))])
+
+        # Fallback: skip one token and return an Error node.
+        self.errors.append(ParseError(tok.start,
+            "unexpected token in expression: " + tok.kind
+            + " `" + tok.text + "`"))
+        self.advance()
+        return join_kv([json_kv("kind", json_str("Error")),
+                         json_kv("start", json_int(start))])
+
+    def parse_lambda(self) -> str:
+        """Parse `lambda [params]: expr`.
+
+        Returns a Lambda JSON object.
+        """
+        start = self.peek().start
+        self.advance()   # consume 'lambda'
+        # Skip params until ':'.
+        while not self.at_op(":") and not self.at(KIND_NEWLINE) and not self.at(KIND_EOF):
+            self.advance()
+        self.eat_op(":")
+        body = self.parse_expr()
+        return join_kv([json_kv("kind", json_str("Lambda")),
+                         json_kv("start", json_int(start))])
+
+    def parse_call_args(self) -> str:
+        """Parse a call argument list `( [arg, ...] )`.
+
+        Returns a JSON array string.
+        """
+        self.expect_op("(")
+        args: list = []
+        while not self.at_op(")") and not self.at(KIND_EOF):
+            if self.at_op(","):
+                self.advance()
+                continue
+            # Starred arguments.
+            if self.at_op("*") or self.at_op("**"):
+                self.advance()
+                if not self.at_op(")") and not self.at_op(","):
+                    val = self.parse_expr()
+                    args.append(val)
+                continue
+            # Keyword argument: name = expr
+            if self.at(KIND_IDENT) and self.peek2().kind == KIND_OP and self.peek2().text == "=":
+                kw_name = self.advance().text
+                self.advance()   # consume '='
+                val = self.parse_expr()
+                args.append(join_kv([json_kv("kind", json_str("KwArg")),
+                                      json_kv("name", json_str(kw_name)),
+                                      json_kv("value", val)]))
+                continue
+            arg = self.parse_expr()
+            args.append(arg)
+        self.expect_op(")")
+        return json_list(args)
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    """Read token stream, parse it, and write JSON AST to stdout."""
+    args = sys.argv
+    if len(args) >= 2:
+        source = read_text(args[1])
+    else:
+        source = sys.stdin.read()
+
+    tokens = read_tokens(source)
+    parser = Parser(tokens)
+    nodes = parser.parse_module()
+
+    # Report any parse errors to stderr.
+    for err in parser.errors:
+        print("ERROR\t" + str(err.start) + "\t" + err.message)
+
+    # Emit the JSON AST array.
+    print(json_list(nodes))
+
+    if len(parser.errors) > 0:
+        sys.exit(1)
+
+
+main()

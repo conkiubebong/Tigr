@@ -1,0 +1,409 @@
+# compiler/native/ssa_driver.tg
+#
+# The optimising back end as win_codegen.tg and tigrc.tg see it (ONO-0431).
+#
+#   stack MIR --ssa_build--> SSA --ssa_optimise--> SSA --ssa_float_tidy--> SSA
+#             --xm_select--> machine IR --xra_allocate--> registers and slots
+#             --xe_emit--> bytes
+#
+# One function at a time, beside the stack back end and with the same
+# calling convention, value representation and run-time routines. A
+# function that contains anything the pipeline does not handle is left to
+# the stack back end: ssa_backend_function returns False before a single
+# byte is emitted, and the caller compiles it the old way. Since ONO-0441
+# the module-level code goes the same way (ssa_backend_toplevel), as a
+# function without parameters whose names are all globals; its name for
+# --ssa-dump is `@top`. The statistics line keeps its beginning
+# `backend: <n> of <m> function(s) ...` and ends with which back end
+# compiled the module-level code; a fallback of it is listed as
+# `backend: stack: <module level>: <reason>`.
+#
+# Options of tigrc (ssa_backend_options):
+#   --backend=ssa | --backend=stack   which back end compiles the functions (default: stack)
+#   --backend-stats                   how many functions each back end compiled, and why
+#                                     a function fell back
+#   --ssa-dump=<function>             print the SSA (as built and optimised), the machine IR
+#                                     and the allocation of one function
+#   --ssa-no-inline                   list index / store as calls of the run-time routines
+#   --ssa-checked-int                 accepted and ignored (ONO-0437): + - * and unary - on int
+#                                     always trap on overflow and INT_MIN // -1 traps, as in the
+#                                     stack back end since ONO-0424
+#   --ssa-range=<lo>:<hi>             only functions number lo..hi-1 (in program order) go
+#                                     through this back end: for bisecting a miscompile
+#   --ssa-live-dump=<function>  (RA-02) print the precise liveness (x64_liveness.tg) of one function
+#   --ssa-live-check            (RA-02) verify the precise liveness of every function against the
+#                                     allocator's; `liveness-check: ... fail=N` at the end. Neither
+#                                     option changes the code that is emitted.
+#   --ssa-no-<pass>   (ONO-0441)      one optimisation pass off: sccp, range, rotate, licm,
+#                                     version, inlining, divconst, cse, thread, mulconst, remat,
+#                                     or tco (ssa_passes.tg, except tco which runs during SSA
+#                                     construction in ssa_build.tg); or one step of the register
+#                                     allocator (x64_regalloc.tg): split, coalesce, slots, refill;
+#                                     --ssa-no-opt switches all of them off
+#
+# Nothing runs at import time. Top-level names start with `ssa_`.
+
+from win_x64 import X64Asm
+from win_runtime import TargetEnv
+from ssa_ir import SsaBackend, SsaFn, ssa_dump
+from ssa_ir import SSA_BIG_LINES  # ONO-0441
+from ssa_build import ssa_build, ssa_is_int, ssa_parse_int
+from ssa_float import ssa_float_tidy  # ONO-0441
+from ssa_front import ssa_front  # ONO-0441 (opt)
+from ssa_passes import ssa_run_passes  # ONO-0441 (opt)
+from ssa_ir import SSA_OFF_SCCP, SSA_OFF_RANGE, SSA_OFF_ROTATE, SSA_OFF_LICM, SSA_OFF_VERSION  # ONO-0441 (opt)
+from ssa_ir import SSA_OFF_INLINING, SSA_OFF_DIVCONST, SSA_OFF_CSE, SSA_OFF_THREAD  # ONO-0441 (opt)
+from ssa_ir import SSA_OFF_SPLIT, SSA_OFF_COALESCE, SSA_OFF_SLOTS, SSA_OFF_REFILL  # ONO-0441 (alloc)
+from ssa_ir import SSA_OFF_MULCONST  # ONO-OPT-STRRED
+from ssa_ir import SSA_OFF_REMAT  # ONO-OPT-REMAT
+from ssa_ir import SSA_OFF_TCO  # ONO-OPT-TCO
+from ssa_ir import SSA_OFF_ACCESS_BOUNDS  # ONO-OPT-BOUNDS
+from x64_mir import XmFn, xm_select, xm_dump
+from x64_regalloc import xra_allocate
+from x64_emit import xe_emit
+from x64_liveness import XlvLive, xlv_analyze, xlv_dump, xlv_check  # RA-02
+
+def ssa_starts_with(text: str, prefix: str) -> bool:
+    n: int = len(prefix)
+    if len(text) < n:
+        return False
+    return text[0:n] == prefix
+
+def ssa_is_option(arg: str) -> bool:
+    """True for a command-line option of this back end."""
+    if arg == "--backend-stats" or arg == "--ssa-no-inline" or arg == "--ssa-checked-int":
+        return True
+    if arg == "--ssa-live-check" or ssa_starts_with(arg, "--ssa-live-dump="):  # RA-02
+        return True
+    if ssa_opt_switch(arg) != 0:  # ONO-0441 (opt)
+        return True
+    return ssa_starts_with(arg, "--backend=") or ssa_starts_with(arg, "--ssa-dump=") or ssa_starts_with(arg, "--ssa-range=")
+
+# --- ONO-0441 (opt): the switches of the optimisation passes ---
+def ssa_opt_switch(arg: str) -> int:
+    """The bit of SsaBackend.opt_off for `--ssa-no-<pass>`, or 0. (`--ssa-no-inline`
+    is older and means something else: list operations through the run-time routines.)"""
+    if arg == "--ssa-no-sccp":
+        return SSA_OFF_SCCP
+    if arg == "--ssa-no-range":
+        return SSA_OFF_RANGE
+    if arg == "--ssa-no-rotate":
+        return SSA_OFF_ROTATE
+    if arg == "--ssa-no-licm":
+        return SSA_OFF_LICM
+    if arg == "--ssa-no-version":
+        return SSA_OFF_VERSION
+    if arg == "--ssa-no-inlining":
+        return SSA_OFF_INLINING
+    if arg == "--ssa-no-divconst":
+        return SSA_OFF_DIVCONST
+    if arg == "--ssa-no-cse":
+        return SSA_OFF_CSE
+    if arg == "--ssa-no-thread":
+        return SSA_OFF_THREAD
+    # --- ONO-0441 (alloc): the steps of the register allocator ---
+    if arg == "--ssa-no-split":
+        return SSA_OFF_SPLIT
+    if arg == "--ssa-no-coalesce":
+        return SSA_OFF_COALESCE
+    if arg == "--ssa-no-slots":
+        return SSA_OFF_SLOTS
+    if arg == "--ssa-no-refill":
+        return SSA_OFF_REFILL
+    # --- end ONO-0441 (alloc) ---
+    if arg == "--ssa-no-mulconst":  # ONO-OPT-STRRED
+        return SSA_OFF_MULCONST
+    if arg == "--ssa-no-remat":  # ONO-OPT-REMAT
+        return SSA_OFF_REMAT
+    if arg == "--ssa-no-tco":  # ONO-OPT-TCO
+        return SSA_OFF_TCO
+    if arg == "--ssa-no-access-bounds":  # ONO-OPT-BOUNDS
+        return SSA_OFF_ACCESS_BOUNDS
+    if arg == "--ssa-no-opt":
+        return SSA_OFF_SCCP + SSA_OFF_RANGE + SSA_OFF_ROTATE + SSA_OFF_LICM + SSA_OFF_VERSION + SSA_OFF_INLINING + SSA_OFF_DIVCONST + SSA_OFF_CSE + SSA_OFF_THREAD + SSA_OFF_SPLIT + SSA_OFF_COALESCE + SSA_OFF_SLOTS + SSA_OFF_REFILL + SSA_OFF_MULCONST + SSA_OFF_REMAT + SSA_OFF_TCO + SSA_OFF_ACCESS_BOUNDS
+    return 0
+# --- end ONO-0441 (opt) ---
+
+def ssa_backend_options(ssa: SsaBackend, args: list[str]) -> str:
+    """Applies the options collected by tigrc. Returns "" or a message."""
+    i: int = 0
+    while i < len(args):
+        arg: str = args[i]
+        n: int = len(arg)
+        if arg == "--backend-stats":
+            ssa.stats = 1
+        elif arg == "--ssa-no-inline":
+            ssa.inline_lists = 0
+        elif arg == "--ssa-checked-int":
+            # ONO-0437: checked int arithmetic is the only behaviour now.
+            pass
+        elif arg == "--ssa-live-check":  # RA-02
+            ssa.live_check = 1
+        elif ssa_starts_with(arg, "--ssa-live-dump="):  # RA-02
+            ssa.live_dump = arg[16:n]
+        elif ssa_opt_switch(arg) != 0:  # ONO-0441 (opt)
+            ssa.opt_off = ssa.opt_off | ssa_opt_switch(arg)
+        elif ssa_starts_with(arg, "--backend="):
+            which: str = arg[10:n]
+            if which == "ssa":
+                ssa.enabled = 1
+            elif which == "stack":
+                ssa.enabled = 0
+            else:
+                return "unknown back end " + which + " (stack or ssa)"
+        elif ssa_starts_with(arg, "--ssa-dump="):
+            ssa.dump_fn = arg[11:n]
+        else:
+            text: str = arg[12:n]
+            colon: int = 0
+            while colon < len(text) and text[colon] != ":":
+                colon += 1
+            if colon >= len(text) or not ssa_is_int(text[0:colon]) or not ssa_is_int(text[colon + 1:len(text)]):
+                return "--ssa-range needs <lo>:<hi>"
+            ssa.range_lo = ssa_parse_int(text[0:colon])
+            ssa.range_hi = ssa_parse_int(text[colon + 1:len(text)])
+        i += 1
+    return ""
+
+def ssa_copy_strs(dst: list[str], src: list[str]) -> None:
+    i: int = 0
+    while i < len(src):
+        dst.append(src[i])
+        i += 1
+
+def ssa_copy_ints(dst: list[int], src: list[int]) -> None:
+    i: int = 0
+    while i < len(src):
+        dst.append(src[i])
+        i += 1
+
+def ssa_backend_functions(ssa: SsaBackend, names: list[str], arity: list[int], labels: list[int], l_none: int) -> None:
+    """Program tables, part 1: the functions and the label of the None trap."""
+    ssa_copy_strs(ssa.fn_names, names)
+    ssa_copy_ints(ssa.fn_arity, arity)
+    ssa_copy_ints(ssa.fn_labels, labels)
+    ssa.l_none = l_none
+
+def ssa_backend_data(ssa: SsaBackend, globals: list[str], globals_rva: int, strings: list[str], string_rvas: list[int]) -> None:
+    """Program tables, part 2: globals and string literals."""
+    ssa_copy_strs(ssa.globals, globals)
+    ssa.globals_rva = globals_rva
+    ssa_copy_strs(ssa.strings, strings)
+    ssa_copy_ints(ssa.string_rvas, string_rvas)
+
+def ssa_backend_classes(ssa: SsaBackend, names: list[str], pidx: list[int], size: list[int], ids: list[int], ends: list[int], fields: list[str], slots: list[int], methods: list[str]) -> None:
+    """Program tables, part 3: class layouts, field slots, instance methods."""
+    ssa_copy_strs(ssa.class_names, names)
+    ssa_copy_ints(ssa.class_pidx, pidx)
+    ssa_copy_ints(ssa.class_size, size)
+    ssa_copy_ints(ssa.class_id, ids)
+    ssa_copy_ints(ssa.class_end, ends)
+    ssa_copy_strs(ssa.field_names, fields)
+    ssa_copy_ints(ssa.field_slots, slots)
+    ssa_copy_strs(ssa.instance_methods, methods)
+
+# --- ONO-0487: multiple inheritance ---
+def ssa_backend_mro(ssa: SsaBackend, mro_at: list[int], mro_n: list[int], mro_flat: list[int], rng_at: list[int], rng_n: list[int], rng_lo: list[int], rng_len: list[int]) -> None:
+    """Program tables, part 3b (only when a class has more than one base): the MRO of every
+    class and the class-id runs of instance_of (WinProgram of win_codegen.tg)."""
+    ssa.mi_on = 1
+    ssa_copy_ints(ssa.mro_at, mro_at)
+    ssa_copy_ints(ssa.mro_n, mro_n)
+    ssa_copy_ints(ssa.mro_flat, mro_flat)
+    ssa_copy_ints(ssa.rng_at, rng_at)
+    ssa_copy_ints(ssa.rng_n, rng_n)
+    ssa_copy_ints(ssa.rng_lo, rng_lo)
+    ssa_copy_ints(ssa.rng_len, rng_len)
+# --- end ONO-0487 ---
+
+# --- ONO-0441: coverage ---
+def ssa_backend_cover(ssa: SsaBackend, virtuals: list[str], virtual_argc: list[int], virtual_labels: list[int], ext_names: list[str], ext_iat: list[int], cb_names: list[str], cb_labels: list[int], l_alloc: int, l_free: int, l_copy: int, l_fill: int, bulk_names: list[str], bulk_labels: list[int]) -> None:
+    """Program tables, part 4: the dispatch stubs of `call_virtual` and the C boundary."""
+    ssa_copy_strs(ssa.virtuals, virtuals)
+    ssa_copy_ints(ssa.virtual_argc, virtual_argc)
+    ssa_copy_ints(ssa.virtual_labels, virtual_labels)
+    ssa_copy_strs(ssa.ffi_ext_names, ext_names)
+    ssa_copy_ints(ssa.ffi_ext_iat, ext_iat)
+    ssa_copy_strs(ssa.ffi_cb_names, cb_names)
+    ssa_copy_ints(ssa.ffi_cb_labels, cb_labels)
+    ssa.ffi_l_alloc = l_alloc
+    ssa.ffi_l_free = l_free
+    ssa.ffi_l_copy = l_copy
+    ssa.ffi_l_fill = l_fill
+    ssa_copy_strs(ssa.ffi_bulk_names, bulk_names)
+    ssa_copy_ints(ssa.ffi_bulk_labels, bulk_labels)
+
+def ssa_backend_toplevel(ssa: SsaBackend, a: X64Asm, e: TargetEnv, lines: list[str]) -> bool:
+    """Compiles the module-level code `lines` (bound at the current position of `a`;
+    every name in it is a global). False (and nothing emitted) when it is left to the
+    stack back end. `--ssa-dump=@top` prints it."""
+    if ssa.enabled == 0:
+        return False
+    reason: str = ssa_backend_compile(ssa, a, e, lines, 0, len(lines), "@top", "", True)
+    if reason != "":
+        ssa.top_state = 2
+        ssa.top_reason = reason
+        if ssa.dump_fn == "@top":
+            print("ssa @top: left to the stack back end (" + reason + ")")
+        return False
+    ssa.top_state = 1
+    return True
+
+def ssa_backend_compile(ssa: SsaBackend, a: X64Asm, e: TargetEnv, lines: list[str], first: int, last: int, name: str, params: str, is_top: bool) -> str:
+    """One function (or the module-level code) through the whole pipeline. "" when its
+    bytes were appended to `a`, else the reason why nothing was emitted. A body above
+    SSA_BIG_LINES MIR lines is compiled with every optimisation switch off (the passes and
+    the allocator's extra steps), and `--backend-stats` names it."""
+    saved: int = ssa.opt_off
+    if last - first > SSA_BIG_LINES:
+        ssa.opt_off = ssa_opt_switch("--ssa-no-opt")
+        ssa.big_names.append(name)
+        ssa.big_lines.append(last - first)
+    reason: str = ssa_backend_pipeline(ssa, a, e, lines, first, last, name, params, is_top)
+    ssa.opt_off = saved
+    return reason
+
+def ssa_backend_pipeline(ssa: SsaBackend, a: X64Asm, e: TargetEnv, lines: list[str], first: int, last: int, name: str, params: str, is_top: bool) -> str:
+    """The pipeline behind ssa_backend_compile, with the switches as `ssa.opt_off` has them."""
+    dump: bool = name == ssa.dump_fn
+    # ONO-0441 (opt): rotation on the lines, then ssa_build (ssa_front.tg); the pipeline of
+    # ssa_passes.tg. The module-level code is never an inlining site: `lines` is then not
+    # the list the function ranges of the inliner index.
+    f: SsaFn = ssa_front(ssa, e, lines, first, last, name, params, is_top)
+    if f.error != "":
+        return f.error
+    if dump:
+        ssa_dump(f, "as built")
+    own: int = ssa.seen - 1
+    if is_top:
+        own = -1
+    ssa_run_passes(f, ssa, e, lines, own)
+    # ssa_float_tidy stays the last SSA pass: only it makes f64 block parameters.
+    ssa_float_tidy(f)
+    if dump:
+        ssa_dump(f, "optimised")
+    m: XmFn = XmFn()
+    if is_top:
+        m.is_top = 1  # ONO-0466: no depth counter in the module-level code (ONO-0439)
+    xm_select(m, f, ssa.so_kind)
+    if m.error != "":
+        return m.error
+    # --- ONO-0441 (opt): the loop depth of every block, where the passes found it ---
+    if len(f.b_hot) == len(f.b_head):
+        hb: int = 0
+        while hb < len(m.b_ssa):
+            m.b_hot.append(f.b_hot[m.b_ssa[hb]])
+            hb += 1
+    # --- end ONO-0441 (opt) ---
+    if dump:
+        xm_dump(m, False)
+    # --- RA-02: the standalone precise liveness, read only, only when asked for ---
+    if ssa.live_check != 0 or name == ssa.live_dump:
+        ssa_liveness(ssa, m, name)
+    # --- end RA-02 ---
+    # --- ONO-0441 (alloc): the switches of the allocator's steps (XRA_OFF_* of x64_regalloc.tg) ---
+    if (ssa.opt_off // SSA_OFF_SPLIT) % 2 == 1:
+        m.alloc_off += 1
+    if (ssa.opt_off // SSA_OFF_COALESCE) % 2 == 1:
+        m.alloc_off += 2
+    if (ssa.opt_off // SSA_OFF_SLOTS) % 2 == 1:
+        m.alloc_off += 4
+    if (ssa.opt_off // SSA_OFF_REFILL) % 2 == 1:
+        m.alloc_off += 8
+    if (ssa.opt_off // SSA_OFF_REMAT) % 2 == 1:  # ONO-OPT-REMAT
+        m.alloc_off += 16
+    # --- end ONO-0441 (alloc) ---
+    xra_allocate(m)
+    if m.error != "":
+        return m.error
+    if dump:
+        xm_dump(m, True)
+    before: int = a.here()
+    xe_emit(a, e, ssa, m)
+    ssa.code_ssa += a.here() - before
+    return ""
+# --- end ONO-0441 ---
+
+# --- RA-02: x64_liveness.tg under --ssa-live-dump / --ssa-live-check (nothing else calls it) ---
+def ssa_liveness(ssa: SsaBackend, m: XmFn, name: str) -> None:
+    """Runs the precise liveness on the machine IR of `name` before allocation.
+    It changes nothing in `m` (xlv_check restores what its comparison touches)."""
+    lv: XlvLive = XlvLive()
+    xlv_analyze(m, lv)
+    if name == ssa.live_dump:
+        xlv_dump(m, lv)
+    if ssa.live_check == 0:
+        return
+    while len(ssa.live_counts) < 7:
+        ssa.live_counts.append(0)
+    problem: str = xlv_check(m, lv)
+    ssa.live_counts[0] = ssa.live_counts[0] + 1
+    if problem != "":
+        ssa.live_counts[1] = ssa.live_counts[1] + 1
+        if ssa.live_bad == "":
+            ssa.live_bad = name + ": " + problem
+    ssa.live_counts[2] = ssa.live_counts[2] + lv.c_vregs
+    ssa.live_counts[3] = ssa.live_counts[3] + lv.c_ranges
+    ssa.live_counts[4] = ssa.live_counts[4] + lv.c_holes
+    ssa.live_counts[5] = ssa.live_counts[5] + lv.c_precise
+    ssa.live_counts[6] = ssa.live_counts[6] + lv.c_coarse
+
+def ssa_liveness_report(ssa: SsaBackend) -> None:
+    if ssa.live_check == 0:
+        return
+    while len(ssa.live_counts) < 7:
+        ssa.live_counts.append(0)
+    c: list[int] = ssa.live_counts
+    print("liveness-check: functions=" + str(c[0]) + " fail=" + str(c[1]) + " vregs=" + str(c[2]) + " ranges=" + str(c[3]) + " with-holes=" + str(c[4]) + " positions-precise=" + str(c[5]) + " positions-coarse=" + str(c[6]))
+    if ssa.live_bad != "":
+        print("liveness-check: first failure: " + ssa.live_bad)
+# --- end RA-02 ---
+
+def ssa_fallback(ssa: SsaBackend, name: str, reason: str) -> bool:
+    ssa.n_fallback += 1
+    ssa.fallback_names.append(name)
+    ssa.fallback_reasons.append(reason)
+    if name == ssa.dump_fn:
+        print("ssa " + name + ": left to the stack back end (" + reason + ")")
+    return False
+
+def ssa_backend_function(ssa: SsaBackend, a: X64Asm, e: TargetEnv, lines: list[str], first: int, last: int, name: str, params: str) -> bool:
+    """Compiles the function whose body is lines[first:last] and whose
+    label is bound at the current position of `a`. False (and nothing
+    emitted) when the function is left to the stack back end."""
+    if ssa.enabled == 0:
+        return False
+    index: int = ssa.seen
+    ssa.seen += 1
+    if index < ssa.range_lo or index >= ssa.range_hi:
+        return ssa_fallback(ssa, name, "outside --ssa-range")
+    # (ONO-0441: the pipeline itself is ssa_backend_compile, shared with the module level.)
+    reason: str = ssa_backend_compile(ssa, a, e, lines, first, last, name, params, False)
+    if reason != "":
+        return ssa_fallback(ssa, name, reason)
+    ssa.n_ssa += 1
+    return True
+
+def ssa_top_text(ssa: SsaBackend) -> str:
+    if ssa.top_state == 1:
+        return "SSA back end"
+    return "stack back end"
+
+def ssa_backend_report(ssa: SsaBackend) -> None:
+    """`--backend-stats`: what each back end compiled."""
+    ssa_liveness_report(ssa)  # RA-02 (only with --ssa-live-check)
+    if ssa.stats == 0:
+        return
+    total: int = ssa.n_ssa + ssa.n_fallback
+    print("backend: " + str(ssa.n_ssa) + " of " + str(total) + " function(s) compiled by the SSA back end (" + str(ssa.code_ssa) + " bytes of code), " + str(ssa.n_fallback) + " by the stack back end; the module-level code by the " + ssa_top_text(ssa))
+    if ssa.top_state == 2:
+        print("backend: stack: <module level>: " + ssa.top_reason)
+    # ONO-0441: bodies too large for the optimisation passes (still compiled by the SSA back end).
+    b: int = 0
+    while b < len(ssa.big_names):
+        print("backend: unoptimised: " + ssa.big_names[b] + ": " + str(ssa.big_lines[b]) + " MIR lines, above " + str(SSA_BIG_LINES))
+        b += 1
+    i: int = 0
+    while i < len(ssa.fallback_names):
+        print("backend: stack: " + ssa.fallback_names[i] + ": " + ssa.fallback_reasons[i])
+        i += 1

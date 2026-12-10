@@ -1,0 +1,292 @@
+"""AAPCS64 allocation and ownership helpers for the bootstrap runtime."""
+
+from arm64_asm import Arm64Asm, ARM64_SP, ARM64_LR, ARM64_XZR
+from arm64_asm import ARM64_EQ, ARM64_NE, ARM64_LT, ARM64_HS, ARM64_VS, ARM64_AND
+from win_runtime import TargetEnv, WIN_TAG_LIST, WIN_TAG_OBJECT, WIN_TAG_STR, WIN_FLAG_REFS
+from win_gc import WIN_GC_TAG_TUPLE
+
+
+class Arm64Heap:
+    """Image addresses and labels for the native allocator and object layout."""
+
+    code: int
+    malloc_slot: int
+    free_slot: int
+    class_table: int
+    class_count: int
+    fail: int
+    try_alloc: int
+    free: int
+
+    def __init__(self, a: Arm64Asm, fail: int) -> None:
+        """Reserve helpers before image placement is known."""
+        self.code = 0
+        self.malloc_slot = 0
+        self.free_slot = 0
+        self.class_table = 0
+        self.class_count = 0
+        self.fail = fail
+        self.try_alloc = a.new_label()
+        self.free = a.new_label()
+
+
+def arm64_save_frame(a: Arm64Asm, size: int) -> None:
+    """Save FP and LR in a 16-byte-aligned AAPCS64 frame."""
+    assert size >= 16 and size % 16 == 0
+    a.alu_imm(ARM64_SP, ARM64_SP, size, True, False)
+    a.mem64(29, ARM64_SP, 0, True)
+    a.mem64(ARM64_LR, ARM64_SP, 8, True)
+    a.alu_imm(29, ARM64_SP, 0, False, False)
+
+
+def arm64_restore_frame(a: Arm64Asm, size: int) -> None:
+    """Restore FP, LR and SP for a return or tail-call."""
+    a.mem64(29, ARM64_SP, 0, False)
+    a.mem64(ARM64_LR, ARM64_SP, 8, False)
+    a.alu_imm(ARM64_SP, ARM64_SP, size, False, False)
+
+
+def arm64_emit_heap(a: Arm64Asm, e: TargetEnv, heap: Arm64Heap) -> None:
+    """Emit allocation, ownership and raw backing-store deallocation helpers."""
+    rejected: int = a.new_label()
+    _emit_zeroed_alloc(a, e.l_alloc_obj, heap)
+    a.bind(heap.try_alloc)
+    arm64_save_frame(a, 32)
+    # Keep allocation size at p-16 and the shared owner count at p-8.
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(rejected, ARM64_LT)
+    a.alu_imm(0, 0, 16, False, True)
+    a.branch_if(rejected, ARM64_VS)
+    a.mem64(0, ARM64_SP, 16, True)
+    if heap.malloc_slot != 0:
+        _import(a, heap.code, heap.malloc_slot, False)
+    else:
+        a.alu_imm(1, 0, 0, False, False)
+        a.mov_u64(0, u64(0))
+        a.mov_u64(2, u64(3))  # PROT_READ | PROT_WRITE
+        a.mov_u64(3, u64(34))  # MAP_PRIVATE | MAP_ANONYMOUS
+        a.mov_u64(4, u64(18446744073709551615))
+        a.mov_u64(5, u64(0))
+        a.mov_u64(8, u64(222))  # Linux mmap
+        a.svc(0)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.branch_if(rejected, ARM64_LT)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(rejected, ARM64_EQ)
+    a.mem64(9, ARM64_SP, 16, False)
+    a.mem64(9, 0, 0, True)
+    a.mem64(ARM64_XZR, 0, 8, True)
+    a.alu_imm(0, 0, 16, False, False)
+    arm64_restore_frame(a, 32)
+    a.ret()
+    a.bind(rejected)
+    a.mov_u64(0, u64(0))
+    arm64_restore_frame(a, 32)
+    a.ret()
+
+    a.bind(heap.free)
+    a.alu_imm(0, 0, 16, True, False)
+    if heap.free_slot != 0:
+        _import(a, heap.code, heap.free_slot, True)
+    else:
+        a.mem64(1, 0, 0, False)
+        a.mov_u64(8, u64(215))  # Linux munmap
+        a.svc(0)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.branch_if(heap.fail, ARM64_NE)
+        a.ret()
+
+    _emit_reference_ops(a, e, heap.fail)
+    _emit_destroy(a, e, heap)
+
+
+def _emit_zeroed_alloc(a: Arm64Asm, label: int, heap: Arm64Heap) -> None:
+    a.bind(label)
+    arm64_save_frame(a, 16)
+    a.branch(heap.try_alloc, True)
+    arm64_restore_frame(a, 16)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(heap.fail, ARM64_EQ)
+    # Static mmap supplies zeroed pages. Dynamic malloc does not.
+    if heap.malloc_slot != 0:
+        words: int = a.new_label()
+        tail: int = a.new_label()
+        done: int = a.new_label()
+        a.alu_imm(9, 0, 16, True, False)
+        a.mem64(9, 9, 0, False)
+        a.alu_imm(9, 9, 16, True, False)
+        a.alu_imm(10, 0, 0, False, False)
+        a.bind(words)
+        a.alu_imm(ARM64_XZR, 9, 8, True, True)
+        a.branch_if(tail, ARM64_LT)
+        a.mem64(ARM64_XZR, 10, 0, True)
+        a.alu_imm(10, 10, 8, False, False)
+        a.alu_imm(9, 9, 8, True, False)
+        a.branch(words)
+        a.bind(tail)
+        a.alu_imm(ARM64_XZR, 9, 0, True, True)
+        a.branch_if(done, ARM64_EQ)
+        a.store8(ARM64_XZR, 10, 0)
+        a.alu_imm(10, 10, 1, False, False)
+        a.alu_imm(9, 9, 1, True, False)
+        a.branch(tail)
+        a.bind(done)
+    a.ret()
+
+
+def _import(a: Arm64Asm, code: int, address: int, tail: bool) -> None:
+    a.address(16, code, address)
+    a.mem64(16, 16, 0, False)
+    if tail:
+        a.branch_register(16)
+    else:
+        a.call_register(16)
+
+
+def _emit_reference_ops(a: Arm64Asm, e: TargetEnv, fail: int) -> None:
+    retained: int = a.new_label()
+    a.bind(e.gc.l_retain)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(retained, ARM64_EQ)
+    a.alu_imm(9, 0, 8, True, False)
+    a.mem64(10, 9, 0, False)
+    a.alu_imm(ARM64_XZR, 10, 0, True, True)
+    a.branch_if(retained, ARM64_LT)
+    a.alu_imm(10, 10, 1, False, True)
+    a.branch_if(fail, ARM64_VS)
+    a.mem64(10, 9, 0, True)
+    a.bind(retained)
+    a.ret()
+
+    released: int = a.new_label()
+    a.bind(e.gc.l_release)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(released, ARM64_EQ)
+    a.alu_imm(9, 0, 8, True, False)
+    a.mem64(10, 9, 0, False)
+    a.alu_imm(ARM64_XZR, 10, 0, True, True)
+    a.branch_if(released, ARM64_LT)
+    a.branch_if(e.gc.l_destroy, ARM64_EQ)
+    a.alu_imm(10, 10, 1, True, False)
+    a.mem64(10, 9, 0, True)
+    a.bind(released)
+    a.ret()
+
+
+def _emit_destroy(a: Arm64Asm, e: TargetEnv, heap: Arm64Heap) -> None:
+    done: int = a.new_label()
+    loop: int = a.new_label()
+    children_done: int = a.new_label()
+    list_object: int = a.new_label()
+    header: int = a.new_label()
+    class_object: int = a.new_label()
+    tuple_object: int = a.new_label()
+    masked: int = a.new_label()
+    a.bind(e.gc.l_destroy)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    a.alu_imm(9, 0, 8, True, False)
+    a.mem64(9, 9, 0, False)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(done, ARM64_LT)
+    a.branch_if(heap.fail, ARM64_NE)
+    a.load8(9, 0, 0)
+    a.alu_imm(ARM64_XZR, 9, WIN_TAG_STR, True, True)
+    a.branch_if(heap.free, ARM64_EQ)
+    a.alu_imm(ARM64_XZR, 9, WIN_TAG_OBJECT, True, True)
+    a.branch_if(class_object, ARM64_EQ)
+    a.alu_imm(ARM64_XZR, 9, WIN_GC_TAG_TUPLE, True, True)
+    a.branch_if(tuple_object, ARM64_EQ)
+    a.mem64(9, 0, 0, False)
+    a.alu_imm(ARM64_XZR, 9, WIN_TAG_LIST, True, True)
+    a.branch_if(list_object, ARM64_EQ)
+    a.alu_imm(ARM64_XZR, 9, WIN_TAG_LIST + WIN_FLAG_REFS, True, True)
+    a.branch_if(heap.fail, ARM64_NE)
+    a.bind(list_object)
+    arm64_save_frame(a, 48)
+    a.mem64(0, ARM64_SP, 16, True)
+    a.alu_imm(ARM64_XZR, 9, WIN_TAG_LIST, True, True)
+    a.branch_if(children_done, ARM64_EQ)
+    a.mem64(9, 0, 24, False)
+    a.mem64(10, 0, 8, False)
+    a.bind(loop)
+    a.alu_imm(ARM64_XZR, 10, 0, True, True)
+    a.branch_if(children_done, ARM64_EQ)
+    a.mem64(0, 9, 0, False)
+    a.alu_imm(9, 9, 8, False, False)
+    a.alu_imm(10, 10, 1, True, False)
+    a.mem64(9, ARM64_SP, 24, True)
+    a.mem64(10, ARM64_SP, 32, True)
+    a.branch(e.gc.l_release, True)
+    a.mem64(9, ARM64_SP, 24, False)
+    a.mem64(10, ARM64_SP, 32, False)
+    a.branch(loop)
+    a.bind(children_done)
+    a.mem64(0, ARM64_SP, 16, False)
+    a.mem64(9, 0, 24, False)
+    a.alu_imm(10, 0, 32, False, False)
+    a.alu_reg(ARM64_XZR, 9, 10, True, True)
+    a.branch_if(header, ARM64_EQ)
+    a.alu_imm(0, 9, 0, False, False)
+    a.branch(heap.free, True)
+    a.mem64(0, ARM64_SP, 16, False)
+    a.bind(header)
+    arm64_restore_frame(a, 48)
+    a.branch(heap.free)
+    a.bind(done)
+    a.ret()
+
+    a.bind(class_object)
+    if heap.class_count == 0:
+        a.branch(heap.fail)
+    else:
+        a.mem64(9, 0, 8, False)
+        a.mov_u64(10, u64(heap.class_count))
+        a.alu_reg(ARM64_XZR, 9, 10, True, True)
+        a.branch_if(heap.fail, ARM64_HS)
+        a.address(10, heap.code, heap.class_table)
+        a.mov_u64(11, u64(8))
+        a.mul(9, 9, 11)
+        a.alu_reg(10, 10, 9, False, False)
+        a.mem64(9, 10, 0, False)
+        a.branch(masked)
+
+    a.bind(tuple_object)
+    a.mem64(9, 0, 0, False)
+    a.lsr_imm(9, 9, 32)
+    a.bind(masked)
+    _emit_masked_release(a, e, heap.free)
+
+
+def _emit_masked_release(a: Arm64Asm, e: TargetEnv, free: int) -> None:
+    # x0 = object, x9 = mask. Set bits denote owned reference fields.
+    loop: int = a.new_label()
+    skip: int = a.new_label()
+    complete: int = a.new_label()
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(free, ARM64_EQ)
+    arm64_save_frame(a, 48)
+    a.mem64(0, ARM64_SP, 16, True)
+    a.alu_imm(10, 0, 16, False, False)
+    a.bind(loop)
+    a.mov_u64(11, u64(1))
+    a.logic_reg(ARM64_AND, 11, 9, 11)
+    a.lsr_imm(9, 9, 1)
+    a.alu_imm(10, 10, 8, False, False)
+    a.alu_imm(ARM64_XZR, 11, 0, True, True)
+    a.branch_if(skip, ARM64_EQ)
+    a.mem64(9, ARM64_SP, 24, True)
+    a.mem64(10, ARM64_SP, 32, True)
+    a.alu_imm(11, 10, 8, True, False)
+    a.mem64(0, 11, 0, False)
+    a.branch(e.gc.l_release, True)
+    a.mem64(9, ARM64_SP, 24, False)
+    a.mem64(10, ARM64_SP, 32, False)
+    a.bind(skip)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(complete, ARM64_EQ)
+    a.branch(loop)
+    a.bind(complete)
+    a.mem64(0, ARM64_SP, 16, False)
+    arm64_restore_frame(a, 48)
+    a.branch(free)

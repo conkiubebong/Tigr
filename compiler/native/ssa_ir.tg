@@ -1,0 +1,748 @@
+# compiler/native/ssa_ir.tg
+#
+# The SSA intermediate representation of the optimising back end (ONO-0431).
+#
+# One `SsaFn` per function. Everything is a flat array indexed by integers
+# (the compiler's own language has no pointers):
+#
+#   instruction i   op[i], ty[i], imm[i], aux[i], its operands
+#                   pool[arg_at[i] .. arg_at[i] + arg_n[i]], the block blk[i]
+#                   and the next instruction of that block nxt[i] (-1 = last)
+#   value           an instruction that produces something is the value: an
+#                   operand is the number of the defining instruction
+#   block b         b_head[b] / b_tail[b] (first / last instruction), its kind
+#                   b_kind[b] and its parameters bparams[b_pat[b] .. + b_np[b]]
+#                   (instructions with op SSA_PARAM that are not in the
+#                   instruction list; -1 = removed)
+#
+# Control flow uses block parameters, not phi instructions: `jump b(args)`
+# passes one argument per parameter of `b`. A conditional branch carries no
+# arguments; its two successors are always blocks with one predecessor (an
+# edge block that holds the `jump` with the arguments, and the block the
+# code falls into), so every critical edge is split by construction.
+#
+# Nothing here knows about x86: see x64_mir.tg for the machine side.
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `SSA_` / `Ssa`.
+
+# Opcodes. "a b" are the operands in pool order.
+SSA_NOP: int = 0        # removed
+SSA_CONST: int = 1      # imm = the 64-bit value (int, bool, None)
+SSA_SCONST: int = 2     # imm = index of a string literal of the program
+SSA_ARG: int = 3        # imm = index of a parameter of the function
+SSA_UNDEF: int = 4      # a local that was never assigned
+SSA_PARAM: int = 5      # block parameter; imm = its slot in the block
+SSA_GLOAD: int = 6      # imm = global index
+SSA_GSTORE: int = 7     # a; imm = global index
+SSA_ADD: int = 8        # a b   checked: signed overflow traps (ONO-0424, ONO-0437)
+SSA_SUB: int = 9        # a b   checked
+SSA_MUL: int = 10       # a b   checked
+SSA_AND: int = 11
+SSA_OR: int = 12
+SSA_XOR: int = 13
+SSA_DIV: int = 14       # a b   floor division; b == 0 is the uncaught ZeroDivisionError, INT_MIN // -1 traps
+SSA_MOD: int = 15       # a b   sign of the divisor; b == 0 is the uncaught ZeroDivisionError; INT_MIN % -1 is 0
+SSA_SHL: int = 16       # a b   checked: overflow traps, a negative count is the uncaught ValueError
+SSA_SHR: int = 17       # a b   arithmetic; a negative count is the uncaught ValueError
+SSA_NEG: int = 18       # a     checked: -INT_MIN traps
+SSA_NOT: int = 19       # a     (bitwise)
+SSA_BNOT: int = 20      # a     (a == 0)
+SSA_EQ: int = 21        # a b -> bool
+SSA_NE: int = 22
+SSA_LT: int = 23        # signed
+SSA_LE: int = 24
+SSA_GT: int = 25
+SSA_GE: int = 26
+SSA_LOAD: int = 27      # a; imm = displacement: the word at [a + imm]
+# SSA_LOAD aux may mark the immutable length of a private packed file read.
+SSA_STORE: int = 28     # a b; imm = displacement: [a + imm] = b
+SSA_LOADB: int = 29     # a b; imm = displacement: the byte at [a + b + imm], zero-extended
+SSA_NULLCHK: int = 30   # a: traps ("field or method of None") when a == 0
+SSA_CALL: int = 31      # args...; imm = assembler label of the callee; aux = index into names
+SSA_LISTGET: int = 32   # list index -> element, bounds-checked inline
+SSA_LISTSET: int = 33   # list index value, bounds-checked inline
+SSA_FAIL: int = 34      # a = message str: write it to stderr, exit status 70
+SSA_CHKU32: int = 35    # a: traps unless 0 <= a <= 4294967295
+SSA_CHKSIGN: int = 36   # a: traps when a < 0; imm = 0 for u64(), 1 for int()
+SSA_FNADDR: int = 37    # imm = assembler label of a function: its code address
+SSA_CALLI: int = 38     # code args...: call the code address `code`
+SSA_JUMP: int = 39      # args...; imm = target block
+SSA_BR: int = 40        # a; imm = block when a != 0, aux = block when a == 0
+SSA_RET: int = 41       # a
+SSA_WSHIFT: int = 42    # a b; imm = 0 u32_wshl, 1 u32_wshr, 2 u64_wshl, 3 u64_wshr
+SSA_INSTOF: int = 43    # a; imm = first class id, aux = number of ids: class-range test, False for None
+# --- ONO-0441: coverage (numbers 44..79 belong to this block; none is a terminator, none
+# holds a block number, and every one is copied by copying op/ty/imm/aux and its operands:
+# imm / aux name program-wide things, never something of one function) ---
+SSA_RLOAD: int = 44     # imm = RVA of a word of the image (the pending-exception slot): its value
+SSA_RSTORE: int = 45    # a; imm = RVA: that word = a
+SSA_STACKOP: int = 46   # args...; imm = index into SsaBackend.so_*: one instruction of the stack back
+                        # end's code generators (win_sized.tg, win_ffi.tg), run on a private operand
+                        # stack: the operands are pushed, the code runs, the one result is popped.
+                        # Destroys what a call destroys; may trap, raise or call
+SSA_FBITS: int = 47     # a (word) -> f64 with the same 64 bits            (pure)
+SSA_FWORD: int = 48     # a (f64) -> word with the same 64 bits            (pure)
+SSA_FADD: int = 49      # a b (f64) -> f64                                 (pure)
+SSA_FSUB: int = 50
+SSA_FMUL: int = 51
+SSA_FDIV: int = 52      # a b (f64) -> f64; a zero divisor (either sign) traps
+SSA_FCMP: int = 53      # a b (f64) -> bool; imm = 0 eq, 1 ne, 2 lt, 3 le, 4 gt, 5 ge (pure; NaN: only ne holds)
+SSA_ITOF: int = 54      # a (int word) -> f64                               (pure)
+SSA_FCALL: int = 55     # a (f64) -> f64; imm = slot of TargetEnv.fl: a C run-time function double -> double
+SSA_WADD64: int = 56    # a b -> low 64 bits of a + b (pure, possibly wrapped)
+SSA_WMUL64: int = 57    # a b -> low 64 bits of a * b (pure, possibly wrapped)
+# --- end ONO-0441 ---
+
+# --- ONO-0441 (opt): instructions made by the optimisation passes (numbers from 80) ---
+SSA_MULHI: int = 80     # a b   the high 64 bits of the signed 128-bit product
+SSA_BOUNDCHK: int = 81  # a b   traps ("index out of range") unless 0 <= a < b (one unsigned compare)
+SSA_LOADX: int = 82     # a b   the word at [a + 8 * b]
+SSA_STOREX: int = 83    # a b c [a + 8 * b] = c
+SSA_IDXFIX: int = 84    # a b   a when a >= 0, else a + b (an index counted from the end)
+SSA_LOAD_PACKED_FILE_LENGTH: int = 1
+# aux = 1 on SSA_ADD / SSA_SUB / SSA_MUL / SSA_NEG / SSA_SHL: proven not to overflow, no test is emitted.
+# aux = 1 on SSA_DIV / SSA_MOD: the code generator tries an unsigned 32-bit division first (ssa_div.tg).
+# Bits of SsaBackend.opt_off (one per `--ssa-no-<pass>`).
+SSA_OFF_SCCP: int = 1
+SSA_OFF_RANGE: int = 2
+SSA_OFF_ROTATE: int = 4
+SSA_OFF_LICM: int = 8
+SSA_OFF_VERSION: int = 16
+SSA_OFF_INLINING: int = 32
+SSA_OFF_DIVCONST: int = 64
+SSA_OFF_CSE: int = 128
+SSA_OFF_SPLIT: int = 256    # live-range splitting at loops (x64_regalloc.tg)
+SSA_OFF_THREAD: int = 512
+# --- ONO-0441 (alloc): the other steps of x64_regalloc.tg ---
+SSA_OFF_COALESCE: int = 1024
+SSA_OFF_SLOTS: int = 2048
+SSA_OFF_REFILL: int = 4096
+# --- end ONO-0441 (alloc) ---
+SSA_OFF_MULCONST: int = 8192  # ONO-OPT-STRRED: x * c -> (x << k) + x for a small table of c, range-proven only
+SSA_OFF_REMAT: int = 16384  # ONO-OPT-REMAT: recompute a cheap spilled value (x64_regalloc.tg's xra_remat) instead of a reload
+SSA_OFF_TCO: int = 32768  # ONO-OPT-TCO: disables direct self-tail-call conversion during SSA construction
+SSA_OFF_ACCESS_BOUNDS: int = 65536  # ONO-OPT-BOUNDS: additional collection proofs in ssa_range
+# --- end ONO-0441 (opt) ---
+# --- ONO-0441: the size above which a body is compiled as with --ssa-no-opt. The passes and the
+# allocator's extra steps cost time and memory faster than a body grows (a function of 10,000
+# statements, 95,000 MIR lines: 6.0 s and 640 MB with them, 2.5 s and 410 MB without; the stack back
+# end 1.4 s and 260 MB). The largest function of the compiler has 1,506 MIR lines. ---
+SSA_BIG_LINES: int = 30000
+# --- end ONO-0441 ---
+
+# Types of values (every value is one 64-bit word in this milestone).
+SSA_T_NONE: int = 0     # the instruction produces nothing
+SSA_T_I64: int = 1
+SSA_T_BOOL: int = 2
+SSA_T_PTR: int = 3      # str, list, dict, object, tuple, function value
+SSA_T_ANY: int = 4      # not known from the instruction alone (loads, calls, parameters)
+SSA_T_F64: int = 5      # ONO-0441: a binary64 in an XMM register. Only the results of SSA_FBITS, the
+                        # float arithmetic, SSA_ITOF and SSA_FCALL have it, and only the SSA_F*
+                        # instructions take such a value: everywhere else a float is its 64 bits
+                        # in a word (SSA_FWORD), which is how the stack back end stores and passes it
+
+# Block kinds.
+SSA_B_LABEL: int = 0    # starts at a MIR label; has parameters, any number of predecessors
+SSA_B_CONT: int = 1     # the fall-through side of a branch (or the entry); one predecessor
+SSA_B_EDGE: int = 2     # the taken side of a branch: only a jump with arguments
+
+# --- ONO-0441: kinds of SSA_STACKOP ---
+SSA_SO_SIZED: int = 0   # win_sx_emit(op, arg): fixed-width integers, byte buffers, bytes constants
+SSA_SO_CCALL: int = 1   # win_ffi_emit_call: n1 = IAT RVA (direct) or message RVA (indirect), n2 = 1 when indirect; arg = result width
+SSA_SO_READ: int = 2    # checked raw-memory read: n1 = message RVA, arg = width
+SSA_SO_WRITE: int = 3   # checked raw-memory write: n1 = message RVA, arg = width
+# --- end ONO-0441 ---
+
+# --- ONO-0481: name -> first index of a program table (win_ix / WinIndex of ONO-0471 in
+# win_codegen.tg, which this file cannot import); the tables only grow by `append` ---
+class SsaIndex:
+    at: dict[str, int]
+    done: int
+
+    def __init__(self) -> None:
+        self.at = {}
+        self.done = 0
+
+def ssa_ix_put(at: dict[str, int], name: str, i: int) -> None:
+    at[name] = i
+
+def ssa_ix(names: list[str], w: SsaIndex, name: str) -> int:
+    """The first index of `name` in `names` (as a scan would find it), or -1."""
+    n: int = len(names)
+    while w.done < n:
+        if not (names[w.done] in w.at):
+            ssa_ix_put(w.at, names[w.done], w.done)
+        w.done += 1
+    if name in w.at:
+        found: int = w.at[name]
+        return found
+    return -1
+# --- end ONO-0481 ---
+
+class SsaBackend:
+    """Options, the program tables the back end needs (copied once from the
+    scan of win_codegen.tg, which this file cannot import) and the counters
+    of `--backend-stats`."""
+
+    enabled: int
+    stats: int
+    inline_lists: int
+    dump_fn: str
+    range_lo: int
+    range_hi: int
+    seen: int
+    n_ssa: int
+    n_fallback: int
+    fallback_names: list[str]
+    fallback_reasons: list[str]
+    code_ssa: int
+    # Program tables.
+    fn_names: list[str]
+    fn_arity: list[int]
+    fn_labels: list[int]
+    globals: list[str]
+    globals_rva: int
+    strings: list[str]
+    string_rvas: list[int]
+    class_names: list[str]
+    class_pidx: list[int]
+    class_size: list[int]
+    class_id: list[int]
+    class_end: list[int]
+    field_names: list[str]
+    field_slots: list[int]
+    instance_methods: list[str]
+    l_none: int
+    # --- ONO-0487: multiple inheritance (ssa_backend_mro; mi_on = 0 when every class has
+    # at most one base) ---
+    mi_on: int
+    mro_at: list[int]
+    mro_n: list[int]
+    mro_flat: list[int]
+    rng_at: list[int]
+    rng_n: list[int]
+    rng_lo: list[int]
+    rng_len: list[int]
+    # --- end ONO-0487 ---
+    # --- ONO-0441: coverage ---
+    # `call_virtual C.m N`: the dispatch stubs (registered before the first function is compiled).
+    virtuals: list[str]
+    virtual_argc: list[int]
+    virtual_labels: list[int]
+    # The C boundary (WinFfi of win_ffi.tg).
+    ffi_ext_names: list[str]
+    ffi_linux: bool
+    ffi_ext_iat: list[int]
+    ffi_cb_names: list[str]
+    ffi_cb_labels: list[int]
+    ffi_l_alloc: int
+    ffi_l_free: int
+    ffi_l_copy: int
+    ffi_l_fill: int
+    ffi_bulk_names: list[str]
+    ffi_bulk_labels: list[int]
+    # SSA_STACKOP: kind (SSA_SO_*), the MIR opcode and operand, the number of operands, two numbers.
+    so_kind: list[int]
+    so_op: list[str]
+    so_arg: list[str]
+    so_argc: list[int]
+    so_n1: list[int]
+    so_n2: list[int]
+    # Module-level code: 0 = not seen, 1 = compiled here, 2 = left to the stack back end.
+    top_state: int
+    top_reason: str
+    # An error found while bytes were written (a malformed MIR line): reported by win_cg_program.
+    emit_error: str
+    # --- end ONO-0441 ---
+    # --- ONO-0441: bodies above SSA_BIG_LINES MIR lines, compiled without the passes ---
+    big_names: list[str]
+    big_lines: list[int]
+    # --- end ONO-0441 ---
+    # --- ONO-0441 (opt): switches, every function's MIR range (for inlining), inlining cache ---
+    opt_off: int
+    fn_first: list[int]
+    fn_last: list[int]
+    fn_params: list[str]
+    inl_state: list[int]
+    inl_file_only: bool
+    inl_slot: list[int]
+    inl_fns: list[SsaFn]
+    n_inlined: int
+    # --- end ONO-0441 (opt) ---
+    # --- ONO-0481: name indexes of the program tables (ONO-0471's win_ix, see ssa_ix) ---
+    ix_fn: SsaIndex
+    ix_class: SsaIndex
+    ix_field: SsaIndex
+    ix_global: SsaIndex
+    ix_string: SsaIndex
+    ix_virtual: SsaIndex
+    ix_inst: SsaIndex
+    # --- end ONO-0481 ---
+    # --- RA-02: the standalone precise liveness (x64_liveness.tg), opt-in only ---
+    live_dump: str           # --ssa-live-dump=<function>: print its liveness
+    live_check: int          # --ssa-live-check: verify the liveness of every function
+    live_counts: list[int]   # functions, failures, registers, ranges, registers with holes, positions precise, coarse
+    live_bad: str            # the first failure
+    # --- end RA-02 ---
+
+    def __init__(self) -> None:
+        self.enabled = 0
+        self.stats = 0
+        self.inline_lists = 1
+        self.dump_fn = ""
+        self.range_lo = 0
+        self.range_hi = 1000000000
+        self.seen = 0
+        self.n_ssa = 0
+        self.n_fallback = 0
+        self.fallback_names = []
+        self.fallback_reasons = []
+        self.code_ssa = 0
+        self.fn_names = []
+        self.fn_arity = []
+        self.fn_labels = []
+        self.globals = []
+        self.globals_rva = 0
+        self.strings = []
+        self.string_rvas = []
+        self.class_names = []
+        self.class_pidx = []
+        self.class_size = []
+        self.class_id = []
+        self.class_end = []
+        self.field_names = []
+        self.field_slots = []
+        self.instance_methods = []
+        self.l_none = 0
+        # --- ONO-0487 ---
+        self.mi_on = 0
+        self.mro_at = []
+        self.mro_n = []
+        self.mro_flat = []
+        self.rng_at = []
+        self.rng_n = []
+        self.rng_lo = []
+        self.rng_len = []
+        # --- ONO-0441 ---
+        self.virtuals = []
+        self.virtual_argc = []
+        self.virtual_labels = []
+        self.ffi_ext_names = []
+        self.ffi_linux = False
+        self.ffi_ext_iat = []
+        self.ffi_cb_names = []
+        self.ffi_cb_labels = []
+        self.ffi_l_alloc = 0
+        self.ffi_l_free = 0
+        self.ffi_l_copy = 0
+        self.ffi_l_fill = 0
+        self.ffi_bulk_names = []
+        self.ffi_bulk_labels = []
+        self.so_kind = []
+        self.so_op = []
+        self.so_arg = []
+        self.so_argc = []
+        self.so_n1 = []
+        self.so_n2 = []
+        self.top_state = 0
+        self.top_reason = ""
+        self.emit_error = ""
+        # --- end ONO-0441 ---
+        self.big_names = []
+        self.big_lines = []
+        # --- ONO-0441 (opt) ---
+        self.opt_off = 0
+        self.fn_first = []
+        self.fn_last = []
+        self.fn_params = []
+        self.inl_state = []
+        self.inl_file_only = False
+        self.inl_slot = []
+        self.inl_fns = []
+        self.n_inlined = 0
+        # --- end ONO-0441 (opt) ---
+        # --- ONO-0481 ---
+        self.ix_fn = SsaIndex()
+        self.ix_class = SsaIndex()
+        self.ix_field = SsaIndex()
+        self.ix_global = SsaIndex()
+        self.ix_string = SsaIndex()
+        self.ix_virtual = SsaIndex()
+        self.ix_inst = SsaIndex()
+        # --- end ONO-0481 ---
+        # --- RA-02 ---
+        self.live_dump = ""
+        self.live_check = 0
+        self.live_counts = []
+        self.live_bad = ""
+        # --- end RA-02 ---
+
+class SsaFn:
+    """One function in SSA form (see the head of this file)."""
+
+    name: str
+    arity: int
+    op: list[int]
+    ty: list[int]
+    imm: list[int]
+    aux: list[int]
+    arg_at: list[int]
+    arg_n: list[int]
+    blk: list[int]
+    nxt: list[int]
+    pool: list[int]
+    b_head: list[int]
+    b_tail: list[int]
+    b_kind: list[int]
+    b_np: list[int]
+    b_pat: list[int]
+    b_depth: list[int]
+    b_label: list[int]
+    bparams: list[int]
+    order: list[int]
+    names: list[str]
+    labels: list[str]
+    undef: int
+    error: str
+    b_hot: list[int]      # ONO-0441 (opt): per block the number of loops around it, for the register allocator; empty = not known
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.arity = 0
+        self.op = []
+        self.ty = []
+        self.imm = []
+        self.aux = []
+        self.arg_at = []
+        self.arg_n = []
+        self.blk = []
+        self.nxt = []
+        self.pool = []
+        self.b_head = []
+        self.b_tail = []
+        self.b_kind = []
+        self.b_np = []
+        self.b_pat = []
+        self.b_depth = []
+        self.b_label = []
+        self.bparams = []
+        self.order = []
+        self.names = []
+        self.labels = []
+        self.undef = 0
+        self.error = ""
+        self.b_hot = []  # ONO-0441 (opt)
+
+def ssa_fail(f: SsaFn, message: str) -> None:
+    """Records the first reason why this function cannot be compiled here."""
+    if f.error == "":
+        f.error = message
+
+def ssa_new_block(f: SsaFn, kind: int, depth: int) -> int:
+    """A new empty block without parameters; returns its number."""
+    f.b_head.append(-1)
+    f.b_tail.append(-1)
+    f.b_kind.append(kind)
+    f.b_np.append(0)
+    f.b_pat.append(0)
+    f.b_depth.append(depth)
+    f.b_label.append(-1)
+    return len(f.b_head) - 1
+
+def ssa_raw(f: SsaFn, b: int, op: int, ty: int, imm: int) -> int:
+    """A new instruction that is not linked into any instruction list."""
+    f.op.append(op)
+    f.ty.append(ty)
+    f.imm.append(imm)
+    f.aux.append(0)
+    f.arg_at.append(len(f.pool))
+    f.arg_n.append(0)
+    f.blk.append(b)
+    f.nxt.append(-1)
+    return len(f.op) - 1
+
+def ssa_ins(f: SsaFn, b: int, op: int, ty: int, imm: int) -> int:
+    """Appends a new instruction without operands to block `b`. Operands
+    are added with ssa_add_arg before the next instruction is created."""
+    i: int = ssa_raw(f, b, op, ty, imm)
+    t: int = f.b_tail[b]
+    if t < 0:
+        f.b_head[b] = i
+    else:
+        f.nxt[t] = i
+    f.b_tail[b] = i
+    return i
+
+def ssa_add_arg(f: SsaFn, i: int, v: int) -> None:
+    """Adds operand `v` to instruction `i`, which must be the newest one."""
+    f.pool.append(v)
+    f.arg_n[i] = f.arg_n[i] + 1
+
+def ssa_ins1(f: SsaFn, b: int, op: int, ty: int, imm: int, x: int) -> int:
+    i: int = ssa_ins(f, b, op, ty, imm)
+    ssa_add_arg(f, i, x)
+    return i
+
+def ssa_ins2(f: SsaFn, b: int, op: int, ty: int, imm: int, x: int, y: int) -> int:
+    i: int = ssa_ins(f, b, op, ty, imm)
+    ssa_add_arg(f, i, x)
+    ssa_add_arg(f, i, y)
+    return i
+
+def ssa_ins3(f: SsaFn, b: int, op: int, ty: int, imm: int, x: int, y: int, z: int) -> int:
+    i: int = ssa_ins(f, b, op, ty, imm)
+    ssa_add_arg(f, i, x)
+    ssa_add_arg(f, i, y)
+    ssa_add_arg(f, i, z)
+    return i
+
+def ssa_arg(f: SsaFn, i: int, k: int) -> int:
+    """Operand `k` of instruction `i`."""
+    return f.pool[f.arg_at[i] + k]
+
+def ssa_name_id(f: SsaFn, name: str) -> int:
+    """Index of `name` in the callee names of the dump (added when new)."""
+    n: int = len(f.names)
+    if n > 0 and f.names[n - 1] == name:
+        return n - 1
+    f.names.append(name)
+    return n
+
+def ssa_has_effect(op: int) -> bool:
+    """True for an instruction that must stay although nothing uses its
+    value: it writes memory, calls, may trap, or ends a block."""
+    if op == SSA_GSTORE or op == SSA_STORE or op == SSA_NULLCHK or op == SSA_CALL or op == SSA_CALLI:
+        return True
+    if op == SSA_DIV or op == SSA_MOD or op == SSA_SHL or op == SSA_SHR or op == SSA_WSHIFT:
+        return True
+    # ONO-0437: int arithmetic is checked (ONO-0424), so an unused result does not make
+    # the operation dead: it may trap.
+    if op == SSA_ADD or op == SSA_SUB or op == SSA_MUL or op == SSA_NEG:
+        return True
+    if op == SSA_LISTGET or op == SSA_LISTSET or op == SSA_FAIL or op == SSA_CHKU32 or op == SSA_CHKSIGN:
+        return True
+    # ONO-0441
+    if op == SSA_RSTORE or op == SSA_STACKOP or op == SSA_FDIV or op == SSA_FCALL:
+        return True
+    return op == SSA_JUMP or op == SSA_BR or op == SSA_RET
+
+# ------------------------------------------------------------------- dump
+
+def ssa_op_name(op: int) -> str:
+    if op == SSA_NOP:
+        return "nop"
+    if op == SSA_CONST:
+        return "const"
+    if op == SSA_SCONST:
+        return "sconst"
+    if op == SSA_ARG:
+        return "arg"
+    if op == SSA_UNDEF:
+        return "undef"
+    if op == SSA_PARAM:
+        return "param"
+    if op == SSA_GLOAD:
+        return "gload"
+    if op == SSA_GSTORE:
+        return "gstore"
+    if op == SSA_ADD:
+        return "add"
+    if op == SSA_WADD64:
+        return "wadd64"
+    if op == SSA_WMUL64:
+        return "wmul64"
+    if op == SSA_SUB:
+        return "sub"
+    if op == SSA_MUL:
+        return "mul"
+    if op == SSA_AND:
+        return "and"
+    if op == SSA_OR:
+        return "or"
+    if op == SSA_XOR:
+        return "xor"
+    if op == SSA_DIV:
+        return "floordiv"
+    if op == SSA_MOD:
+        return "mod"
+    if op == SSA_SHL:
+        return "shl"
+    if op == SSA_SHR:
+        return "shr"
+    if op == SSA_NEG:
+        return "neg"
+    if op == SSA_NOT:
+        return "not"
+    if op == SSA_BNOT:
+        return "bool_not"
+    if op == SSA_EQ:
+        return "eq"
+    if op == SSA_NE:
+        return "ne"
+    if op == SSA_LT:
+        return "lt"
+    if op == SSA_LE:
+        return "le"
+    if op == SSA_GT:
+        return "gt"
+    if op == SSA_GE:
+        return "ge"
+    if op == SSA_LOAD:
+        return "load"
+    if op == SSA_STORE:
+        return "store"
+    if op == SSA_LOADB:
+        return "loadb"
+    if op == SSA_NULLCHK:
+        return "nullchk"
+    if op == SSA_CALL:
+        return "call"
+    if op == SSA_LISTGET:
+        return "list_get"
+    if op == SSA_LISTSET:
+        return "list_set"
+    if op == SSA_FAIL:
+        return "fail"
+    if op == SSA_CHKU32:
+        return "chk_u32"
+    if op == SSA_CHKSIGN:
+        return "chk_sign"
+    if op == SSA_FNADDR:
+        return "fnaddr"
+    if op == SSA_CALLI:
+        return "call_indirect"
+    if op == SSA_JUMP:
+        return "jump"
+    if op == SSA_BR:
+        return "br"
+    if op == SSA_RET:
+        return "ret"
+    if op == SSA_WSHIFT:
+        return "wshift"
+    if op == SSA_INSTOF:
+        return "instance_of"
+    # ONO-0441
+    if op == SSA_RLOAD:
+        return "rload"
+    if op == SSA_RSTORE:
+        return "rstore"
+    if op == SSA_STACKOP:
+        return "stackop"
+    if op == SSA_FBITS:
+        return "fbits"
+    if op == SSA_FWORD:
+        return "fword"
+    if op == SSA_FADD:
+        return "fadd"
+    if op == SSA_FSUB:
+        return "fsub"
+    if op == SSA_FMUL:
+        return "fmul"
+    if op == SSA_FDIV:
+        return "fdiv"
+    if op == SSA_FCMP:
+        return "fcmp"
+    if op == SSA_ITOF:
+        return "itof"
+    if op == SSA_FCALL:
+        return "fcall"
+    # --- ONO-0441 (opt) ---
+    if op == SSA_MULHI:
+        return "mulhi"
+    if op == SSA_BOUNDCHK:
+        return "bound_chk"
+    if op == SSA_LOADX:
+        return "loadx"
+    if op == SSA_STOREX:
+        return "storex"
+    if op == SSA_IDXFIX:
+        return "idx_fix"
+    # --- end ONO-0441 (opt) ---
+    return "op" + str(op)
+
+def ssa_ty_name(ty: int) -> str:
+    if ty == SSA_T_I64:
+        return "i64"
+    if ty == SSA_T_BOOL:
+        return "bool"
+    if ty == SSA_T_PTR:
+        return "ptr"
+    if ty == SSA_T_ANY:
+        return "any"
+    if ty == SSA_T_F64:
+        return "f64"
+    return "none"
+
+def ssa_dump_args(f: SsaFn, i: int, first: int) -> str:
+    text: str = ""
+    k: int = first
+    n: int = f.arg_n[i]
+    while k < n:
+        if k > first:
+            text = text + ", "
+        text = text + "v" + str(f.pool[f.arg_at[i] + k])
+        k += 1
+    return text
+
+def ssa_dump_ins(f: SsaFn, i: int) -> str:
+    """One instruction as text."""
+    op: int = f.op[i]
+    text: str = "  "
+    if f.ty[i] != SSA_T_NONE:
+        text = text + "v" + str(i) + ":" + ssa_ty_name(f.ty[i]) + " = "
+    text = text + ssa_op_name(op)
+    if f.aux[i] == 1 and (op == SSA_ADD or op == SSA_SUB or op == SSA_MUL or op == SSA_NEG or op == SSA_SHL):
+        text = text + ".nc"  # ONO-0441 (opt): no overflow test
+    if op == SSA_DIV or op == SSA_MOD:
+        if f.aux[i] == 2:
+            text = text + ".u32"  # ONO-OPT-DIV32: range-proven, guardless 32-bit div
+        elif f.aux[i] == 1:
+            text = text + ".try32"  # ssa_div.tg: runtime-checked 32-bit div tried first
+    if op == SSA_CONST or op == SSA_SCONST or op == SSA_ARG or op == SSA_GLOAD:
+        return text + " " + str(f.imm[i])
+    if op == SSA_JUMP:
+        return text + " b" + str(f.imm[i]) + "(" + ssa_dump_args(f, i, 0) + ")"
+    if op == SSA_BR:
+        return text + " " + ssa_dump_args(f, i, 0) + ", b" + str(f.imm[i]) + ", b" + str(f.aux[i])
+    if op == SSA_CALL:
+        return text + " " + f.names[f.aux[i]] + "(" + ssa_dump_args(f, i, 0) + ")"
+    if op == SSA_LOAD or op == SSA_LOADB or op == SSA_STORE or op == SSA_GSTORE or op == SSA_CHKSIGN or op == SSA_WSHIFT or op == SSA_RLOAD or op == SSA_RSTORE or op == SSA_STACKOP or op == SSA_FCMP or op == SSA_FCALL:
+        return text + " " + ssa_dump_args(f, i, 0) + " [" + str(f.imm[i]) + "]"
+    if op == SSA_INSTOF:
+        return text + " " + ssa_dump_args(f, i, 0) + " [" + str(f.imm[i]) + " +" + str(f.aux[i]) + "]"
+    if f.arg_n[i] > 0:
+        return text + " " + ssa_dump_args(f, i, 0)
+    return text
+
+def ssa_dump(f: SsaFn, title: str) -> None:
+    """Prints the function, blocks in layout order."""
+    print("ssa " + f.name + " (" + title + "): " + str(len(f.order)) + " blocks, " + str(len(f.op)) + " instructions")
+    bi: int = 0
+    while bi < len(f.order):
+        b: int = f.order[bi]
+        head: str = "b" + str(b)
+        if f.b_np[b] > 0:
+            head = head + "("
+            k: int = 0
+            first: bool = True
+            while k < f.b_np[b]:
+                p: int = f.bparams[f.b_pat[b] + k]
+                if p >= 0:
+                    if not first:
+                        head = head + ", "
+                    head = head + "v" + str(p)
+                    first = False
+                k += 1
+            head = head + ")"
+        head = head + ":"
+        if f.b_label[b] >= 0:
+            head = head + "    ; " + f.labels[f.b_label[b]]
+        elif f.b_kind[b] == SSA_B_EDGE:
+            head = head + "    ; edge"
+        print(head)
+        i: int = f.b_head[b]
+        while i >= 0:
+            if f.op[i] != SSA_NOP:
+                print(ssa_dump_ins(f, i))
+            i = f.nxt[i]
+        bi += 1

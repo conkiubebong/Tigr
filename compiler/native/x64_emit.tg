@@ -1,0 +1,1561 @@
+# compiler/native/x64_emit.tg
+#
+# Allocated machine IR -> x86-64 bytes (ONO-0431), through the encoder
+# `X64Asm` of win_x64.tg plus the few instruction forms it lacks (written
+# here with its raw-byte methods, so that file stays untouched).
+#
+# The frame of a function compiled here (the calling convention is the
+# Windows x64 one, exactly as win_codegen.tg uses it, so the two back ends
+# call each other freely):
+#
+#     push rbp ; mov rbp, rsp ; sub rsp, frame
+#     [rbp + 16 + 8*i]        home slot of parameter i (an argument that the
+#                             allocator keeps in memory simply stays there)
+#     [rbp - 8*(k + 1)]       k-th callee-saved register this function uses
+#     below them              one 8-byte slot per value that lives in memory
+#     [rsp .. rsp + 31]       shadow space for callees, when the function calls
+#     [rsp + 8*j], j >= 4     outgoing stack arguments
+#
+# rsp does not move after the prologue (and is 16-byte aligned), so a call
+# is: stack arguments, one parallel move into rcx / rdx / r8 / r9, `call`.
+#
+# A value is wherever the allocator put it: a register, a slot, or (a small
+# constant) nowhere. Every instruction is written so that it works for any
+# combination, with r11 as the one scratch register: an operand in memory
+# is used as a memory operand where x86 has the form, otherwise loaded into
+# r11; a result that lives in memory is computed in r11 and stored. Every
+# sequence reads all its operands before it writes its result or a fixed
+# register, which is what lets the allocator put a result into the register
+# of an operand that dies there.
+#
+# Parallel moves (block arguments, incoming and outgoing arguments) are
+# sequenced so that no source is overwritten before it is read; a cycle is
+# broken through r11, and a slot-to-slot move then goes through push / pop.
+#
+# Run-time errors jump to one cold block per kind at the end of the
+# function (`lea rcx, message ; jmp fail`), so the hot path carries only the
+# compare and a branch that is never taken. ONO-0437: the kinds that are
+# exceptions nobody catches since ONO-0419 (a zero divisor of `//` / `%`, a
+# negative shift count) end in `jmp fail1` (status 1) like win_rt_raise_with;
+# the others are traps (`jmp fail`, status 70) like win_rt_fail_with.
+#
+# Nothing runs at import time. Top-level names start with `xe_` / `XE_` / `Xe`.
+
+from win_x64 import X64Asm
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RSP, X64_RBP, X64_R11
+from win_x64 import X64_ADD, X64_OR, X64_AND, X64_SUB, X64_XOR, X64_CMP, X64_TEST
+from win_x64 import X64_ADD_RM, X64_CMP_RM
+from win_x64 import X64_I_ADD, X64_I_OR, X64_I_AND, X64_I_SUB, X64_I_XOR, X64_I_CMP
+from win_x64 import X64_U_NOT, X64_U_NEG, X64_U_IDIV
+from win_x64 import X64_S_SHL, X64_S_SHR, X64_S_SAR
+from win_x64 import X64_CC_B, X64_CC_AE, X64_CC_E, X64_CC_NE, X64_CC_S, X64_CC_NS, X64_CC_LE
+from win_runtime import TargetEnv
+from win_runtime import win_rt_fail_with, win_rt_stack_sub, win_rt_depth_enter, win_rt_depth_leave  # ONO-0439
+from win_memstats import win_mem_kind  # ONO-0481
+from ssa_ir import SsaBackend, SSA_OFF_THREAD
+from x64_mir import XmFn, xm_const_value, xm_arg_reg, xm_shift_is_plain
+from x64_mir import XM_ENTRY, XM_MOVI, XM_LEASTR, XM_LEAFN, XM_GLOAD, XM_GSTORE
+from x64_mir import XM_ADD, XM_SUB, XM_IMUL, XM_AND, XM_OR, XM_XOR, XM_NEG, XM_NOT, XM_BOOLNOT, XM_SETCC
+from x64_mir import XM_DIV, XM_MOD, XM_SHL, XM_SHR, XM_LOAD, XM_STORE, XM_LOADB, XM_NULLCHK
+from x64_mir import XM_CALL, XM_CALLI, XM_LISTGET, XM_LISTSET, XM_FAIL, XM_CHKU32, XM_CHKSIGN, XM_INSTOF
+from x64_mir import XM_PARMOVE, XM_JMP, XM_CMPBR, XM_TESTBR, XM_RET
+# --- ONO-0441: coverage ---
+from x64_mir import XM_RLOAD, XM_RSTORE, XM_STACKOP, XM_WSHIFT, XM_FBITS, XM_FWORD, XM_MEM_ACCESS
+from x64_mir import XM_FADD, XM_FSUB, XM_FMUL, XM_FDIV, XM_FCMP, XM_ITOF, XM_FCALL
+from linux_ffi_call import linux_ffi_emit_call
+from ssa_ir import SSA_SO_SIZED, SSA_SO_CCALL, SSA_SO_READ
+from win_sized import win_sx_emit
+from win_ffi import win_ffi_emit_call, win_ffi_load, win_ffi_store
+# --- end ONO-0441 ---
+from x64_mir import XM_MULHI, XM_BOUNDCHK, XM_LOADX, XM_STOREX, XM_IDXFIX  # ONO-0441 (opt)
+
+# Where an operand is.
+XE_REG: int = 0
+XE_MEM: int = 1     # [rbp + displacement]
+XE_IMM: int = 2
+XE_XMM: int = 3     # ONO-0441: an XMM register (only in the parallel move of f64 block parameters)
+
+# Kinds of run-time error with a cold block.
+XE_T_DIV: int = 0
+XE_T_INDEX: int = 1
+XE_T_SHIFT: int = 2
+XE_T_SHL: int = 3
+XE_T_U32: int = 4
+XE_T_U64: int = 5
+XE_T_TOINT: int = 6
+# Checked int arithmetic (ONO-0424): the messages TargetEnv.sx_msgs[0..3] of win_sized.tg.
+XE_T_OVF_ADD: int = 7
+XE_T_OVF_SUB: int = 8
+XE_T_OVF_MUL: int = 9
+XE_T_OVF_DIV: int = 10
+# `%` by zero has its own message since ONO-0419 (XE_T_DIV is `//` by zero).
+XE_T_MOD: int = 11
+XE_T_FDIV: int = 12   # ONO-0441: a float division by zero (TargetEnv.fl.msg_div)
+XE_T_COUNT: int = 13
+# The x86 condition "overflow" (win_x64.tg has no name for it).
+XE_CC_O: int = 0
+
+class XeState:
+    """Emission state of one function."""
+
+    labels: list[int]
+    skip: list[int]
+    final: list[int]
+    after: list[int]
+    select_join: list[int]
+    select_literal: list[int]
+    select_live: list[int]
+    traps: list[int]
+    mem_trap_rvas: list[int]
+    mem_trap_labels: list[int]
+    pm_dk: list[int]
+    pm_dv: list[int]
+    pm_sk: list[int]
+    pm_sv: list[int]
+    pm_done: list[int]
+    frame: int
+    # --- ONO-OPT-STOREFWD: store-to-load forwarding across straight-line code ---
+    # fw_vreg: the virtual register whose value the immediately preceding
+    # instruction just stored to its spill slot (-1 = none live). fw_reg: the
+    # physical register that still holds that value. Valid only until the end
+    # of the instruction right after the one that set it (fw_armed decides
+    # that in xe_emit's block loop), and always cleared at a block boundary,
+    # so the window in which it can be used never crosses control flow.
+    fw_vreg: int
+    fw_reg: int
+    fw_armed: int
+
+    def __init__(self) -> None:
+        self.labels = []
+        self.skip = []
+        self.final = []
+        self.after = []
+        self.select_join = []
+        self.select_literal = []
+        self.select_live = []
+        self.traps = []
+        self.mem_trap_rvas = []
+        self.mem_trap_labels = []
+        self.pm_dk = []
+        self.pm_dv = []
+        self.pm_sk = []
+        self.pm_sv = []
+        self.pm_done = []
+        self.frame = 0
+        self.fw_vreg = -1
+        self.fw_reg = -1
+        self.fw_armed = 0
+
+# ------------------------------------------------- instruction forms added
+
+def xe_mov_ri(a: X64Asm, r: int, v: int) -> None:
+    """mov r, imm in its shortest usual form. Never touches the flags."""
+    if v >= 0 and v <= 4294967295:
+        # mov r32, imm32 (zero-extends).
+        if r >= 8:
+            a.b(0x41)
+        a.b(0xB8 + (r % 8))
+        a.imm32(v)
+    else:
+        a.mov_ri(r, v)
+
+def xe_cmp_mi(a: X64Asm, base: int, disp: int, v: int) -> None:
+    """cmp qword [base + disp], imm32."""
+    a.rex(1, 0, 0, base)
+    if v >= -128 and v <= 127:
+        a.b(0x83)
+        a.mem(7, base, disp)
+        a.imm8(v)
+    else:
+        a.b(0x81)
+        a.mem(7, base, disp)
+        a.imm32(v)
+
+def xe_imul_rm(a: X64Asm, reg: int, base: int, disp: int) -> None:
+    """imul reg, qword [base + disp]."""
+    a.rex(1, reg, 0, base)
+    a.b(0x0F)
+    a.b(0xAF)
+    a.mem(reg, base, disp)
+
+def xe_imul_rri(a: X64Asm, dst: int, src: int, v: int) -> None:
+    """imul dst, src, imm32."""
+    a.rex(1, dst, 0, src)
+    if v >= -128 and v <= 127:
+        a.b(0x6B)
+        a.modrm_rr(dst, src)
+        a.imm8(v)
+    else:
+        a.b(0x69)
+        a.modrm_rr(dst, src)
+        a.imm32(v)
+
+def xe_imul_rmi(a: X64Asm, dst: int, base: int, disp: int, v: int) -> None:
+    """imul dst, qword [base + disp], imm32."""
+    a.rex(1, dst, 0, base)
+    a.b(0x69)
+    a.mem(dst, base, disp)
+    a.imm32(v)
+
+def xe_store_immx(a: X64Asm, base: int, index: int, v: int) -> None:
+    """mov qword [base + index * 8], imm32."""
+    a.rex(1, 0, index, base)
+    a.b(0xC7)
+    a.memx(0, base, index, 3, 0)
+    a.imm32(v)
+
+# ------------------------------------------------------------------ operands
+
+def xe_kind(m: XmFn, o: int) -> int:
+    if o < 0:
+        return XE_IMM
+    if m.v_reg[o] >= 16:
+        return XE_XMM
+    if m.v_reg[o] >= 0:
+        return XE_REG
+    return XE_MEM
+
+def xe_val(m: XmFn, o: int) -> int:
+    """Register number, rbp displacement or constant value of operand `o`."""
+    if o < 0:
+        return xm_const_value(m, o)
+    if m.v_reg[o] >= 16:
+        return m.v_reg[o] - 16
+    if m.v_reg[o] >= 0:
+        return m.v_reg[o]
+    return m.v_disp[o]
+
+def xe_mov_r(a: X64Asm, m: XmFn, st: XeState, r: int, o: int) -> None:
+    """r <- operand o. ONO-OPT-STOREFWD: when `o` is the spilled virtual
+    register the immediately preceding instruction just stored (st.fw_vreg),
+    the value is still sitting in st.fw_reg (nothing has written either its
+    slot or that register since) -- read it from there instead of reloading
+    from memory, or skip the move altogether when it is already in `r`."""
+    k: int = xe_kind(m, o)
+    v: int = xe_val(m, o)
+    if k == XE_REG:
+        if v != r:
+            a.mov_rr(r, v)
+            if r == st.fw_reg:
+                st.fw_vreg = -1
+    elif k == XE_MEM:
+        if o == st.fw_vreg:
+            if r != st.fw_reg:
+                a.mov_rr(r, st.fw_reg)
+        else:
+            a.load(r, X64_RBP, v)
+            if r == st.fw_reg:
+                st.fw_vreg = -1
+    else:
+        xe_mov_ri(a, r, v)
+        if r == st.fw_reg:
+            st.fw_vreg = -1
+
+def xe_mov_to(a: X64Asm, m: XmFn, st: XeState, d: int, r: int) -> None:
+    """Virtual register d <- r. ONO-OPT-STOREFWD: when this spills (the
+    value lives in memory), remembers that `r` still holds it for the
+    immediately following instruction."""
+    if m.v_reg[d] >= 0:
+        if m.v_reg[d] != r:
+            a.mov_rr(m.v_reg[d], r)
+    else:
+        a.store(X64_RBP, m.v_disp[d], r)
+        st.fw_vreg = d
+        st.fw_reg = r
+        st.fw_armed = 1
+
+def xe_in_reg(a: X64Asm, m: XmFn, st: XeState, o: int) -> int:
+    """A register that holds operand `o`: its own, else (ONO-OPT-STOREFWD)
+    the register a prior instruction just stored it to when that is still
+    valid, else r11 (loaded here)."""
+    if o >= 0 and m.v_reg[o] >= 0:
+        return m.v_reg[o]
+    if o >= 0 and o == st.fw_vreg:
+        return st.fw_reg
+    xe_mov_r(a, m, st, X64_R11, o)
+    return X64_R11
+
+def xe_dreg(m: XmFn, d: int) -> int:
+    """The register a result is computed in: its own, else r11."""
+    if m.v_reg[d] >= 0:
+        return m.v_reg[d]
+    return X64_R11
+
+def xe_dfin(a: X64Asm, m: XmFn, st: XeState, d: int, r: int) -> None:
+    """Completes a result computed in `r` (= xe_dreg): stores it when the
+    virtual register lives in memory. ONO-OPT-STOREFWD: when it does, `r`
+    still holds the value for the immediately following instruction."""
+    if m.v_reg[d] < 0:
+        a.store(X64_RBP, m.v_disp[d], r)
+        st.fw_vreg = d
+        st.fw_reg = r
+        st.fw_armed = 1
+
+def xe_trap(a: X64Asm, st: XeState, kind: int) -> int:
+    """The label of this function's cold block for a run-time error."""
+    if st.traps[kind] < 0:
+        st.traps[kind] = a.new_label()
+    return st.traps[kind]
+
+# ------------------------------------------------------------ parallel move
+
+def xe_pm_begin(st: XeState) -> None:
+    while len(st.pm_dk) > 0:
+        st.pm_dk.pop()
+        st.pm_dv.pop()
+        st.pm_sk.pop()
+        st.pm_sv.pop()
+        st.pm_done.pop()
+
+def xe_pm_add(st: XeState, dk: int, dv: int, sk: int, sv: int) -> None:
+    """Adds destination <- source to the pending parallel move."""
+    if dk == sk and dv == sv:
+        return
+    st.pm_dk.append(dk)
+    st.pm_dv.append(dv)
+    st.pm_sk.append(sk)
+    st.pm_sv.append(sv)
+    st.pm_done.append(0)
+
+def xe_pm_scratch_busy(st: XeState, skip: int) -> bool:
+    """True while a pending move other than `skip` still reads r11."""
+    j: int = 0
+    while j < len(st.pm_dk):
+        if j != skip and st.pm_done[j] == 0 and st.pm_sk[j] == XE_REG and st.pm_sv[j] == X64_R11:
+            return True
+        j += 1
+    return False
+
+def xe_pm_emit(a: X64Asm, st: XeState, i: int) -> None:
+    dk: int = st.pm_dk[i]
+    dv: int = st.pm_dv[i]
+    sk: int = st.pm_sk[i]
+    sv: int = st.pm_sv[i]
+    # ONO-0441: f64 values. Both sides hold an f64 then: XMM register or slot.
+    if dk == XE_XMM:
+        if sk == XE_XMM:
+            xe_x_rr(a, 0, 0x28, dv, sv)
+        else:
+            xe_x_rm(a, 0xF2, 0x10, dv, sv)
+        return
+    if sk == XE_XMM:
+        xe_x_rm(a, 0xF2, 0x11, sv, dv)
+        return
+    if dk == XE_REG:
+        if sk == XE_REG:
+            a.mov_rr(dv, sv)
+        elif sk == XE_MEM:
+            a.load(dv, X64_RBP, sv)
+        else:
+            xe_mov_ri(a, dv, sv)
+    elif sk == XE_REG:
+        a.store(X64_RBP, dv, sv)
+    elif sk == XE_IMM:
+        a.store_imm(X64_RBP, dv, sv)
+    elif xe_pm_scratch_busy(st, i):
+        a.push_m(X64_RBP, sv)
+        a.pop_m(X64_RBP, dv)
+    else:
+        a.load(X64_R11, X64_RBP, sv)
+        a.store(X64_RBP, dv, X64_R11)
+
+def xe_pm_run(a: X64Asm, st: XeState) -> None:
+    """Emits the pending moves as if they all happened at once."""
+    n: int = len(st.pm_dk)
+    left: int = n
+    while left > 0:
+        progress: bool = False
+        i: int = 0
+        while i < n:
+            if st.pm_done[i] == 0:
+                blocked: bool = False
+                j: int = 0
+                while j < n and not blocked:
+                    if j != i and st.pm_done[j] == 0 and st.pm_sk[j] == st.pm_dk[i] and st.pm_sv[j] == st.pm_dv[i]:
+                        blocked = True
+                    j += 1
+                if not blocked:
+                    xe_pm_emit(a, st, i)
+                    st.pm_done[i] = 1
+                    left -= 1
+                    progress = True
+            i += 1
+        if left > 0 and not progress:
+            # Every pending destination is still read by another move: a cycle.
+            # Keep one destination's old value in r11 and let its readers use that.
+            c: int = 0
+            while st.pm_done[c] != 0:
+                c += 1
+            ck: int = st.pm_dk[c]
+            cv: int = st.pm_dv[c]
+            nk: int = XE_REG
+            nv: int = X64_R11
+            if ck == XE_REG:
+                a.mov_rr(X64_R11, cv)
+            elif ck == XE_XMM:
+                # ONO-0441: a cycle of XMM registers goes through the scratch XMM register.
+                xe_x_rr(a, 0, 0x28, XE_XS, cv)
+                nk = XE_XMM
+                nv = XE_XS
+            else:
+                a.load(X64_R11, X64_RBP, cv)
+            j2: int = 0
+            while j2 < n:
+                if st.pm_done[j2] == 0 and st.pm_sk[j2] == ck and st.pm_sv[j2] == cv:
+                    st.pm_sk[j2] = nk
+                    st.pm_sv[j2] = nv
+                j2 += 1
+
+def xe_parmove_is_empty(m: XmFn, i: int) -> bool:
+    """True when the parallel move `i` moves nothing after allocation."""
+    at: int = m.arg_at[i]
+    k: int = 0
+    while k < m.arg_n[i]:
+        dst: int = m.pool[at + k]
+        src: int = m.pool[at + k + 1]
+        if src < 0:
+            return False
+        if xe_kind(m, dst) != xe_kind(m, src) or xe_val(m, dst) != xe_val(m, src):
+            return False
+        k += 2
+    return True
+
+def xe_parmove(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
+    xe_pm_begin(st)
+    at: int = m.arg_at[i]
+    k: int = 0
+    while k < m.arg_n[i]:
+        dst: int = m.pool[at + k]
+        src: int = m.pool[at + k + 1]
+        xe_pm_add(st, xe_kind(m, dst), xe_val(m, dst), xe_kind(m, src), xe_val(m, src))
+        k += 2
+    xe_pm_run(a, st)
+
+def xe_entry(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
+    """The incoming arguments go from where the caller put them to where
+    the allocator wants them."""
+    xe_pm_begin(st)
+    at: int = m.arg_at[i]
+    k: int = 0
+    while k < m.arg_n[i]:
+        dst: int = m.pool[at + k]
+        index: int = m.pool[at + k + 1]
+        if index < 4:
+            xe_pm_add(st, xe_kind(m, dst), xe_val(m, dst), XE_REG, xm_arg_reg(index))
+        else:
+            xe_pm_add(st, xe_kind(m, dst), xe_val(m, dst), XE_MEM, 16 + 8 * index)
+        k += 2
+    xe_pm_run(a, st)
+
+def xe_call(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn, i: int) -> None:
+    """XM_CALL / XM_CALLI. (ONO-0481: an XM_CALL of `alloc` with aux = kind + 1 stores the
+    --mem-stats kind just before the call, as win_mem_kind does in the stack back end.)"""
+    at: int = m.arg_at[i]
+    n: int = m.arg_n[i]
+    k: int = 4
+    while k < n:
+        src: int = m.pool[at + k]
+        sk: int = xe_kind(m, src)
+        sv: int = xe_val(m, src)
+        if sk == XE_REG:
+            a.store(X64_RSP, 8 * k, sv)
+        elif sk == XE_IMM:
+            a.store_imm(X64_RSP, 8 * k, sv)
+        else:
+            a.load(X64_R11, X64_RBP, sv)
+            a.store(X64_RSP, 8 * k, X64_R11)
+        k += 1
+    xe_pm_begin(st)
+    k = 0
+    while k < n and k < 4:
+        src2: int = m.pool[at + k]
+        xe_pm_add(st, XE_REG, xm_arg_reg(k), xe_kind(m, src2), xe_val(m, src2))
+        k += 1
+    if m.op[i] == XM_CALLI:
+        xe_pm_add(st, XE_REG, X64_RAX, xe_kind(m, m.a[i]), xe_val(m, m.a[i]))
+        xe_pm_run(a, st)
+        a.call_r(X64_RAX)
+    else:
+        xe_pm_run(a, st)
+        if m.aux[i] > 0:
+            win_mem_kind(a, e.ms, m.aux[i] - 1)  # ONO-0481
+        a.call(m.imm[i])
+    if m.d[i] >= 0:
+        xe_mov_to(a, m, st, m.d[i], X64_RAX)
+
+# -------------------------------------------------------------- arithmetic
+
+def xe_alu_mr(op: int) -> int:
+    """Opcode of "op r/m64, r64"."""
+    if op == XM_ADD:
+        return X64_ADD
+    if op == XM_SUB:
+        return X64_SUB
+    if op == XM_AND:
+        return X64_AND
+    if op == XM_OR:
+        return X64_OR
+    return X64_XOR
+
+def xe_alu_ext(op: int) -> int:
+    """/digit of the immediate group."""
+    if op == XM_ADD:
+        return X64_I_ADD
+    if op == XM_SUB:
+        return X64_I_SUB
+    if op == XM_AND:
+        return X64_I_AND
+    if op == XM_OR:
+        return X64_I_OR
+    return X64_I_XOR
+
+def xe_alu(a: X64Asm, m: XmFn, st: XeState, i: int) -> None:
+    """d = x op y for add, sub, and, or, xor, imul."""
+    op: int = m.op[i]
+    d: int = m.d[i]
+    x: int = m.a[i]
+    y: int = m.b[i]
+    dr: int = xe_dreg(m, d)
+    if xe_kind(m, y) == XE_REG and xe_val(m, y) == dr and not (xe_kind(m, x) == XE_REG and xe_val(m, x) == dr):
+        # The result register holds the right operand.
+        if op != XM_SUB:
+            swap: int = x
+            x = y
+            y = swap
+        else:
+            xe_mov_r(a, m, st, X64_R11, x)
+            a.alu_rr(X64_SUB, X64_R11, dr)
+            a.mov_rr(dr, X64_R11)
+            return
+    yk: int = xe_kind(m, y)
+    yv: int = xe_val(m, y)
+    if op == XM_IMUL:
+        if yk == XE_IMM:
+            xk: int = xe_kind(m, x)
+            if xk == XE_REG:
+                xe_imul_rri(a, dr, xe_val(m, x), yv)
+            elif xk == XE_MEM:
+                xe_imul_rmi(a, dr, X64_RBP, xe_val(m, x), yv)
+            else:
+                xe_mov_r(a, m, st, dr, x)
+                xe_imul_rri(a, dr, dr, yv)
+        else:
+            xe_mov_r(a, m, st, dr, x)
+            if yk == XE_REG:
+                a.imul_rr(dr, yv)
+            else:
+                xe_imul_rm(a, dr, X64_RBP, yv)
+        xe_dfin(a, m, st, d, dr)
+        return
+    xe_mov_r(a, m, st, dr, x)
+    if yk == XE_REG:
+        a.alu_rr(xe_alu_mr(op), dr, yv)
+    elif yk == XE_MEM:
+        a.op_rm(xe_alu_mr(op) + 2, dr, X64_RBP, yv)
+    else:
+        a.alu_ri(xe_alu_ext(op), dr, yv)
+    xe_dfin(a, m, st, d, dr)
+
+def xe_cmp(a: X64Asm, m: XmFn, st: XeState, x: int, y: int) -> None:
+    """cmp x, y for operands anywhere."""
+    xk: int = xe_kind(m, x)
+    yk: int = xe_kind(m, y)
+    yv: int = xe_val(m, y)
+    if xk == XE_IMM or (xk == XE_MEM and yk == XE_MEM):
+        xe_mov_r(a, m, st, X64_R11, x)
+        if yk == XE_REG:
+            a.alu_rr(X64_CMP, X64_R11, yv)
+        elif yk == XE_MEM:
+            a.op_rm(X64_CMP_RM, X64_R11, X64_RBP, yv)
+        else:
+            a.alu_ri(X64_I_CMP, X64_R11, yv)
+        return
+    xv: int = xe_val(m, x)
+    if xk == XE_REG:
+        if yk == XE_REG:
+            a.alu_rr(X64_CMP, xv, yv)
+        elif yk == XE_MEM:
+            a.op_rm(X64_CMP_RM, xv, X64_RBP, yv)
+        else:
+            a.alu_ri(X64_I_CMP, xv, yv)
+    elif yk == XE_REG:
+        a.op_mr(X64_CMP, X64_RBP, xv, yv)
+    else:
+        xe_cmp_mi(a, X64_RBP, xv, yv)
+
+def xe_test(a: X64Asm, m: XmFn, st: XeState, x: int) -> None:
+    """Sets ZF / SF from operand x."""
+    k: int = xe_kind(m, x)
+    if k == XE_REG:
+        a.alu_rr(X64_TEST, xe_val(m, x), xe_val(m, x))
+    elif k == XE_MEM:
+        xe_cmp_mi(a, X64_RBP, xe_val(m, x), 0)
+    else:
+        xe_mov_r(a, m, st, X64_R11, x)
+        a.alu_rr(X64_TEST, X64_R11, X64_R11)
+
+def xe_divide(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
+    """Python floor division / modulo with the rules of win_cg_binary: a zero
+    divisor is the ZeroDivisionError nobody catches (ONO-0419: where one can be
+    caught the front end has tested the divisor before this instruction),
+    INT_MIN // -1 is a run-time error and INT_MIN % -1 is 0 (ONO-0424).
+    Uses rax and rdx (the allocator keeps other values out of them) and r11."""
+    done: int = a.new_label()
+    xe_mov_r(a, m, st, X64_R11, m.b[i])
+    xe_mov_r(a, m, st, X64_RAX, m.a[i])
+    a.alu_rr(X64_TEST, X64_R11, X64_R11)
+    if m.op[i] == XM_DIV:
+        a.jcc(X64_CC_E, xe_trap(a, st, XE_T_DIV))
+    else:
+        a.jcc(X64_CC_E, xe_trap(a, st, XE_T_MOD))
+    # --- ONO-OPT-DIV32 (opt): aux = 2 (ssa_range.tg): both operands already proven in
+    # 0 .. 2^31 - 1 ahead of time, so the 32-bit unsigned division is known safe with no
+    # runtime width check at all (unlike the aux = 1 case right below, which still has to
+    # check at run time because its divisor was not range-proven). edx must be cleared by
+    # hand here since the aux = 1 path's own check (which leaves it at 0 as a side effect)
+    # is skipped. ---
+    if m.aux[i] == 2:
+        a.mov_ri(X64_RDX, 0)
+        # div r11d: edx:eax / r11d -> eax, remainder edx.
+        a.code.append(0x41)
+        a.code.append(0xF7)
+        a.code.append(0xF3)
+        if m.op[i] == XM_DIV:
+            xe_mov_to(a, m, st, m.d[i], X64_RAX)
+        else:
+            xe_mov_to(a, m, st, m.d[i], X64_RDX)
+        return
+    # --- end ONO-OPT-DIV32 (opt) ---
+    # --- ONO-0441 (opt): aux = 1 (ssa_div.tg): when both operands are in 0 .. 2^32 - 1, one
+    # unsigned 32-bit division (several times faster than the 64-bit one on many processors)
+    # gives the same quotient and remainder, and floor and truncation agree. ---
+    if m.aux[i] == 1:
+        wide: int = a.new_label()
+        a.mov_rr(X64_RDX, X64_RAX)
+        a.alu_rr(X64_OR, X64_RDX, X64_R11)
+        a.shift_ri(X64_S_SHR, X64_RDX, 32)
+        a.jcc(X64_CC_NE, wide)
+        # div r11d: edx:eax / r11d -> eax, remainder edx (rdx is 0 here; both results zero-extend).
+        a.code.append(0x41)
+        a.code.append(0xF7)
+        a.code.append(0xF3)
+        a.jmp(done)
+        a.bind(wide)
+    # --- end ONO-0441 (opt) ---
+    # x // -1 is -x, an error for INT_MIN (idiv would fault); x % -1 is 0.
+    normal: int = a.new_label()
+    a.alu_ri(X64_I_CMP, X64_R11, -1)
+    a.jcc(X64_CC_NE, normal)
+    if m.op[i] == XM_DIV:
+        a.unary(X64_U_NEG, X64_RAX)
+        a.jcc(XE_CC_O, xe_trap(a, st, XE_T_OVF_DIV))
+    else:
+        a.mov_ri(X64_RDX, 0)
+    a.jmp(done)
+    a.bind(normal)
+    a.cqo()
+    a.unary(X64_U_IDIV, X64_R11)
+    # Adjust when the remainder is non-zero and its sign differs from the divisor's.
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, done)
+    a.alu_rr(X64_XOR, X64_R11, X64_RDX)
+    a.jcc(X64_CC_NS, done)
+    if m.op[i] == XM_DIV:
+        a.alu_ri(X64_I_SUB, X64_RAX, 1)
+    else:
+        a.alu_rr(X64_XOR, X64_R11, X64_RDX)
+        a.alu_rr(X64_ADD, X64_RDX, X64_R11)
+    a.bind(done)
+    if m.op[i] == XM_DIV:
+        xe_mov_to(a, m, st, m.d[i], X64_RAX)
+    else:
+        xe_mov_to(a, m, st, m.d[i], X64_RDX)
+
+def xe_shift(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
+    """`<<` (checked) and `>>` (arithmetic) with the rules of win_cg_shift."""
+    op: int = m.op[i]
+    d: int = m.d[i]
+    x: int = m.a[i]
+    if xm_shift_is_plain(m, i):
+        count: int = xm_const_value(m, m.b[i])
+        if op == XM_SHR:
+            if count > 63:
+                count = 63
+            dr: int = xe_dreg(m, d)
+            xe_mov_r(a, m, st, dr, x)
+            if count > 0:
+                a.shift_ri(X64_S_SAR, dr, count)
+            xe_dfin(a, m, st, d, dr)
+            return
+        if count > 0 and m.aux[i] == 0:  # ONO-0441 (opt): aux = 1, proven to fit
+            # The result fits when shifting it back gives the value again.
+            xe_mov_r(a, m, st, X64_R11, x)
+            a.shift_ri(X64_S_SHL, X64_R11, count)
+            a.shift_ri(X64_S_SAR, X64_R11, count)
+            if xe_kind(m, x) == XE_REG:
+                a.alu_rr(X64_CMP, X64_R11, xe_val(m, x))
+            else:
+                a.op_rm(X64_CMP_RM, X64_R11, X64_RBP, xe_val(m, x))
+            a.jcc(X64_CC_NE, xe_trap(a, st, XE_T_SHL))
+        dr2: int = xe_dreg(m, d)
+        xe_mov_r(a, m, st, dr2, x)
+        if count > 0:
+            a.shift_ri(X64_S_SHL, dr2, count)
+        xe_dfin(a, m, st, d, dr2)
+        return
+    xe_mov_r(a, m, st, X64_R11, x)
+    xe_mov_r(a, m, st, X64_RCX, m.b[i])
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_S, xe_trap(a, st, XE_T_SHIFT))
+    if op == XM_SHR:
+        small: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RCX, 63)
+        a.jcc(X64_CC_LE, small)
+        xe_mov_ri(a, X64_RCX, 63)
+        a.bind(small)
+        a.shift_cl(X64_S_SAR, X64_R11)
+    else:
+        in_range: int = a.new_label()
+        done: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RCX, 63)
+        a.jcc(X64_CC_LE, in_range)
+        # A count of 64 or more: only zero can be shifted that far.
+        a.alu_rr(X64_TEST, X64_R11, X64_R11)
+        a.jcc(X64_CC_E, done)
+        a.jmp(xe_trap(a, st, XE_T_SHL))
+        a.bind(in_range)
+        a.mov_rr(X64_RAX, X64_R11)
+        a.shift_cl(X64_S_SHL, X64_R11)
+        a.mov_rr(X64_RDX, X64_R11)
+        a.shift_cl(X64_S_SAR, X64_RDX)
+        a.alu_rr(X64_CMP, X64_RDX, X64_RAX)
+        a.jcc(X64_CC_NE, xe_trap(a, st, XE_T_SHL))
+        a.bind(done)
+    xe_mov_to(a, m, st, d, X64_R11)
+
+# ------------------------------------------------------------------ memory
+
+def xe_store(a: X64Asm, m: XmFn, st: XeState, i: int) -> None:
+    """[x + imm] = y."""
+    y: int = m.b[i]
+    yk: int = xe_kind(m, y)
+    yv: int = xe_val(m, y)
+    base: int = xe_in_reg(a, m, st, m.a[i])
+    if yk == XE_REG:
+        a.store(base, m.imm[i], yv)
+    elif yk == XE_IMM:
+        a.store_imm(base, m.imm[i], yv)
+    elif base != X64_R11:
+        a.load(X64_R11, X64_RBP, yv)
+        a.store(base, m.imm[i], X64_R11)
+    else:
+        # Base and value both live in memory: no second scratch register.
+        a.push_m(X64_RBP, yv)
+        a.pop_m(X64_R11, m.imm[i])
+
+def xe_loadb(a: X64Asm, m: XmFn, st: XeState, i: int) -> None:
+    """d = byte [x + y + imm]."""
+    d: int = m.d[i]
+    x: int = m.a[i]
+    y: int = m.b[i]
+    dr: int = xe_dreg(m, d)
+    if xe_kind(m, x) == XE_REG and xe_kind(m, y) == XE_REG:
+        a.load_bytex(dr, xe_val(m, x), xe_val(m, y), m.imm[i])
+    else:
+        xe_mov_r(a, m, st, X64_R11, x)
+        yk: int = xe_kind(m, y)
+        if yk == XE_REG:
+            a.alu_rr(X64_ADD, X64_R11, xe_val(m, y))
+        elif yk == XE_MEM:
+            a.op_rm(X64_ADD_RM, X64_R11, X64_RBP, xe_val(m, y))
+        else:
+            a.alu_ri(X64_I_ADD, X64_R11, xe_val(m, y))
+        a.load_byte(dr, X64_R11, m.imm[i])
+    xe_dfin(a, m, st, d, dr)
+
+def xe_index_check(a: X64Asm, st: XeState, m: XmFn, i: int) -> int:
+    """The shared front of list_get / list_set: the temporary gets the
+    index, a negative index counts from the end, an index outside the list
+    is the run-time error. Returns the register that holds the list."""
+    t: int = m.v_reg[m.t[i]]
+    xs: int = xe_in_reg(a, m, st, m.a[i])
+    nonneg: int = a.new_label()
+    xe_mov_r(a, m, st, t, m.b[i])
+    a.alu_rr(X64_TEST, t, t)
+    a.jcc(X64_CC_NS, nonneg)
+    a.op_rm(X64_ADD_RM, t, xs, 8)
+    a.bind(nonneg)
+    a.op_rm(X64_CMP_RM, t, xs, 8)
+    a.jcc(X64_CC_AE, xe_trap(a, st, XE_T_INDEX))
+    return xs
+
+def xe_list_get(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
+    d: int = m.d[i]
+    xs: int = xe_index_check(a, st, m, i)
+    dr: int = xe_dreg(m, d)
+    a.load(dr, xs, 24)
+    a.loadx(dr, dr, m.v_reg[m.t[i]], 3, 0)
+    xe_dfin(a, m, st, d, dr)
+
+def xe_list_set(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
+    t: int = m.v_reg[m.t[i]]
+    xs: int = xe_index_check(a, st, m, i)
+    a.load(X64_R11, xs, 24)
+    y: int = m.c[i]
+    yk: int = xe_kind(m, y)
+    if yk == XE_REG:
+        a.storex(X64_R11, t, 3, 0, xe_val(m, y))
+    elif yk == XE_IMM:
+        xe_store_immx(a, X64_R11, t, xe_val(m, y))
+    else:
+        a.leax(X64_R11, X64_R11, t, 3, 0)
+        a.load(t, X64_RBP, xe_val(m, y))
+        a.store(X64_R11, 0, t)
+
+# ---------------------------------------------------------------- function
+
+def xe_cc_not(cc: int) -> int:
+    """The opposite condition code."""
+    if cc % 2 == 0:
+        return cc + 1
+    return cc - 1
+
+def xe_branch(a: X64Asm, st: XeState, m: XmFn, bi: int, cc: int) -> None:
+    """The two-way end of block `bi`: to b_s0 when `cc` holds, else b_s1."""
+    yes: int = st.final[m.b_s0[bi]]
+    no: int = st.final[m.b_s1[bi]]
+    nxt: int = st.after[bi]
+    if no == nxt:
+        a.jcc(cc, st.labels[yes])
+    elif yes == nxt:
+        a.jcc(xe_cc_not(cc), st.labels[no])
+    else:
+        a.jcc(cc, st.labels[yes])
+        a.jmp(st.labels[no])
+
+# --- ONO-0441: coverage ---
+# Floats. An f64 virtual register lives in xmm0 .. xmm4 (v_reg 16 .. 20) or in a frame
+# slot; xmm5 is the scratch register of this file, as r11 is for words. Only SSE2.
+
+XE_XS: int = 5
+
+def xe_x_rr(a: X64Asm, prefix: int, op: int, reg: int, rm: int) -> None:
+    """An SSE instruction `op xmm, xmm` (registers 0..7; prefix 0 = none)."""
+    if prefix != 0:
+        a.b(prefix)
+    a.b(0x0F)
+    a.b(op)
+    a.modrm_rr(reg, rm)
+
+def xe_x_rm(a: X64Asm, prefix: int, op: int, reg: int, disp: int) -> None:
+    """An SSE instruction `op xmm, qword [rbp + disp]` (or the store form)."""
+    if prefix != 0:
+        a.b(prefix)
+    a.b(0x0F)
+    a.b(op)
+    a.mem(reg, X64_RBP, disp)
+
+def xe_xreg(m: XmFn, o: int) -> int:
+    """XMM register (0..4) of f64 virtual register `o`, or -1 when it lives in a slot."""
+    if m.v_reg[o] >= 16:
+        return m.v_reg[o] - 16
+    return -1
+
+def xe_x_load(a: X64Asm, m: XmFn, x: int, o: int) -> None:
+    """xmm x <- f64 operand o."""
+    r: int = xe_xreg(m, o)
+    if r < 0:
+        xe_x_rm(a, 0xF2, 0x10, x, m.v_disp[o])
+    elif r != x:
+        xe_x_rr(a, 0, 0x28, x, r)
+
+def xe_x_op(a: X64Asm, m: XmFn, op: int, x: int, o: int) -> None:
+    """`op xmm x, operand o` for a scalar-double instruction (prefix F2)."""
+    r: int = xe_xreg(m, o)
+    if r < 0:
+        xe_x_rm(a, 0xF2, op, x, m.v_disp[o])
+    else:
+        xe_x_rr(a, 0xF2, op, x, r)
+
+def xe_x_dreg(m: XmFn, d: int) -> int:
+    """The XMM register an f64 result is computed in: its own, else the scratch one."""
+    r: int = xe_xreg(m, d)
+    if r >= 0:
+        return r
+    return XE_XS
+
+def xe_x_dfin(a: X64Asm, m: XmFn, d: int, x: int) -> None:
+    """f64 virtual register d <- xmm x."""
+    r: int = xe_xreg(m, d)
+    if r < 0:
+        xe_x_rm(a, 0xF2, 0x11, x, m.v_disp[d])
+    elif r != x:
+        xe_x_rr(a, 0, 0x28, r, x)
+
+def xe_farith(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
+    """addsd / subsd / mulsd / divsd; a zero divisor (either sign) is the run-time
+    error of win_cg_float."""
+    op: int = m.op[i]
+    d: int = m.d[i]
+    x: int = m.a[i]
+    y: int = m.b[i]
+    code: int = 0x58
+    if op == XM_FSUB:
+        code = 0x5C
+    elif op == XM_FMUL:
+        code = 0x59
+    elif op == XM_FDIV:
+        code = 0x5E
+        ry: int = xe_xreg(m, y)
+        if ry >= 0:
+            a.movq_rx(X64_R11, ry)
+        else:
+            a.load(X64_R11, X64_RBP, m.v_disp[y])
+        a.shift_ri(X64_S_SHL, X64_R11, 1)
+        a.jcc(X64_CC_E, xe_trap(a, st, XE_T_FDIV))
+    dx: int = xe_x_dreg(m, d)
+    if dx != XE_XS and xe_xreg(m, y) == dx and xe_xreg(m, x) != dx:
+        # The result register holds the right operand: compute in the scratch register.
+        dx = XE_XS
+    xe_x_load(a, m, dx, x)
+    xe_x_op(a, m, code, dx, y)
+    xe_x_dfin(a, m, d, dx)
+
+def xe_fcmp(a: X64Asm, m: XmFn, st: XeState, i: int) -> None:
+    """d = x pred y as 0 / 1 (cmpsd gives all ones or zero; NaN: only `ne` holds)."""
+    d: int = m.d[i]
+    x: int = m.a[i]
+    y: int = m.b[i]
+    pred: int = m.imm[i]
+    code: int = 0
+    if pred == 1:
+        code = 4
+    elif pred == 2:
+        code = 1
+    elif pred == 3:
+        code = 2
+    elif pred >= 4:
+        # left > right is right < left.
+        swap: int = x
+        x = y
+        y = swap
+        code = 1
+        if pred == 5:
+            code = 2
+    xe_x_load(a, m, XE_XS, x)
+    xe_x_op(a, m, 0xC2, XE_XS, y)
+    a.b(code)
+    dr: int = xe_dreg(m, d)
+    a.movq_rx(dr, XE_XS)
+    a.alu_ri(X64_I_AND, dr, 1)
+    xe_dfin(a, m, st, d, dr)
+
+def xe_wshift(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
+    """`u32_wshl` `u32_wshr` `u64_wshl` `u64_wshr` with the rules of
+    win_cg_wrapping_shift. Uses rcx (the allocator keeps other values out of it)."""
+    which: int = m.imm[i]
+    xe_mov_r(a, m, st, X64_R11, m.a[i])
+    xe_mov_r(a, m, st, X64_RCX, m.b[i])
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_S, xe_trap(a, st, XE_T_SHIFT))
+    if which < 2:
+        a.alu_ri(X64_I_AND, X64_RCX, 31)
+    if which == 0 or which == 2:
+        a.shift_cl(X64_S_SHL, X64_R11)
+    else:
+        a.shift_cl(X64_S_SHR, X64_R11)
+    if which == 0:
+        a.shift_ri(X64_S_SHL, X64_R11, 32)
+        a.shift_ri(X64_S_SHR, X64_R11, 32)
+    xe_mov_to(a, m, st, m.d[i], X64_R11)
+
+def xe_stackop(a: X64Asm, e: TargetEnv, ssa: SsaBackend, m: XmFn, i: int) -> None:
+    """XM_STACKOP: the operands are pushed (first one deepest), the code generator of
+    the stack back end writes the instruction as it would inside one of its own
+    functions with exactly these operands on the stack (rsp is 16-byte aligned before
+    the pushes, like the stack back end's empty operand stack), and the one result is
+    popped. That code uses rax, rcx, rdx, r8 .. r11 and may call."""
+    at: int = m.arg_at[i]
+    n: int = m.arg_n[i]
+    k: int = 0
+    while k < n:
+        o: int = m.pool[at + k]
+        kind: int = xe_kind(m, o)
+        if kind == XE_REG:
+            a.push(xe_val(m, o))
+        elif kind == XE_MEM:
+            a.push_m(X64_RBP, xe_val(m, o))
+        else:
+            a.push_i(xe_val(m, o))
+        k += 1
+    so: int = m.imm[i]
+    what: int = ssa.so_kind[so]
+    if what == SSA_SO_SIZED:
+        problem: str = win_sx_emit(a, e, ssa.so_op[so], ssa.so_arg[so], n)
+        if problem != "" and ssa.emit_error == "":
+            ssa.emit_error = problem + " (in " + m.name + ")"
+    elif what == SSA_SO_CCALL:
+        if ssa.ffi_linux:
+            linux_ffi_emit_call(a, ssa.so_n1[so], n, ssa.so_arg[so])
+        else:
+            win_ffi_emit_call(a, e, ssa.so_n1[so], ssa.so_n1[so], n - ssa.so_n2[so], ssa.so_arg[so], ssa.so_n2[so] != 0, n)
+    d: int = m.d[i]
+    if d < 0:
+        a.alu_ri(X64_I_ADD, X64_RSP, 8)
+    elif m.v_reg[d] >= 0:
+        a.pop(m.v_reg[d])
+    else:
+        a.pop_m(X64_RBP, m.v_disp[d])
+
+def xe_cover(a: X64Asm, e: TargetEnv, ssa: SsaBackend, st: XeState, m: XmFn, i: int) -> None:
+    """Bytes for the machine instructions 38..79."""
+    op: int = m.op[i]
+    d: int = m.d[i]
+    if op == XM_RLOAD:
+        dr: int = xe_dreg(m, d)
+        a.load_rip(dr, m.imm[i])
+        xe_dfin(a, m, st, d, dr)
+    elif op == XM_RSTORE:
+        a.store_rip(m.imm[i], xe_in_reg(a, m, st, m.a[i]))
+    elif op == XM_STACKOP:
+        xe_stackop(a, e, ssa, m, i)
+    elif op == XM_MEM_ACCESS:
+        so: int = m.imm[i]
+        msg: int = ssa.so_n1[so]
+        trap: int = 0
+        while trap < len(st.mem_trap_rvas) and st.mem_trap_rvas[trap] != msg:
+            trap += 1
+        if trap == len(st.mem_trap_rvas):
+            st.mem_trap_rvas.append(msg)
+            st.mem_trap_labels.append(a.new_label())
+        base: int = xe_in_reg(a, m, st, m.a[i])
+        a.alu_rr(X64_TEST, base, base)
+        a.jcc(X64_CC_E, st.mem_trap_labels[trap])
+        width: str = ssa.so_arg[so]
+        if ssa.so_kind[so] == SSA_SO_READ:
+            reg: int = X64_R11
+            if d >= 0:
+                reg = xe_dreg(m, d)
+            win_ffi_load(a, reg, base, width)
+            if d >= 0:
+                xe_dfin(a, m, st, d, reg)
+        else:
+            src: int = m.b[i]
+            if xe_kind(m, src) == XE_REG:
+                win_ffi_store(a, base, xe_val(m, src), width)
+            else:
+                tmp: int = X64_R11
+                if base == X64_R11:
+                    tmp = m.v_reg[m.t[i]]
+                xe_mov_r(a, m, st, tmp, src)
+                win_ffi_store(a, base, tmp, width)
+            if d >= 0:
+                xe_mov_ri(a, xe_dreg(m, d), 0)
+                xe_dfin(a, m, st, d, xe_dreg(m, d))
+    elif op == XM_WSHIFT:
+        xe_wshift(a, st, m, i)
+    elif op == XM_FBITS:
+        dx: int = xe_x_dreg(m, d)
+        src: int = m.a[i]
+        sk: int = xe_kind(m, src)
+        if sk == XE_REG:
+            a.movq_xr(dx, xe_val(m, src))
+        elif sk == XE_MEM:
+            xe_x_rm(a, 0xF2, 0x10, dx, xe_val(m, src))
+        else:
+            xe_mov_ri(a, X64_R11, xe_val(m, src))
+            a.movq_xr(dx, X64_R11)
+        xe_x_dfin(a, m, d, dx)
+    elif op == XM_FWORD:
+        dr2: int = xe_dreg(m, d)
+        rx: int = xe_xreg(m, m.a[i])
+        if rx >= 0:
+            a.movq_rx(dr2, rx)
+        else:
+            a.load(dr2, X64_RBP, m.v_disp[m.a[i]])
+        xe_dfin(a, m, st, d, dr2)
+    elif op >= XM_FADD and op <= XM_FDIV:
+        xe_farith(a, st, m, i)
+    elif op == XM_FCMP:
+        xe_fcmp(a, m, st, i)
+    elif op == XM_ITOF:
+        dx2: int = xe_x_dreg(m, d)
+        a.cvtsi2sd(dx2, xe_in_reg(a, m, st, m.a[i]))
+        xe_x_dfin(a, m, d, dx2)
+    elif op == XM_FCALL:
+        # A C run-time function double -> double: argument and result in xmm0.
+        xe_x_load(a, m, 0, m.a[i])
+        a.call_rip(e.fl.rvas[m.imm[i]])
+        xe_x_dfin(a, m, d, 0)
+
+def xe_prologue(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn) -> None:
+    """The entry of every function this back end compiles: the frame and the
+    callee-saved registers it uses. (The one place for a stack probe.)"""
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    # ONO-0439: count the nested call (WIN_MAX_DEPTH); a frame of a page or more probes
+    # each page (both keep rcx, rdx, r8, r9). ONO-0466: not for the module-level code,
+    # as in win_cg_body.
+    if m.is_top == 0:
+        win_rt_depth_enter(a, e, X64_RAX)
+    win_rt_stack_sub(a, st.frame, X64_RAX, X64_R11)
+    k: int = 0
+    while k < len(m.saved):
+        a.store(X64_RBP, 0 - 8 * (k + 1), m.saved[k])
+        k += 1
+# --- end ONO-0441 ---
+
+def xe_ins(a: X64Asm, e: TargetEnv, ssa: SsaBackend, st: XeState, m: XmFn, i: int, bi: int) -> None:
+    """Bytes for machine instruction `i` of block `bi`."""
+    op: int = m.op[i]
+    d: int = m.d[i]
+    if op == XM_LOAD:
+        dr: int = xe_dreg(m, d)
+        a.load(dr, xe_in_reg(a, m, st, m.a[i]), m.imm[i])
+        xe_dfin(a, m, st, d, dr)
+    elif op == XM_CALL or op == XM_CALLI:
+        xe_call(a, e, st, m, i)
+    elif op == XM_NULLCHK:
+        if m.a[i] >= 0:
+            xe_test(a, m, st, m.a[i])
+            a.jcc(X64_CC_E, ssa.l_none)
+        elif xm_const_value(m, m.a[i]) == 0:
+            a.jmp(ssa.l_none)
+    elif op == XM_PARMOVE:
+        xe_parmove(a, st, m, i)
+    elif op == XM_JMP:
+        target: int = st.final[m.b_s0[bi]]
+        if target != st.after[bi]:
+            a.jmp(st.labels[target])
+    elif op == XM_CMPBR:
+        xe_cmp(a, m, st, m.a[i], m.b[i])
+        if st.select_join[bi] >= 0:
+            xe_select(a, st, m, bi, m.imm[i])
+        else:
+            xe_branch(a, st, m, bi, m.imm[i])
+    elif op == XM_TESTBR:
+        xe_test(a, m, st, m.a[i])
+        xe_branch(a, st, m, bi, m.imm[i])
+    elif op == XM_LEASTR:
+        dr2: int = xe_dreg(m, d)
+        a.lea_rip(dr2, ssa.string_rvas[m.imm[i]])
+        xe_dfin(a, m, st, d, dr2)
+    elif op == XM_RET:
+        xe_mov_r(a, m, st, X64_RAX, m.a[i])
+        k: int = 0
+        while k < len(m.saved):
+            a.load(m.saved[k], X64_RBP, 0 - 8 * (k + 1))
+            k += 1
+        if m.is_top == 0:  # ONO-0466: the module-level code does not count (win_cg_body)
+            win_rt_depth_leave(a, e, X64_RCX)  # ONO-0439
+        a.leave()
+        a.ret()
+    elif op == XM_STORE:
+        xe_store(a, m, st, i)
+    elif op == XM_ADD or op == XM_SUB or op == XM_IMUL or op == XM_AND or op == XM_OR or op == XM_XOR:
+        xe_alu(a, m, st, i)
+        # Checked int arithmetic: the last instruction that set the flags is the
+        # add / sub / imul itself (only moves follow it).
+        if m.aux[i] != 0:  # ONO-0441 (opt): proven not to overflow (ssa_range.tg)
+            pass
+        elif op == XM_ADD:
+            a.jcc(XE_CC_O, xe_trap(a, st, XE_T_OVF_ADD))
+        elif op == XM_SUB:
+            a.jcc(XE_CC_O, xe_trap(a, st, XE_T_OVF_SUB))
+        elif op == XM_IMUL:
+            a.jcc(XE_CC_O, xe_trap(a, st, XE_T_OVF_MUL))
+    elif op == XM_SETCC:
+        xe_cmp(a, m, st, m.a[i], m.b[i])
+        dr3: int = xe_dreg(m, d)
+        a.setcc(m.imm[i], dr3)
+        xe_dfin(a, m, st, d, dr3)
+    elif op == XM_LISTGET:
+        xe_list_get(a, st, m, i)
+    elif op == XM_LISTSET:
+        xe_list_set(a, st, m, i)
+    elif op == XM_GLOAD:
+        dr4: int = xe_dreg(m, d)
+        a.load_rip(dr4, ssa.globals_rva + 8 * m.imm[i])
+        xe_dfin(a, m, st, d, dr4)
+    elif op == XM_GSTORE:
+        a.store_rip(ssa.globals_rva + 8 * m.imm[i], xe_in_reg(a, m, st, m.a[i]))
+    elif op == XM_MOVI:
+        dr5: int = xe_dreg(m, d)
+        xe_mov_ri(a, dr5, m.imm[i])
+        xe_dfin(a, m, st, d, dr5)
+    elif op == XM_NEG or op == XM_NOT:
+        dr6: int = xe_dreg(m, d)
+        xe_mov_r(a, m, st, dr6, m.a[i])
+        if op == XM_NEG:
+            a.unary(X64_U_NEG, dr6)
+        else:
+            a.unary(X64_U_NOT, dr6)
+        xe_dfin(a, m, st, d, dr6)
+        if op == XM_NEG and m.aux[i] == 0:  # ONO-0441 (opt): aux = 1, proven not INT_MIN
+            # -INT_MIN: the message of '-', as in win_cg_line (`ineg`).
+            a.jcc(XE_CC_O, xe_trap(a, st, XE_T_OVF_SUB))
+    elif op == XM_BOOLNOT:
+        xe_test(a, m, st, m.a[i])
+        dr7: int = xe_dreg(m, d)
+        a.setcc(X64_CC_E, dr7)
+        xe_dfin(a, m, st, d, dr7)
+    elif op == XM_DIV or op == XM_MOD:
+        xe_divide(a, st, m, i)
+    elif op == XM_SHL or op == XM_SHR:
+        xe_shift(a, st, m, i)
+    elif op == XM_LOADB:
+        xe_loadb(a, m, st, i)
+    elif op == XM_ENTRY:
+        xe_entry(a, st, m, i)
+    elif op == XM_LEAFN:
+        dr8: int = xe_dreg(m, d)
+        a.lea_label(dr8, m.imm[i])
+        xe_dfin(a, m, st, d, dr8)
+    elif op == XM_FAIL:
+        xe_mov_r(a, m, st, X64_RCX, m.a[i])
+        a.jmp(e.l_fail)
+    elif op == XM_CHKU32:
+        xe_mov_r(a, m, st, X64_R11, m.a[i])
+        a.shift_ri(X64_S_SHR, X64_R11, 32)
+        a.jcc(X64_CC_NE, xe_trap(a, st, XE_T_U32))
+    elif op == XM_CHKSIGN:
+        xe_test(a, m, st, m.a[i])
+        if m.imm[i] == 0:
+            a.jcc(X64_CC_S, xe_trap(a, st, XE_T_U64))
+        else:
+            a.jcc(X64_CC_S, xe_trap(a, st, XE_T_TOINT))
+    elif op == XM_INSTOF:
+        done: int = a.new_label()
+        xe_mov_r(a, m, st, X64_R11, m.a[i])
+        a.alu_rr(X64_TEST, X64_R11, X64_R11)
+        a.jcc(X64_CC_E, done)
+        a.load(X64_R11, X64_R11, 8)
+        a.alu_ri(X64_I_SUB, X64_R11, m.imm[i])
+        a.alu_ri(X64_I_CMP, X64_R11, m.aux[i])
+        a.setcc(X64_CC_B, X64_R11)
+        a.bind(done)
+        xe_mov_to(a, m, st, d, X64_R11)
+    elif op >= XM_MULHI:  # ONO-0441 (opt): 80 and above
+        xe_opt_ins(a, st, m, i)
+    elif op >= XM_RLOAD:  # ONO-0441
+        xe_cover(a, e, ssa, st, m, i)
+
+# --- ONO-0441 (opt): the instructions the optimisation passes make ---
+def xe_opt_ins(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
+    op: int = m.op[i]
+    d: int = m.d[i]
+    if op == XM_BOUNDCHK:
+        # One unsigned compare: a negative index is a huge unsigned number.
+        xe_cmp(a, m, st, m.a[i], m.b[i])
+        a.jcc(X64_CC_AE, xe_trap(a, st, XE_T_INDEX))
+    elif op == XM_LOADX:
+        dr: int = xe_dreg(m, d)
+        xk: int = xe_kind(m, m.a[i])
+        yk: int = xe_kind(m, m.b[i])
+        if yk == XE_IMM:
+            a.load(dr, xe_in_reg(a, m, st, m.a[i]), 8 * xe_val(m, m.b[i]))
+        elif xk == XE_REG or (xk == XE_MEM and yk == XE_REG):
+            # Only one address component can need the scratch register.
+            base: int = xe_in_reg(a, m, st, m.a[i])
+            ix: int = xe_in_reg(a, m, st, m.b[i])
+            a.loadx(dr, base, ix, 3, 0)
+        else:
+            xe_mov_r(a, m, st, X64_R11, m.b[i])
+            a.shift_ri(X64_S_SHL, X64_R11, 3)
+            if xk == XE_REG:
+                a.alu_rr(X64_ADD, X64_R11, xe_val(m, m.a[i]))
+            elif xk == XE_IMM:
+                a.alu_ri(X64_I_ADD, X64_R11, xe_val(m, m.a[i]))
+            else:
+                a.op_rm(X64_ADD_RM, X64_R11, X64_RBP, xe_val(m, m.a[i]))
+            a.load(dr, X64_R11, 0)
+        xe_dfin(a, m, st, d, dr)
+    elif op == XM_STOREX:
+        t: int = m.v_reg[m.t[i]]
+        bk: int = xe_kind(m, m.a[i])
+        ik: int = xe_kind(m, m.b[i])
+        vk: int = xe_kind(m, m.c[i])
+        if ik != XE_IMM and (bk == XE_REG or ik == XE_REG):
+            # The allocated temporary can hold one spilled address component,
+            # leaving r11 available for a spilled value.
+            base2: int = xe_val(m, m.a[i])
+            ix2: int = xe_val(m, m.b[i])
+            if bk != XE_REG:
+                xe_mov_r(a, m, st, t, m.a[i])
+                base2 = t
+            elif ik != XE_REG:
+                xe_mov_r(a, m, st, t, m.b[i])
+                ix2 = t
+            if vk == XE_IMM:
+                xe_store_immx(a, base2, ix2, xe_val(m, m.c[i]))
+            else:
+                a.storex(base2, ix2, 3, 0, xe_in_reg(a, m, st, m.c[i]))
+        else:
+            # The address in the temporary, the value through r11.
+            if ik == XE_IMM:
+                xe_mov_r(a, m, st, t, m.a[i])
+                a.alu_ri(X64_I_ADD, t, 8 * xe_val(m, m.b[i]))
+            else:
+                xe_mov_r(a, m, st, X64_R11, m.b[i])
+                xe_mov_r(a, m, st, t, m.a[i])
+                a.leax(t, t, X64_R11, 3, 0)
+            if vk == XE_REG:
+                a.store(t, 0, xe_val(m, m.c[i]))
+            elif vk == XE_IMM:
+                a.store_imm(t, 0, xe_val(m, m.c[i]))
+            else:
+                a.load(X64_R11, X64_RBP, xe_val(m, m.c[i]))
+                a.store(t, 0, X64_R11)
+    elif op == XM_IDXFIX:
+        keep: int = a.new_label()
+        yk2: int = xe_kind(m, m.b[i])
+        dr2: int = xe_dreg(m, d)
+        # The length may die here and share the destination register.
+        # Preserve it until the negative-index path is resolved.
+        if yk2 == XE_REG and xe_val(m, m.b[i]) == dr2:
+            dr2 = X64_R11
+        xe_mov_r(a, m, st, dr2, m.a[i])
+        a.alu_rr(X64_TEST, dr2, dr2)
+        a.jcc(X64_CC_NS, keep)
+        if yk2 == XE_REG:
+            a.alu_rr(X64_ADD, dr2, xe_val(m, m.b[i]))
+        elif yk2 == XE_MEM:
+            a.op_rm(X64_ADD_RM, dr2, X64_RBP, xe_val(m, m.b[i]))
+        else:
+            a.alu_ri(X64_I_ADD, dr2, xe_val(m, m.b[i]))
+        a.bind(keep)
+        xe_mov_to(a, m, st, d, dr2)
+    elif op == XM_MULHI:
+        # One-operand imul: rdx:rax = rax * r11. Both operands are read first.
+        xe_mov_r(a, m, st, X64_R11, m.b[i])
+        xe_mov_r(a, m, st, X64_RAX, m.a[i])
+        a.unary(5, X64_R11)
+        xe_mov_to(a, m, st, d, X64_RDX)
+# --- end ONO-0441 (opt) ---
+
+def xe_select_move(m: XmFn, block: int) -> int:
+    """Return the sole copy offset, -2 for an empty edge, or -1 otherwise."""
+    first: int = m.b_first[block]
+    last: int = m.b_last[block]
+    if last == first + 1 and m.op[first] == XM_PARMOVE and m.arg_n[first] == 2 and m.op[last] == XM_JMP:
+        return m.arg_at[first]
+    if m.op[last] == XM_JMP:
+        if first == last or (last == first + 1 and m.op[first] == XM_PARMOVE and m.arg_n[first] == 0):
+            return -2
+    return -1
+
+
+def xe_select_edges(st: XeState, m: XmFn) -> None:
+    """Fold an integer compare with two private copy-only edges to one join.
+
+    Accept one immediate and one value already read by the compare. The
+    selected register is the destination assigned on both original edges.
+    Neither edge can trap, read new memory or perform another write.
+    """
+    count: int = len(m.b_first)
+    preds: list[int] = []
+    for k in range(count):
+        preds.append(0)
+    for k in range(count):
+        t: int = m.b_s0[k]
+        f: int = m.b_s1[k]
+        if t >= 0:
+            preds[t] += 1
+        if f >= 0:
+            preds[f] += 1
+    for block in range(count):
+        branch: int = m.b_last[block]
+        yes: int = m.b_s0[block]
+        no: int = m.b_s1[block]
+        if m.op[branch] != XM_CMPBR or yes <= 0 or no <= 0 or yes == no or preds[yes] != 1 or preds[no] != 1:
+            continue
+        join: int = m.b_s0[yes]
+        if join < 0 or join != m.b_s0[no]:
+            continue
+        y: int = xe_select_move(m, yes)
+        n: int = xe_select_move(m, no)
+        literal_at: int = y
+        other: int = n
+        side: int = 1
+        if y < 0 or m.pool[y + 1] >= 0:
+            literal_at = n
+            other = y
+            side = -1
+        if literal_at < 0 or other == -1 or m.pool[literal_at + 1] >= 0:
+            continue
+        result: int = m.pool[literal_at]
+        if xe_kind(m, result) != XE_REG:
+            continue
+        live: int = result
+        if other >= 0:
+            if m.pool[other] != result:
+                continue
+            live = m.pool[other + 1]
+        if live < 0 or (live != m.a[branch] and live != m.b[branch]):
+            continue
+        st.select_join[block] = join
+        st.select_literal[block] = side * (literal_at + 1)
+        st.select_live[block] = live
+        st.skip[yes] = 1
+        st.skip[no] = 1
+
+
+def xe_select(a: X64Asm, st: XeState, m: XmFn, bi: int, cc: int) -> None:
+    """With comparison flags live, choose the incoming value and transfer control."""
+    edge: int = st.select_literal[bi]
+    literal_at: int = edge - 1
+    choose: int = cc
+    if edge < 0:
+        literal_at = -edge - 1
+        choose = xe_cc_not(cc)
+    dst: int = xe_val(m, m.pool[literal_at])
+    xe_mov_r(a, m, st, dst, st.select_live[bi])
+    xe_mov_r(a, m, st, X64_R11, m.pool[literal_at + 1])
+    a.cmov_rr(choose, dst, X64_R11)
+    target: int = st.final[st.select_join[bi]]
+    if target != st.after[bi]:
+        a.jmp(st.labels[target])
+
+
+def xe_layout(st: XeState, m: XmFn, a: X64Asm, select_edges: bool) -> None:
+    """Labels, and the blocks that need no code: a block that only jumps
+    (its parallel move moves nothing) is skipped, and every reference to it
+    goes to where it jumps."""
+    nb: int = len(m.b_first)
+    bi: int = 0
+    while bi < nb:
+        st.labels.append(a.new_label())
+        forward: int = 0
+        if bi > 0 and m.b_s0[bi] >= 0 and m.b_s1[bi] < 0:
+            forward = 1
+            i: int = m.b_first[bi]
+            while i <= m.b_last[bi]:
+                if m.op[i] == XM_PARMOVE:
+                    if not xe_parmove_is_empty(m, i):
+                        forward = 0
+                elif m.op[i] != XM_JMP:
+                    forward = 0
+                i += 1
+        st.skip.append(forward)
+        st.final.append(bi)
+        st.after.append(-1)
+        st.select_join.append(-1)
+        st.select_literal.append(0)
+        st.select_live.append(-1)
+        bi += 1
+    if select_edges:
+        xe_select_edges(st, m)
+    # A chain of skipped blocks that never reaches code (an empty endless
+    # loop) is emitted after all.
+    bi = 0
+    while bi < nb:
+        if st.skip[bi] != 0:
+            t: int = bi
+            hops: int = 0
+            while st.skip[t] != 0 and hops <= nb:
+                t = m.b_s0[t]
+                hops += 1
+            if st.skip[t] != 0:
+                st.skip[bi] = 0
+        bi += 1
+    bi = 0
+    while bi < nb:
+        t2: int = bi
+        while st.skip[t2] != 0:
+            t2 = m.b_s0[t2]
+        st.final[bi] = t2
+        bi += 1
+    nxt: int = -1
+    bi = nb - 1
+    while bi >= 0:
+        st.after[bi] = nxt
+        if st.skip[bi] == 0:
+            nxt = bi
+        bi -= 1
+
+def xe_trap_message(e: TargetEnv, kind: int) -> int:
+    if kind == XE_T_FDIV:
+        return e.fl.msg_div
+    if kind == XE_T_DIV:
+        return e.msg_div
+    if kind == XE_T_INDEX:
+        return e.msg_index
+    if kind == XE_T_SHIFT:
+        return e.msg_shift
+    if kind == XE_T_SHL:
+        return e.msg_shl
+    if kind == XE_T_U32:
+        return e.msg_u32
+    if kind == XE_T_U64:
+        return e.msg_u64
+    if kind == XE_T_MOD:
+        return e.msg_mod
+    if kind >= XE_T_OVF_ADD:
+        # "trap: integer overflow in '+'" / '-' / '*' / '//': WIN_SX_M_ADD .. WIN_SX_M_DIV
+        # of win_sized.tg (0..3), the messages the stack back end's stubs print.
+        return e.sx_msgs[kind - XE_T_OVF_ADD]
+    return e.msg_to_int
+
+def xe_trap_is_exception(kind: int) -> bool:
+    """True for the run-time errors that are exceptions nobody catches (status 1,
+    win_rt_raise_with in win_codegen.tg); the others are traps (status 70)."""
+    # ONO-0481: a float division by zero is an uncaught ZeroDivisionError since ONO-0465.
+    return kind == XE_T_DIV or kind == XE_T_MOD or kind == XE_T_SHIFT or kind == XE_T_FDIV
+
+def xe_emit(a: X64Asm, e: TargetEnv, ssa: SsaBackend, m: XmFn) -> None:
+    """Appends the code of the allocated function `m` to `a`. The caller
+    has bound the function's label at the current position."""
+    st: XeState = XeState()
+    k: int = 0
+    while k < XE_T_COUNT:
+        st.traps.append(-1)
+        k += 1
+    xe_layout(st, m, a, (ssa.opt_off // SSA_OFF_THREAD) % 2 == 0)
+    out_area: int = 0
+    if m.has_call != 0:
+        out_area = 32
+        if m.max_args > 4:
+            out_area = 8 * m.max_args
+    st.frame = 8 * (len(m.saved) + m.slots) + out_area
+    if st.frame % 16 != 0:
+        st.frame += 8
+    xe_prologue(a, e, st, m)  # ONO-0441: one function, for the stack probe of ONO-0439
+    nb: int = len(m.b_first)
+    bi: int = 0
+    while bi < nb:
+        if st.skip[bi] == 0:
+            a.bind(st.labels[bi])
+            i: int = m.b_first[bi]
+            while i <= m.b_last[bi]:
+                # ONO-OPT-STOREFWD: the forwarding cache (st.fw_vreg / st.fw_reg) is
+                # valid only for the one instruction right after the one that set
+                # it. fw_armed is set inside xe_dfin / xe_mov_to exactly when this
+                # instruction (re)establishes it; otherwise it must not survive to
+                # the next instruction, since this one may have overwritten the
+                # cached register for an unrelated reason.
+                st.fw_armed = 0
+                xe_ins(a, e, ssa, st, m, i, bi)
+                if st.fw_armed == 0:
+                    st.fw_vreg = -1
+                i += 1
+        # A block boundary always clears the cache: a skipped block emits no
+        # bytes at all, and even an emitted block's fallthrough successor in
+        # the layout is not always its runtime successor, so nothing may carry
+        # a forwarding opportunity across it.
+        st.fw_vreg = -1
+        bi += 1
+    k = 0
+    while k < XE_T_COUNT:
+        if st.traps[k] >= 0:
+            a.bind(st.traps[k])
+            a.lea_rip(X64_RCX, xe_trap_message(e, k))
+            if xe_trap_is_exception(k):
+                a.jmp(e.l_fail1)
+            else:
+                a.jmp(e.l_fail)
+        k += 1
+    k = 0
+    while k < len(st.mem_trap_labels):
+        a.bind(st.mem_trap_labels[k])
+        win_rt_fail_with(a, e, st.mem_trap_rvas[k])
+        k += 1

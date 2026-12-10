@@ -1,0 +1,753 @@
+# Internal Linux x86-64 stream socket primitives for the native runtime.
+# This file emits fixed socket operations, never a caller-selected syscall.
+from win_x64 import X64Asm
+from win_x64 import X64_RAX, X64_RBX, X64_RCX, X64_RDX, X64_RSP, X64_RBP, X64_RSI, X64_RDI
+from win_x64 import X64_R8, X64_R9, X64_R10, X64_R12, X64_R13, X64_R14
+from win_x64 import X64_I_ADD, X64_I_SUB, X64_I_CMP, X64_I_AND, X64_I_OR, X64_ADD, X64_SUB, X64_CMP
+from win_x64 import X64_CC_E, X64_CC_NE, X64_CC_G, X64_CC_GE, X64_CC_L, X64_CC_LE
+from win_x64 import X64_S_SHL, X64_S_SHR, X64_U_DIV
+from win_x64 import X64_PACKUSWB, X64_PACKSSDW, X64_PAND, X64_PUNPCKLQDQ
+from win_runtime import TargetEnv, WIN_TAG_LIST, WIN_TAG_STR, win_rt_enter, win_rt_leave
+from linux_runtime2 import LINUX_SYS_CLOSE, linux_rt_file_path, linux_rt_file_path_release
+
+LINUX_TCP_MAX_IO: int = 4096
+LINUX_TCP_MAX_TIMEOUT: int = 60000
+
+def linux_tcp_check_fd(a: X64Asm, fd: int, invalid: int) -> None:
+    """Reject values Linux would silently truncate to a file descriptor."""
+    a.alu_ri(X64_I_CMP, fd, 0)
+    a.jcc(X64_CC_L, invalid)
+    a.alu_ri(X64_I_CMP, fd, 2147483647)
+    a.jcc(X64_CC_G, invalid)
+
+def linux_tcp_check_timeout(a: X64Asm, timeout: int, minimum: int, invalid: int) -> None:
+    """Bound the duration of a synchronous runtime operation."""
+    a.alu_ri(X64_I_CMP, timeout, minimum)
+    a.jcc(X64_CC_L, invalid)
+    a.alu_ri(X64_I_CMP, timeout, LINUX_TCP_MAX_TIMEOUT)
+    a.jcc(X64_CC_G, invalid)
+
+def linux_tcp_poll(a: X64Asm, fd: int, events: int, timeout: int, failed: int) -> None:
+    """Wait for readiness in a stack pollfd and preserve a negative kernel errno."""
+    a.store(X64_RBP, -88, fd)
+    a.store_byte_imm(X64_RBP, -84, events)
+    a.lea(X64_RDI, X64_RBP, -88)
+    a.mov_ri(X64_RSI, 1)  # poll one file descriptor
+    a.mov_rr(X64_RDX, timeout)
+    a.mov_ri(X64_RAX, 7)  # poll
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, failed)
+    ready: int = a.new_label()
+    a.jcc(X64_CC_G, ready)
+    a.mov_ri(X64_RAX, -110)  # ETIMEDOUT
+    a.jmp(failed)
+    a.bind(ready)
+
+def linux_socket_emit_connect(a: X64Asm, e: TargetEnv, unix_path: bool) -> None:
+    """Emit a nonblocking connection to a Unix pathname or IPv4 loopback port."""
+    if unix_path:
+        a.bind(e.l_linux_unix_connect)
+    else:
+        a.bind(e.l_linux_tcp_connect)
+    win_rt_enter(a)
+    invalid: int = a.new_label()
+    pending: int = a.new_label()
+    connected: int = a.new_label()
+    close_error: int = a.new_label()
+    done: int = a.new_label()
+    linux_tcp_check_timeout(a, X64_RDX, 1, invalid)
+    a.mov_rr(X64_R12, X64_RDX)
+    if unix_path:
+        # sockaddr_un contains a two-byte family and a 108-byte pathname.
+        # Keep the caller's list borrowed and terminate our copy on the stack.
+        a.alu_ri(X64_I_CMP, X64_RCX, 0)
+        a.jcc(X64_CC_E, invalid)
+        a.load(X64_RAX, X64_RCX, 0)
+        a.alu_ri(X64_I_CMP, X64_RAX, WIN_TAG_LIST)
+        a.jcc(X64_CC_NE, invalid)
+        a.load(X64_R14, X64_RCX, 8)
+        a.alu_ri(X64_I_CMP, X64_R14, 1)
+        a.jcc(X64_CC_L, invalid)
+        a.alu_ri(X64_I_CMP, X64_R14, 107)
+        a.jcc(X64_CC_G, invalid)
+        a.load(X64_RBX, X64_RCX, 24)
+        a.load(X64_RAX, X64_RBX, 0)
+        a.alu_ri(X64_I_CMP, X64_RAX, 47)  # absolute path
+        a.jcc(X64_CC_NE, invalid)
+        a.alu_ri(X64_I_SUB, X64_RSP, 112)
+        a.mov_rr(X64_R13, X64_RSP)
+        a.store_imm(X64_R13, 0, 1)  # AF_UNIX
+        a.mov_ri(X64_RCX, 0)
+        copy_path: int = a.new_label()
+        a.bind(copy_path)
+        a.loadx(X64_RAX, X64_RBX, X64_RCX, 3, 0)
+        a.alu_ri(X64_I_CMP, X64_RAX, 0)
+        a.jcc(X64_CC_E, invalid)  # no embedded NUL
+        a.leax(X64_RDX, X64_R13, X64_RCX, 0, 2)
+        a.store_byte(X64_RDX, 0, X64_RAX)
+        a.alu_ri(X64_I_ADD, X64_RCX, 1)
+        a.alu_rr(X64_CMP, X64_RCX, X64_R14)
+        a.jcc(X64_CC_L, copy_path)
+        a.leax(X64_RDX, X64_R13, X64_R14, 0, 2)
+        a.store_byte_imm(X64_RDX, 0, 0)
+        a.alu_ri(X64_I_ADD, X64_R14, 3)
+        a.mov_ri(X64_RDI, 1)
+    else:
+        a.alu_ri(X64_I_CMP, X64_RCX, 1)
+        a.jcc(X64_CC_L, invalid)
+        a.alu_ri(X64_I_CMP, X64_RCX, 65535)
+        a.jcc(X64_CC_G, invalid)
+        # sockaddr_in: AF_INET, big-endian port and 127.0.0.1.
+        a.store_imm(X64_RBP, -80, 2)
+        a.store_imm(X64_RBP, -72, 0)
+        a.store_byte(X64_RBP, -77, X64_RCX)
+        a.shift_ri(X64_S_SHR, X64_RCX, 8)
+        a.store_byte(X64_RBP, -78, X64_RCX)
+        a.store_byte_imm(X64_RBP, -76, 127)
+        a.store_byte_imm(X64_RBP, -73, 1)
+        a.lea(X64_R13, X64_RBP, -80)
+        a.mov_ri(X64_R14, 16)
+        a.mov_ri(X64_RDI, 2)
+    a.mov_ri(X64_RSI, 0x80801)  # SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC
+    a.mov_ri(X64_RDX, 0)
+    a.mov_ri(X64_RAX, 41)  # socket
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, done)
+    a.mov_rr(X64_RBX, X64_RAX)
+    if not unix_path:
+        # This internal TCP connector serves low-latency loopback IPC.
+        # Do not make a short command wait for ACK of the preceding command.
+        a.store_imm(X64_RBP, -64, 1)
+        a.mov_rr(X64_RDI, X64_RBX)
+        a.mov_ri(X64_RSI, 6)  # IPPROTO_TCP
+        a.mov_ri(X64_RDX, 1)  # TCP_NODELAY
+        a.lea(X64_R10, X64_RBP, -64)
+        a.mov_ri(X64_R8, 4)  # sizeof(int)
+        a.mov_ri(X64_RAX, 54)  # setsockopt
+        a.syscall()
+        a.alu_ri(X64_I_CMP, X64_RAX, 0)
+        a.jcc(X64_CC_L, close_error)
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.mov_rr(X64_RSI, X64_R13)
+    a.mov_rr(X64_RDX, X64_R14)
+    a.mov_ri(X64_RAX, 42)  # connect
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_E, connected)
+    a.alu_ri(X64_I_CMP, X64_RAX, -115)  # EINPROGRESS
+    a.jcc(X64_CC_E, pending)
+    a.jmp(close_error)
+    a.bind(pending)
+    linux_tcp_poll(a, X64_RBX, 4, X64_R12, close_error)  # POLLOUT
+    # Read SO_ERROR even if poll reported POLLERR or POLLHUP.
+    a.store_imm(X64_RBP, -64, 0)
+    a.store_imm(X64_RBP, -56, 4)
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.mov_ri(X64_RSI, 1)  # SOL_SOCKET
+    a.mov_ri(X64_RDX, 4)  # SO_ERROR
+    a.lea(X64_R10, X64_RBP, -64)
+    a.lea(X64_R8, X64_RBP, -56)
+    a.mov_ri(X64_RAX, 55)  # getsockopt
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, close_error)
+    a.load(X64_RDX, X64_RBP, -64)
+    a.alu_ri(X64_I_CMP, X64_RDX, 0)
+    a.jcc(X64_CC_E, connected)
+    a.mov_ri(X64_RAX, 0)
+    a.alu_rr(X64_SUB, X64_RAX, X64_RDX)
+    a.bind(close_error)
+    a.mov_rr(X64_R13, X64_RAX)
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.mov_ri(X64_RAX, LINUX_SYS_CLOSE)
+    a.syscall()
+    a.mov_rr(X64_RAX, X64_R13)
+    a.jmp(done)
+    a.bind(connected)
+    a.mov_rr(X64_RAX, X64_RBX)
+    a.jmp(done)
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -22)  # EINVAL
+    a.bind(done)
+    win_rt_leave(a)
+
+def linux_tcp_pack_send_buffer(a: X64Asm) -> None:
+    """Pack validated qword list cells into the byte scratch buffer.
+
+    R12 addresses the first cell, R13 holds 1..4096 cells and RSP
+    addresses separate scratch memory. SSE2 is part of x86-64. All
+    vector reads stay within complete blocks of eight cells.
+    """
+    packed: int = a.new_label()
+    scalar: int = a.new_label()
+    ready: int = a.new_label()
+    a.mov_ri(X64_RCX, 0)
+    a.mov_rr(X64_R10, X64_R13)
+    a.alu_ri(X64_I_AND, X64_R10, -8)
+    a.jcc(X64_CC_E, scalar)
+    a.mov_ri(X64_RAX, 0x000000FF000000FF)
+    a.movq_xr(3, X64_RAX)
+    a.packed_rr(X64_PUNPCKLQDQ, 3, 3)
+    a.bind(packed)
+    a.leax(X64_RSI, X64_R12, X64_RCX, 3, 0)
+    for half in range(2):
+        a.movdqu_load_at(half, X64_RSI, half * 32)
+        a.movdqu_load_at(2, X64_RSI, half * 32 + 16)
+        # Keep the low dword from each qword, then form one group of four.
+        a.pshufd(half, half, 0x88)
+        a.pshufd(2, 2, 0x88)
+        a.packed_rr(X64_PUNPCKLQDQ, half, 2)
+        # Mask first so the saturated packs are identical to truncation.
+        a.packed_rr(X64_PAND, half, 3)
+    a.packed_rr(X64_PACKSSDW, 0, 1)
+    a.packed_rr(X64_PACKUSWB, 0, 0)
+    a.movq_rx(X64_RDX, 0)
+    a.storex(X64_RSP, X64_RCX, 0, 0, X64_RDX)
+    a.alu_ri(X64_I_ADD, X64_RCX, 8)
+    a.alu_rr(X64_CMP, X64_RCX, X64_R10)
+    a.jcc(X64_CC_L, packed)
+    a.alu_rr(X64_CMP, X64_RCX, X64_R13)
+    a.jcc(X64_CC_GE, ready)
+    a.bind(scalar)
+    a.loadx(X64_RDX, X64_R12, X64_RCX, 3, 0)
+    a.leax(X64_RSI, X64_RSP, X64_RCX, 0, 0)
+    a.store_byte(X64_RSI, 0, X64_RDX)
+    a.alu_ri(X64_I_ADD, X64_RCX, 1)
+    a.alu_rr(X64_CMP, X64_RCX, X64_R13)
+    a.jcc(X64_CC_L, scalar)
+    a.bind(ready)
+
+
+def linux_tcp_emit_transfer(a: X64Asm, e: TargetEnv, sending: bool, positioned: bool = False) -> None:
+    """Emit bounded byte transfer for a socket or a file at an explicit offset."""
+    if positioned and sending:
+        a.bind(e.l_linux_file_write_from)
+    elif positioned:
+        a.bind(e.l_linux_file_read_into)
+    elif sending:
+        a.bind(e.l_linux_tcp_write_from)
+    else:
+        a.bind(e.l_linux_tcp_read_into)
+    win_rt_enter(a)
+    invalid: int = a.new_label()
+    invalid_fd: int = a.new_label()
+    done: int = a.new_label()
+    linux_tcp_check_fd(a, X64_RCX, invalid_fd)
+    if sending:
+        a.mov_rr(X64_R14, X64_R8)  # offset
+        a.mov_rr(X64_R13, X64_R9)  # count
+        a.load(X64_R9, X64_RBP, 48)  # fifth internal ABI argument: timeout
+    else:
+        a.mov_ri(X64_R14, 0)
+        a.mov_rr(X64_R13, X64_R8)
+    if positioned:
+        a.alu_ri(X64_I_CMP, X64_R9, 0)
+        a.jcc(X64_CC_L, invalid)
+        a.store(X64_RBP, -88, X64_R9)
+    else:
+        minimum_timeout: int = 0
+        if sending:
+            minimum_timeout = 1
+        linux_tcp_check_timeout(a, X64_R9, minimum_timeout, invalid)
+    a.alu_ri(X64_I_CMP, X64_R13, 1)
+    a.jcc(X64_CC_L, invalid)
+    a.alu_ri(X64_I_CMP, X64_R13, LINUX_TCP_MAX_IO)
+    a.jcc(X64_CC_G, invalid)
+    a.alu_ri(X64_I_CMP, X64_RDX, 0)
+    a.jcc(X64_CC_E, invalid)
+    a.load(X64_RAX, X64_RDX, 0)
+    a.alu_ri(X64_I_CMP, X64_RAX, WIN_TAG_LIST)
+    a.jcc(X64_CC_NE, invalid)
+    a.load(X64_RAX, X64_RDX, 8)
+    if sending:
+        a.alu_ri(X64_I_CMP, X64_R14, 0)
+        a.jcc(X64_CC_L, invalid)
+        a.alu_rr(X64_CMP, X64_R14, X64_RAX)
+        a.jcc(X64_CC_G, invalid)
+        a.alu_rr(X64_SUB, X64_RAX, X64_R14)
+    a.alu_rr(X64_CMP, X64_R13, X64_RAX)
+    a.jcc(X64_CC_G, invalid)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.load(X64_R12, X64_RDX, 24)
+    events: int = 1  # POLLIN
+    if sending:
+        a.leax(X64_R12, X64_R12, X64_R14, 3, 0)
+        events = 4  # POLLOUT
+    if not positioned:
+        linux_tcp_poll(a, X64_RBX, events, X64_R9, done)
+    a.alu_ri(X64_I_SUB, X64_RSP, LINUX_TCP_MAX_IO)
+    a.store_imm(X64_RSP, 0, 0)  # touch the additional stack page
+    if sending:
+        linux_tcp_pack_send_buffer(a)
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.mov_rr(X64_RSI, X64_RSP)
+    a.mov_rr(X64_RDX, X64_R13)
+    if positioned:
+        a.load(X64_R10, X64_RBP, -88)
+        syscall_number: int = 17  # pread64
+        if sending:
+            syscall_number = 18  # pwrite64
+        a.mov_ri(X64_RAX, syscall_number)
+        a.syscall()
+    else:
+        a.mov_ri(X64_R8, 0)
+        a.mov_ri(X64_R9, 0)
+        if sending:
+            a.mov_ri(X64_R10, 0x4040)  # MSG_DONTWAIT | MSG_NOSIGNAL
+            a.mov_ri(X64_RAX, 44)  # sendto
+        else:
+            a.mov_ri(X64_R10, 0x40)  # MSG_DONTWAIT if readiness changes
+            a.mov_ri(X64_RAX, 45)  # recvfrom
+        a.syscall()
+    if not sending:
+        a.alu_ri(X64_I_CMP, X64_RAX, 0)
+        a.jcc(X64_CC_LE, done)  # EOF or errno
+        copy_loop: int = a.new_label()
+        a.mov_ri(X64_RCX, 0)
+        a.bind(copy_loop)
+        a.load_bytex(X64_RDX, X64_RSP, X64_RCX, 0)
+        a.storex(X64_R12, X64_RCX, 3, 0, X64_RDX)
+        a.alu_ri(X64_I_ADD, X64_RCX, 1)
+        a.alu_rr(X64_CMP, X64_RCX, X64_RAX)
+        a.jcc(X64_CC_L, copy_loop)
+    a.jmp(done)
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -22)
+    a.jmp(done)
+    a.bind(invalid_fd)
+    a.mov_ri(X64_RAX, -9)  # EBADF
+    a.bind(done)
+    win_rt_leave(a)
+
+def linux_file_validate_path(a: X64Asm, path: int, invalid: int, too_long: int) -> None:
+    """Validate a borrowed string before converting it to a kernel pathname."""
+    scan: int = a.new_label()
+    checked: int = a.new_label()
+    a.alu_ri(X64_I_CMP, path, 0)
+    a.jcc(X64_CC_E, invalid)
+    a.load(X64_RAX, path, 0)
+    a.alu_ri(X64_I_AND, X64_RAX, 255)  # The low byte is the kind; upper bits cache UTF-8 metadata.
+    a.alu_ri(X64_I_CMP, X64_RAX, WIN_TAG_STR)
+    a.jcc(X64_CC_NE, invalid)
+    a.load(X64_RDX, path, 8)
+    a.alu_ri(X64_I_CMP, X64_RDX, 0)
+    a.jcc(X64_CC_L, invalid)
+    a.alu_ri(X64_I_CMP, X64_RDX, 4095)
+    a.jcc(X64_CC_G, too_long)
+    a.lea(X64_RSI, path, 16)
+    a.mov_ri(X64_RCX, 0)
+    a.bind(scan)
+    a.alu_rr(X64_CMP, X64_RCX, X64_RDX)
+    a.jcc(X64_CC_GE, checked)
+    a.load_bytex(X64_RAX, X64_RSI, X64_RCX, 0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_E, invalid)
+    a.alu_ri(X64_I_ADD, X64_RCX, 1)
+    a.jmp(scan)
+    a.bind(checked)
+
+
+def linux_file_emit_path_op(a: X64Asm, e: TargetEnv) -> None:
+    """Emit fixed open, existence, unlink and mkdir operations on a borrowed path."""
+    a.bind(e.l_linux_file_path_op)
+    win_rt_enter(a)
+    invalid: int = a.new_label()
+    too_long: int = a.new_label()
+    open_path: int = a.new_label()
+    writable: int = a.new_label()
+    directory: int = a.new_label()
+    nonblocking: int = a.new_label()
+    exclusive: int = a.new_label()
+    mkdir: int = a.new_label()
+    unlink: int = a.new_label()
+    syscall: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_ri(X64_I_CMP, X64_RDX, 0)
+    a.jcc(X64_CC_L, invalid)
+    a.alu_ri(X64_I_CMP, X64_RDX, 7)
+    a.jcc(X64_CC_G, invalid)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_RBX, X64_RCX)
+    linux_file_validate_path(a, X64_RBX, invalid, too_long)
+    linux_rt_file_path(a, e)
+    a.mov_ri(X64_RDI, -100)  # AT_FDCWD
+    a.mov_rr(X64_RSI, X64_R14)
+    a.mov_ri(X64_RDX, 0)
+    a.mov_ri(X64_R10, 0)
+    a.alu_ri(X64_I_CMP, X64_R12, 2)
+    a.jcc(X64_CC_LE, open_path)
+    a.alu_ri(X64_I_CMP, X64_R12, 7)
+    a.jcc(X64_CC_E, mkdir)
+    a.alu_ri(X64_I_CMP, X64_R12, 5)
+    a.jcc(X64_CC_GE, open_path)
+    a.alu_ri(X64_I_CMP, X64_R12, 3)
+    a.jcc(X64_CC_E, unlink)
+    a.mov_ri(X64_RAX, 269)  # faccessat(AT_FDCWD, path, F_OK)
+    a.jmp(syscall)
+    a.bind(unlink)
+    a.mov_ri(X64_RAX, 263)  # unlinkat with no flags
+    a.jmp(syscall)
+    a.bind(mkdir)
+    a.mov_ri(X64_RAX, 258)  # mkdirat
+    a.mov_ri(X64_RDX, 448)  # 0700
+    a.jmp(syscall)
+    a.bind(open_path)
+    a.mov_ri(X64_RAX, 257)  # openat
+    a.mov_ri(X64_RDX, 0x80000)  # O_CLOEXEC | O_RDONLY
+    a.alu_ri(X64_I_CMP, X64_R12, 1)
+    a.jcc(X64_CC_E, writable)
+    a.alu_ri(X64_I_CMP, X64_R12, 2)
+    a.jcc(X64_CC_E, directory)
+    a.alu_ri(X64_I_CMP, X64_R12, 5)
+    a.jcc(X64_CC_E, nonblocking)
+    a.alu_ri(X64_I_CMP, X64_R12, 6)
+    a.jcc(X64_CC_E, exclusive)
+    a.jmp(syscall)
+    a.bind(nonblocking)
+    a.mov_ri(X64_RDX, 0x80800)  # O_CLOEXEC | O_RDONLY | O_NONBLOCK
+    a.jmp(syscall)
+    a.bind(exclusive)
+    a.mov_ri(X64_RDX, 0x800c1)  # O_CLOEXEC | O_EXCL | O_CREAT | O_WRONLY
+    a.mov_ri(X64_R10, 384)  # 0600
+    a.jmp(syscall)
+    a.bind(writable)
+    a.mov_ri(X64_RDX, 0x80042)  # O_CLOEXEC | O_CREAT | O_RDWR; no truncation
+    a.mov_ri(X64_R10, 438)  # 0666, subject to the process umask
+    a.jmp(syscall)
+    a.bind(directory)
+    a.mov_ri(X64_RDX, 0x90000)  # O_CLOEXEC | O_DIRECTORY | O_RDONLY
+    a.bind(syscall)
+    a.syscall()
+    a.mov_rr(X64_R12, X64_RAX)
+    linux_rt_file_path_release(a, e)
+    a.mov_rr(X64_RAX, X64_R12)
+    a.jmp(done)
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -22)  # EINVAL
+    a.jmp(done)
+    a.bind(too_long)
+    a.mov_ri(X64_RAX, -36)  # ENAMETOOLONG
+    a.bind(done)
+    win_rt_leave(a)
+
+
+def linux_file_emit_publish(a: X64Asm, label: int, replace: bool) -> None:
+    """Emit same-filesystem publication of a staging file, optionally replacing its destination."""
+    a.bind(label)
+    win_rt_enter(a)
+    invalid: int = a.new_label()
+    too_long: int = a.new_label()
+    fallback: int = a.new_label()
+    done: int = a.new_label()
+    delete: int = a.new_label()
+    mkdir: int = a.new_label()
+    rmdir: int = a.new_label()
+    no_replace: int = a.new_label()
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    linux_file_validate_path(a, X64_RBX, invalid, too_long)
+    for page in range(2):
+        a.alu_ri(X64_I_SUB, X64_RSP, 4096)
+        a.store_imm(X64_RSP, 0, 0)
+    a.mov_rr(X64_RDI, X64_RSP)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.rep_movsb()
+    a.store_byte_imm(X64_RDI, 0, 0)
+    if replace:
+        a.alu_ri(X64_I_CMP, X64_R13, 0)
+        a.jcc(X64_CC_E, delete)
+        a.alu_ri(X64_I_CMP, X64_R13, 2)
+        a.jcc(X64_CC_E, mkdir)
+        a.alu_ri(X64_I_CMP, X64_R13, 3)
+        a.jcc(X64_CC_E, rmdir)
+    linux_file_validate_path(a, X64_R12, invalid, too_long)
+    a.lea(X64_RDI, X64_RSP, 4096)
+    a.lea(X64_RSI, X64_R12, 16)
+    a.load(X64_RCX, X64_R12, 8)
+    a.rep_movsb()
+    a.store_byte_imm(X64_RDI, 0, 0)
+    if replace:
+        a.alu_ri(X64_I_CMP, X64_R13, 4)
+        a.jcc(X64_CC_E, no_replace)
+        a.mov_rr(X64_RDI, X64_RSP)
+        a.lea(X64_RSI, X64_RSP, 4096)
+        a.mov_ri(X64_RAX, 82)  # rename
+        a.syscall()
+        a.jmp(done)
+    a.bind(no_replace)
+    a.mov_ri(X64_RDI, -100)  # AT_FDCWD
+    a.mov_rr(X64_RSI, X64_RSP)
+    a.mov_ri(X64_RDX, -100)
+    a.lea(X64_R10, X64_RSP, 4096)
+    a.mov_ri(X64_R8, 1)  # RENAME_NOREPLACE
+    a.mov_ri(X64_RAX, 316)  # renameat2
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, -22)  # EINVAL for unsupported flags (DrvFS)
+    a.jcc(X64_CC_E, fallback)
+    a.alu_ri(X64_I_CMP, X64_RAX, -38)  # ENOSYS
+    a.jcc(X64_CC_E, fallback)
+    a.alu_ri(X64_I_CMP, X64_RAX, -95)  # EOPNOTSUPP
+    a.jcc(X64_CC_NE, done)
+    a.bind(fallback)
+    if replace:
+        # A package is published as a directory. A plain rename cannot replace
+        # the nonempty directory from a completed install on older filesystems.
+        a.mov_rr(X64_RDI, X64_RSP)
+        a.lea(X64_RSI, X64_RSP, 4096)
+        a.mov_ri(X64_RAX, 82)
+        a.syscall()
+        a.jmp(done)
+    # The hard link publishes atomically with the same no-clobber guarantee.
+    a.mov_ri(X64_R8, 0)
+    a.mov_ri(X64_RAX, 265)  # linkat
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_NE, done)
+    a.mov_ri(X64_RDX, 0)
+    a.mov_ri(X64_RAX, 263)  # unlinkat the private source
+    a.syscall()
+    # The destination is published even when removing the old link fails.
+    a.mov_ri(X64_RAX, 0)
+    a.jmp(done)
+    a.bind(delete)
+    a.mov_rr(X64_RDI, X64_RSP)
+    a.mov_ri(X64_RAX, 87)  # unlink
+    a.syscall()
+    a.jmp(done)
+    a.bind(mkdir)
+    a.mov_rr(X64_RDI, X64_RSP)
+    a.mov_ri(X64_RSI, 448)  # mode 0700
+    a.mov_ri(X64_RAX, 83)
+    a.syscall()
+    a.jmp(done)
+    a.bind(rmdir)
+    a.mov_rr(X64_RDI, X64_RSP)
+    a.mov_ri(X64_RAX, 84)
+    a.syscall()
+    a.jmp(done)
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -22)
+    a.jmp(done)
+    a.bind(too_long)
+    a.mov_ri(X64_RAX, -36)
+    a.bind(done)
+    win_rt_leave(a)
+
+
+def linux_emit_lock_io(a: X64Asm, e: TargetEnv) -> None:
+    """Emit private process identity and same-filesystem rename calls when needed."""
+    if e.l_host_pid != 0:
+        a.bind(e.l_host_pid)
+        a.mov_ri(X64_RAX, 39)  # getpid
+        a.syscall()
+        a.ret()
+    if e.l_host_replace != 0:
+        linux_file_emit_publish(a, e.l_host_replace, True)
+
+
+def linux_file_emit_handle_op(a: X64Asm, e: TargetEnv) -> None:
+    """Emit the finite close, sync, resize, lock and regular-file metadata operations."""
+    a.bind(e.l_linux_file_handle_op)
+    win_rt_enter(a)
+    invalid_fd: int = a.new_label()
+    invalid: int = a.new_label()
+    close: int = a.new_label()
+    sync: int = a.new_label()
+    resize: int = a.new_label()
+    lock: int = a.new_label()
+    stat: int = a.new_label()
+    mtime: int = a.new_label()
+    syscall: int = a.new_label()
+    done: int = a.new_label()
+    linux_tcp_check_fd(a, X64_RCX, invalid_fd)
+    a.mov_rr(X64_RDI, X64_RCX)
+    a.mov_rr(X64_RSI, X64_R8)
+    a.alu_ri(X64_I_CMP, X64_RDX, 0)
+    a.jcc(X64_CC_E, close)
+    a.alu_ri(X64_I_CMP, X64_RDX, 1)
+    a.jcc(X64_CC_E, sync)
+    a.alu_ri(X64_I_CMP, X64_RDX, 2)
+    a.jcc(X64_CC_E, resize)
+    a.alu_ri(X64_I_CMP, X64_RDX, 4)
+    a.jcc(X64_CC_E, stat)
+    a.alu_ri(X64_I_CMP, X64_RDX, 5)
+    a.jcc(X64_CC_E, stat)
+    a.alu_ri(X64_I_CMP, X64_RDX, 3)
+    a.jcc(X64_CC_NE, invalid)
+    lock_operations: list[int] = [1, 2, 5, 6, 8]
+    for operation in lock_operations:
+        a.alu_ri(X64_I_CMP, X64_RSI, operation)
+        a.jcc(X64_CC_E, lock)
+    a.jmp(invalid)
+    a.bind(close)
+    a.mov_ri(X64_RAX, LINUX_SYS_CLOSE)
+    a.jmp(syscall)
+    a.bind(sync)
+    a.mov_ri(X64_RAX, 74)  # fsync
+    a.jmp(syscall)
+    a.bind(resize)
+    a.alu_ri(X64_I_CMP, X64_RSI, 0)
+    a.jcc(X64_CC_L, invalid)
+    a.mov_ri(X64_RAX, 77)  # ftruncate
+    a.jmp(syscall)
+    a.bind(lock)
+    a.mov_ri(X64_RAX, 73)  # flock
+    a.bind(syscall)
+    a.syscall()
+    a.jmp(done)
+    a.bind(stat)
+    a.alu_ri(X64_I_CMP, X64_RSI, 0)
+    a.jcc(X64_CC_NE, invalid)
+    a.mov_rr(X64_R12, X64_RDX)
+    # Linux x86-64 UAPI stat is 144 bytes with st_mode at 24 and st_size at 48.
+    # Keep it below the saved registers, and leave the file offset untouched.
+    a.alu_ri(X64_I_SUB, X64_RSP, 144)
+    a.mov_rr(X64_RSI, X64_RSP)
+    a.mov_ri(X64_RAX, 5)  # fstat
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_NE, done)
+    a.load(X64_RDX, X64_RSP, 24)
+    a.alu_ri(X64_I_AND, X64_RDX, 0xf000)  # S_IFMT
+    a.alu_ri(X64_I_CMP, X64_RDX, 0x8000)  # S_IFREG
+    a.jcc(X64_CC_NE, invalid)
+    a.alu_ri(X64_I_CMP, X64_R12, 5)
+    a.jcc(X64_CC_E, mtime)
+    a.load(X64_RAX, X64_RSP, 48)
+    a.jmp(done)
+    a.bind(mtime)
+    a.load(X64_RAX, X64_RSP, 88)
+    # Callers transporting timestamps treat a negative result as an error.
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, invalid)
+    a.jmp(done)
+    a.bind(invalid_fd)
+    a.mov_ri(X64_RAX, -9)  # EBADF
+    a.jmp(done)
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -22)  # EINVAL
+    a.bind(done)
+    win_rt_leave(a)
+
+def linux_tcp_emit_close(a: X64Asm, e: TargetEnv) -> None:
+    """Emit one close without retry, so a reused descriptor cannot be closed."""
+    a.bind(e.l_linux_tcp_close)
+    win_rt_enter(a)
+    invalid: int = a.new_label()
+    linux_tcp_check_fd(a, X64_RCX, invalid)
+    a.mov_rr(X64_RDI, X64_RCX)
+    a.mov_ri(X64_RAX, LINUX_SYS_CLOSE)
+    a.syscall()
+    win_rt_leave(a)
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -9)
+    win_rt_leave(a)
+
+def linux_socket_emit_poll_read(a: X64Asm, e: TargetEnv) -> None:
+    """Emit a bounded poll of two borrowed descriptors and return a readiness mask."""
+    a.bind(e.l_linux_poll_read)
+    win_rt_enter(a)
+    invalid_fd: int = a.new_label()
+    invalid_timeout: int = a.new_label()
+    setup: int = a.new_label()
+    done: int = a.new_label()
+    linux_tcp_check_fd(a, X64_RCX, invalid_fd)
+    # A second descriptor of -1 is ignored by poll, allowing startup with one socket.
+    a.alu_ri(X64_I_CMP, X64_RDX, -1)
+    a.jcc(X64_CC_E, setup)
+    linux_tcp_check_fd(a, X64_RDX, invalid_fd)
+    a.bind(setup)
+    linux_tcp_check_timeout(a, X64_R8, 0, invalid_timeout)
+    # Two consecutive pollfd records, each with int fd, short events, short revents.
+    a.store(X64_RBP, -88, X64_RCX)
+    a.store_byte_imm(X64_RBP, -84, 1)
+    a.shift_ri(X64_S_SHL, X64_RDX, 32)
+    a.shift_ri(X64_S_SHR, X64_RDX, 32)  # zero the upper half even for fd -1
+    a.store(X64_RBP, -80, X64_RDX)
+    a.store_byte_imm(X64_RBP, -76, 1)
+    a.lea(X64_RDI, X64_RBP, -88)
+    a.mov_ri(X64_RSI, 2)
+    a.mov_rr(X64_RDX, X64_R8)
+    a.mov_ri(X64_RAX, 7)  # poll
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_LE, done)
+    a.mov_ri(X64_RAX, 0)
+    for index in range(2):
+        next_fd: int = a.new_label()
+        a.load_byte(X64_RCX, X64_RBP, -82 + 8 * index)
+        a.mov_rr(X64_RDX, X64_RCX)
+        a.alu_ri(X64_I_AND, X64_RDX, 0x20)  # POLLNVAL
+        a.jcc(X64_CC_NE, invalid_fd)
+        a.alu_ri(X64_I_AND, X64_RCX, 0x19)  # POLLIN | POLLERR | POLLHUP
+        a.jcc(X64_CC_E, next_fd)
+        a.alu_ri(X64_I_OR, X64_RAX, 1 << index)
+        a.bind(next_fd)
+    a.jmp(done)
+    a.bind(invalid_fd)
+    a.mov_ri(X64_RAX, -9)
+    a.jmp(done)
+    a.bind(invalid_timeout)
+    a.mov_ri(X64_RAX, -22)
+    a.bind(done)
+    win_rt_leave(a)
+
+def linux_emit_monotonic_ms(a: X64Asm, e: TargetEnv) -> None:
+    """Emit CLOCK_MONOTONIC as integer milliseconds, or the kernel errno."""
+    a.bind(e.l_linux_monotonic_ms)
+    win_rt_enter(a)
+    done: int = a.new_label()
+    a.mov_ri(X64_RDI, 1)  # CLOCK_MONOTONIC
+    a.lea(X64_RSI, X64_RBP, -88)
+    a.mov_ri(X64_RAX, 228)  # clock_gettime
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, done)
+    # Linux monotonic seconds are nonnegative and bounded by the signed
+    # nanosecond clock range. Converting to milliseconds fits in an int.
+    a.load(X64_RAX, X64_RBP, -80)
+    a.mov_ri(X64_RDX, 0)
+    a.mov_ri(X64_RCX, 1000000)
+    a.unary(X64_U_DIV, X64_RCX)
+    a.load(X64_RDX, X64_RBP, -88)
+    a.mov_ri(X64_RCX, 1000)
+    a.imul_rr(X64_RDX, X64_RCX)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RDX)
+    a.bind(done)
+    win_rt_leave(a)
+
+def linux_tcp_declare(a: X64Asm, e: TargetEnv, lines: list[str]) -> None:
+    """Reserve code labels only for operations referenced by this image."""
+    for line in lines:
+        if line == "call __rt_linux_tcp_connect 2" and e.l_linux_tcp_connect == 0:
+            e.l_linux_tcp_connect = a.new_label()
+        elif line == "call __rt_linux_unix_connect 2" and e.l_linux_unix_connect == 0:
+            e.l_linux_unix_connect = a.new_label()
+        elif line == "call __rt_linux_tcp_read_into 4" and e.l_linux_tcp_read_into == 0:
+            e.l_linux_tcp_read_into = a.new_label()
+        elif line == "call __rt_linux_tcp_write_from 5" and e.l_linux_tcp_write_from == 0:
+            e.l_linux_tcp_write_from = a.new_label()
+        elif line == "call __rt_linux_file_read_into 4" and e.l_linux_file_read_into == 0:
+            e.l_linux_file_read_into = a.new_label()
+        elif line == "call __rt_linux_file_write_from 5" and e.l_linux_file_write_from == 0:
+            e.l_linux_file_write_from = a.new_label()
+        elif line == "call __rt_linux_file_path_op 2" and e.l_linux_file_path_op == 0:
+            e.l_linux_file_path_op = a.new_label()
+        elif line == "call __rt_linux_file_publish 2" and e.l_linux_file_publish == 0:
+            e.l_linux_file_publish = a.new_label()
+        elif line == "call __rt_linux_file_handle_op 3" and e.l_linux_file_handle_op == 0:
+            e.l_linux_file_handle_op = a.new_label()
+        elif line == "call __rt_linux_tcp_close 1" and e.l_linux_tcp_close == 0:
+            e.l_linux_tcp_close = a.new_label()
+        elif line == "call __rt_linux_poll_read 3" and e.l_linux_poll_read == 0:
+            e.l_linux_poll_read = a.new_label()
+        elif (line == "call __rt_linux_monotonic_ms 0" or line == "call __rt_host_monotonic_ms 0") and e.l_linux_monotonic_ms == 0:
+            e.l_linux_monotonic_ms = a.new_label()
+        elif line == "call __rt_host_pid 0" and e.l_host_pid == 0:
+            e.l_host_pid = a.new_label()
+        elif line == "call __rt_host_replace 3" and e.l_host_replace == 0:
+            e.l_host_replace = a.new_label()

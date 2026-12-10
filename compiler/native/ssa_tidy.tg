@@ -1,0 +1,377 @@
+# compiler/native/ssa_tidy.tg
+#
+# Tidying the block graph (ONO-0441, `--ssa-no-thread`). The other passes
+# leave shapes behind that cost jumps and moves at run time and hide facts
+# from each other: an inlined `return a and b` arrives as a block parameter
+# that is a constant on every path and is branched on right away; a folded
+# branch leaves a block that is entered from one place only. Four steps,
+# repeated while one of them changes something (at most SSA_TIDY_ROUNDS):
+#
+#   fold     `br c` with a constant c becomes a jump
+#   merge    a block entered only by the jump of one block, and without
+#            parameters, is appended to that block
+#   thread   a block that is only `br p`, p its parameter, entered only by
+#            jumps that all pass a constant for p: each jump goes straight to
+#            the side its constant selects, the block disappears
+#   forward  a block that is only a jump, entered only by jumps: each of them
+#            goes straight to the target (not when the target is entered by a
+#            jump from further down, which is how the first block of a loop
+#            looks: it would lose the single block in front of the loop)
+#   then the blocks that cannot be reached any more are dropped.
+#
+# Nothing is computed, moved across an effect, or removed except jumps and
+# empty blocks; instructions this file does not know are carried along
+# untouched (only JUMP and BR hold block numbers).
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `Ssa`.
+
+from ssa_ir import SsaFn
+from ssa_ir import SSA_NOP, SSA_CONST, SSA_PARAM, SSA_JUMP, SSA_BR
+from ssa_ir import SSA_B_LABEL
+
+SSA_TIDY_ROUNDS: int = 4
+
+class SsaTidy:
+    pos: list[int]       # place of the block in the layout, -1 = not in it
+    njump: list[int]     # jumps that enter the block
+    nbr: list[int]       # branch sides that enter the block
+    back: list[int]      # 1 = entered from a block at or below it in the layout
+    pj_at: list[int]
+    pj_n: list[int]
+    pj: list[int]        # the jumps that enter block b: pj[pj_at[b] .. + pj_n[b]]
+    uses: list[int]      # per value: how many operands name it
+    dead: list[int]
+    hot: list[int]       # 1 = a jump was pointed at the block in this round: its tables are stale
+    work: list[int]
+
+    def __init__(self) -> None:
+        self.pos = []
+        self.njump = []
+        self.nbr = []
+        self.back = []
+        self.pj_at = []
+        self.pj_n = []
+        self.pj = []
+        self.uses = []
+        self.dead = []
+        self.hot = []
+        self.work = []
+
+def ssa_tidy_fill(xs: list[int], n: int, value: int) -> None:
+    """Makes `xs` a list of n times `value`."""
+    k: int = 0
+    while k < len(xs) and k < n:
+        xs[k] = value
+        k += 1
+    while len(xs) < n:
+        xs.append(value)
+
+def ssa_tidy_scan(f: SsaFn, st: SsaTidy) -> None:
+    """Fills the tables of `st` from the layout."""
+    nb: int = len(f.b_head)
+    ssa_tidy_fill(st.pos, nb, -1)
+    ssa_tidy_fill(st.njump, nb, 0)
+    ssa_tidy_fill(st.nbr, nb, 0)
+    ssa_tidy_fill(st.back, nb, 0)
+    ssa_tidy_fill(st.pj_at, nb, 0)
+    ssa_tidy_fill(st.pj_n, nb, 0)
+    ssa_tidy_fill(st.dead, nb, 0)
+    ssa_tidy_fill(st.hot, nb, 0)
+    ssa_tidy_fill(st.uses, len(f.op), 0)
+    k: int = 0
+    while k < len(f.order):
+        st.pos[f.order[k]] = k
+        k += 1
+    k = 0
+    while k < len(f.order):
+        b: int = f.order[k]
+        i: int = f.b_head[b]
+        while i >= 0:
+            op: int = f.op[i]
+            if op == SSA_JUMP:
+                t: int = f.imm[i]
+                st.njump[t] = st.njump[t] + 1
+                if st.pos[t] <= k:
+                    st.back[t] = 1
+                a: int = 0
+                while a < f.arg_n[i]:
+                    if a < f.b_np[t] and f.bparams[f.b_pat[t] + a] >= 0:
+                        v: int = f.pool[f.arg_at[i] + a]
+                        st.uses[v] = st.uses[v] + 1
+                    a += 1
+            elif op != SSA_NOP:
+                if op == SSA_BR:
+                    st.nbr[f.imm[i]] = st.nbr[f.imm[i]] + 1
+                    st.nbr[f.aux[i]] = st.nbr[f.aux[i]] + 1
+                    if st.pos[f.imm[i]] <= k:
+                        st.back[f.imm[i]] = 1
+                    if st.pos[f.aux[i]] <= k:
+                        st.back[f.aux[i]] = 1
+                a2: int = 0
+                while a2 < f.arg_n[i]:
+                    v2: int = f.pool[f.arg_at[i] + a2]
+                    st.uses[v2] = st.uses[v2] + 1
+                    a2 += 1
+            i = f.nxt[i]
+        k += 1
+    total: int = 0
+    b2: int = 0
+    while b2 < nb:
+        st.pj_at[b2] = total
+        total += st.njump[b2]
+        b2 += 1
+    ssa_tidy_fill(st.pj, total, -1)
+    k = 0
+    while k < len(f.order):
+        t2: int = f.b_tail[f.order[k]]
+        if t2 >= 0 and f.op[t2] == SSA_JUMP:
+            to: int = f.imm[t2]
+            st.pj[st.pj_at[to] + st.pj_n[to]] = t2
+            st.pj_n[to] = st.pj_n[to] + 1
+        k += 1
+
+def ssa_tidy_fold(f: SsaFn) -> bool:
+    """`br` on a constant becomes a jump."""
+    did: bool = False
+    k: int = 0
+    while k < len(f.order):
+        t: int = f.b_tail[f.order[k]]
+        if t >= 0 and f.op[t] == SSA_BR:
+            c: int = f.pool[f.arg_at[t]]
+            if f.op[c] == SSA_CONST:
+                taken: int = f.aux[t]
+                if f.imm[c] != 0:
+                    taken = f.imm[t]
+                f.op[t] = SSA_JUMP
+                f.imm[t] = taken
+                f.aux[t] = 0
+                f.arg_n[t] = 0
+                did = True
+        k += 1
+    return did
+
+def ssa_tidy_bare(f: SsaFn, b: int) -> bool:
+    """True when block `b` has no live parameter."""
+    k: int = 0
+    while k < f.b_np[b]:
+        if f.bparams[f.b_pat[b] + k] >= 0:
+            return False
+        k += 1
+    return True
+
+def ssa_tidy_only(f: SsaFn, b: int) -> int:
+    """The last instruction of `b` when it is the only one, else -1."""
+    i: int = f.b_head[b]
+    while i >= 0 and f.op[i] == SSA_NOP:
+        i = f.nxt[i]
+    if i >= 0 and i == f.b_tail[b]:
+        return i
+    return -1
+
+def ssa_tidy_merge(f: SsaFn, st: SsaTidy) -> bool:
+    did: bool = False
+    entry: int = f.order[0]
+    k: int = 0
+    while k < len(f.order):
+        x: int = f.order[k]
+        if st.dead[x] == 0:
+            known: bool = False
+            prev: int = -1
+            more: bool = True
+            while more:
+                more = False
+                t: int = f.b_tail[x]
+                if t >= 0 and f.op[t] == SSA_JUMP:
+                    y: int = f.imm[t]
+                    if y != x and y != entry and st.dead[y] == 0 and st.pos[y] >= 0 and st.njump[y] == 1 and st.nbr[y] == 0 and ssa_tidy_bare(f, y):
+                        if not known:
+                            i: int = f.b_head[x]
+                            while i >= 0 and i != t:
+                                prev = i
+                                i = f.nxt[i]
+                            known = True
+                        # The instruction in front of the last one of y, for the next turn.
+                        yprev: int = -1
+                        j: int = f.b_head[y]
+                        while j >= 0:
+                            f.blk[j] = x
+                            if f.nxt[j] >= 0:
+                                yprev = j
+                            j = f.nxt[j]
+                        f.op[t] = SSA_NOP
+                        f.arg_n[t] = 0
+                        if prev < 0:
+                            f.b_head[x] = f.b_head[y]
+                        else:
+                            f.nxt[prev] = f.b_head[y]
+                        f.b_tail[x] = f.b_tail[y]
+                        if yprev >= 0:
+                            prev = yprev
+                        f.b_head[y] = -1
+                        f.b_tail[y] = -1
+                        st.dead[y] = 1
+                        did = True
+                        more = True
+        k += 1
+    return did
+
+def ssa_tidy_thread(f: SsaFn, st: SsaTidy) -> bool:
+    did: bool = False
+    entry: int = f.order[0]
+    k: int = 0
+    while k < len(f.order):
+        x: int = f.order[k]
+        if st.dead[x] == 0 and st.hot[x] == 0 and x != entry and st.nbr[x] == 0 and st.njump[x] >= 1 and st.njump[x] == st.pj_n[x]:
+            t: int = ssa_tidy_only(f, x)
+            if t >= 0 and f.op[t] == SSA_BR:
+                cond: int = f.pool[f.arg_at[t]]
+                yes: int = f.imm[t]
+                no: int = f.aux[t]
+                ok: bool = f.op[cond] == SSA_PARAM and f.blk[cond] == x and st.uses[cond] == 1
+                ok = ok and yes != no and f.b_np[yes] == 0 and f.b_np[no] == 0
+                slot: int = 0
+                if ok:
+                    slot = f.imm[cond]
+                    p: int = 0
+                    while p < f.b_np[x]:
+                        q: int = f.bparams[f.b_pat[x] + p]
+                        if q >= 0 and q != cond and st.uses[q] != 0:
+                            ok = False
+                        p += 1
+                j: int = 0
+                while ok and j < st.pj_n[x]:
+                    pj: int = st.pj[st.pj_at[x] + j]
+                    if f.op[pj] != SSA_JUMP or f.imm[pj] != x or f.arg_n[pj] <= slot or st.dead[f.blk[pj]] != 0:
+                        ok = False
+                    elif f.op[f.pool[f.arg_at[pj] + slot]] != SSA_CONST:
+                        ok = False
+                    j += 1
+                if ok:
+                    j = 0
+                    while j < st.pj_n[x]:
+                        pj2: int = st.pj[st.pj_at[x] + j]
+                        if f.imm[f.pool[f.arg_at[pj2] + slot]] != 0:
+                            f.imm[pj2] = yes
+                        else:
+                            f.imm[pj2] = no
+                        f.arg_n[pj2] = 0
+                        j += 1
+                    f.b_kind[yes] = SSA_B_LABEL
+                    f.b_kind[no] = SSA_B_LABEL
+                    st.hot[yes] = 1
+                    st.hot[no] = 1
+                    st.dead[x] = 1
+                    did = True
+            elif t >= 0 and f.op[t] == SSA_JUMP:
+                z: int = f.imm[t]
+                ok2: bool = z != x and st.back[z] == 0 and st.back[x] == 0 and st.dead[z] == 0
+                # Every use of a parameter of x must be an argument of this jump.
+                if ok2:
+                    a: int = 0
+                    while a < f.arg_n[t]:
+                        v: int = f.pool[f.arg_at[t] + a]
+                        if f.op[v] == SSA_PARAM and f.blk[v] == x:
+                            if a < f.b_np[z] and f.bparams[f.b_pat[z] + a] >= 0:
+                                st.uses[v] = st.uses[v] - 1
+                        a += 1
+                    p2: int = 0
+                    while p2 < f.b_np[x]:
+                        q2: int = f.bparams[f.b_pat[x] + p2]
+                        if q2 >= 0 and st.uses[q2] != 0:
+                            ok2 = False
+                        p2 += 1
+                    a = 0
+                    while a < f.arg_n[t]:
+                        v3: int = f.pool[f.arg_at[t] + a]
+                        if f.op[v3] == SSA_PARAM and f.blk[v3] == x:
+                            if a < f.b_np[z] and f.bparams[f.b_pat[z] + a] >= 0:
+                                st.uses[v3] = st.uses[v3] + 1
+                        a += 1
+                j2: int = 0
+                while ok2 and j2 < st.pj_n[x]:
+                    pj3: int = st.pj[st.pj_at[x] + j2]
+                    if f.op[pj3] != SSA_JUMP or f.imm[pj3] != x or st.dead[f.blk[pj3]] != 0:
+                        ok2 = False
+                    j2 += 1
+                if ok2:
+                    j2 = 0
+                    while j2 < st.pj_n[x]:
+                        pj4: int = st.pj[st.pj_at[x] + j2]
+                        at: int = len(f.pool)
+                        a3: int = 0
+                        while a3 < f.arg_n[t]:
+                            v4: int = f.pool[f.arg_at[t] + a3]
+                            if f.op[v4] == SSA_PARAM and f.blk[v4] == x:
+                                if f.imm[v4] < f.arg_n[pj4]:
+                                    v4 = f.pool[f.arg_at[pj4] + f.imm[v4]]
+                                else:
+                                    v4 = f.undef
+                            f.pool.append(v4)
+                            a3 += 1
+                        f.arg_at[pj4] = at
+                        f.arg_n[pj4] = f.arg_n[t]
+                        f.imm[pj4] = z
+                        j2 += 1
+                    st.hot[z] = 1
+                    st.dead[x] = 1
+                    did = True
+        k += 1
+    return did
+
+def ssa_tidy_sweep(f: SsaFn, st: SsaTidy) -> None:
+    """Drops from the layout the blocks that cannot be reached from the first."""
+    nb: int = len(f.b_head)
+    ssa_tidy_fill(st.pos, nb, 0)
+    while len(st.work) > 0:
+        st.work.pop()
+    st.work.append(f.order[0])
+    st.pos[f.order[0]] = 1
+    while len(st.work) > 0:
+        b: int = st.work.pop()
+        t: int = f.b_tail[b]
+        if t >= 0:
+            if f.op[t] == SSA_JUMP or f.op[t] == SSA_BR:
+                s: int = f.imm[t]
+                if st.pos[s] == 0:
+                    st.pos[s] = 1
+                    st.work.append(s)
+            if f.op[t] == SSA_BR:
+                s2: int = f.aux[t]
+                if st.pos[s2] == 0:
+                    st.pos[s2] = 1
+                    st.work.append(s2)
+    kept: list[int] = []
+    k: int = 0
+    while k < len(f.order):
+        if st.pos[f.order[k]] != 0:
+            kept.append(f.order[k])
+        k += 1
+    if len(kept) != len(f.order):
+        while len(f.order) > 0:
+            f.order.pop()
+        k = 0
+        while k < len(kept):
+            f.order.append(kept[k])
+            k += 1
+
+def ssa_tidy(f: SsaFn) -> bool:
+    """Runs the pass; True when the function was changed (the caller then
+    runs ssa_optimise, which removes the parameters that became one value)."""
+    if len(f.order) == 0:
+        return False
+    st: SsaTidy = SsaTidy()
+    any: bool = False
+    turn: int = 0
+    while turn < SSA_TIDY_ROUNDS:
+        did: bool = ssa_tidy_fold(f)
+        ssa_tidy_scan(f, st)
+        if ssa_tidy_merge(f, st):
+            did = True
+        if ssa_tidy_thread(f, st):
+            did = True
+        if not did:
+            return any
+        ssa_tidy_sweep(f, st)
+        any = True
+        turn += 1
+    return any

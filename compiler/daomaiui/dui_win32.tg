@@ -1,0 +1,2117 @@
+# DaomaiUI back end: Windows (Win32, x64). The only DaomaiUI file with
+# `@extern`. It implements the back-end interface of DESIGN.md 7.1 as the
+# class `UiWindow`: create a native window, translate its messages into the
+# `UiInput` contract, show a `UiFramebuffer` with GDI, and carry out what the
+# core asks for in `UiOutput` (cursor, clipboard, IME position, repaint time).
+#
+#   win = UiWindow()
+#   win.open("Title", 640, 480)                        # size in points
+#   ui = Ui(); inp = UiInput(); fb = UiFramebuffer()
+#   while win.poll(inp, ui.out.repaint_after_ms):      # blocks while idle
+#       ui.begin_frame(inp); app_frame(ui, app); ui.end_frame(); inp.frame_done()
+#       win.apply(ui.out)
+#       win.render_and_present(fb, ui.draw, False)        # gpu=False: see that method's note
+#   win.close()
+#
+# Native builds only (`tigr build`): `tigr run` has no FFI. The pure parts
+# (`dui_win32_translate`, `dui_win32_key`, ...) run in both modes and are
+# tested by `test_dui_win32.tg`.
+#
+# How it works
+#   - One window per process. Its state lives in the module-level object
+#     `_DUI_W32`, because the window procedure is a top-level `@callback("C")`
+#     function and cannot capture anything.
+#   - The window procedure (`dui_win32_wndproc`) answers the messages Windows
+#     *sends* (size, DPI change, paint, cursor, close, focus) and records
+#     input messages (mouse, keys, characters) as raw 4-int records in
+#     `_DUI_W32.q`. It never touches a `UiInput`.
+#   - `UiWindow.poll` pumps the thread's message queue, then translates the
+#     recorded messages into the caller's `UiInput` with
+#     `dui_win32_translate`, a pure function. While there is nothing to do it
+#     blocks in `MsgWaitForMultipleObjectsEx`, for at most the time the core
+#     asked for in `UiOutput.repaint_after_ms` (forever for
+#     `DUI_REPAINT_NEVER`), so an idle interface uses no CPU.
+#   - Structs are packed by hand into flat lists (docs/ffi.md): `WNDCLASSEXW`
+#     is ten `int` slots, `MSG` six, `BITMAPINFOHEADER` ten `i32`, `RECT` four
+#     `i32`, `TRACKMOUSEEVENT` three `int`, `PAINTSTRUCT` nine `int`.
+#
+# Presenting (`UiWindow.present`), two ways, chosen per frame width:
+#   - DUI_W32_PRESENT_CONVERT: copy `fb.pix` (one 64-bit int per pixel) into a
+#     `list[u32]` and hand that to `SetDIBitsToDevice`. Exact by construction.
+#   - DUI_W32_PRESENT_DIRECT: hand `fb.pix` itself to `StretchDIBits`,
+#     described as a 32-bit image twice as wide (each int is the pixel
+#     followed by four zero bytes), shrunk 2:1 horizontally with
+#     COLORONCOLOR from source x = -1, which makes GDI keep exactly the even
+#     32-bit columns. No per-pixel work in Tigr. Which column a 2:1
+#     nearest-neighbour shrink keeps is not documented by GDI, so the back
+#     end proves it on a memory bitmap for every new width
+#     (`_dui_win32_probe_direct`) and uses CONVERT when the proof fails.
+#
+# Requires Windows 10 1703 or later (per-monitor DPI v2 entry points are
+# imported by name). Imports only user32, gdi32, kernel32, ntdll and imm32.
+#
+# All top-level names of a program share one namespace and an `@extern`
+# function must have the C symbol's name, so an application that declares
+# one of the Win32 functions below itself must use the same signature.
+
+import fs as dui_win32_fs
+from dui_types import UiInput, UiOutput, UiDrawList, DUI_EV_KEY_DOWN, DUI_EV_FOCUS, DUI_BTN_PRIMARY, DUI_BTN_SECONDARY, DUI_BTN_MIDDLE, DUI_MOD_SHIFT, DUI_MOD_CTRL, DUI_MOD_ALT, DUI_MOD_CMD, DUI_KEY_TAB, DUI_KEY_ENTER, DUI_KEY_SPACE, DUI_KEY_ESCAPE, DUI_KEY_BACKSPACE, DUI_KEY_DELETE, DUI_KEY_LEFT, DUI_KEY_RIGHT, DUI_KEY_UP, DUI_KEY_DOWN, DUI_KEY_HOME, DUI_KEY_END, DUI_KEY_PAGE_UP, DUI_KEY_PAGE_DOWN, DUI_KEY_F1, DUI_CURSOR_ARROW, DUI_CURSOR_HAND, DUI_CURSOR_TEXT, DUI_CURSOR_RESIZE_H, DUI_CURSOR_RESIZE_V, DUI_CURSOR_NONE, DUI_CURSOR_RESIZE_NWSE, DUI_CURSOR_RESIZE_NESW, DUI_CURSOR_GRAB, DUI_CURSOR_GRABBING, DUI_CURSOR_NOT_ALLOWED, DUI_CURSOR_MOVE, DUI_CURSOR_COPY, DUI_CURSOR_HELP
+from dui_raster import UiFramebuffer, dui_render
+from dui_fonts import dui_fonts_load_bytes
+from dui_image import UiImages
+from dui_damage import UiRepaint
+
+# ------------------------------------------------------------- constants ---
+
+DUI_W32_PRESENT_AUTO = 0         # DIRECT when the probe passes, else CONVERT
+DUI_W32_PRESENT_CONVERT = 1
+DUI_W32_PRESENT_DIRECT = 2
+
+DUI_W32_WHEEL_PT = 48            # points scrolled per wheel notch (120 units)
+DUI_W32_SYNTHETIC = 32768        # wParam bit no real mouse message has; marks a test's own (see set_synthetic_only)
+
+# Window messages.
+DUI_WM_DESTROY = 2
+DUI_WM_SIZE = 5
+DUI_WM_SETFOCUS = 7
+DUI_WM_KILLFOCUS = 8
+DUI_WM_PAINT = 15
+DUI_WM_CLOSE = 16
+DUI_WM_QUIT = 18
+DUI_WM_SETCURSOR = 32
+DUI_WM_KEYDOWN = 256
+DUI_WM_KEYUP = 257
+DUI_WM_CHAR = 258
+DUI_WM_SYSKEYDOWN = 260
+DUI_WM_SYSKEYUP = 261
+DUI_WM_IME_STARTCOMPOSITION = 269
+DUI_WM_TIMER = 275
+DUI_WM_MOUSEMOVE = 512
+DUI_WM_LBUTTONDOWN = 513
+DUI_WM_LBUTTONUP = 514
+DUI_WM_RBUTTONDOWN = 516
+DUI_WM_RBUTTONUP = 517
+DUI_WM_MBUTTONDOWN = 519
+DUI_WM_MBUTTONUP = 520
+DUI_WM_MOUSEWHEEL = 522
+DUI_WM_MOUSEHWHEEL = 526
+DUI_WM_CAPTURECHANGED = 533
+DUI_WM_ENTERSIZEMOVE = 561
+DUI_WM_EXITSIZEMOVE = 562
+DUI_WM_MOUSELEAVE = 675
+DUI_WM_DPICHANGED = 736
+
+_DUI_W32_Q_STRIDE = 4            # message, wParam, lParam, DUI_MOD_* bits when it was received
+_DUI_W32_MK_BUTTONS = 19         # MK_LBUTTON | MK_RBUTTON | MK_MBUTTON
+DUI_W32_MK_SHIFT = 4             # in the wParam of a mouse message: Shift was held
+DUI_W32_MK_CONTROL = 8            # ... Ctrl was held
+_DUI_W32_STYLE = 13565952        # WS_OVERLAPPEDWINDOW (0x00CF0000)
+_DUI_W32_SRCCOPY = 13369376      # 0x00CC0020
+_DUI_W32_QS_ALLINPUT = 1279      # 0x04FF
+_DUI_W32_INFINITE = 4294967295
+_DUI_W32_CF_UNICODETEXT = 13
+_DUI_W32_BACKGROUND = 2236190    # COLORREF 0x00221F1E: UiStyle's dark window color
+
+# --------------------------------------------------------------- kernel32 ---
+
+@extern("C", dll="kernel32.dll")
+def GetModuleHandleW(name: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def lstrcpyW(dst: list[u16], src: list[u16]) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def lstrlenW(s: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def lstrcpynW(dst: list[u16], src: int, n: i32) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def RtlMoveMemory(dst: int, src: list[u16], n: int) -> None:
+    pass
+
+@extern("C", dll="ntdll.dll")
+def memcpy(dst: list[i32], src: int, n: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def QueryPerformanceCounter(out: list[int]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def QueryPerformanceFrequency(out: list[int]) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GlobalAlloc(flags: u32, n: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GlobalFree(h: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GlobalLock(h: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GlobalUnlock(h: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCommandLineW() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetEnvironmentVariableW(name: list[u16], buf: list[u16], size: u32) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetFileAttributesW(name: list[u16]) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CreateFileW(name: list[u16], access: u32, share: u32, sec: int, disp: u32, flags: u32, templ: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def WriteFile(h: int, buf: list[u8], n: u32, written: list[u32], ov: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def CloseHandle(h: int) -> i32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetProcessTimes(h: int, created: list[int], exited: list[int], kernel: list[int], user: list[int]) -> i32:
+    pass
+
+# ----------------------------------------------------------------- user32 ---
+
+@extern("C", dll="user32.dll")
+def SetProcessDpiAwarenessContext(ctx: int) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def GetDpiForSystem() -> u32:
+    pass
+
+@extern("C", dll="user32.dll")
+def GetDpiForWindow(hwnd: int) -> u32:
+    pass
+
+@extern("C", dll="user32.dll")
+def AdjustWindowRectExForDpi(rc: list[i32], style: u32, menu: i32, ex: u32, dpi: u32) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def RegisterClassExW(wndclass: list[int]) -> u16:
+    pass
+
+@extern("C", dll="user32.dll")
+def CreateWindowExW(ex: u32, cls: list[u16], title: list[u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: int, menu: int, inst: int, param: int) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def DefWindowProcW(hwnd: int, msg: u32, wparam: int, lparam: int) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def DestroyWindow(hwnd: int) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def ShowWindow(hwnd: int, cmd: i32) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def SetWindowPos(hwnd: int, after: int, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def SetWindowTextW(hwnd: int, text: list[u16]) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def GetClientRect(hwnd: int, rc: list[i32]) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def ScreenToClient(hwnd: int, pt: list[i32]) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def ClientToScreen(hwnd: int, pt: list[i32]) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def PeekMessageW(msg: list[int], hwnd: int, lo: u32, hi: u32, remove: u32) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def TranslateMessage(msg: list[int]) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def DispatchMessageW(msg: list[int]) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def PostMessageW(hwnd: int, msg: u32, wparam: int, lparam: int) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def MsgWaitForMultipleObjectsEx(count: u32, handles: int, ms: u32, wake: u32, flags: u32) -> u32:
+    pass
+
+@extern("C", dll="user32.dll")
+def SetTimer(hwnd: int, id: int, ms: u32, proc: int) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def KillTimer(hwnd: int, id: int) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def GetKeyState(vk: i32) -> i16:
+    pass
+
+@extern("C", dll="user32.dll")
+def SetCapture(hwnd: int) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def ReleaseCapture() -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def TrackMouseEvent(tme: list[int]) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def LoadCursorW(inst: int, name: int) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def SetCursor(cursor: int) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def GetDC(hwnd: int) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def ReleaseDC(hwnd: int, dc: int) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def BeginPaint(hwnd: int, ps: list[int]) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def EndPaint(hwnd: int, ps: list[int]) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def OpenClipboard(hwnd: int) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def CloseClipboard() -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def EmptyClipboard() -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def IsClipboardFormatAvailable(fmt: u32) -> i32:
+    pass
+
+@extern("C", dll="user32.dll")
+def GetClipboardData(fmt: u32) -> int:
+    pass
+
+@extern("C", dll="user32.dll")
+def SetClipboardData(fmt: u32, h: int) -> int:
+    pass
+
+# ------------------------------------------------------------------ gdi32 ---
+
+@extern("C", dll="gdi32.dll")
+def SetDIBitsToDevice(dc: int, xd: i32, yd: i32, w: u32, h: u32, xs: i32, ys: i32, start: u32, lines: u32, bits: list[u32], bmi: list[i32], use: u32) -> i32:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def StretchDIBits(dc: int, xd: i32, yd: i32, wd: i32, hd: i32, xs: i32, ys: i32, ws: i32, hs: i32, bits: list[int], bmi: list[i32], use: u32, rop: u32) -> i32:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def SetStretchBltMode(dc: int, mode: i32) -> i32:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def CreateCompatibleDC(dc: int) -> int:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def CreateCompatibleBitmap(dc: int, w: i32, h: i32) -> int:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def SelectObject(dc: int, obj: int) -> int:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def DeleteObject(obj: int) -> i32:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def DeleteDC(dc: int) -> i32:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def BitBlt(dst: int, x: i32, y: i32, w: i32, h: i32, src: int, sx: i32, sy: i32, rop: u32) -> i32:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def GetDIBits(dc: int, bmp: int, start: u32, lines: u32, bits: list[u32], bmi: list[i32], use: u32) -> i32:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def CreateSolidBrush(color: u32) -> int:
+    pass
+
+@extern("C", dll="gdi32.dll")
+def GdiFlush() -> i32:
+    pass
+
+# ------------------------------------------------------------------ imm32 ---
+
+@extern("C", dll="imm32.dll")
+def ImmGetContext(hwnd: int) -> int:
+    pass
+
+@extern("C", dll="imm32.dll")
+def ImmReleaseContext(hwnd: int, himc: int) -> i32:
+    pass
+
+@extern("C", dll="imm32.dll")
+def ImmSetCompositionWindow(himc: int, form: list[i32]) -> i32:
+    pass
+
+@extern("C", dll="imm32.dll")
+def ImmSetCandidateWindow(himc: int, form: list[i32]) -> i32:
+    pass
+
+
+# ------------------------------------------------------------ shared state ---
+
+class DuiWin32State:
+    """State of the one window, shared by `UiWindow` and the window
+    procedure. Written by the window procedure: everything up to `paints`."""
+
+    hwnd: int
+    q: list[int]             # recorded input messages, _DUI_W32_Q_STRIDE ints each
+    client_w: int            # client area, physical pixels (0 x 0 while minimized)
+    client_h: int
+    dpi: int
+    focused: bool
+    minimized: bool
+    close_requested: bool    # WM_CLOSE arrived (title-bar X, Alt+F4, PostMessage)
+    destroyed: bool
+    dirty: bool              # size, DPI, focus or exposure changed: run a frame
+    in_modal: bool           # inside the system's move/size loop
+    tracking: bool           # TrackMouseEvent is armed
+    track_leave: bool        # arm TrackMouseEvent on mouse moves (off for synthetic input)
+    only_marked: bool        # drop mouse messages without DUI_W32_SYNTHETIC in wParam
+    later_msg: int           # message post_after will post from its timer, 0 = none
+    later_wp: int
+    later_lp: int
+    buttons: int             # MK_* bits of the buttons that are down
+    paints: int              # WM_PAINT messages handled
+    hi_sur: int              # pending UTF-16 high surrogate from WM_CHAR, or 0
+
+    cursor: int              # HCURSOR shown over the client area
+    ime_x: int               # caret rectangle for the IME, client pixels
+    ime_y: int
+    ime_w: int
+    ime_h: int
+
+    # The frame last presented in CONVERT mode, kept so that WM_PAINT can
+    # show it again while the application is not running frames (the
+    # system's modal move/size loop).
+    bits: list[u32]
+    bits_w: int
+    bits_h: int
+
+    class_name: list[u16]    # the registered class points at this buffer
+    atom: int
+    brush: int
+
+    def __init__(self):
+        self.hwnd = 0
+        self.q = []
+        self.client_w = 0
+        self.client_h = 0
+        self.dpi = 96
+        self.focused = False
+        self.minimized = False
+        self.close_requested = False
+        self.destroyed = False
+        self.dirty = False
+        self.in_modal = False
+        self.tracking = False
+        self.track_leave = True
+        self.only_marked = False
+        self.later_msg = 0
+        self.later_wp = 0
+        self.later_lp = 0
+        self.buttons = 0
+        self.paints = 0
+        self.hi_sur = 0
+        self.cursor = 0
+        self.ime_x = 0
+        self.ime_y = 0
+        self.ime_w = 0
+        self.ime_h = 0
+        self.bits = []
+        self.bits_w = 0
+        self.bits_h = 0
+        self.class_name = []
+        self.atom = 0
+        self.brush = 0
+
+
+_DUI_W32 = DuiWin32State()
+
+
+# ---------------------------------------------------- pure helpers (no FFI) ---
+
+def dui_win32_lo16(v: int) -> int:
+    """Low word of a message parameter, sign-extended (GET_X_LPARAM)."""
+    x = v & 65535
+    if x >= 32768:
+        x -= 65536
+    return x
+
+
+def dui_win32_hi16(v: int) -> int:
+    """High word of the low 32 bits, sign-extended (GET_Y_LPARAM,
+    GET_WHEEL_DELTA_WPARAM)."""
+    x = (v >> 16) & 65535
+    if x >= 32768:
+        x -= 65536
+    return x
+
+
+def dui_win32_pack_xy(x: int, y: int) -> int:
+    """MAKELPARAM(x, y) for client coordinates."""
+    return (x & 65535) | ((y & 65535) << 16)
+
+
+def dui_win32_key(vk: int) -> int:
+    """Virtual-key code -> `DUI_KEY_*` (letters and digits: their upper-case
+    ASCII code, which is also their virtual-key code). 0 = not a key the
+    contract names."""
+    if vk >= 48 and vk <= 57:
+        return vk
+    if vk >= 65 and vk <= 90:
+        return vk
+    if vk >= 112 and vk <= 123:
+        return DUI_KEY_F1 + (vk - 112)
+    if vk == 9:
+        return DUI_KEY_TAB
+    if vk == 13:
+        return DUI_KEY_ENTER
+    if vk == 32:
+        return DUI_KEY_SPACE
+    if vk == 27:
+        return DUI_KEY_ESCAPE
+    if vk == 8:
+        return DUI_KEY_BACKSPACE
+    if vk == 46:
+        return DUI_KEY_DELETE
+    if vk == 37:
+        return DUI_KEY_LEFT
+    if vk == 39:
+        return DUI_KEY_RIGHT
+    if vk == 38:
+        return DUI_KEY_UP
+    if vk == 40:
+        return DUI_KEY_DOWN
+    if vk == 36:
+        return DUI_KEY_HOME
+    if vk == 35:
+        return DUI_KEY_END
+    if vk == 33:
+        return DUI_KEY_PAGE_UP
+    if vk == 34:
+        return DUI_KEY_PAGE_DOWN
+    return 0
+
+
+def dui_win32_scale(dpi: int) -> int:
+    """DPI -> `UiInput.scale_permille` (96 dpi = 1000)."""
+    return (dpi * 1000 + 48) // 96
+
+
+def dui_win32_wheel_px(delta: int, scale_permille: int) -> int:
+    """Wheel delta (120 per notch, positive = away from the user) -> pixels
+    in the contract's direction (positive scrolls the content up, that is,
+    moves further down a list)."""
+    px = (DUI_W32_WHEEL_PT * scale_permille + 500) // 1000
+    return (0 - delta * px) // 120
+
+
+def _dui_win32_button_of(msg: int) -> int:
+    if msg == DUI_WM_LBUTTONDOWN or msg == DUI_WM_LBUTTONUP:
+        return DUI_BTN_PRIMARY
+    if msg == DUI_WM_RBUTTONDOWN or msg == DUI_WM_RBUTTONUP:
+        return DUI_BTN_SECONDARY
+    return DUI_BTN_MIDDLE
+
+
+def _dui_win32_move_to(inp: UiInput, x: int, y: int):
+    if not inp.pointer_present or inp.pointer_x != x or inp.pointer_y != y:
+        inp.pointer_move(x, y)
+
+
+def dui_win32_cursor_res(kind: int) -> int:
+    """The stock Windows cursor (an `IDC_*` resource id for `LoadCursorW`)
+    shown for a `DUI_CURSOR_*` kind; 0 = no cursor (the pointer is hidden).
+    Pure. Windows has no stock open / closed hand: GRAB is the pointing
+    hand, GRABBING the four-arrow "move" cursor; COPY has no stock shape
+    and is the arrow. An unknown kind is the arrow."""
+    if kind == DUI_CURSOR_HAND or kind == DUI_CURSOR_GRAB:
+        return 32649                     # IDC_HAND
+    if kind == DUI_CURSOR_TEXT:
+        return 32513                     # IDC_IBEAM
+    if kind == DUI_CURSOR_RESIZE_H:
+        return 32644                     # IDC_SIZEWE
+    if kind == DUI_CURSOR_RESIZE_V:
+        return 32645                     # IDC_SIZENS
+    if kind == DUI_CURSOR_RESIZE_NWSE:
+        return 32642                     # IDC_SIZENWSE
+    if kind == DUI_CURSOR_RESIZE_NESW:
+        return 32643                     # IDC_SIZENESW
+    if kind == DUI_CURSOR_GRABBING or kind == DUI_CURSOR_MOVE:
+        return 32646                     # IDC_SIZEALL
+    if kind == DUI_CURSOR_NOT_ALLOWED:
+        return 32648                     # IDC_NO
+    if kind == DUI_CURSOR_HELP:
+        return 32651                     # IDC_HELP
+    if kind == DUI_CURSOR_NONE:
+        return 0
+    return 32512                         # IDC_ARROW
+
+
+def dui_win32_mouse_mods(wp: int, mods: int) -> int:
+    """Modifier bits for a mouse message: `mods` (the keyboard state when
+    the message was received) plus Shift and Ctrl when the message itself
+    reports them (MK_SHIFT / MK_CONTROL in wParam: their state when the
+    mouse event happened). For real input the two agree; a posted message
+    (`UiWindow.post_mouse`) can carry them without touching the keyboard.
+    Pure."""
+    m = mods
+    if (wp & DUI_W32_MK_SHIFT) != 0:
+        m = m | DUI_MOD_SHIFT
+    if (wp & DUI_W32_MK_CONTROL) != 0:
+        m = m | DUI_MOD_CTRL
+    return m
+
+
+def dui_win32_translate(inp: UiInput, st: DuiWin32State, msg: int, wp: int, lp: int, mods: int) -> int:
+    """Translate one recorded window message into `inp`. Pure: no system
+    call. `mods` are the `DUI_MOD_*` bits that were held when the message
+    arrived; `st.hi_sur` carries a UTF-16 high surrogate from one `WM_CHAR`
+    to the next. Returns the number of contract events it produced.
+
+    Mouse positions come from the message itself, so a button message
+    always acts where it happened even if no move preceded it; so do Shift
+    and Ctrl for a mouse message (`dui_win32_mouse_mods`). A wheel
+    message must already carry client coordinates (the window procedure
+    converts them). Characters: control codes are dropped, and so is
+    anything typed with Ctrl held without Alt (`WM_CHAR` control chords;
+    Ctrl+Alt is AltGr and does produce text)."""
+    before = len(inp.events)
+    if msg >= DUI_WM_MOUSEMOVE and msg <= DUI_WM_MOUSEHWHEEL:
+        mods = dui_win32_mouse_mods(wp, mods)
+    if msg == DUI_WM_MOUSEMOVE:
+        inp.modifiers = mods
+        _dui_win32_move_to(inp, dui_win32_lo16(lp), dui_win32_hi16(lp))
+    elif msg == DUI_WM_LBUTTONDOWN or msg == DUI_WM_RBUTTONDOWN or msg == DUI_WM_MBUTTONDOWN:
+        inp.modifiers = mods
+        _dui_win32_move_to(inp, dui_win32_lo16(lp), dui_win32_hi16(lp))
+        inp.pointer_button(_dui_win32_button_of(msg), True)
+    elif msg == DUI_WM_LBUTTONUP or msg == DUI_WM_RBUTTONUP or msg == DUI_WM_MBUTTONUP:
+        inp.modifiers = mods
+        _dui_win32_move_to(inp, dui_win32_lo16(lp), dui_win32_hi16(lp))
+        inp.pointer_button(_dui_win32_button_of(msg), False)
+    elif msg == DUI_WM_MOUSEWHEEL:
+        inp.modifiers = mods
+        _dui_win32_move_to(inp, dui_win32_lo16(lp), dui_win32_hi16(lp))
+        inp.wheel(0, dui_win32_wheel_px(dui_win32_hi16(wp), inp.scale_permille))
+    elif msg == DUI_WM_MOUSEHWHEEL:
+        inp.modifiers = mods
+        _dui_win32_move_to(inp, dui_win32_lo16(lp), dui_win32_hi16(lp))
+        inp.wheel(0 - dui_win32_wheel_px(dui_win32_hi16(wp), inp.scale_permille), 0)
+    elif msg == DUI_WM_MOUSELEAVE:
+        if inp.pointer_present:
+            inp.pointer_leave()
+    elif msg == DUI_WM_CAPTURECHANGED or msg == DUI_WM_KILLFOCUS:
+        # Whatever was held is no longer ours to see released.
+        b = 0
+        while b < 3:
+            if (inp.buttons & (1 << b)) != 0:
+                inp.pointer_button(b, False)
+            b += 1
+        if msg == DUI_WM_KILLFOCUS:
+            inp.modifiers = 0
+            inp.focused = False
+            inp.push_event(DUI_EV_FOCUS, 0, 0, 0)
+    elif msg == DUI_WM_SETFOCUS:
+        inp.focused = True
+        inp.push_event(DUI_EV_FOCUS, 1, 0, 0)
+    elif msg == DUI_WM_KEYDOWN or msg == DUI_WM_SYSKEYDOWN:
+        inp.modifiers = mods
+        k = dui_win32_key(wp & 65535)
+        if k != 0:
+            if ((lp >> 30) & 1) != 0:
+                inp.push_event(DUI_EV_KEY_DOWN, k, mods, 1)      # auto-repeat
+            else:
+                inp.key(k, True)
+    elif msg == DUI_WM_KEYUP or msg == DUI_WM_SYSKEYUP:
+        inp.modifiers = mods
+        k = dui_win32_key(wp & 65535)
+        if k != 0:
+            inp.key(k, False)
+    elif msg == DUI_WM_CHAR:
+        u = wp & 65535
+        cp = -1
+        if u >= 55296 and u <= 56319:
+            st.hi_sur = u                                        # high surrogate: wait for its partner
+        elif u >= 56320 and u <= 57343:
+            if st.hi_sur != 0:
+                cp = 65536 + ((st.hi_sur - 55296) << 10) + (u - 56320)
+            st.hi_sur = 0
+        else:
+            st.hi_sur = 0
+            cp = u
+        ctrl_chord = (mods & DUI_MOD_CTRL) != 0 and (mods & DUI_MOD_ALT) == 0
+        if cp >= 32 and cp != 127 and not ctrl_chord:
+            inp.text(chr(cp))
+    return (len(inp.events) - before) // 4
+
+
+# ------------------------------------------------------------ FFI helpers ---
+
+def dui_win32_wide_buffer(n: int) -> list[u16]:
+    """`n` zeroed UTF-16 units, for out-parameters."""
+    out: list[u16] = []
+    i = 0
+    while i < n:
+        out.append(u16(0))
+        i += 1
+    return out
+
+
+def dui_win32_ticks() -> int:
+    """`QueryPerformanceCounter` ticks."""
+    t: list[int] = [0]
+    QueryPerformanceCounter(t)
+    return t[0]
+
+
+def dui_win32_ticks_per_second() -> int:
+    f: list[int] = [0]
+    QueryPerformanceFrequency(f)
+    if f[0] <= 0:
+        return 1
+    return f[0]
+
+
+def dui_win32_command_line() -> str:
+    """The process command line as one string (`sys.argv` is not usable in
+    native builds yet)."""
+    p = GetCommandLineW()
+    if p == 0:
+        return ""
+    n = int(lstrlenW(p))
+    buf = dui_win32_wide_buffer(n + 1)
+    lstrcpynW(buf, p, i32(n + 1))
+    return buf.decode_utf16()
+
+
+def dui_win32_getenv(name: str) -> str:
+    """An environment variable, or "" when it is not set."""
+    w: list[u16] = name.encode_utf16z()
+    buf = dui_win32_wide_buffer(512)
+    n = int(GetEnvironmentVariableW(w, buf, u32(512)))
+    if n <= 0 or n >= 512:
+        return ""
+    return buf.decode_utf16(n)
+
+
+def dui_win32_file_exists(path: str) -> bool:
+    """True when `path` names an existing file (not a directory)."""
+    w: list[u16] = path.encode_utf16z()
+    a = int(GetFileAttributesW(w))
+    return a != 4294967295 and (a & 16) == 0
+
+
+def dui_win32_write_file(path: str, data: list[u8]) -> bool:
+    """Create or replace `path` with `data`."""
+    w: list[u16] = path.encode_utf16z()
+    h = CreateFileW(w, u32(1073741824), u32(0), 0, u32(2), u32(128), 0)
+    if h == -1 or h == 0:
+        return False
+    wr: list[u32] = [u32(0)]
+    ok = int(WriteFile(h, data, u32(len(data)), wr, 0))
+    CloseHandle(h)
+    return ok != 0 and int(wr[0]) == len(data)
+
+
+def dui_win32_save_ppm(path: str, pix: list[int], w: int, h: int) -> bool:
+    """Write `w` x `h` pixels (0xAARRGGBB, row-major) as a binary PPM (P6)."""
+    data: list[u8] = []
+    head = "P6\n" + str(w) + " " + str(h) + "\n255\n"
+    for ch in head:
+        data.append(u8(ord(ch)))
+    n = w * h
+    if len(pix) < n:
+        return False
+    i = 0
+    while i < n:
+        p = pix[i]
+        data.append(u8((p >> 16) & 255))
+        data.append(u8((p >> 8) & 255))
+        data.append(u8(p & 255))
+        i += 1
+    return dui_win32_write_file(path, data)
+
+
+def dui_win32_load_ppm(path: str) -> list[int]:
+    """Read a binary PPM (P6) written by `dui_win32_save_ppm`: the exact
+    header `P6\\n<w> <h>\\n255\\n` followed by 3 bytes (R, G, B) per pixel,
+    row-major. This is a minimal reader for that one exact shape, not a
+    general PPM parser (no comments, no alternate whitespace).
+
+    Returns `[w, h, p0, p1, ...]` (each pixel packed 0x00RRGGBB, matching
+    `UiFramebuffer.pix`'s low 24 bits), or an empty list when the file is
+    missing, too short, or its header does not match."""
+    if not dui_win32_file_exists(path):
+        return []
+    raw = dui_win32_fs.read_bytes(path)
+    n = len(raw)
+    if n < 11:
+        return []
+    if raw[0] != 80 or raw[1] != 54 or raw[2] != 10:   # "P6\n"
+        return []
+    i = 3
+    w = 0
+    digits = 0
+    while i < n and raw[i] != 32:
+        d = raw[i]
+        if d < 48 or d > 57:
+            return []
+        w = w * 10 + (d - 48)
+        digits += 1
+        i += 1
+    if i >= n or digits == 0:
+        return []
+    i += 1   # the space between width and height
+    h = 0
+    digits = 0
+    while i < n and raw[i] != 10:
+        d = raw[i]
+        if d < 48 or d > 57:
+            return []
+        h = h * 10 + (d - 48)
+        digits += 1
+        i += 1
+    if i >= n or digits == 0:
+        return []
+    i += 1   # the newline after the height
+    if i + 4 > n or raw[i] != 50 or raw[i + 1] != 53 or raw[i + 2] != 53 or raw[i + 3] != 10:
+        return []   # "255\n"
+    i += 4
+    pixn = w * h
+    if n - i != pixn * 3:
+        return []
+    out: list[int] = [w, h]
+    k = 0
+    while k < pixn:
+        r = raw[i]
+        g = raw[i + 1]
+        b = raw[i + 2]
+        out.append((r << 16) | (g << 8) | b)
+        i += 3
+        k += 1
+    return out
+
+
+def dui_win32_load_font(path: str) -> int:
+    """Register the TrueType file at `path` with the font registry and
+    return its font id, or 0 when the file is missing or unusable. (The
+    registry's own `dui_fonts_load_file` needs `fs.exists`, which native
+    builds do not have yet; this checks with `GetFileAttributesW`.)"""
+    if not dui_win32_file_exists(path):
+        return 0
+    raw = dui_win32_fs.read_bytes(path)
+    data: list[int] = []
+    for b in raw:
+        data.append(b)
+    return dui_fonts_load_bytes(data)
+
+
+def dui_win32_cpu_ms() -> int:
+    """CPU time (kernel + user) this process has used, in milliseconds."""
+    c: list[int] = [0]
+    e: list[int] = [0]
+    k: list[int] = [0]
+    u: list[int] = [0]
+    GetProcessTimes(GetCurrentProcess(), c, e, k, u)
+    return (k[0] + u[0]) // 10000
+
+
+def _dui_win32_mods() -> int:
+    m = 0
+    if int(GetKeyState(i32(16))) < 0:
+        m = m | DUI_MOD_SHIFT
+    if int(GetKeyState(i32(17))) < 0:
+        m = m | DUI_MOD_CTRL
+    if int(GetKeyState(i32(18))) < 0:
+        m = m | DUI_MOD_ALT
+    if int(GetKeyState(i32(91))) < 0 or int(GetKeyState(i32(92))) < 0:
+        m = m | DUI_MOD_CMD
+    return m
+
+
+def _dui_win32_record(msg: int, wp: int, lp: int):
+    _DUI_W32.q.append(msg)
+    _DUI_W32.q.append(wp)
+    _DUI_W32.q.append(lp)
+    _DUI_W32.q.append(_dui_win32_mods())
+
+
+def _dui_win32_bmi(w: int, h: int) -> list[i32]:
+    """BITMAPINFOHEADER for a top-down 32-bit BI_RGB image (plus room for
+    one color entry, which BI_RGB at 32 bits does not use)."""
+    bmi: list[i32] = [i32(40), i32(w), i32(0 - h), i32(1 + 32 * 65536), i32(0), i32(0), i32(0), i32(0), i32(0), i32(0), i32(0), i32(0)]
+    return bmi
+
+
+def _dui_win32_blit_list(dc: int, bits: list[u32], w: int, h: int):
+    if w <= 0 or h <= 0 or len(bits) < w * h:
+        return
+    bmi = _dui_win32_bmi(w, h)
+    SetDIBitsToDevice(dc, i32(0), i32(0), u32(w), u32(h), i32(0), i32(0), u32(0), u32(h), bits, bmi, u32(0))
+
+
+def _dui_win32_blit_bits(dc: int):
+    """Show the frame kept in `_DUI_W32.bits` (CONVERT mode). (The list is
+    handed to a helper as a parameter: a field of the module-level object
+    written directly among the arguments of an `@extern` call is a compiler
+    ICE, see repros/win32_ice_field_list_in_extern_args.tg.)"""
+    w = _DUI_W32.bits_w
+    h = _DUI_W32.bits_h
+    _dui_win32_blit_list(dc, _DUI_W32.bits, w, h)
+
+
+def _dui_win32_apply_ime(hwnd: int):
+    """Tell the input method where the caret is, so its composition and
+    candidate windows open next to the text being edited."""
+    himc = ImmGetContext(hwnd)
+    if himc == 0:
+        return
+    x = _DUI_W32.ime_x
+    y = _DUI_W32.ime_y
+    w = _DUI_W32.ime_w
+    h = _DUI_W32.ime_h
+    # COMPOSITIONFORM { dwStyle = CFS_POINT, ptCurrentPos, rcArea }
+    cf: list[i32] = [i32(2), i32(x), i32(y), i32(0), i32(0), i32(0), i32(0)]
+    ImmSetCompositionWindow(himc, cf)
+    # CANDIDATEFORM { dwIndex, dwStyle = CFS_EXCLUDE, ptCurrentPos, rcArea }
+    cd: list[i32] = [i32(0), i32(128), i32(x), i32(y + h), i32(x), i32(y), i32(x + w), i32(y + h)]
+    ImmSetCandidateWindow(himc, cd)
+    ImmReleaseContext(hwnd, himc)
+
+
+# -------------------------------------------------------- window procedure ---
+
+def _dui_win32_on_mouse(hwnd: int, m: int, wp: int, lp: int):
+    if _DUI_W32.only_marked and (wp & DUI_W32_SYNTHETIC) == 0:
+        return                           # the real pointer, during a self-test
+    if m == DUI_WM_MOUSEWHEEL or m == DUI_WM_MOUSEHWHEEL:
+        # The position of a wheel message is in screen coordinates.
+        pt: list[i32] = [i32(dui_win32_lo16(lp)), i32(dui_win32_hi16(lp))]
+        ScreenToClient(hwnd, pt)
+        _dui_win32_record(m, wp, dui_win32_pack_xy(int(pt[0]), int(pt[1])))
+        return
+    if m == DUI_WM_MOUSEMOVE and not _DUI_W32.tracking and _DUI_W32.track_leave:
+        # TRACKMOUSEEVENT { cbSize = 24, dwFlags = TME_LEAVE, hwndTrack, dwHoverTime }
+        tme: list[int] = [24 + (2 << 32), hwnd, 0]
+        TrackMouseEvent(tme)
+        _DUI_W32.tracking = True
+    if m == DUI_WM_LBUTTONDOWN or m == DUI_WM_RBUTTONDOWN or m == DUI_WM_MBUTTONDOWN:
+        # Keep receiving the drag when the pointer leaves the window.
+        SetCapture(hwnd)
+    held = wp & _DUI_W32_MK_BUTTONS
+    _DUI_W32.buttons = held
+    if m == DUI_WM_LBUTTONUP or m == DUI_WM_RBUTTONUP or m == DUI_WM_MBUTTONUP:
+        if held == 0:
+            ReleaseCapture()
+    _dui_win32_record(m, wp, lp)
+
+
+def _dui_win32_on_dpi(hwnd: int, wp: int, lp: int):
+    _DUI_W32.dpi = wp & 65535
+    _DUI_W32.dirty = True
+    if lp != 0:
+        # lParam points at the RECT Windows suggests for the new scale.
+        rc: list[i32] = [i32(0), i32(0), i32(0), i32(0)]
+        memcpy(rc, lp, 16)
+        l = int(rc[0])
+        t = int(rc[1])
+        r = int(rc[2])
+        b = int(rc[3])
+        SetWindowPos(hwnd, 0, i32(l), i32(t), i32(r - l), i32(b - t), u32(20))
+
+
+def _dui_win32_on_paint(hwnd: int):
+    # PAINTSTRUCT is 72 bytes. BeginPaint erases newly exposed parts with
+    # the class brush; the application's next frame covers everything.
+    ps: list[int] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    dc = BeginPaint(hwnd, ps)
+    if dc != 0:
+        _dui_win32_blit_bits(dc)
+    EndPaint(hwnd, ps)
+    _DUI_W32.paints += 1
+    _DUI_W32.dirty = True
+
+
+@callback("C")
+def dui_win32_wndproc(hwnd: int, msg: u32, wparam: int, lparam: int) -> int:
+    """The window procedure. Runs on the program's thread, inside
+    `DispatchMessageW`, `PeekMessageW` or another user32 call."""
+    m: int = int(msg)
+    if m >= DUI_WM_MOUSEMOVE and m <= DUI_WM_MOUSEHWHEEL:
+        _dui_win32_on_mouse(hwnd, m, wparam, lparam)
+        return 0
+    if m == DUI_WM_KEYDOWN or m == DUI_WM_KEYUP or m == DUI_WM_CHAR:
+        _dui_win32_record(m, wparam, lparam)
+        return 0
+    if m == DUI_WM_SYSKEYDOWN or m == DUI_WM_SYSKEYUP:
+        # Recorded, and still given to the system (Alt+F4, the window menu).
+        _dui_win32_record(m, wparam, lparam)
+        return DefWindowProcW(hwnd, msg, wparam, lparam)
+    if m == DUI_WM_MOUSELEAVE:
+        _DUI_W32.tracking = False
+        _dui_win32_record(m, wparam, lparam)
+        return 0
+    if m == DUI_WM_CAPTURECHANGED:
+        _DUI_W32.buttons = 0
+        _dui_win32_record(m, wparam, lparam)
+        return 0
+    if m == DUI_WM_SETCURSOR:
+        if (lparam & 65535) == 1:                                # HTCLIENT
+            SetCursor(_DUI_W32.cursor)                           # 0 hides the pointer (DUI_CURSOR_NONE)
+            return 1
+        return DefWindowProcW(hwnd, msg, wparam, lparam)
+    if m == DUI_WM_SIZE:
+        if wparam == 1:                                          # SIZE_MINIMIZED
+            _DUI_W32.minimized = True
+        else:
+            _DUI_W32.minimized = False
+            _DUI_W32.client_w = lparam & 65535
+            _DUI_W32.client_h = (lparam >> 16) & 65535
+        _DUI_W32.dirty = True
+        return 0
+    if m == DUI_WM_PAINT:
+        _dui_win32_on_paint(hwnd)
+        return 0
+    if m == DUI_WM_SETFOCUS or m == DUI_WM_KILLFOCUS:
+        _DUI_W32.focused = m == DUI_WM_SETFOCUS
+        _DUI_W32.dirty = True
+        _dui_win32_record(m, wparam, lparam)
+        return 0
+    if m == DUI_WM_DPICHANGED:
+        _dui_win32_on_dpi(hwnd, wparam, lparam)
+        return 0
+    if m == DUI_WM_ENTERSIZEMOVE:
+        _DUI_W32.in_modal = True
+        return 0
+    if m == DUI_WM_EXITSIZEMOVE:
+        _DUI_W32.in_modal = False
+        _DUI_W32.dirty = True
+        return 0
+    if m == DUI_WM_IME_STARTCOMPOSITION:
+        _dui_win32_apply_ime(hwnd)
+        return DefWindowProcW(hwnd, msg, wparam, lparam)
+    if m == DUI_WM_CLOSE:
+        # The application decides: `poll` returns False and its loop ends.
+        _DUI_W32.close_requested = True
+        return 0
+    if m == DUI_WM_DESTROY:
+        _DUI_W32.destroyed = True
+        return 0
+    return DefWindowProcW(hwnd, msg, wparam, lparam)
+
+
+@callback("C")
+def dui_win32_timerproc(hwnd: int, msg: u32, timer_id: int, time: u32) -> None:
+    """One-shot timer of UiWindow.post_after: posts the stored message."""
+    KillTimer(hwnd, timer_id)
+    m = _DUI_W32.later_msg
+    if m != 0:
+        _DUI_W32.later_msg = 0
+        PostMessageW(hwnd, u32(m), _DUI_W32.later_wp, _DUI_W32.later_lp)
+
+
+# ------------------------------------------------------------ direct probe ---
+
+def _dui_win32_probe_direct(hwnd: int, w: int) -> bool:
+    """Prove, on a memory bitmap, that the DIRECT present path reproduces a
+    `w`-pixel row exactly. The test row holds a different value in every
+    pixel and a different, non-zero value in the four bytes after each, so
+    keeping the wrong column cannot pass."""
+    if w <= 0:
+        return False
+    src: list[int] = []
+    y = 0
+    while y < 2:
+        x = 0
+        while x < w:
+            lo = 4278190080 | ((x * 2654435 + y * 911 + 12345) & 16777215)
+            hi = ((x * 40503 + 77) & 16777215) | 1
+            src.append(lo | (hi << 32))
+            x += 1
+        y += 1
+    got: list[u32] = []
+    i = 0
+    while i < 2 * w:
+        got.append(u32(0))
+        i += 1
+    dc = GetDC(hwnd)
+    mdc = CreateCompatibleDC(dc)
+    bmp = CreateCompatibleBitmap(dc, i32(w), i32(2))
+    ok = False
+    if mdc != 0 and bmp != 0:
+        old = SelectObject(mdc, bmp)
+        SetStretchBltMode(mdc, i32(3))
+        wide = _dui_win32_bmi(2 * w, 2)
+        StretchDIBits(mdc, i32(0), i32(0), i32(w), i32(2), i32(-1), i32(0), i32(2 * w), i32(2), src, wide, u32(0), u32(_DUI_W32_SRCCOPY))
+        SelectObject(mdc, old)
+        narrow = _dui_win32_bmi(w, 2)
+        lines = int(GetDIBits(mdc, bmp, u32(0), u32(2), got, narrow, u32(0)))
+        if lines == 2:
+            ok = True
+            i = 0
+            while i < 2 * w:
+                if (int(got[i]) & 16777215) != (src[i] & 16777215):
+                    ok = False
+                i += 1
+    if bmp != 0:
+        DeleteObject(bmp)
+    if mdc != 0:
+        DeleteDC(mdc)
+    ReleaseDC(hwnd, dc)
+    return ok
+
+
+def _dui_win32_convert(src: list[int], dst: list[u32], n: int):
+    i = 0
+    while i < n:
+        dst[i] = u32(src[i] & 4294967295)
+        i += 1
+
+
+def _dui_win32_present_direct(hwnd: int, pix: list[int], w: int, h: int):
+    """DIRECT: `pix` as a 32-bit image 2 * w wide, shrunk 2:1 from x = -1."""
+    dc = GetDC(hwnd)
+    SetStretchBltMode(dc, i32(3))            # COLORONCOLOR
+    wide = _dui_win32_bmi(2 * w, h)
+    StretchDIBits(dc, i32(0), i32(0), i32(w), i32(h), i32(-1), i32(0), i32(2 * w), i32(h), pix, wide, u32(0), u32(_DUI_W32_SRCCOPY))
+    GdiFlush()
+    ReleaseDC(hwnd, dc)
+    # WM_PAINT has no copy to show in this mode.
+    _DUI_W32.bits_w = 0
+    _DUI_W32.bits_h = 0
+
+
+def _dui_win32_ensure_bits(w: int, h: int):
+    """Make `_DUI_W32.bits` hold w * h elements and record the size."""
+    n = w * h
+    if len(_DUI_W32.bits) != n:
+        nb: list[u32] = []
+        i = 0
+        while i < n:
+            nb.append(u32(0))
+            i += 1
+        _DUI_W32.bits = nb
+    _DUI_W32.bits_w = w
+    _DUI_W32.bits_h = h
+
+
+def _dui_win32_present_bits(hwnd: int):
+    dc = GetDC(hwnd)
+    _dui_win32_blit_bits(dc)
+    GdiFlush()
+    ReleaseDC(hwnd, dc)
+
+
+def _dui_win32_convert_rect(src: list[int], dst: list[u32], w: int, x: int, y: int, rw: int, rh: int):
+    """CONVERT for the rectangle (x, y, rw, rh) of a w-wide frame only."""
+    j = 0
+    while j < rh:
+        i = (y + j) * w + x
+        end = i + rw
+        while i < end:
+            dst[i] = u32(src[i] & 4294967295)
+            i += 1
+        j += 1
+
+
+def _dui_win32_blit_list_rects(dc: int, bits: list[u32], w: int, h: int, rects: list[int], flip: bool):
+    """[ONO-0407] Show the given rectangles (x, y, w, h each) of the w x h
+    image `bits`. `flip`: SetDIBitsToDevice counts the source y of a
+    top-down DIB from the bottom (chosen by `_dui_win32_probe_set_rect`)."""
+    if w <= 0 or h <= 0 or len(bits) < w * h:
+        return
+    bmi = _dui_win32_bmi(w, h)
+    k = 0
+    while k + 3 < len(rects):
+        x = rects[k]
+        y = rects[k + 1]
+        rw = rects[k + 2]
+        rh = rects[k + 3]
+        ys = y
+        if flip:
+            ys = h - y - rh
+        SetDIBitsToDevice(dc, i32(x), i32(y), u32(rw), u32(rh), i32(x), i32(ys), u32(0), u32(h), bits, bmi, u32(0))
+        k += 4
+
+
+def _dui_win32_present_bits_rects(hwnd: int, rects: list[int], flip: bool):
+    dc = GetDC(hwnd)
+    w = _DUI_W32.bits_w
+    h = _DUI_W32.bits_h
+    _dui_win32_blit_list_rects(dc, _DUI_W32.bits, w, h, rects, flip)
+    GdiFlush()
+    ReleaseDC(hwnd, dc)
+
+
+def _dui_win32_probe_set_rect(hwnd: int) -> int:
+    """`_dui_win32_probe_rect` for SetDIBitsToDevice (CONVERT path)."""
+    w = 8
+    h = 8
+    src: list[u32] = []
+    y = 0
+    while y < h:
+        x = 0
+        while x < w:
+            src.append(u32(4278190080 | ((y * 37 + x * 3 + 5) << 8) | (y * 29 + 1)))
+            x += 1
+        y += 1
+    res = -1
+    dc = GetDC(hwnd)
+    mode = 0
+    while mode < 2 and res < 0:
+        mdc = CreateCompatibleDC(dc)
+        bmp = CreateCompatibleBitmap(dc, i32(w), i32(h))
+        if mdc != 0 and bmp != 0:
+            old = SelectObject(mdc, bmp)
+            r: list[int] = [4, 2, 2, 2]
+            _dui_win32_blit_list_rects(mdc, src, w, h, r, mode == 1)
+            SelectObject(mdc, old)
+            got: list[u32] = []
+            i = 0
+            while i < w * h:
+                got.append(u32(0))
+                i += 1
+            narrow = _dui_win32_bmi(w, h)
+            lines = int(GetDIBits(mdc, bmp, u32(0), u32(h), got, narrow, u32(0)))
+            if lines == h:
+                ok = True
+                yy = 2
+                while yy < 4:
+                    xx = 4
+                    while xx < 6:
+                        if (int(got[yy * w + xx]) & 16777215) != (int(src[yy * w + xx]) & 16777215):
+                            ok = False
+                        xx += 1
+                    yy += 1
+                if ok:
+                    res = mode
+        if bmp != 0:
+            DeleteObject(bmp)
+        if mdc != 0:
+            DeleteDC(mdc)
+        mode += 1
+    ReleaseDC(hwnd, dc)
+    return res
+
+
+def _dui_win32_present_direct_rects(hwnd: int, pix: list[int], w: int, h: int, rects: list[int], flip: bool):
+    """[ONO-0407] DIRECT for the given rectangles only: the source columns
+    2x - 1 .. of the doubled-width image, as in `_dui_win32_present_direct`.
+    `flip`: count the source y from the bottom (the GDI convention for
+    StretchDIBits with a top-down DIB; chosen by `_dui_win32_probe_rect`)."""
+    dc = GetDC(hwnd)
+    SetStretchBltMode(dc, i32(3))
+    wide = _dui_win32_bmi(2 * w, h)
+    k = 0
+    while k + 3 < len(rects):
+        x = rects[k]
+        y = rects[k + 1]
+        rw = rects[k + 2]
+        rh = rects[k + 3]
+        ys = y
+        if flip:
+            ys = h - y - rh
+        StretchDIBits(dc, i32(x), i32(y), i32(rw), i32(rh), i32(2 * x - 1), i32(ys), i32(2 * rw), i32(rh), pix, wide, u32(0), u32(_DUI_W32_SRCCOPY))
+        k += 4
+    GdiFlush()
+    ReleaseDC(hwnd, dc)
+    _DUI_W32.bits_w = 0
+    _DUI_W32.bits_h = 0
+
+
+def _dui_win32_probe_rect(hwnd: int) -> int:
+    """How StretchDIBits counts the source y of a sub-rectangle of a
+    top-down DIB, proved on a memory bitmap: 0 = from the top, 1 = from the
+    bottom, -1 = neither works (sub-rectangle presents are then not used).
+    An 8 x 8 image, every row a different value; the 2 x 2 block at
+    (4, 2) is shown at (4, 2) and read back."""
+    w = 8
+    h = 8
+    src: list[int] = []
+    y = 0
+    while y < h:
+        x = 0
+        while x < w:
+            src.append(4278190080 | ((y * 37 + x * 3 + 5) << 8) | (y * 29 + 1))
+            x += 1
+        y += 1
+    res = -1
+    dc = GetDC(hwnd)
+    mode = 0
+    while mode < 2 and res < 0:
+        mdc = CreateCompatibleDC(dc)
+        bmp = CreateCompatibleBitmap(dc, i32(w), i32(h))
+        if mdc != 0 and bmp != 0:
+            old = SelectObject(mdc, bmp)
+            SetStretchBltMode(mdc, i32(3))
+            wide = _dui_win32_bmi(2 * w, h)
+            ys = 2
+            if mode == 1:
+                ys = h - 2 - 2
+            StretchDIBits(mdc, i32(4), i32(2), i32(2), i32(2), i32(7), i32(ys), i32(4), i32(2), src, wide, u32(0), u32(_DUI_W32_SRCCOPY))
+            SelectObject(mdc, old)
+            got: list[u32] = []
+            i = 0
+            while i < w * h:
+                got.append(u32(0))
+                i += 1
+            narrow = _dui_win32_bmi(w, h)
+            lines = int(GetDIBits(mdc, bmp, u32(0), u32(h), got, narrow, u32(0)))
+            if lines == h:
+                ok = True
+                yy = 2
+                while yy < 4:
+                    xx = 4
+                    while xx < 6:
+                        if (int(got[yy * w + xx]) & 16777215) != (src[yy * w + xx] & 16777215):
+                            ok = False
+                        xx += 1
+                    yy += 1
+                if ok:
+                    res = mode
+        if bmp != 0:
+            DeleteObject(bmp)
+        if mdc != 0:
+            DeleteDC(mdc)
+        mode += 1
+    ReleaseDC(hwnd, dc)
+    return res
+
+def _dui_win32_same_ints(a: list[int], b: list[int]) -> bool:
+    n = len(a)
+    if len(b) != n:
+        return False
+    i = 0
+    while i < n:
+        if a[i] != b[i]:
+            return False
+        i += 1
+    return True
+
+
+def _dui_win32_same_strs(a: list[str], b: list[str]) -> bool:
+    n = len(a)
+    if len(b) != n:
+        return False
+    i = 0
+    while i < n:
+        if a[i] != b[i]:
+            return False
+        i += 1
+    return True
+
+
+# ------------------------------------------------------- window creation ---
+
+def _dui_win32_set_cursor_handle(h: int):
+    _DUI_W32.cursor = h
+
+
+def _dui_win32_register(arrow: int) -> bool:
+    """Register the window class once per process."""
+    _dui_win32_set_cursor_handle(arrow)
+    if _DUI_W32.atom != 0:
+        return True
+    hinst = GetModuleHandleW(0)
+    cls: list[u16] = "TigrDuiWindow".encode_utf16z()
+    # The class keeps a pointer to its name: copy the name into a buffer
+    # that lives as long as the module state. `lstrcpyW` returns its
+    # destination, which is the buffer's address; moving the list into the
+    # state object afterwards does not move its elements.
+    name_buf = dui_win32_wide_buffer(32)
+    name_ptr = lstrcpyW(name_buf, cls)
+    brush = CreateSolidBrush(u32(_DUI_W32_BACKGROUND))
+    proc = callback_address(dui_win32_wndproc)
+    # WNDCLASSEXW, 80 bytes: cbSize | style << 32, lpfnWndProc,
+    # cbClsExtra | cbWndExtra, hInstance, hIcon, hCursor, hbrBackground,
+    # lpszMenuName, lpszClassName, hIconSm.
+    wc: list[int] = [80, proc, 0, hinst, 0, arrow, brush, 0, name_ptr, 0]
+    atom = int(RegisterClassExW(wc))
+    _DUI_W32.class_name = name_buf
+    _DUI_W32.brush = brush
+    _DUI_W32.atom = atom
+    return atom != 0
+
+
+def _dui_win32_outer(w_px: int, h_px: int, dpi: int) -> list[i32]:
+    """Window size (width, height) whose client area is w_px x h_px."""
+    rc: list[i32] = [i32(0), i32(0), i32(w_px), i32(h_px)]
+    AdjustWindowRectExForDpi(rc, u32(_DUI_W32_STYLE), i32(0), u32(0), u32(dpi))
+    l = int(rc[0])
+    t = int(rc[1])
+    r = int(rc[2])
+    b = int(rc[3])
+    out: list[i32] = [i32(r - l), i32(b - t)]
+    return out
+
+
+def _dui_win32_note_window(hwnd: int, dpi: int, w: int, h: int):
+    _DUI_W32.hwnd = hwnd
+    _DUI_W32.dpi = dpi
+    _DUI_W32.client_w = w
+    _DUI_W32.client_h = h
+    _DUI_W32.close_requested = False
+    _DUI_W32.destroyed = False
+    _DUI_W32.minimized = False
+    _DUI_W32.dirty = True
+
+
+def _dui_win32_create(title: str, width_pt: int, height_pt: int) -> int:
+    """Create the window (hidden) and record it in the module state."""
+    hinst = GetModuleHandleW(0)
+    cls: list[u16] = "TigrDuiWindow".encode_utf16z()
+    wt: list[u16] = title.encode_utf16z()
+    dpi = int(GetDpiForSystem())
+    if dpi <= 0:
+        dpi = 96
+    size = _dui_win32_outer((width_pt * dpi + 48) // 96, (height_pt * dpi + 48) // 96, dpi)
+    ow: i32 = size[0]
+    oh: i32 = size[1]
+    # CW_USEDEFAULT for the position.
+    hwnd = CreateWindowExW(u32(0), cls, wt, u32(_DUI_W32_STYLE), i32(0 - 2147483648), i32(0 - 2147483648), ow, oh, 0, 0, hinst, 0)
+    if hwnd == 0:
+        return 0
+    wdpi = int(GetDpiForWindow(hwnd))
+    if wdpi > 0 and wdpi != dpi:
+        # Created on a monitor with another scale: size it for that one.
+        dpi = wdpi
+        size2 = _dui_win32_outer((width_pt * dpi + 48) // 96, (height_pt * dpi + 48) // 96, dpi)
+        ow2: i32 = size2[0]
+        oh2: i32 = size2[1]
+        SetWindowPos(hwnd, 0, i32(0), i32(0), ow2, oh2, u32(22))
+    cr: list[i32] = [i32(0), i32(0), i32(0), i32(0)]
+    GetClientRect(hwnd, cr)
+    cw = int(cr[2])
+    ch = int(cr[3])
+    _dui_win32_note_window(hwnd, dpi, cw, ch)
+    return hwnd
+
+# ----------------------------------------------------------------- window ---
+
+class UiWindow:
+    """The Win32 back end (DESIGN.md 7.1). One instance per process."""
+
+    is_open: bool
+    no_activate: bool        # show the window without taking the keyboard focus
+    t0: int                  # performance-counter value at `open`
+    freq: int                # performance-counter ticks per second
+    paste_pending: bool      # deliver the clipboard as text in the next `poll`
+    cursor_kind: int         # DUI_CURSOR_* currently requested
+    cursor_set: bool         # set_cursor has run since open
+    ime_on: bool
+    cur_arrow: int
+    cur_hand: int
+    cur_text: int
+    cur_size_h: int
+    cur_size_v: int
+
+    present_mode: int        # DUI_W32_PRESENT_* requested
+    probe_w: int             # width the DIRECT probe was last run for
+    probe_ok: bool
+    used_direct: bool        # how the last frame was presented
+    skip_same: bool          # do not repaint a frame whose draw list did not change
+    prev_cmds: list[int]     # the draw list last rendered (for skip_same)
+    prev_strs: list[str]
+    prev_ext: list[int]      # [ONO-0403] parameter blocks of the painter commands
+    prev_w: int
+    prev_h: int
+
+    # Statistics, for the application to show or log.
+    frames: int              # frames rendered and presented
+    skipped: int             # frames skipped because nothing changed
+    waits: int               # times `poll` blocked in the system wait
+    raster_us: int           # last presented frame: dui_render
+    convert_us: int          # last presented frame: pixel copy (0 in DIRECT mode)
+    blit_us: int             # last presented frame: the GDI call
+
+    # [ONO-0407] Dirty rectangles (dui_damage.UiRepaint): only what changed
+    # is rasterized and presented. `rep.check` is the debug comparison.
+    rep: UiRepaint
+    no_images: UiImages      # the registry `render_and_present` uses (empty)
+    rect_direct: int         # probe result for sub-rectangles, DIRECT path (-2 = not run)
+    rect_set: int            # ... CONVERT path
+    paints_seen: int         # WM_PAINT count at the last present (an exposure forces a full present)
+    damage_us: int           # last frame: damage computation (UiRepaint.prepare)
+    last_area: int           # last presented frame: pixels repainted and presented
+    last_rects: int          # ... in how many rectangles (0 = the whole surface)
+    used_gpu: bool           # GPU opt-in flag (scaffolding only) last requested, see render_images_and_present
+
+    def __init__(self):
+        self.used_gpu = False
+        self.rep = UiRepaint()
+        self.no_images = UiImages()
+        self.rect_direct = -2
+        self.rect_set = -2
+        self.paints_seen = 0
+        self.damage_us = 0
+        self.last_area = 0
+        self.last_rects = 0
+        self.is_open = False
+        self.no_activate = False
+        self.t0 = 0
+        self.freq = 1
+        self.paste_pending = False
+        self.cursor_kind = 0
+        self.cursor_set = False
+        self.ime_on = False
+        self.cur_arrow = 0
+        self.cur_hand = 0
+        self.cur_text = 0
+        self.cur_size_h = 0
+        self.cur_size_v = 0
+        self.present_mode = 0
+        self.probe_w = 0
+        self.probe_ok = False
+        self.used_direct = False
+        self.skip_same = True
+        self.prev_cmds = []
+        self.prev_strs = []
+        self.prev_ext = []
+        self.prev_w = 0
+        self.prev_h = 0
+        self.frames = 0
+        self.skipped = 0
+        self.waits = 0
+        self.raster_us = 0
+        self.convert_us = 0
+        self.blit_us = 0
+
+    # ------------------------------------------------------------ surface ---
+
+    def set_no_activate(self, on: bool):
+        """Before `open`: show the window without activating it (it does
+        not take the keyboard focus from the window the user is in)."""
+        self.no_activate = on
+
+    def open(self, title: str, width_pt: int, height_pt: int) -> bool:
+        """Create and show the window with a client area of `width_pt` x
+        `height_pt` points at the monitor's scale. Returns False when the
+        window could not be created or one is already open."""
+        if self.is_open:
+            return False
+        if _DUI_W32.hwnd != 0:
+            return False
+        # Per-monitor DPI awareness v2 (-4); fails harmlessly if already set.
+        SetProcessDpiAwarenessContext(-4)
+        self.freq = dui_win32_ticks_per_second()
+        self.t0 = dui_win32_ticks()
+        self.prev_w = 0
+        self.prev_h = 0
+        self.probe_w = 0
+        self.cur_arrow = LoadCursorW(0, 32512)
+        self.cur_text = LoadCursorW(0, 32513)
+        self.cur_hand = LoadCursorW(0, 32649)
+        self.cur_size_h = LoadCursorW(0, 32644)
+        self.cur_size_v = LoadCursorW(0, 32645)
+        self.cursor_kind = 0
+        self.cursor_set = False
+        arrow = self.cur_arrow
+        if not _dui_win32_register(arrow):
+            return False
+        hwnd = _dui_win32_create(title, width_pt, height_pt)
+        if hwnd == 0:
+            return False
+        if self.no_activate:
+            ShowWindow(hwnd, i32(4))         # SW_SHOWNOACTIVATE
+        else:
+            ShowWindow(hwnd, i32(1))         # SW_SHOWNORMAL
+        self.is_open = True
+        return True
+    def close(self):
+        """Destroy the window. Safe to call twice."""
+        hwnd = _DUI_W32.hwnd
+        if hwnd != 0:
+            DestroyWindow(hwnd)
+            self._pump()
+        _DUI_W32.hwnd = 0
+        e: list[int] = []
+        _DUI_W32.q = e
+        self.is_open = False
+
+    def hwnd(self) -> int:
+        """The native window handle (for tests and platform-specific code)."""
+        return _DUI_W32.hwnd
+
+    def set_title(self, title: str):
+        wt: list[u16] = title.encode_utf16z()
+        if _DUI_W32.hwnd != 0:
+            SetWindowTextW(_DUI_W32.hwnd, wt)
+
+    def set_client_size(self, w_px: int, h_px: int):
+        """Resize the window so that its client area is `w_px` x `h_px`
+        physical pixels."""
+        if _DUI_W32.hwnd == 0:
+            return
+        hwnd = _DUI_W32.hwnd
+        dpi = _DUI_W32.dpi
+        size = _dui_win32_outer(w_px, h_px, dpi)
+        ow: i32 = size[0]
+        oh: i32 = size[1]
+        SetWindowPos(hwnd, 0, i32(0), i32(0), ow, oh, u32(22))
+
+    # ------------------------------------------------------------- events ---
+
+    def _pump(self):
+        """Dispatch every message waiting in the thread's queue. Sent
+        messages and posted ones both end up in `dui_win32_wndproc`."""
+        msg: list[int] = [0, 0, 0, 0, 0, 0]
+        going = True
+        while going:
+            if int(PeekMessageW(msg, 0, u32(0), u32(0), u32(1))) == 0:
+                going = False
+            else:
+                if (msg[1] & 4294967295) == DUI_WM_QUIT:
+                    _DUI_W32.close_requested = True
+                else:
+                    # Turns key messages into WM_CHAR (also for text an
+                    # input method commits).
+                    TranslateMessage(msg)
+                    DispatchMessageW(msg)
+
+    def _drain(self, inp: UiInput) -> int:
+        """Translate the recorded messages into `inp`; returns how many
+        contract events that produced."""
+        n = len(_DUI_W32.q)
+        if n == 0:
+            return 0
+        # Take the batch first: nothing below can run the window procedure,
+        # but this keeps the hand-over obvious.
+        batch: list[int] = []
+        for v in _DUI_W32.q:
+            batch.append(v)
+        e: list[int] = []
+        _DUI_W32.q = e
+        made = 0
+        i = 0
+        while i + 3 < n:
+            made += dui_win32_translate(inp, _DUI_W32, batch[i], batch[i + 1], batch[i + 2], batch[i + 3])
+            i += _DUI_W32_Q_STRIDE
+        return made
+
+    def poll(self, inp: UiInput, wait_ms: int) -> bool:
+        """Collect input into `inp` and return when a frame should run.
+
+        `wait_ms` is the core's `UiOutput.repaint_after_ms`: 0 returns at
+        once with whatever is pending; n > 0 waits until input arrives or
+        n ms have passed; a negative value (`DUI_REPAINT_NEVER`) waits until
+        input arrives. Messages that produce no contract event (a timer, a
+        move over the title bar) do not end the wait. The wait is a
+        blocking system call, not a loop that spins.
+
+        Returns False once the window has been asked to close (or was
+        destroyed); the caller then leaves its loop and calls `close`."""
+        if _DUI_W32.hwnd == 0:
+            return False
+        inp.scale_permille = dui_win32_scale(_DUI_W32.dpi)
+        start = self.time_ms()
+        made = 0
+        waiting = True
+        while waiting:
+            self._pump()
+            made += self._drain(inp)
+            if _DUI_W32.close_requested or _DUI_W32.destroyed:
+                waiting = False
+            elif made > 0 or _DUI_W32.dirty or self.paste_pending or wait_ms == 0:
+                waiting = False
+            else:
+                ms = _DUI_W32_INFINITE
+                if wait_ms > 0:
+                    left = wait_ms - (self.time_ms() - start)
+                    if left <= 0:
+                        waiting = False
+                    ms = left
+                if waiting:
+                    self.waits += 1
+                    # MWMO_INPUTAVAILABLE: also return for input that is
+                    # already in the queue.
+                    MsgWaitForMultipleObjectsEx(u32(0), 0, u32(ms), u32(_DUI_W32_QS_ALLINPUT), u32(4))
+        if self.paste_pending:
+            self.paste_pending = False
+            s = self.clipboard_get()
+            if len(s) > 0:
+                inp.text(s)
+        _DUI_W32.dirty = False
+        if _DUI_W32.client_w > 0 and _DUI_W32.client_h > 0:
+            inp.screen_w = _DUI_W32.client_w
+            inp.screen_h = _DUI_W32.client_h
+        inp.scale_permille = dui_win32_scale(_DUI_W32.dpi)
+        inp.focused = _DUI_W32.focused
+        inp.time_ms = self.time_ms()
+        return not (_DUI_W32.close_requested or _DUI_W32.destroyed)
+
+    def post(self, msg: int, wp: int, lp: int) -> bool:
+        """Post a message to this window's own queue. It then travels the
+        path a real message takes (`PeekMessageW` -> `TranslateMessage` ->
+        `DispatchMessageW` -> the window procedure -> `poll`). For tests."""
+        if _DUI_W32.hwnd == 0:
+            return False
+        return int(PostMessageW(_DUI_W32.hwnd, u32(msg), wp, lp)) != 0
+
+    def post_mouse(self, msg: int, x: int, y: int, mk: int) -> bool:
+        """Post a mouse move or button message for client position (x, y).
+        `mk` are the MK_* flags a real message would carry (1 = left button
+        down, 2 = right, 16 = middle; 4 = Shift held, 8 = Ctrl held, which
+        reach the core as modifiers). The message is marked with
+        `DUI_W32_SYNTHETIC`."""
+        return self.post(msg, mk | DUI_W32_SYNTHETIC, dui_win32_pack_xy(x, y))
+
+    def post_wheel(self, x: int, y: int, delta: int) -> bool:
+        """Post a vertical wheel message for client position (x, y); a real
+        one carries screen coordinates, so they are converted here. Marked
+        with `DUI_W32_SYNTHETIC`."""
+        pt: list[i32] = [i32(x), i32(y)]
+        ClientToScreen(_DUI_W32.hwnd, pt)
+        sx = int(pt[0])
+        sy = int(pt[1])
+        return self.post(DUI_WM_MOUSEWHEEL, ((delta & 65535) << 16) | DUI_W32_SYNTHETIC, dui_win32_pack_xy(sx, sy))
+
+    def set_synthetic_only(self, on: bool):
+        """Test isolation: when on, the window procedure drops every mouse
+        message that does not carry `DUI_W32_SYNTHETIC` in wParam, that is,
+        everything the real pointer produces. Messages posted with
+        `post_mouse` / `post_wheel` still take the whole normal path."""
+        _DUI_W32.only_marked = on
+
+    def post_after(self, ms: int, msg: int, wp: int, lp: int):
+        """Post a message to this window's queue ms milliseconds from now
+        (a one-shot system timer; one pending message at a time). Lets a
+        single-threaded test wake a poll that is blocked. For tests."""
+        _DUI_W32.later_msg = msg
+        _DUI_W32.later_wp = wp
+        _DUI_W32.later_lp = lp
+        SetTimer(_DUI_W32.hwnd, 32001, u32(ms), callback_address(dui_win32_timerproc))
+
+    def set_track_leave(self, on: bool):
+        """Whether mouse moves arm TrackMouseEvent (default True). A test
+        that posts synthetic mouse messages turns it off: Windows answers
+        an armed tracker at once with WM_MOUSELEAVE when the real pointer
+        is elsewhere, which would end every synthetic hover."""
+        _DUI_W32.track_leave = on
+
+    # ------------------------------------------------------------ services ---
+
+    def time_us(self) -> int:
+        """Microseconds since `open`, monotonic (`QueryPerformanceCounter`)."""
+        return ((dui_win32_ticks() - self.t0) * 1000000) // self.freq
+
+    def time_ms(self) -> int:
+        """Milliseconds since `open`, monotonic."""
+        return ((dui_win32_ticks() - self.t0) * 1000) // self.freq
+
+    def scale_permille(self) -> int:
+        """DPI scale of the window's monitor (1000 = 96 dpi)."""
+        return dui_win32_scale(_DUI_W32.dpi)
+
+    def client_w(self) -> int:
+        return _DUI_W32.client_w
+
+    def client_h(self) -> int:
+        return _DUI_W32.client_h
+
+    def focused(self) -> bool:
+        return _DUI_W32.focused
+
+    def paint_count(self) -> int:
+        """`WM_PAINT` messages handled so far."""
+        return _DUI_W32.paints
+
+    def clipboard_set(self, s: str):
+        """Put `s` on the clipboard as Unicode text."""
+        w: list[u16] = s.encode_utf16z()
+        if int(OpenClipboard(_DUI_W32.hwnd)) == 0:
+            return
+        EmptyClipboard()
+        nbytes = len(w) * 2
+        h = GlobalAlloc(u32(2), nbytes)          # GMEM_MOVEABLE
+        if h != 0:
+            p = GlobalLock(h)
+            if p != 0:
+                RtlMoveMemory(p, w, nbytes)
+                GlobalUnlock(h)
+                if SetClipboardData(u32(_DUI_W32_CF_UNICODETEXT), h) == 0:
+                    GlobalFree(h)                # not taken over by the clipboard
+            else:
+                GlobalFree(h)
+        CloseClipboard()
+
+    def clipboard_get(self) -> str:
+        """The clipboard's text, or "" when it holds none."""
+        s = ""
+        if int(IsClipboardFormatAvailable(u32(_DUI_W32_CF_UNICODETEXT))) == 0:
+            return s
+        if int(OpenClipboard(_DUI_W32.hwnd)) == 0:
+            return s
+        h = GetClipboardData(u32(_DUI_W32_CF_UNICODETEXT))
+        if h != 0:
+            p = GlobalLock(h)
+            if p != 0:
+                n = int(lstrlenW(p))
+                buf = dui_win32_wide_buffer(n + 1)
+                lstrcpynW(buf, p, i32(n + 1))
+                s = buf.decode_utf16()
+                GlobalUnlock(h)
+        CloseClipboard()
+        return s
+
+    def ime_set(self, enabled: bool, x: int, y: int, w: int, h: int):
+        """Record the caret rectangle (client pixels) and move the input
+        method's composition and candidate windows to it. `enabled` False
+        only forgets the rectangle: the input method is left attached."""
+        self.ime_on = enabled
+        if not enabled:
+            return
+        if x == _DUI_W32.ime_x and y == _DUI_W32.ime_y and w == _DUI_W32.ime_w and h == _DUI_W32.ime_h:
+            return
+        _DUI_W32.ime_x = x
+        _DUI_W32.ime_y = y
+        _DUI_W32.ime_w = w
+        _DUI_W32.ime_h = h
+        if _DUI_W32.hwnd != 0:
+            _dui_win32_apply_ime(_DUI_W32.hwnd)
+
+    def set_cursor(self, kind: int):
+        """Pointer shape over the client area (`DUI_CURSOR_*`)."""
+        if kind == self.cursor_kind and self.cursor_set:
+            return
+        h = self.stock_cursor(kind)
+        self.cursor_kind = kind
+        self.cursor_set = True
+        if h != _DUI_W32.cursor:
+            _DUI_W32.cursor = h
+            # Takes effect now if the pointer is over the client area;
+            # WM_SETCURSOR keeps it afterwards.
+            if _DUI_W32.tracking:
+                SetCursor(h)
+
+    def stock_cursor(self, kind: int) -> int:
+        """The system's cursor handle for a `DUI_CURSOR_*` kind (see
+        `dui_win32_cursor_res`); 0 for `DUI_CURSOR_NONE`. Stock cursors are
+        shared by the system and never freed."""
+        if kind == DUI_CURSOR_ARROW:
+            return self.cur_arrow
+        if kind == DUI_CURSOR_HAND:
+            return self.cur_hand
+        if kind == DUI_CURSOR_TEXT:
+            return self.cur_text
+        if kind == DUI_CURSOR_RESIZE_H:
+            return self.cur_size_h
+        if kind == DUI_CURSOR_RESIZE_V:
+            return self.cur_size_v
+        res = dui_win32_cursor_res(kind)
+        if res == 0:
+            return 0
+        h = LoadCursorW(0, res)
+        if h == 0:
+            return self.cur_arrow
+        return h
+
+    def cursor_handle(self) -> int:
+        """The cursor handle the window shows over its client area now."""
+        return _DUI_W32.cursor
+
+    def apply(self, out: UiOutput):
+        """Carry out the core's requests for this frame: cursor shape,
+        clipboard copy, clipboard paste (delivered as text by the next
+        `poll`), IME caret rectangle."""
+        self.set_cursor(out.cursor)
+        if out.copy_requested:
+            self.clipboard_set(out.copy_text)
+        if out.paste_requested:
+            self.paste_pending = True
+        if out.ime_wanted:
+            self.ime_set(True, out.ime_x, out.ime_y, out.ime_w, out.ime_h)
+        elif self.ime_on:
+            self.ime_set(False, 0, 0, 0, 0)
+
+    # ------------------------------------------------------------- present ---
+
+    def set_present_mode(self, mode: int):
+        """`DUI_W32_PRESENT_AUTO` (default), `_CONVERT` or `_DIRECT`.
+        DIRECT is still subject to the probe."""
+        self.present_mode = mode
+        self.probe_w = 0
+        self.rep.invalidate()
+
+    def set_skip_same(self, on: bool):
+        """Whether `render_and_present` skips a frame whose draw list is
+        identical to the one on screen (default True). Off: every frame is
+        rasterized and presented whole (for measuring full frames)."""
+        self.skip_same = on
+
+    def set_dirty_rects(self, on: bool):
+        """[ONO-0407] Repaint and present only the damaged rectangles of a
+        frame (default True); off: every changed frame is repainted whole."""
+        self.rep.set_enabled(on)
+
+    def set_dirty_check(self, on: bool):
+        """[ONO-0407] Debug: render every frame whole as well and compare it
+        with the partial repaint, pixel by pixel (`dirty_mismatch_px`,
+        `dirty_bad_frames`, `dirty_checked`). Costs a full raster per frame."""
+        self.rep.set_check(on)
+
+    def dirty_mismatch_px(self) -> int:
+        return self.rep.mismatch_px
+
+    def dirty_bad_frames(self) -> int:
+        return self.rep.bad_frames
+
+    def dirty_checked(self) -> int:
+        return self.rep.check_frames
+
+    def rects_ok(self, direct: bool) -> bool:
+        """Whether sub-rectangle presents are proven for the path."""
+        if self.rect_direct == -2:
+            self.rect_direct = _dui_win32_probe_rect(_DUI_W32.hwnd)
+            self.rect_set = _dui_win32_probe_set_rect(_DUI_W32.hwnd)
+        if direct:
+            return self.rect_direct >= 0
+        return self.rect_set >= 0
+
+    def direct_ok(self, w: int) -> bool:
+        """Whether the DIRECT path is proven for frames `w` pixels wide."""
+        if w != self.probe_w:
+            self.probe_ok = _dui_win32_probe_direct(_DUI_W32.hwnd, w)
+            self.probe_w = w
+        return self.probe_ok
+
+    def present(self, fb: UiFramebuffer):
+        """Show `fb` in the client area, top-left aligned, unscaled."""
+        hwnd = _DUI_W32.hwnd
+        w = fb.w
+        h = fb.h
+        if hwnd == 0 or _DUI_W32.minimized or w <= 0 or h <= 0:
+            return
+        direct = False
+        if self.present_mode != DUI_W32_PRESENT_CONVERT:
+            direct = self.direct_ok(w)
+        t0 = dui_win32_ticks()
+        t1 = t0
+        if direct:
+            _dui_win32_present_direct(hwnd, fb.pix, w, h)
+        else:
+            _dui_win32_ensure_bits(w, h)
+            _dui_win32_convert(fb.pix, _DUI_W32.bits, w * h)
+            t1 = dui_win32_ticks()
+            _dui_win32_present_bits(hwnd)
+        t2 = dui_win32_ticks()
+        self.used_direct = direct
+        self.convert_us = ((t1 - t0) * 1000000) // self.freq
+        self.blit_us = ((t2 - t1) * 1000000) // self.freq
+    def present_rects(self, fb: UiFramebuffer, rects: list[int]):
+        """[ONO-0407] Show only the rectangles (x, y, w, h each) of `fb`; the
+        rest of the client area keeps what is on screen. Falls back to
+        `present` when a sub-rectangle present is not proven for the path,
+        or when the path changed since the last frame."""
+        hwnd = _DUI_W32.hwnd
+        w = fb.w
+        h = fb.h
+        if hwnd == 0 or _DUI_W32.minimized or w <= 0 or h <= 0:
+            return
+        direct = False
+        if self.present_mode != DUI_W32_PRESENT_CONVERT:
+            direct = self.direct_ok(w)
+        if direct != self.used_direct or not self.rects_ok(direct):
+            self.present(fb)
+            return
+        t0 = dui_win32_ticks()
+        t1 = t0
+        if direct:
+            _dui_win32_present_direct_rects(hwnd, fb.pix, w, h, rects, self.rect_direct == 1)
+        else:
+            if _DUI_W32.bits_w != w or _DUI_W32.bits_h != h:
+                _dui_win32_ensure_bits(w, h)
+                _dui_win32_convert(fb.pix, _DUI_W32.bits, w * h)
+                t1 = dui_win32_ticks()
+                _dui_win32_present_bits(hwnd)
+            else:
+                k = 0
+                while k + 3 < len(rects):
+                    _dui_win32_convert_rect(fb.pix, _DUI_W32.bits, w, rects[k], rects[k + 1], rects[k + 2], rects[k + 3])
+                    k += 4
+                t1 = dui_win32_ticks()
+                _dui_win32_present_bits_rects(hwnd, rects, self.rect_set == 1)
+        t2 = dui_win32_ticks()
+        self.used_direct = direct
+        self.convert_us = ((t1 - t0) * 1000000) // self.freq
+        self.blit_us = ((t2 - t1) * 1000000) // self.freq
+
+    def render_and_present(self, fb: UiFramebuffer, draw: UiDrawList, gpu: bool) -> bool:
+        """Size `fb` to the client area, rasterize `draw` into it and show
+        it. With `skip_same` on, a draw list identical to the one already
+        on screen costs one comparison and nothing else. Returns True when
+        pixels were presented. IMAGE commands need `render_images_and_present`.
+
+        `gpu`: opt-in flag, see `render_images_and_present`'s note -- it is
+        scaffolding only, threaded through to dui_raster.tg's module note.
+        Required (not defaulted): method parameter defaults are not
+        supported yet by this compiler (E0390, planned for G2); pass
+        `False` for the old (and currently only real) behaviour."""
+        return self.render_images_and_present(fb, draw, self.no_images, gpu)
+
+    def render_images_and_present(self, fb: UiFramebuffer, draw: UiDrawList, images: UiImages, gpu: bool) -> bool:
+        """[ONO-0407] `render_and_present` with the application's images.
+        The image versions are stamped into `draw`; then only the damaged
+        rectangles are rasterized and presented (dirty rectangles, on by
+        default); a frame with no damage is skipped (`skipped`). `fb` must
+        keep the last presented frame between calls: after drawing anything
+        else into it, call `invalidate`.
+
+        `gpu`: opt-in flag threaded into `self.rep.render` (dui_damage.tg)
+        and from there into dui_raster.tg's `dui_render_images` /
+        `dui_render_region`. No GPU back end exists yet (the planned
+        GPUI-style/D3D11 renderer is still research, see planning/); every
+        frame is rasterized in software regardless of this flag's value.
+        `self.used_gpu` records the last value requested, for callers/tests
+        that want to check the flag threads correctly. Required (not
+        defaulted): method parameter defaults are not supported yet by
+        this compiler (E0390, planned for G2); pass `False` for the old
+        (and currently only real) behaviour."""
+        self.used_gpu = gpu
+        w = _DUI_W32.client_w
+        h = _DUI_W32.client_h
+        if _DUI_W32.hwnd == 0 or _DUI_W32.minimized or w <= 0 or h <= 0:
+            return False
+        if not self.skip_same or fb.w != w or fb.h != h:
+            self.rep.invalidate()
+        exposed = _DUI_W32.paints != self.paints_seen
+        self.paints_seen = _DUI_W32.paints
+        t0 = dui_win32_ticks()
+        changed = self.rep.prepare(draw, images, w, h)
+        t1 = dui_win32_ticks()
+        self.damage_us = ((t1 - t0) * 1000000) // self.freq
+        if not changed:
+            if exposed and fb.w == w and fb.h == h:
+                # The system erased part of the window since the last
+                # present (partial presents rely on the screen keeping the
+                # last frame): show the unchanged frame again, whole.
+                self.present(fb)
+            self.skipped += 1
+            return False
+        self.rep.render(fb, draw, images, w, h, gpu)
+        t2 = dui_win32_ticks()
+        self.raster_us = ((t2 - t1) * 1000000) // self.freq
+        if self.rep.full or exposed:
+            self.present(fb)
+            self.last_area = w * h
+            self.last_rects = 0
+        else:
+            self.present_rects(fb, self.rep.rects)
+            self.last_area = self.rep.area
+            self.last_rects = self.rep.rect_count()
+        self.frames += 1
+        self.prev_w = w
+        self.prev_h = h
+        return True
+
+    def invalidate(self):
+        """Forget the frame on screen, so the next `render_and_present`
+        repaints everything even if the draw list did not change."""
+        self.prev_w = 0
+        self.prev_h = 0
+        self.rep.invalidate()
+
+    def capture(self) -> list[int]:
+        """Read the client area back from the window (`BitBlt` into a
+        memory bitmap, then `GetDIBits`): `client_w * client_h` pixels,
+        0xFFRRGGBB, row-major. Empty when it could not be read."""
+        out: list[int] = []
+        hwnd = _DUI_W32.hwnd
+        w = _DUI_W32.client_w
+        h = _DUI_W32.client_h
+        if hwnd == 0 or w <= 0 or h <= 0:
+            return out
+        got: list[u32] = []
+        n = w * h
+        i = 0
+        while i < n:
+            got.append(u32(0))
+            i += 1
+        dc = GetDC(hwnd)
+        mdc = CreateCompatibleDC(dc)
+        bmp = CreateCompatibleBitmap(dc, i32(w), i32(h))
+        lines = 0
+        if mdc != 0 and bmp != 0:
+            old = SelectObject(mdc, bmp)
+            BitBlt(mdc, i32(0), i32(0), i32(w), i32(h), dc, i32(0), i32(0), u32(_DUI_W32_SRCCOPY))
+            SelectObject(mdc, old)
+            bmi = _dui_win32_bmi(w, h)
+            lines = int(GetDIBits(mdc, bmp, u32(0), u32(h), got, bmi, u32(0)))
+        if bmp != 0:
+            DeleteObject(bmp)
+        if mdc != 0:
+            DeleteDC(mdc)
+        ReleaseDC(hwnd, dc)
+        if lines != h:
+            return out
+        i = 0
+        while i < n:
+            out.append(4278190080 | (int(got[i]) & 16777215))
+            i += 1
+        return out

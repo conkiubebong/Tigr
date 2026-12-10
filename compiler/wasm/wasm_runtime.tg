@@ -1,0 +1,1202 @@
+# compiler/wasm/wasm_runtime.tg  (ONO-0408)
+#
+# The run-time routines of the WebAssembly back end, emitted as wasm
+# functions into every module (the counterpart of native/win_runtime.tg).
+#
+# Host interface: two imports from module `env`,
+#   write(ptr: i32, len: i32)   append bytes of linear memory to stdout
+#   exit(code: i32)             stop the program with an exit status
+# and nothing else. A run-time error stores the address of its message (a
+# str object, "trap: ...\n") in the exported global `tigr_trap` and calls
+# exit(70); the host prints that message to stderr. Heap exhaustion exits
+# with 71 the same way.
+#
+# Value model (shared with wasm_codegen.tg). Every value is one i64:
+#   int / bool / None   the number itself (False = None = 0)
+#   str                 address of [1][byte length][bytes...]
+#   list                address of [2][length][capacity][address of 8-byte slots]
+#   dict                address of [3][length][capacity][address of 16-byte (key, value) entries]
+#   object              address of [4][class id][one 8-byte slot per field name]
+# Header words are 8 bytes (i64); addresses are i32 offsets into linear
+# memory kept zero-extended in an i64 and wrapped (i32.wrap_i64) at each
+# access. Memory comes from a bump allocator over global 0 (`hp`) and is
+# never released; fresh memory is zero, so allocations are zero-filled.
+#
+# Every routine takes i64 parameters and returns one i64.
+#
+# Nothing runs at import time. Top-level names start with `wasm_rt_` /
+# `WasmRt`.
+
+from wasm_module import WasmFn, WasmModule, wasm_add_func, wasm_add_body, wasm_type_index, wasm_add_import, wasm_add_global
+from wasm_module import wasm_le64, wasm_utf8, wasm_data_align
+from wasm_module import WASM_I32, WASM_I64, WASM_UNREACHABLE, WASM_DROP
+from wasm_module import WASM_I32_ADD, WASM_I32_AND, WASM_I32_NE, WASM_I32_EQZ
+from wasm_module import WASM_I64_EQZ, WASM_I64_EQ, WASM_I64_NE, WASM_I64_LT_S, WASM_I64_LT_U, WASM_I64_GT_S, WASM_I64_GE_S, WASM_I64_GE_U
+from wasm_module import WASM_I64_ADD, WASM_I64_SUB, WASM_I64_MUL, WASM_I64_DIV_S, WASM_I64_DIV_U, WASM_I64_REM_S, WASM_I64_REM_U
+from wasm_module import WASM_I64_AND, WASM_I64_XOR, WASM_I64_SHR_U, WASM_I64_EXTEND_I32_U
+from wasm_module import WASM_MEMORY_SIZE, WASM_MEMORY_GROW
+
+WASM_G_HP: int = 0
+WASM_G_TRAP: int = 1
+
+class WasmRt:
+    """Function indices of the imports and runtime routines, addresses of
+    the runtime's constant strings."""
+
+    f_write: int
+    f_exit: int
+    f_trap: int
+    f_alloc: int
+    f_str_new: int
+    f_print_str: int
+    f_int_to_str: int
+    f_print_int: int
+    f_print_bool: int
+    f_str_concat: int
+    f_norm_index: int
+    f_str_index: int
+    f_clamp: int
+    f_str_slice: int
+    f_str_cmp: int
+    f_str_eq: int
+    f_str_repeat: int
+    f_str_ord: int
+    f_str_chr: int
+    f_str_contains: int
+    f_coll_new: int
+    f_list_new: int
+    f_dict_new: int
+    f_grow: int
+    f_list_append: int
+    f_list_get: int
+    f_list_set: int
+    f_list_pop: int
+    f_list_slice: int
+    f_list_contains: int
+    f_list_contains_str: int
+    f_dict_find: int
+    f_dict_get: int
+    f_dict_set: int
+    f_dict_contains: int
+    f_floordiv: int
+    f_mod: int
+    s_nl: int
+    s_true: int
+    s_false: int
+    s_index: int
+    s_key: int
+    s_div: int
+    s_oom: int
+    s_type: int
+    strings: dict[str, int]
+
+    def __init__(self) -> None:
+        self.f_write = 0
+        self.f_exit = 0
+        self.f_trap = 0
+        self.f_alloc = 0
+        self.f_str_new = 0
+        self.f_print_str = 0
+        self.f_int_to_str = 0
+        self.f_print_int = 0
+        self.f_print_bool = 0
+        self.f_str_concat = 0
+        self.f_norm_index = 0
+        self.f_str_index = 0
+        self.f_clamp = 0
+        self.f_str_slice = 0
+        self.f_str_cmp = 0
+        self.f_str_eq = 0
+        self.f_str_repeat = 0
+        self.f_str_ord = 0
+        self.f_str_chr = 0
+        self.f_str_contains = 0
+        self.f_coll_new = 0
+        self.f_list_new = 0
+        self.f_dict_new = 0
+        self.f_grow = 0
+        self.f_list_append = 0
+        self.f_list_get = 0
+        self.f_list_set = 0
+        self.f_list_pop = 0
+        self.f_list_slice = 0
+        self.f_list_contains = 0
+        self.f_list_contains_str = 0
+        self.f_dict_find = 0
+        self.f_dict_get = 0
+        self.f_dict_set = 0
+        self.f_dict_contains = 0
+        self.f_floordiv = 0
+        self.f_mod = 0
+        self.s_nl = 0
+        self.s_true = 0
+        self.s_false = 0
+        self.s_index = 0
+        self.s_key = 0
+        self.s_div = 0
+        self.s_oom = 0
+        self.s_type = 0
+        self.strings = {}
+
+# ------------------------------------------------------------------- data
+
+def wasm_rt_put(d: dict[str, int], key: str, value: int) -> None:
+    d[key] = value
+
+
+def wasm_rt_string(m: WasmModule, r: WasmRt, text: str) -> int:
+    """Address of a constant str object holding `text` (UTF-8), placed in
+    the data segment once per distinct text."""
+    if text in r.strings:
+        return r.strings[text]
+    wasm_data_align(m)
+    at: int = m.data_base + len(m.data)
+    raw: list[int] = []
+    wasm_utf8(raw, text)
+    wasm_le64(m.data, 1)
+    wasm_le64(m.data, len(raw))
+    for b in raw:
+        m.data.append(b)
+    wasm_rt_put(r.strings, text, at)
+    return at
+
+# --------------------------------------------------------------- declare
+
+def wasm_rt_fn(m: WasmModule, params: int, shown: str) -> int:
+    t: int = wasm_type_index(m, params, WASM_I64, 1)
+    return wasm_add_func(m, t, shown)
+
+def wasm_rt_declare(m: WasmModule, r: WasmRt) -> None:
+    """Imports, the two runtime globals, the constant strings and the
+    indices of all routines. Must run before any other function is
+    declared."""
+    t_write: int = wasm_type_index(m, 2, WASM_I32, 0)
+    t_exit: int = wasm_type_index(m, 1, WASM_I32, 0)
+    r.f_write = wasm_add_import(m, "env", "write", t_write, "env.write")
+    r.f_exit = wasm_add_import(m, "env", "exit", t_exit, "env.exit")
+    r.s_nl = wasm_rt_string(m, r, "\n")
+    r.s_true = wasm_rt_string(m, r, "True")
+    r.s_false = wasm_rt_string(m, r, "False")
+    r.s_index = wasm_rt_string(m, r, "trap: index out of range\n")
+    r.s_key = wasm_rt_string(m, r, "trap: key not found\n")
+    r.s_div = wasm_rt_string(m, r, "trap: division by zero\n")
+    r.s_oom = wasm_rt_string(m, r, "trap: out of memory\n")
+    r.s_type = wasm_rt_string(m, r, "trap: unsupported operand type\n")
+    r.f_trap = wasm_rt_fn(m, 1, "rt.trap")
+    r.f_alloc = wasm_rt_fn(m, 1, "rt.alloc")
+    r.f_str_new = wasm_rt_fn(m, 1, "rt.str_new")
+    r.f_print_str = wasm_rt_fn(m, 1, "rt.print_str")
+    r.f_int_to_str = wasm_rt_fn(m, 1, "rt.int_to_str")
+    r.f_print_int = wasm_rt_fn(m, 1, "rt.print_int")
+    r.f_print_bool = wasm_rt_fn(m, 1, "rt.print_bool")
+    r.f_str_concat = wasm_rt_fn(m, 2, "rt.str_concat")
+    r.f_norm_index = wasm_rt_fn(m, 2, "rt.norm_index")
+    r.f_str_index = wasm_rt_fn(m, 2, "rt.str_index")
+    r.f_clamp = wasm_rt_fn(m, 2, "rt.clamp")
+    r.f_str_slice = wasm_rt_fn(m, 3, "rt.str_slice")
+    r.f_str_cmp = wasm_rt_fn(m, 2, "rt.str_cmp")
+    r.f_str_eq = wasm_rt_fn(m, 2, "rt.str_eq")
+    r.f_str_repeat = wasm_rt_fn(m, 2, "rt.str_repeat")
+    r.f_str_ord = wasm_rt_fn(m, 1, "rt.str_ord")
+    r.f_str_chr = wasm_rt_fn(m, 1, "rt.str_chr")
+    r.f_str_contains = wasm_rt_fn(m, 2, "rt.str_contains")
+    r.f_coll_new = wasm_rt_fn(m, 3, "rt.coll_new")
+    r.f_list_new = wasm_rt_fn(m, 1, "rt.list_new")
+    r.f_dict_new = wasm_rt_fn(m, 1, "rt.dict_new")
+    r.f_grow = wasm_rt_fn(m, 2, "rt.grow")
+    r.f_list_append = wasm_rt_fn(m, 2, "rt.list_append")
+    r.f_list_get = wasm_rt_fn(m, 2, "rt.list_get")
+    r.f_list_set = wasm_rt_fn(m, 3, "rt.list_set")
+    r.f_list_pop = wasm_rt_fn(m, 1, "rt.list_pop")
+    r.f_list_slice = wasm_rt_fn(m, 3, "rt.list_slice")
+    r.f_list_contains = wasm_rt_fn(m, 2, "rt.list_contains")
+    r.f_list_contains_str = wasm_rt_fn(m, 2, "rt.list_contains_str")
+    r.f_dict_find = wasm_rt_fn(m, 2, "rt.dict_find")
+    r.f_dict_get = wasm_rt_fn(m, 2, "rt.dict_get")
+    r.f_dict_set = wasm_rt_fn(m, 3, "rt.dict_set")
+    r.f_dict_contains = wasm_rt_fn(m, 2, "rt.dict_contains")
+    r.f_floordiv = wasm_rt_fn(m, 2, "rt.floordiv")
+    r.f_mod = wasm_rt_fn(m, 2, "rt.mod")
+
+def wasm_rt_globals(m: WasmModule, heap_start: int) -> None:
+    """Global 0: the heap pointer (i32); global 1: the trap message (i32)."""
+    wasm_add_global(m, WASM_I32, heap_start)
+    wasm_add_global(m, WASM_I32, 0)
+
+# ---------------------------------------------------------------- helpers
+
+def wasm_rt_new(locals: int) -> WasmFn:
+    f: WasmFn = WasmFn()
+    f.locals_i64(locals)
+    return f
+
+def wasm_rt_fail(f: WasmFn, r: WasmRt, msg: int) -> None:
+    """Inline: call the trap routine with message `msg` (never returns)."""
+    f.i64c(msg)
+    f.call(r.f_trap)
+    f.op(WASM_DROP)
+
+def wasm_rt_inc(f: WasmFn, i: int) -> None:
+    """Inline: local i += 1."""
+    f.lget(i)
+    f.i64c(1)
+    f.op(WASM_I64_ADD)
+    f.lset(i)
+
+def wasm_rt_data(f: WasmFn, i: int, off: int) -> None:
+    """Inline: i32 address of byte `off` of the payload of the str in local i
+    (address + 16 + off is formed by the caller via the memarg offset;
+    this pushes address + 16)."""
+    f.addr(i)
+    f.i32c(16 + off)
+    f.op(WASM_I32_ADD)
+
+def wasm_rt_slot(f: WasmFn, coll: int, index: int, size: int) -> None:
+    """Inline: i32 address of element `index` (a local) of the collection
+    in local `coll`, elements of `size` bytes."""
+    f.addr(coll)
+    f.ld(24)
+    f.lget(index)
+    f.i64c(size)
+    f.op(WASM_I64_MUL)
+    f.op(WASM_I64_ADD)
+    f.wrap()
+
+# --------------------------------------------------------------- routines
+
+def wasm_rt_emit_core(m: WasmModule, r: WasmRt) -> None:
+    # trap(msg): record the message, exit(70).
+    f: WasmFn = wasm_rt_new(0)
+    f.lget(0)
+    f.wrap()
+    f.gset(WASM_G_TRAP)
+    f.i32c(70)
+    f.call(r.f_exit)
+    f.op(WASM_UNREACHABLE)
+    wasm_add_body(m, 1, f)
+
+    # alloc(size) -> address of `size` zero bytes, 8-aligned. Locals: 1 p.
+    f = wasm_rt_new(1)
+    f.gget(WASM_G_HP)
+    f.op(WASM_I64_EXTEND_I32_U)
+    f.lset(1)
+    # new top = (p + size + 7) & -8, kept in local 0
+    f.lget(1)
+    f.lget(0)
+    f.op(WASM_I64_ADD)
+    f.i64c(7)
+    f.op(WASM_I64_ADD)
+    f.i64c(-8)
+    f.op(WASM_I64_AND)
+    f.lset(0)
+    f.block()
+    f.lget(0)
+    f.op(WASM_MEMORY_SIZE)
+    f.b(0)
+    f.op(WASM_I64_EXTEND_I32_U)
+    f.i64c(65536)
+    f.op(WASM_I64_MUL)
+    f.op(87)
+    f.br_if(0)
+    # grow by the missing pages + 16 (1 MiB of slack)
+    f.lget(0)
+    f.i64c(4294901760)
+    f.op(WASM_I64_GE_U)
+    f.if_()
+    f.i32c(r.s_oom)
+    f.gset(WASM_G_TRAP)
+    f.i32c(71)
+    f.call(r.f_exit)
+    f.op(WASM_UNREACHABLE)
+    f.end()
+    f.lget(0)
+    f.op(WASM_MEMORY_SIZE)
+    f.b(0)
+    f.op(WASM_I64_EXTEND_I32_U)
+    f.i64c(65536)
+    f.op(WASM_I64_MUL)
+    f.op(WASM_I64_SUB)
+    f.i64c(16)
+    f.op(WASM_I64_SHR_U)
+    f.i64c(17)
+    f.op(WASM_I64_ADD)
+    f.wrap()
+    f.op(WASM_MEMORY_GROW)
+    f.b(0)
+    f.i32c(-1)
+    f.op(WASM_I32_NE)
+    f.br_if(0)
+    f.i32c(r.s_oom)
+    f.gset(WASM_G_TRAP)
+    f.i32c(71)
+    f.call(r.f_exit)
+    f.op(WASM_UNREACHABLE)
+    f.end()
+    f.lget(0)
+    f.wrap()
+    f.gset(WASM_G_HP)
+    f.lget(1)
+    wasm_add_body(m, 1, f)
+
+    # str_new(len) -> str with room for len bytes. Locals: 1 s.
+    f = wasm_rt_new(1)
+    f.lget(0)
+    f.i64c(16)
+    f.op(WASM_I64_ADD)
+    f.call(r.f_alloc)
+    f.lset(1)
+    f.addr(1)
+    f.i64c(1)
+    f.st(0)
+    f.addr(1)
+    f.lget(0)
+    f.st(8)
+    f.lget(1)
+    wasm_add_body(m, 1, f)
+
+    # print_str(s): the bytes and a newline.
+    f = wasm_rt_new(0)
+    wasm_rt_data(f, 0, 0)
+    f.addr(0)
+    f.ld(8)
+    f.wrap()
+    f.call(r.f_write)
+    f.i32c(r.s_nl + 16)
+    f.i32c(1)
+    f.call(r.f_write)
+    f.i64c(0)
+    wasm_add_body(m, 1, f)
+
+    # int_to_str(v) -> decimal text. Locals: 1 magnitude, 2 digits, 3 s, 4 t/pos.
+    f = wasm_rt_new(4)
+    f.lget(0)
+    f.i64c(0)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.i64c(0)
+    f.lget(0)
+    f.op(WASM_I64_SUB)
+    f.lset(1)
+    f.else_()
+    f.lget(0)
+    f.lset(1)
+    f.end()
+    f.i64c(1)
+    f.lset(2)
+    f.lget(1)
+    f.lset(4)
+    f.block()
+    f.loop()
+    f.lget(4)
+    f.i64c(10)
+    f.op(WASM_I64_LT_U)
+    f.br_if(1)
+    f.lget(4)
+    f.i64c(10)
+    f.op(WASM_I64_DIV_U)
+    f.lset(4)
+    wasm_rt_inc(f, 2)
+    f.br(0)
+    f.end()
+    f.end()
+    f.lget(0)
+    f.i64c(0)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    wasm_rt_inc(f, 2)
+    f.end()
+    f.lget(2)
+    f.call(r.f_str_new)
+    f.lset(3)
+    f.lget(2)
+    f.lset(4)
+    f.loop()
+    f.lget(4)
+    f.i64c(1)
+    f.op(WASM_I64_SUB)
+    f.lset(4)
+    f.addr(3)
+    f.lget(4)
+    f.wrap()
+    f.op(WASM_I32_ADD)
+    f.lget(1)
+    f.i64c(10)
+    f.op(WASM_I64_REM_U)
+    f.i64c(48)
+    f.op(WASM_I64_ADD)
+    f.st8(16)
+    f.lget(1)
+    f.i64c(10)
+    f.op(WASM_I64_DIV_U)
+    f.ltee(1)
+    f.i64c(0)
+    f.op(WASM_I64_NE)
+    f.br_if(0)
+    f.end()
+    f.lget(0)
+    f.i64c(0)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.addr(3)
+    f.i64c(45)
+    f.st8(16)
+    f.end()
+    f.lget(3)
+    wasm_add_body(m, 1, f)
+
+    # print_int(v)
+    f = wasm_rt_new(0)
+    f.lget(0)
+    f.call(r.f_int_to_str)
+    f.call(r.f_print_str)
+    wasm_add_body(m, 1, f)
+
+    # print_bool(b)
+    f = wasm_rt_new(0)
+    f.lget(0)
+    f.wrap()
+    f.if_i64()
+    f.i64c(r.s_true)
+    f.else_()
+    f.i64c(r.s_false)
+    f.end()
+    f.call(r.f_print_str)
+    wasm_add_body(m, 1, f)
+
+def wasm_rt_emit_str(m: WasmModule, r: WasmRt) -> None:
+    # str_concat(a, b) -> new str. Locals: 2 la, 3 s.
+    f: WasmFn = wasm_rt_new(2)
+    f.addr(0)
+    f.ld(8)
+    f.lset(2)
+    f.lget(2)
+    f.addr(1)
+    f.ld(8)
+    f.op(WASM_I64_ADD)
+    f.call(r.f_str_new)
+    f.lset(3)
+    wasm_rt_data(f, 3, 0)
+    wasm_rt_data(f, 0, 0)
+    f.lget(2)
+    f.wrap()
+    f.memcopy()
+    wasm_rt_data(f, 3, 0)
+    f.lget(2)
+    f.wrap()
+    f.op(WASM_I32_ADD)
+    wasm_rt_data(f, 1, 0)
+    f.addr(1)
+    f.ld(8)
+    f.wrap()
+    f.memcopy()
+    f.lget(3)
+    wasm_add_body(m, 2, f)
+
+    # norm_index(i, len) -> i, counted from the end when negative; traps
+    # when out of range.
+    f = wasm_rt_new(0)
+    f.lget(0)
+    f.i64c(0)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.lget(0)
+    f.lget(1)
+    f.op(WASM_I64_ADD)
+    f.lset(0)
+    f.end()
+    f.lget(0)
+    f.lget(1)
+    f.op(WASM_I64_GE_U)
+    f.if_()
+    wasm_rt_fail(f, r, r.s_index)
+    f.end()
+    f.lget(0)
+    wasm_add_body(m, 2, f)
+
+    # str_index(s, i) -> one-byte str. Locals: 2 result.
+    f = wasm_rt_new(1)
+    f.lget(1)
+    f.addr(0)
+    f.ld(8)
+    f.call(r.f_norm_index)
+    f.lset(1)
+    f.i64c(1)
+    f.call(r.f_str_new)
+    f.lset(2)
+    f.addr(2)
+    f.addr(0)
+    f.lget(1)
+    f.wrap()
+    f.op(WASM_I32_ADD)
+    f.ld8(16)
+    f.st8(16)
+    f.lget(2)
+    wasm_add_body(m, 2, f)
+
+    # clamp(x, len) -> slice bound in 0..len (negative counts from the end).
+    f = wasm_rt_new(0)
+    f.lget(0)
+    f.i64c(0)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.lget(0)
+    f.lget(1)
+    f.op(WASM_I64_ADD)
+    f.lset(0)
+    f.lget(0)
+    f.i64c(0)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.i64c(0)
+    f.lset(0)
+    f.end()
+    f.end()
+    f.lget(0)
+    f.lget(1)
+    f.op(WASM_I64_GT_S)
+    f.if_()
+    f.lget(1)
+    f.lset(0)
+    f.end()
+    f.lget(0)
+    wasm_add_body(m, 2, f)
+
+    # str_slice(s, lo, hi) -> new str. Locals: 3 len, 4 result.
+    f = wasm_rt_new(2)
+    wasm_rt_bounds(f, r, 0, 3)
+    f.lget(2)
+    f.lget(1)
+    f.op(WASM_I64_SUB)
+    f.call(r.f_str_new)
+    f.lset(4)
+    wasm_rt_data(f, 4, 0)
+    wasm_rt_data(f, 0, 0)
+    f.lget(1)
+    f.wrap()
+    f.op(WASM_I32_ADD)
+    f.lget(2)
+    f.lget(1)
+    f.op(WASM_I64_SUB)
+    f.wrap()
+    f.memcopy()
+    f.lget(4)
+    wasm_add_body(m, 3, f)
+
+    # str_cmp(a, b) -> -1, 0, 1 (byte-wise; a proper prefix sorts first).
+    # Locals: 2 la, 3 lb, 4 i, 5 ca, 6 cb.
+    f = wasm_rt_new(5)
+    f.addr(0)
+    f.ld(8)
+    f.lset(2)
+    f.addr(1)
+    f.ld(8)
+    f.lset(3)
+    f.block()
+    f.loop()
+    f.lget(4)
+    f.lget(2)
+    f.op(WASM_I64_GE_S)
+    f.br_if(1)
+    f.lget(4)
+    f.lget(3)
+    f.op(WASM_I64_GE_S)
+    f.br_if(1)
+    f.addr(0)
+    f.lget(4)
+    f.wrap()
+    f.op(WASM_I32_ADD)
+    f.ld8(16)
+    f.lset(5)
+    f.addr(1)
+    f.lget(4)
+    f.wrap()
+    f.op(WASM_I32_ADD)
+    f.ld8(16)
+    f.lset(6)
+    f.lget(5)
+    f.lget(6)
+    f.op(WASM_I64_NE)
+    f.if_()
+    f.lget(5)
+    f.lget(6)
+    f.op(WASM_I64_LT_U)
+    f.if_()
+    f.i64c(-1)
+    f.ret()
+    f.end()
+    f.i64c(1)
+    f.ret()
+    f.end()
+    wasm_rt_inc(f, 4)
+    f.br(0)
+    f.end()
+    f.end()
+    f.lget(2)
+    f.lget(3)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.i64c(-1)
+    f.ret()
+    f.end()
+    f.lget(2)
+    f.lget(3)
+    f.op(WASM_I64_GT_S)
+    f.if_()
+    f.i64c(1)
+    f.ret()
+    f.end()
+    f.i64c(0)
+    wasm_add_body(m, 2, f)
+
+    # str_eq(a, b) -> 1 when the bytes are equal.
+    f = wasm_rt_new(0)
+    f.addr(0)
+    f.ld(8)
+    f.addr(1)
+    f.ld(8)
+    f.op(WASM_I64_NE)
+    f.if_()
+    f.i64c(0)
+    f.ret()
+    f.end()
+    f.lget(0)
+    f.lget(1)
+    f.call(r.f_str_cmp)
+    f.op(WASM_I64_EQZ)
+    f.op(WASM_I64_EXTEND_I32_U)
+    wasm_add_body(m, 2, f)
+
+    # str_repeat(s, n) -> s repeated n times ("" when n < 1).
+    # Locals: 2 len, 3 result, 4 i.
+    f = wasm_rt_new(3)
+    f.lget(1)
+    f.i64c(0)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.i64c(0)
+    f.lset(1)
+    f.end()
+    f.addr(0)
+    f.ld(8)
+    f.lset(2)
+    f.lget(2)
+    f.lget(1)
+    f.op(WASM_I64_MUL)
+    f.call(r.f_str_new)
+    f.lset(3)
+    f.block()
+    f.loop()
+    f.lget(4)
+    f.lget(1)
+    f.op(WASM_I64_GE_S)
+    f.br_if(1)
+    wasm_rt_data(f, 3, 0)
+    f.lget(4)
+    f.lget(2)
+    f.op(WASM_I64_MUL)
+    f.wrap()
+    f.op(WASM_I32_ADD)
+    wasm_rt_data(f, 0, 0)
+    f.lget(2)
+    f.wrap()
+    f.memcopy()
+    wasm_rt_inc(f, 4)
+    f.br(0)
+    f.end()
+    f.end()
+    f.lget(3)
+    wasm_add_body(m, 2, f)
+
+    # str_ord(s) -> its only byte; any other length is a run-time error.
+    f = wasm_rt_new(0)
+    f.addr(0)
+    f.ld(8)
+    f.i64c(1)
+    f.op(WASM_I64_NE)
+    f.if_()
+    wasm_rt_fail(f, r, r.s_type)
+    f.end()
+    f.addr(0)
+    f.ld8(16)
+    wasm_add_body(m, 1, f)
+
+    # str_chr(n) -> one-byte str for 0..127. Locals: 1 result.
+    f = wasm_rt_new(1)
+    f.lget(0)
+    f.i64c(128)
+    f.op(WASM_I64_GE_U)
+    f.if_()
+    wasm_rt_fail(f, r, r.s_type)
+    f.end()
+    f.i64c(1)
+    f.call(r.f_str_new)
+    f.lset(1)
+    f.addr(1)
+    f.lget(0)
+    f.st8(16)
+    f.lget(1)
+    wasm_add_body(m, 1, f)
+
+    # str_contains(needle, haystack) -> 1 when needle occurs in haystack.
+    # Locals: 2 needle length, 3 last start, 4 start, 5 j.
+    f = wasm_rt_new(4)
+    f.addr(0)
+    f.ld(8)
+    f.lset(2)
+    f.addr(1)
+    f.ld(8)
+    f.lget(2)
+    f.op(WASM_I64_SUB)
+    f.lset(3)
+    f.block()
+    f.loop()
+    f.lget(4)
+    f.lget(3)
+    f.op(WASM_I64_GT_S)
+    f.br_if(1)
+    f.i64c(0)
+    f.lset(5)
+    f.block()
+    f.loop()
+    f.lget(5)
+    f.lget(2)
+    f.op(WASM_I64_GE_S)
+    f.if_()
+    f.i64c(1)
+    f.ret()
+    f.end()
+    f.addr(1)
+    f.lget(4)
+    f.lget(5)
+    f.op(WASM_I64_ADD)
+    f.wrap()
+    f.op(WASM_I32_ADD)
+    f.ld8(16)
+    f.addr(0)
+    f.lget(5)
+    f.wrap()
+    f.op(WASM_I32_ADD)
+    f.ld8(16)
+    f.op(WASM_I64_NE)
+    f.br_if(1)
+    wasm_rt_inc(f, 5)
+    f.br(0)
+    f.end()
+    f.end()
+    wasm_rt_inc(f, 4)
+    f.br(0)
+    f.end()
+    f.end()
+    f.i64c(0)
+    wasm_add_body(m, 2, f)
+
+def wasm_rt_bounds(f: WasmFn, r: WasmRt, src: int, len_local: int) -> None:
+    """Inline for the slice routines (params 0 = src, 1 = lo, 2 = hi): load
+    the length of `src` into `len_local`, clamp lo and hi, make hi >= lo."""
+    f.addr(src)
+    f.ld(8)
+    f.lset(len_local)
+    f.lget(1)
+    f.lget(len_local)
+    f.call(r.f_clamp)
+    f.lset(1)
+    f.lget(2)
+    f.lget(len_local)
+    f.call(r.f_clamp)
+    f.lset(2)
+    f.lget(2)
+    f.lget(1)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.lget(1)
+    f.lset(2)
+    f.end()
+
+def wasm_rt_emit_coll(m: WasmModule, r: WasmRt) -> None:
+    # coll_new(n, tag, element size) -> collection of length n,
+    # capacity max(n, 4). Locals: 3 capacity, 4 result.
+    f: WasmFn = wasm_rt_new(2)
+    f.lget(0)
+    f.lset(3)
+    f.lget(3)
+    f.i64c(4)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.i64c(4)
+    f.lset(3)
+    f.end()
+    f.i64c(32)
+    f.call(r.f_alloc)
+    f.lset(4)
+    f.addr(4)
+    f.lget(1)
+    f.st(0)
+    f.addr(4)
+    f.lget(0)
+    f.st(8)
+    f.addr(4)
+    f.lget(3)
+    f.st(16)
+    f.addr(4)
+    f.lget(3)
+    f.lget(2)
+    f.op(WASM_I64_MUL)
+    f.call(r.f_alloc)
+    f.st(24)
+    f.lget(4)
+    wasm_add_body(m, 3, f)
+
+    # list_new(n), dict_new(n)
+    f = wasm_rt_new(0)
+    f.lget(0)
+    f.i64c(2)
+    f.i64c(8)
+    f.call(r.f_coll_new)
+    wasm_add_body(m, 1, f)
+    f = wasm_rt_new(0)
+    f.lget(0)
+    f.i64c(3)
+    f.i64c(16)
+    f.call(r.f_coll_new)
+    wasm_add_body(m, 1, f)
+
+    # grow(c, element size): make room for one more element (doubling).
+    # Locals: 2 new store.
+    f = wasm_rt_new(1)
+    f.addr(0)
+    f.ld(8)
+    f.addr(0)
+    f.ld(16)
+    f.op(WASM_I64_LT_S)
+    f.if_()
+    f.i64c(0)
+    f.ret()
+    f.end()
+    f.addr(0)
+    f.ld(16)
+    f.i64c(2)
+    f.op(WASM_I64_MUL)
+    f.lget(1)
+    f.op(WASM_I64_MUL)
+    f.call(r.f_alloc)
+    f.lset(2)
+    f.addr(2)
+    f.addr(0)
+    f.ld(24)
+    f.wrap()
+    f.addr(0)
+    f.ld(8)
+    f.lget(1)
+    f.op(WASM_I64_MUL)
+    f.wrap()
+    f.memcopy()
+    f.addr(0)
+    f.lget(2)
+    f.st(24)
+    f.addr(0)
+    f.addr(0)
+    f.ld(16)
+    f.i64c(2)
+    f.op(WASM_I64_MUL)
+    f.st(16)
+    f.i64c(0)
+    wasm_add_body(m, 2, f)
+
+    # list_append(l, v). Locals: 2 length.
+    f = wasm_rt_new(1)
+    f.lget(0)
+    f.i64c(8)
+    f.call(r.f_grow)
+    f.op(WASM_DROP)
+    f.addr(0)
+    f.ld(8)
+    f.lset(2)
+    wasm_rt_slot(f, 0, 2, 8)
+    f.lget(1)
+    f.st(0)
+    f.addr(0)
+    f.lget(2)
+    f.i64c(1)
+    f.op(WASM_I64_ADD)
+    f.st(8)
+    f.i64c(0)
+    wasm_add_body(m, 2, f)
+
+    # list_get(l, i) -> element.
+    f = wasm_rt_new(0)
+    f.lget(1)
+    f.addr(0)
+    f.ld(8)
+    f.call(r.f_norm_index)
+    f.lset(1)
+    wasm_rt_slot(f, 0, 1, 8)
+    f.ld(0)
+    wasm_add_body(m, 2, f)
+
+    # list_set(v, l, i): the operand order of the MIR instruction.
+    f = wasm_rt_new(0)
+    f.lget(2)
+    f.addr(1)
+    f.ld(8)
+    f.call(r.f_norm_index)
+    f.lset(2)
+    wasm_rt_slot(f, 1, 2, 8)
+    f.lget(0)
+    f.st(0)
+    f.i64c(0)
+    wasm_add_body(m, 3, f)
+
+    # list_pop(l) -> removed last element. Locals: 1 new length.
+    f = wasm_rt_new(1)
+    f.addr(0)
+    f.ld(8)
+    f.lset(1)
+    f.lget(1)
+    f.op(WASM_I64_EQZ)
+    f.if_()
+    wasm_rt_fail(f, r, r.s_index)
+    f.end()
+    f.lget(1)
+    f.i64c(1)
+    f.op(WASM_I64_SUB)
+    f.lset(1)
+    f.addr(0)
+    f.lget(1)
+    f.st(8)
+    wasm_rt_slot(f, 0, 1, 8)
+    f.ld(0)
+    wasm_add_body(m, 1, f)
+
+    # list_slice(l, lo, hi) -> new list. Locals: 3 len, 4 result.
+    f = wasm_rt_new(2)
+    wasm_rt_bounds(f, r, 0, 3)
+    f.lget(2)
+    f.lget(1)
+    f.op(WASM_I64_SUB)
+    f.call(r.f_list_new)
+    f.lset(4)
+    f.addr(4)
+    f.ld(24)
+    f.wrap()
+    wasm_rt_slot(f, 0, 1, 8)
+    f.lget(2)
+    f.lget(1)
+    f.op(WASM_I64_SUB)
+    f.i64c(8)
+    f.op(WASM_I64_MUL)
+    f.wrap()
+    f.memcopy()
+    f.lget(4)
+    wasm_add_body(m, 3, f)
+
+    # list_contains(v, l) / list_contains_str(s, l). Locals: 2 i, 3 n.
+    k: int = 0
+    while k < 2:
+        f = wasm_rt_new(2)
+        f.addr(1)
+        f.ld(8)
+        f.lset(3)
+        f.block()
+        f.loop()
+        f.lget(2)
+        f.lget(3)
+        f.op(WASM_I64_GE_S)
+        f.br_if(1)
+        wasm_rt_slot(f, 1, 2, 8)
+        f.ld(0)
+        f.lget(0)
+        if k == 0:
+            f.op(WASM_I64_EQ)
+        else:
+            f.call(r.f_str_eq)
+            f.wrap()
+        f.if_()
+        f.i64c(1)
+        f.ret()
+        f.end()
+        wasm_rt_inc(f, 2)
+        f.br(0)
+        f.end()
+        f.end()
+        f.i64c(0)
+        wasm_add_body(m, 2, f)
+        k += 1
+
+    # dict_find(d, k) -> address of the entry (as i64), or 0. Locals: 2 i, 3 n, 4 e.
+    f = wasm_rt_new(3)
+    f.addr(0)
+    f.ld(8)
+    f.lset(3)
+    f.block()
+    f.loop()
+    f.lget(2)
+    f.lget(3)
+    f.op(WASM_I64_GE_S)
+    f.br_if(1)
+    f.addr(0)
+    f.ld(24)
+    f.lget(2)
+    f.i64c(16)
+    f.op(WASM_I64_MUL)
+    f.op(WASM_I64_ADD)
+    f.lset(4)
+    f.addr(4)
+    f.ld(0)
+    f.lget(1)
+    f.call(r.f_str_eq)
+    f.wrap()
+    f.if_()
+    f.lget(4)
+    f.ret()
+    f.end()
+    wasm_rt_inc(f, 2)
+    f.br(0)
+    f.end()
+    f.end()
+    f.i64c(0)
+    wasm_add_body(m, 2, f)
+
+    # dict_get(d, k) -> value; a missing key is a run-time error. Locals: 2 e.
+    f = wasm_rt_new(1)
+    f.lget(0)
+    f.lget(1)
+    f.call(r.f_dict_find)
+    f.ltee(2)
+    f.op(WASM_I64_EQZ)
+    f.if_()
+    wasm_rt_fail(f, r, r.s_key)
+    f.end()
+    f.addr(2)
+    f.ld(8)
+    wasm_add_body(m, 2, f)
+
+    # dict_set(v, d, k): insert or overwrite. Locals: 3 e.
+    f = wasm_rt_new(1)
+    f.lget(1)
+    f.lget(2)
+    f.call(r.f_dict_find)
+    f.ltee(3)
+    f.op(WASM_I64_EQZ)
+    f.op(WASM_I32_EQZ)
+    f.if_()
+    f.addr(3)
+    f.lget(0)
+    f.st(8)
+    f.i64c(0)
+    f.ret()
+    f.end()
+    f.lget(1)
+    f.i64c(16)
+    f.call(r.f_grow)
+    f.op(WASM_DROP)
+    f.addr(1)
+    f.ld(24)
+    f.addr(1)
+    f.ld(8)
+    f.i64c(16)
+    f.op(WASM_I64_MUL)
+    f.op(WASM_I64_ADD)
+    f.lset(3)
+    f.addr(3)
+    f.lget(2)
+    f.st(0)
+    f.addr(3)
+    f.lget(0)
+    f.st(8)
+    f.addr(1)
+    f.addr(1)
+    f.ld(8)
+    f.i64c(1)
+    f.op(WASM_I64_ADD)
+    f.st(8)
+    f.i64c(0)
+    wasm_add_body(m, 3, f)
+
+    # dict_contains(k, d) -> 1 when the key is present.
+    f = wasm_rt_new(0)
+    f.lget(1)
+    f.lget(0)
+    f.call(r.f_dict_find)
+    f.i64c(0)
+    f.op(WASM_I64_NE)
+    f.op(WASM_I64_EXTEND_I32_U)
+    wasm_add_body(m, 2, f)
+
+def wasm_rt_emit_arith(m: WasmModule, r: WasmRt) -> None:
+    # floordiv(a, b): Python `//`; zero divisor traps; INT_MIN // -1 wraps.
+    # Locals: 2 q.
+    f: WasmFn = wasm_rt_new(1)
+    f.lget(1)
+    f.op(WASM_I64_EQZ)
+    f.if_()
+    wasm_rt_fail(f, r, r.s_div)
+    f.end()
+    f.lget(1)
+    f.i64c(-1)
+    f.op(WASM_I64_EQ)
+    f.if_()
+    f.i64c(0)
+    f.lget(0)
+    f.op(WASM_I64_SUB)
+    f.ret()
+    f.end()
+    f.lget(0)
+    f.lget(1)
+    f.op(WASM_I64_DIV_S)
+    f.lset(2)
+    f.lget(0)
+    f.lget(1)
+    f.op(WASM_I64_REM_S)
+    f.i64c(0)
+    f.op(WASM_I64_NE)
+    f.lget(0)
+    f.lget(1)
+    f.op(WASM_I64_XOR)
+    f.i64c(0)
+    f.op(WASM_I64_LT_S)
+    f.op(WASM_I32_AND)
+    f.if_()
+    f.lget(2)
+    f.i64c(1)
+    f.op(WASM_I64_SUB)
+    f.lset(2)
+    f.end()
+    f.lget(2)
+    wasm_add_body(m, 2, f)
+
+    # mod(a, b): Python `%` (sign of the divisor); zero divisor traps.
+    # Locals: 2 remainder.
+    f = wasm_rt_new(1)
+    f.lget(1)
+    f.op(WASM_I64_EQZ)
+    f.if_()
+    wasm_rt_fail(f, r, r.s_div)
+    f.end()
+    f.lget(0)
+    f.lget(1)
+    f.op(WASM_I64_REM_S)
+    f.lset(2)
+    f.lget(2)
+    f.i64c(0)
+    f.op(WASM_I64_NE)
+    f.lget(2)
+    f.lget(1)
+    f.op(WASM_I64_XOR)
+    f.i64c(0)
+    f.op(WASM_I64_LT_S)
+    f.op(WASM_I32_AND)
+    f.if_()
+    f.lget(2)
+    f.lget(1)
+    f.op(WASM_I64_ADD)
+    f.lset(2)
+    f.end()
+    f.lget(2)
+    wasm_add_body(m, 2, f)
+
+def wasm_rt_emit(m: WasmModule, r: WasmRt) -> None:
+    """The bodies of all routines, in the order of wasm_rt_declare."""
+    wasm_rt_emit_core(m, r)
+    wasm_rt_emit_str(m, r)
+    wasm_rt_emit_coll(m, r)
+    wasm_rt_emit_arith(m, r)

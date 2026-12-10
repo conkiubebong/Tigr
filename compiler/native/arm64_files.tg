@@ -1,0 +1,478 @@
+"""ARM64 file operations with shared loops and target-specific POSIX calls."""
+
+from arm64_asm import Arm64Asm, ARM64_SP, ARM64_XZR
+from arm64_asm import ARM64_EQ, ARM64_NE, ARM64_HS, ARM64_LT, ARM64_GE, ARM64_GT, ARM64_VS
+from arm64_heap import arm64_save_frame, arm64_restore_frame
+from arm64_text_header import arm64_text_allocation_size, arm64_tag_file_string
+from win_runtime import TargetEnv, WIN_TAG_STR, WIN_TAG_LIST
+
+ARM64_FILE_OPEN: int = 0
+ARM64_FILE_CLOSE: int = 1
+ARM64_FILE_SEEK: int = 2
+ARM64_FILE_READ: int = 3
+ARM64_FILE_WRITE: int = 4
+ARM64_FILE_CHMOD: int = 5
+
+
+class Arm64Files:
+    """Target I/O entry points and libc slots for one ARM64 image."""
+
+    code: int
+    macos: bool
+    errno_slot: int
+    slots: list[int]
+    labels: list[int]
+
+    def __init__(self, a: Arm64Asm, code: int, macos: bool, errno_slot: int, slots: list[int], executable: bool = False) -> None:
+        """Bind later using libc slots, or emit raw Linux calls when no slots exist."""
+        self.code = code
+        self.macos = macos
+        self.errno_slot = errno_slot
+        self.slots = slots
+        self.labels = []
+        for i in range(6 if executable else 5):
+            self.labels.append(a.new_label())
+
+
+def arm64_emit_files(a: Arm64Asm, e: TargetEnv, files: Arm64Files, try_alloc: int, fail: int) -> None:
+    """Emit text and byte-list file I/O and close descriptors on errors."""
+    open_path: int = a.new_label()
+    read: int = a.new_label()
+    write: int = a.new_label()
+    _emit_posix_calls(a, files)
+    _emit_open_path(a, e, files, open_path, try_alloc)
+    _emit_exists(a, e, files, open_path)
+    _emit_read(a, e, files, open_path, read, try_alloc, fail)
+    _emit_write(a, e, files, open_path, write, fail)
+    _emit_read_bytes(a, e, read, try_alloc, fail)
+    _emit_write_bytes(a, e, write, try_alloc, fail)
+
+
+def _emit_posix_calls(a: Arm64Asm, files: Arm64Files) -> None:
+    numbers: list[int] = [56, 57, 62, 63, 64, 52]
+    for i in range(len(files.labels)):
+        a.bind(files.labels[i])
+        if len(files.slots) == 0:
+            if i == ARM64_FILE_OPEN:
+                a.alu_imm(3, 2, 0, False, False)
+                a.alu_imm(2, 1, 0, False, False)
+                a.alu_imm(1, 0, 0, False, False)
+                a.mov_u64(0, u64(18446744073709551516))  # AT_FDCWD (-100).
+            a.mov_u64(8, u64(numbers[i]))
+            a.svc(0)
+            a.ret()
+        else:
+            # Darwin's variadic open() reads mode at the caller's SP.
+            # Save FP/LR above the 16-byte outgoing argument area.
+            arm64_save_frame(a, 16)
+            if i == ARM64_FILE_OPEN and files.macos:
+                a.alu_imm(ARM64_SP, ARM64_SP, 16, True, False)
+                a.mem64(2, ARM64_SP, 0, True)
+            _call_slot(a, files.code, files.slots[i])
+            if i == ARM64_FILE_OPEN and files.macos:
+                a.alu_imm(ARM64_SP, ARM64_SP, 16, False, False)
+            if i == ARM64_FILE_OPEN or i == ARM64_FILE_CLOSE or i == ARM64_FILE_CHMOD:
+                a.extend(0, 32, True)
+            done: int = a.new_label()
+            a.alu_imm(ARM64_XZR, 0, 0, True, True)
+            a.branch_if(done, ARM64_GE)
+            _call_slot(a, files.code, files.errno_slot)
+            a.load32(0, 0, 0)
+            a.alu_reg(0, ARM64_XZR, 0, True, False)
+            a.bind(done)
+            arm64_restore_frame(a, 16)
+            a.ret()
+
+
+def _call_slot(a: Arm64Asm, code: int, slot: int) -> None:
+    a.address(16, code, slot)
+    a.mem64(16, 16, 0, False)
+    a.call_register(16)
+
+
+def _emit_open_path(a: Arm64Asm, e: TargetEnv, files: Arm64Files, label: int, try_alloc: int) -> None:
+    copy: int = a.new_label()
+    finish: int = a.new_label()
+    read_flags: int = a.new_label()
+    open_again: int = a.new_label()
+    bad_path: int = a.new_label()
+    failed: int = a.new_label()
+    release: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(label)  # x0 = path string, x1 = 0 for read, 1 for create/truncate.
+    arm64_save_frame(a, 64)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(failed, ARM64_EQ)
+    a.mem64(0, ARM64_SP, 16, True)
+    a.mem64(1, ARM64_SP, 24, True)
+    a.mem64(0, 0, 8, False)
+    a.alu_imm(0, 0, 17, False, True)  # Private string header and trailing NUL.
+    a.branch_if(failed, ARM64_VS)
+    a.branch(try_alloc, True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(failed, ARM64_EQ)
+    a.mem64(0, ARM64_SP, 32, True)
+    a.mov_u64(9, u64(WIN_TAG_STR))
+    a.mem64(9, 0, 0, True)
+    a.mem64(9, ARM64_SP, 16, False)
+    a.mem64(10, 9, 8, False)
+    a.mem64(10, 0, 8, True)
+    a.alu_imm(9, 9, 16, False, False)
+    a.alu_imm(11, 0, 16, False, False)
+    a.bind(copy)
+    a.alu_imm(ARM64_XZR, 10, 0, True, True)
+    a.branch_if(finish, ARM64_EQ)
+    a.load8(12, 9, 0)
+    a.alu_imm(ARM64_XZR, 12, 0, True, True)
+    a.branch_if(bad_path, ARM64_EQ)
+    a.store8(12, 11, 0)
+    a.alu_imm(9, 9, 1, False, False)
+    a.alu_imm(11, 11, 1, False, False)
+    a.alu_imm(10, 10, 1, True, False)
+    a.branch(copy)
+    a.bind(finish)
+    a.store8(ARM64_XZR, 11, 0)
+    a.mem64(9, ARM64_SP, 24, False)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(read_flags, ARM64_EQ)
+    # O_WRONLY | O_CREAT | O_TRUNC, in addition to close-on-exec.
+    a.mov_u64(9, u64(0x1000601 if files.macos else 0x80241))
+    a.branch(open_again)
+    a.bind(read_flags)
+    a.mov_u64(9, u64(0x1000000 if files.macos else 0x80000))
+    a.bind(open_again)
+    a.mem64(9, ARM64_SP, 40, True)
+    a.mem64(0, ARM64_SP, 32, False)
+    a.alu_imm(0, 0, 16, False, False)
+    a.alu_imm(1, 9, 0, False, False)
+    a.mov_u64(2, u64(438))  # 0666, with the caller's umask applied by open.
+    a.branch(files.labels[ARM64_FILE_OPEN], True)
+    a.mem64(9, ARM64_SP, 40, False)
+    _retry_eintr(a, open_again)
+    a.branch(release)
+    a.bind(bad_path)
+    _negative(a, 22)
+    a.bind(release)
+    a.mem64(0, ARM64_SP, 48, True)
+    a.mem64(0, ARM64_SP, 32, False)
+    a.branch(e.gc.l_destroy, True)
+    a.mem64(0, ARM64_SP, 48, False)
+    a.branch(done)
+    a.bind(failed)
+    _negative(a, 12)
+    a.bind(done)
+    arm64_restore_frame(a, 64)
+    a.ret()
+
+
+def _emit_exists(a: Arm64Asm, e: TargetEnv, files: Arm64Files, open_path: int) -> None:
+    no: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_fs_exists)
+    arm64_save_frame(a, 16)
+    a.mov_u64(1, u64(0))
+    a.branch(open_path, True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(no, ARM64_LT)
+    a.branch(files.labels[ARM64_FILE_CLOSE], True)
+    a.mov_u64(0, u64(1))
+    a.branch(done)
+    a.bind(no)
+    a.mov_u64(0, u64(0))
+    a.bind(done)
+    arm64_restore_frame(a, 16)
+    a.ret()
+
+
+def _emit_read(a: Arm64Asm, e: TargetEnv, files: Arm64Files, open_path: int, read: int, try_alloc: int, fail: int) -> None:
+    size: int = a.new_label()
+    rewind: int = a.new_label()
+    loop: int = a.new_label()
+    advance: int = a.new_label()
+    close: int = a.new_label()
+    close_failed: int = a.new_label()
+    release: int = a.new_label()
+    plain: int = a.new_label()
+    allocate: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_fs_read_text)
+    a.mov_u64(1, u64(1))
+    a.bind(read)  # x1 selects UTF-8 indexing or raw bytes.
+    arm64_save_frame(a, 64)
+    a.mem64(1, ARM64_SP, 48, True)
+    a.mem64(ARM64_XZR, ARM64_SP, 24, True)  # No owned result until allocation.
+    a.mov_u64(1, u64(0))
+    a.branch(open_path, True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(fail, ARM64_LT)
+    a.mem64(0, ARM64_SP, 16, True)
+    a.bind(size)
+    _seek(a, files, 2)
+    _retry_eintr(a, size)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(close_failed, ARM64_LT)
+    a.mem64(0, ARM64_SP, 32, True)
+    a.bind(rewind)
+    _seek(a, files, 0)
+    _retry_eintr(a, rewind)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(close_failed, ARM64_LT)
+    a.mem64(0, ARM64_SP, 32, False)
+    a.mem64(9, ARM64_SP, 48, False)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(plain, ARM64_EQ)
+    arm64_text_allocation_size(a, close_failed)
+    a.branch(allocate)
+    a.bind(plain)
+    a.alu_imm(0, 0, 16, False, True)
+    a.branch_if(close_failed, ARM64_VS)
+    a.bind(allocate)
+    a.branch(try_alloc, True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(close_failed, ARM64_EQ)
+    a.mem64(0, ARM64_SP, 24, True)
+    a.mov_u64(9, u64(WIN_TAG_STR))
+    a.mem64(9, 0, 0, True)
+    a.mem64(9, ARM64_SP, 32, False)
+    a.mem64(9, 0, 8, True)
+    a.alu_imm(9, 0, 16, False, False)
+    a.mem64(9, ARM64_SP, 40, True)
+    a.bind(loop)
+    _transfer(a, files, ARM64_FILE_READ, close)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(advance, ARM64_GT)
+    _retry_eintr(a, loop)
+    a.branch(close_failed)
+    a.bind(advance)
+    _advance(a, loop)
+    a.bind(close)
+    _close(a, files)
+    a.branch_if(release, ARM64_LT)
+    a.mem64(0, ARM64_SP, 24, False)
+    a.mem64(9, ARM64_SP, 48, False)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    arm64_tag_file_string(a)
+    a.bind(done)
+    arm64_restore_frame(a, 64)
+    a.ret()
+    a.bind(close_failed)
+    _close(a, files)
+    a.bind(release)
+    a.mem64(0, ARM64_SP, 24, False)
+    a.branch(e.gc.l_destroy, True)
+    a.branch(fail)
+
+
+def _emit_write(a: Arm64Asm, e: TargetEnv, files: Arm64Files, open_path: int, write: int, fail: int) -> None:
+    loop: int = a.new_label()
+    advance: int = a.new_label()
+    close: int = a.new_label()
+    failed: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_fs_write_text)
+    arm64_save_frame(a, 16)
+    if e.l_fs_write_executable != 0:
+        a.mov_u64(2, u64(0))
+    a.branch(write, True)
+    arm64_restore_frame(a, 16)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(fail, ARM64_LT)
+    a.ret()
+
+    a.bind(write)
+    arm64_save_frame(a, 48)
+    if e.l_fs_write_executable != 0:
+        a.mem64(2, ARM64_SP, 24, True)
+    a.mem64(9, 1, 8, False)
+    a.mem64(9, ARM64_SP, 32, True)
+    a.alu_imm(9, 1, 16, False, False)
+    a.mem64(9, ARM64_SP, 40, True)
+    a.mov_u64(1, u64(1))
+    a.branch(open_path, True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(done, ARM64_LT)
+    a.mem64(0, ARM64_SP, 16, True)
+    a.bind(loop)
+    _transfer(a, files, ARM64_FILE_WRITE, close)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(advance, ARM64_GT)
+    _retry_eintr(a, loop)
+    _close(a, files)
+    a.branch(failed)
+    a.bind(advance)
+    _advance(a, loop)
+    a.bind(close)
+    if e.l_fs_write_executable != 0:
+        no_mode: int = a.new_label()
+        a.mem64(9, ARM64_SP, 24, False)
+        a.alu_imm(ARM64_XZR, 9, 0, True, True)
+        a.branch_if(no_mode, ARM64_EQ)
+        a.mem64(0, ARM64_SP, 16, False)
+        a.mov_u64(1, u64(448))  # 0700: private executable.
+        a.branch(files.labels[ARM64_FILE_CHMOD], True)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.branch_if(no_mode, ARM64_EQ)
+        _close(a, files)
+        a.branch(failed)
+        a.bind(no_mode)
+    _close(a, files)
+    a.branch(done)
+    a.bind(failed)
+    _negative(a, 5)
+    a.bind(done)
+    arm64_restore_frame(a, 48)
+    a.ret()
+
+
+def _emit_read_bytes(a: Arm64Asm, e: TargetEnv, read: int, try_alloc: int, fail: int) -> None:
+    loop: int = a.new_label()
+    cleanup: int = a.new_label()
+    a.bind(e.l_fs_read_bytes)
+    arm64_save_frame(a, 48)
+    a.mem64(ARM64_XZR, ARM64_SP, 24, True)
+    a.mov_u64(1, u64(0))
+    a.branch(read, True)
+    a.mem64(0, ARM64_SP, 16, True)
+    a.mem64(9, 0, 8, False)
+    a.mov_u64(10, u64(1152921504606846969))  # (INT64_MAX - 48) // 8.
+    a.alu_reg(ARM64_XZR, 9, 10, True, True)
+    a.branch_if(cleanup, ARM64_GT)
+    a.mov_u64(10, u64(8))
+    a.mul(0, 9, 10)
+    a.alu_imm(0, 0, 32, False, False)
+    a.branch(try_alloc, True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(cleanup, ARM64_EQ)
+    a.mem64(0, ARM64_SP, 24, True)
+    a.mov_u64(11, u64(WIN_TAG_LIST))
+    a.mem64(11, 0, 0, True)
+    a.mem64(10, ARM64_SP, 16, False)
+    a.mem64(9, 10, 8, False)
+    a.mem64(9, 0, 8, True)
+    a.mem64(9, 0, 16, True)
+    a.alu_imm(11, 0, 32, False, False)
+    a.mem64(11, 0, 24, True)
+    a.alu_imm(10, 10, 16, False, False)
+    a.bind(loop)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(cleanup, ARM64_EQ)
+    a.load8(12, 10, 0)
+    a.mem64(12, 11, 0, True)
+    a.alu_imm(9, 9, 1, True, False)
+    a.alu_imm(10, 10, 1, False, False)
+    a.alu_imm(11, 11, 8, False, False)
+    a.branch(loop)
+    a.bind(cleanup)
+    a.mem64(0, ARM64_SP, 16, False)
+    a.branch(e.gc.l_destroy, True)
+    a.mem64(0, ARM64_SP, 24, False)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(fail, ARM64_EQ)
+    arm64_restore_frame(a, 48)
+    a.ret()
+
+
+def _emit_write_bytes(a: Arm64Asm, e: TargetEnv, write: int, try_alloc: int, fail: int) -> None:
+    loop: int = a.new_label()
+    emit: int = a.new_label()
+    invalid: int = a.new_label()
+    cleanup: int = a.new_label()
+    a.bind(e.l_fs_write_bytes)
+    if e.l_fs_write_executable != 0:
+        bytes_entry: int = a.new_label()
+        a.mov_u64(2, u64(0))
+        a.branch(bytes_entry)
+        a.bind(e.l_fs_write_executable)
+        a.mov_u64(2, u64(1))
+        a.bind(bytes_entry)
+    arm64_save_frame(a, 64)
+    if e.l_fs_write_executable != 0:
+        a.mem64(2, ARM64_SP, 48, True)
+    a.mem64(0, ARM64_SP, 16, True)
+    a.mem64(1, ARM64_SP, 24, True)
+    a.mem64(9, 1, 8, False)
+    a.alu_imm(0, 9, 16, False, True)
+    a.branch_if(fail, ARM64_VS)
+    a.branch(try_alloc, True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(fail, ARM64_EQ)
+    a.mem64(0, ARM64_SP, 32, True)
+    a.mov_u64(11, u64(WIN_TAG_STR))
+    a.mem64(11, 0, 0, True)
+    a.mem64(10, ARM64_SP, 24, False)
+    a.mem64(9, 10, 8, False)
+    a.mem64(9, 0, 8, True)
+    a.mem64(10, 10, 24, False)
+    a.alu_imm(11, 0, 16, False, False)
+    a.bind(loop)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(emit, ARM64_EQ)
+    a.mem64(12, 10, 0, False)
+    a.alu_imm(ARM64_XZR, 12, 256, True, True)
+    a.branch_if(invalid, ARM64_HS)
+    a.store8(12, 11, 0)
+    a.alu_imm(9, 9, 1, True, False)
+    a.alu_imm(10, 10, 8, False, False)
+    a.alu_imm(11, 11, 1, False, False)
+    a.branch(loop)
+    a.bind(emit)
+    a.mem64(0, ARM64_SP, 16, False)
+    a.mem64(1, ARM64_SP, 32, False)
+    if e.l_fs_write_executable != 0:
+        a.mem64(2, ARM64_SP, 48, False)
+    a.branch(write, True)
+    a.branch(cleanup)
+    a.bind(invalid)
+    _negative(a, 22)
+    a.bind(cleanup)
+    a.mem64(0, ARM64_SP, 40, True)
+    a.mem64(0, ARM64_SP, 32, False)
+    a.branch(e.gc.l_destroy, True)
+    a.mem64(0, ARM64_SP, 40, False)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(fail, ARM64_LT)
+    arm64_restore_frame(a, 64)
+    a.ret()
+
+
+def _seek(a: Arm64Asm, files: Arm64Files, whence: int) -> None:
+    a.mem64(0, ARM64_SP, 16, False)
+    a.mov_u64(1, u64(0))
+    a.mov_u64(2, u64(whence))
+    a.branch(files.labels[ARM64_FILE_SEEK], True)
+
+
+def _close(a: Arm64Asm, files: Arm64Files) -> None:
+    a.mem64(0, ARM64_SP, 16, False)
+    a.branch(files.labels[ARM64_FILE_CLOSE], True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+
+
+def _transfer(a: Arm64Asm, files: Arm64Files, operation: int, done: int) -> None:
+    a.mem64(2, ARM64_SP, 32, False)
+    a.alu_imm(ARM64_XZR, 2, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    a.mem64(0, ARM64_SP, 16, False)
+    a.mem64(1, ARM64_SP, 40, False)
+    a.branch(files.labels[operation], True)
+
+
+def _advance(a: Arm64Asm, loop: int) -> None:
+    a.mem64(9, ARM64_SP, 32, False)
+    a.mem64(10, ARM64_SP, 40, False)
+    a.alu_reg(9, 9, 0, True, False)
+    a.alu_reg(10, 10, 0, False, False)
+    a.mem64(9, ARM64_SP, 32, True)
+    a.mem64(10, ARM64_SP, 40, True)
+    a.branch(loop)
+
+
+def _retry_eintr(a: Arm64Asm, target: int) -> None:
+    a.alu_imm(ARM64_XZR, 0, 4, False, True)
+    a.branch_if(target, ARM64_EQ)
+
+
+def _negative(a: Arm64Asm, value: int) -> None:
+    a.mov_u64(0, u64(value))
+    a.alu_reg(0, ARM64_XZR, 0, True, False)

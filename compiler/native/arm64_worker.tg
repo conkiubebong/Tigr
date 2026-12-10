@@ -1,0 +1,288 @@
+"""Spawn the current ARM64 compiler with a private log and reap exact children."""
+
+from arm64_asm import Arm64Asm, ARM64_SP, ARM64_XZR, ARM64_EQ, ARM64_GE, ARM64_LE, ARM64_LT, ARM64_NE
+from arm64_asm import ARM64_AND
+from arm64_heap import arm64_save_frame, arm64_restore_frame
+from arm64_host import ARM64_AT_FDCWD, ARM64_CWD_BUFFER, arm64_copy_path
+from arm64_ssa import arm64_frame_adjust
+from win_runtime import TargetEnv
+
+ARM64_NEG_EINVAL: u64 = u64(18446744073709551594)
+ARM64_NEG_DARWIN_ENAMETOOLONG: u64 = u64(18446744073709551553)
+
+
+class Arm64Worker:
+    """Image addresses used to call the process runtime."""
+
+    base: int
+    executable: int
+    command: int
+    saved_argv: int
+    spawn_slots: list[int]
+    wait: int
+    errno_slot: int
+
+    def __init__(self) -> None:
+        """Initialize slots before executable layout."""
+        self.base = 0
+        self.executable = 0
+        self.command = 0
+        self.saved_argv = 0
+        self.spawn_slots = []
+        self.wait = 0
+        self.errno_slot = 0
+
+
+def arm64_worker_spawn_imports() -> list[str]:
+    """Return the Darwin executable-path, environment and spawn imports in emission order."""
+    return ["__NSGetExecutablePath", "__NSGetEnviron", "_posix_spawn",
+            "_posix_spawn_file_actions_init", "_posix_spawn_file_actions_addopen",
+            "_posix_spawn_file_actions_adddup2", "_posix_spawn_file_actions_destroy"]
+
+
+def arm64_emit_worker(a: Arm64Asm, e: TargetEnv, worker: Arm64Worker, macos: bool) -> None:
+    """Emit only the worker operations referenced by this image."""
+    if e.l_worker_spawn != 0:
+        a.bind(e.l_worker_spawn)
+        if macos:
+            _darwin_spawn(a, worker)
+        else:
+            _linux_spawn(a, worker)
+    if e.l_worker_wait != 0:
+        a.bind(e.l_worker_wait)
+        _wait(a, worker)
+
+
+def _linux_spawn(a: Arm64Asm, worker: Arm64Worker) -> None:
+    invalid: int = a.new_label()
+    child: int = a.new_label()
+    child_failed: int = a.new_label()
+    run: int = a.new_label()
+    done: int = a.new_label()
+    arm64_save_frame(a, 16)
+    frame: int = ARM64_CWD_BUFFER * 2 + 48
+    arm64_frame_adjust(a, frame, True)
+    # Low 48 bytes hold argv, the log fd and the parent result.
+    a.alu_imm(13, ARM64_SP, 48, False, False)
+    arm64_copy_path(a, 1, 13, invalid)
+    _next_path(a, 14, 13)
+    arm64_copy_path(a, 2, 14, invalid)
+    a.mov_u64(0, ARM64_AT_FDCWD)
+    a.alu_imm(1, 14, 0, False, False)
+    a.mov_u64(2, u64(193))  # O_WRONLY | O_CREAT | O_EXCL.
+    a.mov_u64(3, u64(384))  # 0600.
+    _syscall(a, 56)  # openat
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(done, ARM64_LT)
+    a.mem64(0, ARM64_SP, 32, True)
+    a.mov_u64(0, u64(17))  # SIGCHLD without sharing address space or file table.
+    for register in range(1, 5):
+        a.mov_u64(register, u64(0))
+    _syscall(a, 220)  # clone with the current stack copied into the child
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(child, ARM64_EQ)
+    a.mem64(0, ARM64_SP, 40, True)
+    a.mem64(0, ARM64_SP, 32, False)
+    _syscall(a, 57)  # close
+    a.mem64(0, ARM64_SP, 40, False)
+    a.branch(done)
+
+    a.bind(child)
+    for fd in range(1, 3):
+        already: int = a.new_label()
+        a.mem64(0, ARM64_SP, 32, False)
+        a.alu_imm(ARM64_XZR, 0, fd, True, True)
+        a.branch_if(already, ARM64_EQ)
+        a.mov_u64(1, u64(fd))
+        a.mov_u64(2, u64(0))
+        _syscall(a, 24)  # dup3
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.branch_if(child_failed, ARM64_LT)
+        a.bind(already)
+    a.mem64(0, ARM64_SP, 32, False)
+    a.alu_imm(ARM64_XZR, 0, 2, True, True)
+    a.branch_if(run, ARM64_LE)
+    _syscall(a, 57)  # close
+    a.bind(run)
+    a.address(0, worker.base, worker.executable)
+    a.mem64(0, ARM64_SP, 0, True)
+    a.address(9, worker.base, worker.command)
+    a.mem64(9, ARM64_SP, 8, True)
+    a.alu_imm(9, ARM64_SP, 48, False, False)
+    a.mem64(9, ARM64_SP, 16, True)
+    a.mem64(ARM64_XZR, ARM64_SP, 24, True)
+    a.alu_imm(1, ARM64_SP, 0, False, False)
+    a.address(9, worker.base, worker.saved_argv)
+    a.mem64(10, 9, 0, False)
+    a.mem64(2, 9, 8, False)
+    a.mov_u64(11, u64(8))
+    a.mul(10, 10, 11)
+    a.alu_reg(2, 2, 10, False, False)
+    a.alu_imm(2, 2, 8, False, False)  # envp follows argv and its NULL terminator.
+    _syscall(a, 221)  # execve
+    a.bind(child_failed)
+    a.mov_u64(0, u64(125))
+    _syscall(a, 93)  # exit the child
+    a.branch(child_failed)
+    a.bind(invalid)
+    a.mov_u64(0, ARM64_NEG_EINVAL)
+    a.bind(done)
+    arm64_frame_adjust(a, frame, False)
+    arm64_restore_frame(a, 16)
+    a.ret()
+
+
+def _darwin_spawn(a: Arm64Asm, worker: Arm64Worker) -> None:
+    invalid: int = a.new_label()
+    too_long: int = a.new_label()
+    failure: int = a.new_label()
+    cleanup_error: int = a.new_label()
+    cleanup: int = a.new_label()
+    done: int = a.new_label()
+    arm64_save_frame(a, 16)
+    frame: int = ARM64_CWD_BUFFER * 3 + 64
+    arm64_frame_adjust(a, frame, True)
+    # Low frame slots hold the path size, actions, pid, result and argv.
+    a.alu_imm(13, ARM64_SP, 64, False, False)
+    _next_path(a, 14, 13)
+    arm64_copy_path(a, 1, 14, invalid)
+    _next_path(a, 15, 14)
+    arm64_copy_path(a, 2, 15, invalid)
+    a.alu_imm(0, 13, 0, False, False)
+    a.mov_u64(9, u64(ARM64_CWD_BUFFER))
+    a.mem64(9, ARM64_SP, 0, True)
+    a.alu_imm(1, ARM64_SP, 0, False, False)
+    _call(a, worker, worker.spawn_slots[0])  # _NSGetExecutablePath
+    _branch_error(a, too_long)
+
+    a.alu_imm(0, ARM64_SP, 8, False, False)
+    _call(a, worker, worker.spawn_slots[3])  # posix_spawn_file_actions_init
+    _branch_error(a, failure)
+    a.alu_imm(0, ARM64_SP, 8, False, False)
+    a.mov_u64(1, u64(1))
+    a.alu_imm(2, ARM64_SP, 64, False, False)
+    _next_path(a, 2, 2)
+    _next_path(a, 2, 2)
+    a.mov_u64(3, u64(0xA01))  # Darwin O_WRONLY | O_CREAT | O_EXCL.
+    a.mov_u64(4, u64(384))
+    _call(a, worker, worker.spawn_slots[4])  # posix_spawn_file_actions_addopen
+    _branch_error(a, cleanup_error)
+    a.alu_imm(0, ARM64_SP, 8, False, False)
+    a.mov_u64(1, u64(1))
+    a.mov_u64(2, u64(2))
+    _call(a, worker, worker.spawn_slots[5])  # posix_spawn_file_actions_adddup2
+    _branch_error(a, cleanup_error)
+
+    a.alu_imm(9, ARM64_SP, 64, False, False)
+    a.mem64(9, ARM64_SP, 32, True)
+    _next_path(a, 9, 9)
+    a.mem64(9, ARM64_SP, 48, True)
+    a.address(9, worker.base, worker.command)
+    a.mem64(9, ARM64_SP, 40, True)
+    a.mem64(ARM64_XZR, ARM64_SP, 56, True)
+    _call(a, worker, worker.spawn_slots[1])  # _NSGetEnviron
+    a.mem64(5, 0, 0, False)
+    a.alu_imm(0, ARM64_SP, 16, False, False)
+    a.alu_imm(1, ARM64_SP, 64, False, False)
+    a.alu_imm(2, ARM64_SP, 8, False, False)
+    a.mov_u64(3, u64(0))
+    a.alu_imm(4, ARM64_SP, 32, False, False)
+    _call(a, worker, worker.spawn_slots[2])  # posix_spawn
+    _branch_error(a, cleanup_error)
+    a.load32(0, ARM64_SP, 16)
+    a.branch(cleanup)
+    a.bind(cleanup_error)
+    a.alu_reg(0, ARM64_XZR, 0, True, False)
+    a.bind(cleanup)
+    a.mem64(0, ARM64_SP, 24, True)
+    a.alu_imm(0, ARM64_SP, 8, False, False)
+    _call(a, worker, worker.spawn_slots[6])  # posix_spawn_file_actions_destroy
+    a.mem64(0, ARM64_SP, 24, False)
+    a.branch(done)
+    a.bind(failure)
+    a.alu_reg(0, ARM64_XZR, 0, True, False)
+    a.branch(done)
+    a.bind(too_long)
+    a.mov_u64(0, ARM64_NEG_DARWIN_ENAMETOOLONG)
+    a.branch(done)
+    a.bind(invalid)
+    a.mov_u64(0, ARM64_NEG_EINVAL)
+    a.bind(done)
+    arm64_frame_adjust(a, frame, False)
+    arm64_restore_frame(a, 16)
+    a.ret()
+
+
+def _wait(a: Arm64Asm, worker: Arm64Worker) -> None:
+    invalid: int = a.new_label()
+    retry: int = a.new_label()
+    success: int = a.new_label()
+    exited: int = a.new_label()
+    done: int = a.new_label()
+    arm64_save_frame(a, 32)
+    a.alu_imm(9, 0, 0, False, False)
+    a.extend(9, 32, True)
+    a.alu_reg(ARM64_XZR, 0, 9, True, True)
+    a.branch_if(invalid, ARM64_NE)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(invalid, ARM64_LE)
+    a.mem64(0, ARM64_SP, 16, True)
+    a.bind(retry)
+    a.mem64(0, ARM64_SP, 16, False)
+    a.alu_imm(1, ARM64_SP, 24, False, False)
+    a.mov_u64(2, u64(0))
+    if worker.wait != 0:
+        _call(a, worker, worker.wait)
+        a.extend(0, 32, True)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.branch_if(success, ARM64_GE)
+        _call(a, worker, worker.errno_slot)
+        a.load32(0, 0, 0)
+        a.alu_reg(0, ARM64_XZR, 0, True, False)
+    else:
+        a.mov_u64(3, u64(0))
+        _syscall(a, 260)  # wait4
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.branch_if(success, ARM64_GE)
+    a.alu_imm(ARM64_XZR, 0, 4, False, True)
+    a.branch_if(retry, ARM64_EQ)
+    a.branch(done)
+    a.bind(success)
+    a.load32(9, ARM64_SP, 24)
+    a.mov_u64(10, u64(127))
+    a.logic_reg(ARM64_AND, 0, 9, 10)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(exited, ARM64_EQ)
+    a.alu_imm(0, 0, 128, False, False)
+    a.branch(done)
+    a.bind(exited)
+    a.lsr_imm(0, 9, 8)
+    a.extend(0, 8, False)
+    a.branch(done)
+    a.bind(invalid)
+    a.mov_u64(0, ARM64_NEG_EINVAL)
+    a.bind(done)
+    arm64_restore_frame(a, 32)
+    a.ret()
+
+
+def _next_path(a: Arm64Asm, target: int, base: int) -> None:
+    a.alu_imm(target, base, ARM64_CWD_BUFFER - 16, False, False)
+    a.alu_imm(target, target, 16, False, False)
+
+
+def _syscall(a: Arm64Asm, number: int) -> None:
+    a.mov_u64(8, u64(number))
+    a.svc(0)
+
+
+def _call(a: Arm64Asm, worker: Arm64Worker, slot: int) -> None:
+    a.address(16, worker.base, slot)
+    a.mem64(16, 16, 0, False)
+    a.call_register(16)
+
+
+def _branch_error(a: Arm64Asm, label: int) -> None:
+    a.extend(0, 32, True)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(label, ARM64_NE)

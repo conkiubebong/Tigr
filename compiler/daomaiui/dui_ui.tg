@@ -1,0 +1,4605 @@
+# DaomaiUI core: the `Ui` context - frame lifecycle, interaction state
+# (hover / active / focus), widget identity, layout, and the first widgets.
+#
+# Pure Tigr, no platform calls, no pixels: input comes in as a `UiInput`,
+# output leaves as `ui.draw` (a `UiDrawList`) and `ui.out` (a `UiOutput`).
+# Importing this module runs nothing. See DESIGN.md section 3.
+#
+#     ui = Ui()
+#     ...each frame:
+#     ui.begin_frame(inp)
+#     ui.label("Hello")
+#     if ui.button("Save"):
+#         save()
+#     ui.end_frame()
+#     render(ui.draw); apply(ui.out)
+
+from dui_types import UiInput, UiDrawList, UiOutput, UiResponse, DUI_EV_STRIDE, DUI_EV_POINTER_MOVE, DUI_EV_POINTER_DOWN, DUI_EV_POINTER_UP, DUI_EV_POINTER_LEAVE, DUI_EV_WHEEL, DUI_EV_KEY_DOWN, DUI_EV_KEY_UP, DUI_EV_TEXT, DUI_EV_IME_COMMIT, DUI_BTN_PRIMARY, DUI_BTN_SECONDARY, DUI_BTN_MIDDLE, DUI_MOD_SHIFT, DUI_MOD_CTRL, DUI_MOD_ALT, DUI_KEY_TAB, DUI_KEY_ENTER, DUI_KEY_SPACE, DUI_KEY_ESCAPE, DUI_KEY_LEFT, DUI_KEY_RIGHT, DUI_KEY_UP, DUI_KEY_DOWN, DUI_KEY_HOME, DUI_KEY_END, DUI_KEY_PAGE_UP, DUI_KEY_PAGE_DOWN, DUI_CURSOR_HAND, DUI_CURSOR_TEXT
+from dui_style import UiStyle
+from dui_anim import dui_ease, dui_lerp, dui_progress, DUI_ANIM_DEFAULT_MS, DUI_EASE_LINEAR
+from dui_text import dui_font_handle, dui_hash_str, dui_hash_int, dui_label_text, dui_label_id_part, dui_font_select, dui_text_width, dui_text_height, dui_text_line_height, dui_text_advance, dui_text_index_at, DUI_ID_NONE, DUI_ID_BLOCKED
+from dui_textlayout import dui_text_wrap, dui_text_split_lines, dui_text_block_width, dui_text_ellipsis, dui_text_align_x, DUI_ALIGN_LEFT
+from dui_textedit import UiTextEdit
+from dui_scroll import dui_scroll_max, dui_scroll_clamp, dui_scroll_thumb_len, dui_scroll_thumb_pos, dui_scroll_offset_from_thumb
+from dui_paint import DUI_STROKE_INSIDE, DUI_STROKE_CENTER, DUI_STROKE_OUTSIDE, DUI_CAP_BUTT, DUI_CAP_ROUND, dui_color_fade, dui_color_mix
+from dui_paint import DUI_CMD_XFORM      # --- ONO-0444 ---
+
+# What a widget wants from the pointer / keyboard (bit set).
+DUI_SENSE_HOVER = 1
+DUI_SENSE_CLICK = 2
+DUI_SENSE_FOCUS = 4      # can take keyboard focus (Tab stop)
+DUI_SENSE_DRAG = 8       # owns a press that begins on it (like CLICK) but is
+                         #   not activated by Enter / Space and shows no hand
+                         #   cursor: sliders, scrollbars, text fields, title bars
+DUI_SENSE_DRAG_THROUGH = 16  # with DRAG: also takes over a press that began on a
+                         #   click-only widget lying on it (same layer), once that
+                         #   press becomes a drag. The child then is not clicked.
+                         #   For a pannable surface or a rubber-band area with
+                         #   buttons on it.
+# The usual combinations for custom widgets (`Ui.interact`, `Ui.area`).
+DUI_SENSE_ONLY_HOVER = 1     # HOVER
+DUI_SENSE_ONLY_CLICK = 3     # HOVER | CLICK
+DUI_SENSE_ONLY_DRAG = 9      # HOVER | DRAG
+DUI_SENSE_CLICK_DRAG = 11    # HOVER | CLICK | DRAG: a release after a drag is not a click
+
+DUI_DIR_VERTICAL = 0
+DUI_DIR_HORIZONTAL = 1
+# --- ONO-0448: wrapped rows ---
+DUI_DIR_WRAP = 2         # a row that starts a new line when the next widget does not fit
+# --- end ONO-0448 ---
+
+_DUI_HIT_STRIDE = 6      # id, x, y, w, h, sense
+_DUI_ANIM_STRIDE = 6     # id, from, to, start time (ms), span (ms; 0 = at rest), frame last used
+_DUI_MOD_STRIDE = 5      # id, x, y, w, h (modals being submitted)
+_DUI_LAY_STRIDE = 8      # dir, x0, y0, cur_x, cur_y, ext_x, ext_y, bound_r
+_DUI_KEY_STRIDE = 3      # kind (1 key down: a=key, b=modifiers; 2 text: a=index into key_strs), a, b
+_DUI_SCR_STRIDE = 11     # id, x, y, w, h, view_w, view_h, need_v, need_h, off_x, off_y
+_DUI_WIN_STRIDE = 7      # id, x, y, w, title_h, body_h, flags (0 shown, 1 hidden, 2 closing)
+_DUI_POP_STRIDE = 5      # id, x, y, w, h
+_DUI_SEG_STRIDE = 2      # layer key, offset into draw.cmds where the segment starts
+
+# Layers (DESIGN.md 5.3). Every draw command and hit rectangle belongs to the
+# layer that was current when it was emitted; `end_frame` sorts both lists by
+# layer key (stable), so a higher layer paints over and takes the pointer
+# before a lower one whatever the submission order.
+#   0                              background and ordinary content
+#   DUI_LAYER_WINDOW + z           one per window; z is the window's place in
+#                                  the stacking order (higher = nearer)
+#   DUI_LAYER_MODAL + depth        modals (`begin_modal`): each covers the
+#                                  whole surface, so nothing below it reacts
+#   DUI_LAYER_POPUP + depth        popups, combo lists, menus
+#   DUI_LAYER_OVERLAY              `begin_overlay`: application painting on
+#                                  top (drag ghosts, count pills, touch dots)
+#   (tooltips are appended after the sort, above everything)
+DUI_LAYER_CONTENT = 0
+DUI_LAYER_WINDOW = 1073741824            # 1 << 30
+_DUI_MODAL_SEED = 1297040460       # modal ids are hashed on this, not on the id stack
+DUI_LAYER_MODAL = 34359738368            # 1 << 35
+DUI_LAYER_POPUP = 1099511627776          # 1 << 40
+DUI_LAYER_OVERLAY = 35184372088832       # 1 << 45
+
+# Keys of the per-widget retained store (`mem_get` / `mem_set`).
+DUI_MEM_OPEN = 1         # collapsing header: 1 = open
+DUI_MEM_SCROLL_X = 2     # scroll area: offset, pixels
+DUI_MEM_SCROLL_Y = 3
+DUI_MEM_CONTENT_W = 4    # scroll area / window: content size measured last frame, pixels
+DUI_MEM_CONTENT_H = 5
+DUI_MEM_WIN_X = 6        # window: position after the user dragged it, pixels
+DUI_MEM_WIN_Y = 7
+DUI_MEM_WIN_Z = 8        # window: place in the stacking order (higher = nearer)
+
+# [ONO-0403] Shadow presets of the style, for `Ui.paint_shadow_preset`.
+DUI_SHADOW_SMALL = 1     # style.shadow_small: cards, tiles at rest
+DUI_SHADOW_MODAL = 2     # dialogs
+DUI_SHADOW_POPUP = 3     # popups, context menus
+DUI_SHADOW_TILE_HOVER = 4
+DUI_SHADOW_TOAST = 5
+DUI_SHADOW_KNOB = 6      # switch and slider knob
+
+
+def dui_rects_overlap(ax: int, ay: int, aw: int, ah: int, bx: int, by: int, bw: int, bh: int) -> bool:
+    """True when the two rectangles share at least one pixel (an empty
+    rectangle overlaps nothing). For testing items against the rectangle of
+    `Ui.drag_select`."""
+    if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
+        return False
+    if ax >= bx + bw or bx >= ax + aw:
+        return False
+    return ay < by + bh and by < ay + ah
+
+
+class Ui:
+    # Public sub-objects.
+    style: UiStyle
+    draw: UiDrawList         # this frame's paint output
+    out: UiOutput            # this frame's platform requests
+    last: UiResponse         # response of the most recent widget
+
+    # Frame facts (copied from UiInput).
+    frame_no: int
+    in_frame: bool
+    time_ms: int
+    dt_ms: int
+    screen_w: int
+    screen_h: int
+    scale_permille: int
+    font: int                # font handle used for widget text this frame
+
+    # Pointer / keyboard state for this frame.
+    pointer_x: int
+    pointer_y: int
+    pointer_present: bool
+    pointer_down: bool       # primary button
+    wheel_x: int
+    wheel_y: int
+    text_in: str             # text committed this frame (for text fields)
+    key_activate: bool       # Enter / Space went down this frame
+    key_cancel: bool         # Escape went down this frame
+    modifiers: int           # DUI_MOD_* bits at the end of the batch
+    press_started: bool      # the primary button went down this frame ...
+    press_x: int             # ... at this position
+    press_y: int
+    # Key-down and text events of this frame, in order, for the focused widget
+    # (records of _DUI_KEY_STRIDE ints; cleared when focus moves within the
+    # batch, so they always belong to the widget focused at the end of it).
+    key_ev: list[int]
+    key_strs: list[str]
+
+    # Retained interaction state, keyed by widget id.
+    hot_id: int              # widget under the pointer
+    active_id: int           # widget that owns the current press
+    focus_id: int            # widget with keyboard focus
+    clicked_id: int          # widget whose click completed this frame
+
+    # Hit rectangles: this frame's (being built) and last frame's (used to
+    # resolve pointer events before any widget code runs).
+    hits: list[int]
+    prev_hits: list[int]
+    id_clashes: int          # widgets that reused an id this frame (a bug)
+    # --- ONO-0444: transform stack (xform_push / xform_pop; DESIGN.md 3.13) ---
+    xf_depth: int            # open transforms (0 inside a layer begun under one)
+    xf_slot: int             # slot of the transform in force, 0 = none; stored in
+                             #   the high bits of every hit rectangle's sense
+    xf_m: list[int]          # matrix in force and its inverse (12 ints)
+    xf_inv: list[int]        # this frame's slots: the inverse matrix, 6 ints each
+    xf_prev: list[int]       # last frame's slots (what pointer events are mapped through)
+    xf_stack: list[int]      # saved state, 21 ints per open transform / suspended layer
+    xf_lay: list[int]        # per open layer: 1 = it suspended a transform
+    xf_off: int              # offset in draw.ext of the XFORM block in force
+    xf_bx: int               # device clip where the outermost transform began
+    xf_by: int
+    xf_bw: int
+    xf_bh: int
+    xf_px: int               # the pointer in device pixels (pointer_x/y are
+    xf_py: int               #   local inside a transform)
+    # --- end ONO-0444 ---
+
+    id_stack: list[int]
+    layouts: list[int]
+    clips: list[int]
+    clip_x: int
+    clip_y: int
+    clip_w: int
+    clip_h: int
+
+    # Allocation result of the most recent `allocate`.
+    ax: int
+    ay: int
+    aw: int
+    ah: int
+
+    # Generic retained store: parallel lists (id, key) -> value.
+    mem_ids: list[int]
+    mem_keys: list[int]
+    mem_vals: list[int]
+
+    # Text editing: state of the focused text field (edit.owner = its id).
+    edit: UiTextEdit
+    edit_t0: int             # time of the last caret move (blink phase)
+
+    # Drag bookkeeping of the widget that owns the press (one at a time).
+    drag_ref_x: int
+    drag_ref_y: int
+    drag_grab: int
+
+    scrolls: list[int]       # open scroll areas (begin_scroll .. end_scroll)
+    wins: list[int]          # open windows (begin_window .. end_window)
+    next_w: int              # width for the next sizable widget, pixels; 0 = default
+
+    # Tooltip: which widget is being hovered and since when; what to paint
+    # on top at the end of the frame.
+    tip_id: int
+    tip_t0: int
+    tip_seen: bool
+    tip_show: bool
+    tip_text: str
+    tip_x: int
+    tip_y: int
+
+    # --- ONO-0477: the style sheet paints these parts instead of the core ---
+    # (dui_ui cannot call dui_css: the wrappers in dui_sheet / dui_views set
+    # these around the core call and paint the parts themselves.)
+    skin_bars: bool          # scroll bars are recorded in `bar_log`, not painted
+    bar_log: list[int]       # per bar: id, horizontal, tx, ty, tw, th, thumb pos, thumb len, state (1 hover, 2 pressed)
+    skin_popup: bool         # `_popup_begin` paints no panel (the caller paints it)
+    skin_pad: int            # with skin_popup: the panel's padding in pixels (-1: the core's)
+    # --- end ONO-0477 ---
+
+    # Layers: the layer being emitted into, the layers it is nested in, the
+    # draw-list segments of this frame, and the layer key / owner (window or
+    # popup id, 0 for plain content) of every hit rectangle, parallel to
+    # `hits` and `prev_hits` (one entry per rectangle).
+    lay_key: int
+    lay_owner: int
+    lay_stack: list[int]
+    segs: list[int]
+    hit_keys: list[int]
+    hit_owners: list[int]
+    prev_hit_keys: list[int]
+    prev_hit_owners: list[int]
+    hot_key: int             # layer of what is under the pointer (0 when nothing is)
+    z_next: int              # next free place in the window stacking order
+    front_id: int            # window pressed this frame: it comes to the front
+
+    # Popup (one open at a time): its id, the rectangle it is anchored to,
+    # its least width; the popup a press outside just closed (so the click
+    # that follows on its own button does not reopen it).
+    popup_id: int
+    popup_ax: int
+    popup_ay: int
+    popup_aw: int
+    popup_ah: int
+    popup_min_w: int
+    popup_menu: bool         # opened by `begin_menu` (hovering another menu switches to it)
+    popup_seen: bool         # the open popup was submitted this frame
+    popup_closed_id: int
+    pops: list[int]          # popups being submitted (begin_popup .. end_popup)
+
+    # Gestures.
+    dragging: bool           # the current press has moved past style.drag_threshold_pt
+    dbl_id: int              # widget double-clicked by a press of this frame
+    last_press_ok: bool      # the fields below describe a press a double click can follow
+    last_press_t: int
+    last_press_x: int
+    last_press_y: int
+    last_press_id: int
+    edit_word: bool          # the text field's current press began as a double click
+
+    # ---- [ONO-0401] interaction layer ----
+    # This frame's raw event batch, copied from `UiInput` (records of
+    # DUI_EV_STRIDE ints; text events index `event_texts`). For application
+    # code that needs key up / auto-repeat / every button, whatever has focus.
+    events: list[int]
+    event_texts: list[str]
+    cancel_open: bool        # Escape went down this frame and nothing has used it yet (`take_cancel`)
+    ev_repaint: bool         # an event changed something painted (a popup closed): ask for a frame
+
+    # Primary press bookkeeping beyond `active_id`.
+    btn_down: bool           # primary button state while the event batch is being processed
+    active_sense: int        # sense flags of the widget that owns the press
+    active_seen: bool        # the owner of the press was submitted this frame
+    under_drag_id: int       # DRAG_THROUGH widget under the press, below its owner (0 = none)
+    under_drag_sense: int
+    press_id: int            # widget on which a primary press began this frame
+    release_id: int          # widget whose primary press ended this frame
+    drag_start_id: int       # widget whose press became a drag this frame
+    drag_end_id: int         # widget whose drag ended this frame
+    drag_last_x: int         # pointer position up to which drag deltas have been reported
+    drag_last_y: int
+    drag_dx: int             # the running drag: delta of this frame and total since the press
+    drag_dy: int
+    drag_tx: int
+    drag_ty: int
+    dend_dx: int             # the drag that ended this frame: last delta and total
+    dend_dy: int
+    dend_tx: int
+    dend_ty: int
+
+    # Secondary (right) and middle buttons: who owns the press, whose click
+    # completed this frame, and where (for context menus).
+    sec_active_id: int
+    mid_active_id: int
+    sec_clicked_id: int
+    mid_clicked_id: int
+    sec_x: int
+    sec_y: int
+
+    # Keyboard focus as widgets saw it (for gained_focus / lost_focus).
+    focus_seen_id: int       # widget that reported `focused` this frame
+    focus_prev_seen: int     # ... and on the previous frame
+
+    # Disabled scopes (`begin_disabled` .. `end_disabled`).
+    dis_depth: int           # > 0: inside a disabled scope
+    dis_stack: list[int]     # per open scope: 1 if it raised dis_depth, draw offset to fade from (-1: none)
+
+    # Animations (`animate_bool`, `animate_value`): records of
+    # _DUI_ANIM_STRIDE ints. An entry lives as long as its id is animated
+    # every frame; `end_frame` drops the ones not used in the frame.
+    anims: list[int]
+    anim_cursor: int         # where the next lookup starts (calls repeat in the same order)
+    anim_touched: int        # entries used this frame
+
+    # Modals (`open_modal`, `begin_modal`): ids of the open ones, bottom to
+    # top; the ones submitted this frame; the ones being submitted.
+    modals: list[int]
+    modals_seen: list[int]
+    mods: list[int]
+
+    # Rubber band of `drag_select`: the rectangle, valid while it returns
+    # True; its anchor relative to the area; what to paint in `end_frame`.
+    sel_x: int
+    sel_y: int
+    sel_w: int
+    sel_h: int
+    sel_ax: int
+    sel_ay: int
+    band_show: bool
+    band_key: int
+    band_cx: int
+    band_cy: int
+    band_cw: int
+    band_ch: int
+    popup_begun: bool        # the open popup has been submitted this frame (a second begin is refused)
+
+    # [ONO-0403] Rectangle (pixels) of the panel opened by the latest
+    # `begin_modal` / `begin_popup` / `begin_context_menu` that returned
+    # True, for chrome painted over it (dui_kit's dialog header).
+    cont_x: int
+    cont_y: int
+    cont_w: int
+    cont_h: int
+
+    # [ONO-0407] Virtualized grid / list (`grid_begin` .. `grid_end`): the
+    # index range to submit this frame and the grid's geometry (pixels).
+    grid_first: int          # first index to lay out (visible rows plus overscan)
+    grid_last: int           # one past the last
+    grid_cols: int
+    grid_rows: int
+    grid_x: int              # top-left of the grid's whole content, screen pixels
+    grid_y: int              #   (moves with the scroll offset)
+    grid_w: int
+    grid_h: int
+    grid_iw: int
+    grid_ih: int
+    grid_gap: int
+    grid_count: int
+    grid_open: bool
+    grid_item_open: bool
+    grid_laid: int           # items laid out by `grid_item` this frame (all grids)
+    grid_overscan: int       # rows laid out beyond the visible ones, each side (1)
+    grid_key_dy: int         # keyboard scrolling asked for in this grid, pixels
+    grid_sel_first: int      # `grid_select_range` result
+    grid_sel_last: int
+    # --- ONO-0448: retained text (`mem_str_get` / `mem_str_set`) ---
+    mstr_ids: list[int]
+    mstr_keys: list[int]
+    mstr_vals: list[str]
+    # --- end ONO-0448 ---
+
+    # --- ONO-0446: a focused widget that takes Tab itself (text area indent) ---
+    tab_keep_id: int         # Tab (without Ctrl) is delivered to this widget while it has the focus
+    tab_keep_seen: bool      # ... asked for again this frame (`keep_tab`); else dropped at end_frame
+    # --- ONO-0451: draw ranges a disabled scope must not fade (a `:disabled` rule painted them) ---
+    dis_keep: list[int]      # start, end pairs (draw command indices), cleared by the outermost end_disabled
+    # --- end ONO-0451 ---
+
+    def __init__(self):
+        # --- ONO-0451 ---
+        self.dis_keep = []
+        # --- end ONO-0451 ---
+        # --- ONO-0448 ---
+        self.mstr_ids = []
+        self.mstr_keys = []
+        self.mstr_vals = []
+        # --- end ONO-0448 ---
+        self.tab_keep_id = 0
+        self.tab_keep_seen = False
+        self.grid_first = 0
+        self.grid_last = 0
+        self.grid_cols = 1
+        self.grid_rows = 0
+        self.grid_x = 0
+        self.grid_y = 0
+        self.grid_w = 0
+        self.grid_h = 0
+        self.grid_iw = 0
+        self.grid_ih = 0
+        self.grid_gap = 0
+        self.grid_count = 0
+        self.grid_open = False
+        self.grid_item_open = False
+        self.grid_laid = 0
+        self.grid_overscan = 1
+        self.grid_key_dy = 0
+        self.grid_sel_first = 0
+        self.grid_sel_last = 0
+        self.cont_x = 0
+        self.cont_y = 0
+        self.cont_w = 0
+        self.cont_h = 0
+        self.events = []
+        self.event_texts = []
+        self.cancel_open = False
+        self.ev_repaint = False
+        self.btn_down = False
+        self.active_sense = 0
+        self.active_seen = False
+        self.under_drag_id = 0
+        self.under_drag_sense = 0
+        self.press_id = 0
+        self.release_id = 0
+        self.drag_start_id = 0
+        self.drag_end_id = 0
+        self.drag_last_x = 0
+        self.drag_last_y = 0
+        self.drag_dx = 0
+        self.drag_dy = 0
+        self.drag_tx = 0
+        self.drag_ty = 0
+        self.dend_dx = 0
+        self.dend_dy = 0
+        self.dend_tx = 0
+        self.dend_ty = 0
+        self.sec_active_id = 0
+        self.mid_active_id = 0
+        self.sec_clicked_id = 0
+        self.mid_clicked_id = 0
+        self.sec_x = 0
+        self.sec_y = 0
+        self.focus_seen_id = 0
+        self.focus_prev_seen = 0
+        self.dis_depth = 0
+        self.dis_stack = []
+        self.anims = []
+        self.anim_cursor = 0
+        self.anim_touched = 0
+        self.modals = []
+        self.modals_seen = []
+        self.mods = []
+        self.sel_x = 0
+        self.sel_y = 0
+        self.sel_w = 0
+        self.sel_h = 0
+        self.sel_ax = 0
+        self.sel_ay = 0
+        self.band_show = False
+        self.band_key = 0
+        self.band_cx = 0
+        self.band_cy = 0
+        self.band_cw = 0
+        self.band_ch = 0
+        self.popup_begun = False
+        self.lay_key = 0
+        self.lay_owner = 0
+        self.lay_stack = []
+        self.segs = []
+        self.hit_keys = []
+        self.hit_owners = []
+        self.prev_hit_keys = []
+        self.prev_hit_owners = []
+        self.hot_key = 0
+        self.z_next = 0
+        self.front_id = 0
+        self.popup_id = 0
+        self.popup_ax = 0
+        self.popup_ay = 0
+        self.popup_aw = 0
+        self.popup_ah = 0
+        self.popup_min_w = 0
+        self.popup_menu = False
+        self.popup_seen = False
+        self.popup_closed_id = 0
+        self.pops = []
+        self.dragging = False
+        self.dbl_id = 0
+        self.last_press_ok = False
+        self.last_press_t = 0
+        self.last_press_x = 0
+        self.last_press_y = 0
+        self.last_press_id = 0
+        self.edit_word = False
+        self.modifiers = 0
+        self.press_started = False
+        self.press_x = 0
+        self.press_y = 0
+        self.key_ev = []
+        self.key_strs = []
+        self.edit = UiTextEdit()
+        self.edit_t0 = 0
+        self.drag_ref_x = 0
+        self.drag_ref_y = 0
+        self.drag_grab = 0
+        self.scrolls = []
+        self.wins = []
+        self.next_w = 0
+        self.tip_id = 0
+        self.tip_t0 = 0
+        self.tip_seen = False
+        self.tip_show = False
+        self.tip_text = ""
+        self.tip_x = 0
+        self.tip_y = 0
+        self.skin_bars = False       # ONO-0477
+        self.bar_log = []            # ONO-0477
+        self.skin_popup = False      # ONO-0477
+        self.skin_pad = -1           # ONO-0477
+        self.style = UiStyle()
+        self.draw = UiDrawList()
+        self.out = UiOutput()
+        self.last = UiResponse()
+        self.frame_no = 0
+        self.in_frame = False
+        self.time_ms = 0
+        self.dt_ms = 0
+        self.screen_w = 0
+        self.screen_h = 0
+        self.scale_permille = 1000
+        self.font = 16
+        self.pointer_x = 0
+        self.pointer_y = 0
+        self.pointer_present = False
+        self.pointer_down = False
+        self.wheel_x = 0
+        self.wheel_y = 0
+        self.text_in = ""
+        self.key_activate = False
+        self.key_cancel = False
+        self.hot_id = 0
+        self.active_id = 0
+        self.focus_id = 0
+        self.clicked_id = 0
+        self.hits = []
+        self.prev_hits = []
+        # --- ONO-0444 ---
+        self.xf_depth = 0
+        self.xf_slot = 0
+        self.xf_m = [65536, 0, 0, 65536, 0, 0, 65536, 0, 0, 65536, 0, 0]
+        self.xf_inv = []
+        self.xf_prev = []
+        self.xf_stack = []
+        self.xf_lay = []
+        self.xf_off = 0
+        self.xf_bx = 0
+        self.xf_by = 0
+        self.xf_bw = 0
+        self.xf_bh = 0
+        self.xf_px = 0
+        self.xf_py = 0
+        # --- end ONO-0444 ---
+        self.id_clashes = 0
+        self.id_stack = []
+        self.layouts = []
+        self.clips = []
+        self.clip_x = 0
+        self.clip_y = 0
+        self.clip_w = 0
+        self.clip_h = 0
+        self.ax = 0
+        self.ay = 0
+        self.aw = 0
+        self.ah = 0
+        self.mem_ids = []
+        self.mem_keys = []
+        self.mem_vals = []
+
+    # ------------------------------------------------------------ units ---
+
+    def px(self, pt: int) -> int:
+        """Points -> physical pixels at the current scale (rounded)."""
+        return (pt * self.scale_permille + 500) // 1000
+
+    # ------------------------------------------------- frame lifecycle ---
+
+    def begin_frame(self, inp: UiInput):
+        assert not self.in_frame, "begin_frame called twice without end_frame"
+        self.in_frame = True
+        self.dt_ms = inp.time_ms - self.time_ms
+        if self.frame_no == 0:
+            self.dt_ms = 0
+        self.time_ms = inp.time_ms
+        self.screen_w = inp.screen_w
+        self.screen_h = inp.screen_h
+        self.scale_permille = inp.scale_permille
+        self.font = dui_font_select(self.style.font_id, self.style.font_pt, self.scale_permille)
+        if self.style.font_px > 0 and self.font >= 65536:
+            # [ONO-0403] body size given in points-as-pixels (the kit look)
+            bpx = self.px(self.style.font_px)
+            self.font = dui_font_handle(self.style.font_id, bpx)
+
+        # Last frame's hit rectangles become the reference for this frame's
+        # pointer events; start a fresh list for this frame.
+        ph: list[int] = []
+        self.prev_hits = ph
+        for v in self.hits:
+            self.prev_hits.append(v)
+        nh: list[int] = []
+        self.hits = nh
+        pk: list[int] = []
+        self.prev_hit_keys = pk
+        for v in self.hit_keys:
+            self.prev_hit_keys.append(v)
+        nk: list[int] = []
+        self.hit_keys = nk
+        po: list[int] = []
+        self.prev_hit_owners = po
+        for v in self.hit_owners:
+            self.prev_hit_owners.append(v)
+        no: list[int] = []
+        self.hit_owners = no
+        self._xf_frame()             # --- ONO-0444 ---
+        self.id_clashes = 0
+        self.lay_key = DUI_LAYER_CONTENT
+        self.lay_owner = 0
+        ls: list[int] = []
+        self.lay_stack = ls
+        sg: list[int] = []
+        self.segs = sg
+        self.segs.append(DUI_LAYER_CONTENT)
+        self.segs.append(0)
+        pp: list[int] = []
+        self.pops = pp
+        self.popup_seen = False
+        self.front_id = 0
+        self.dbl_id = 0
+
+        self.wheel_x = 0
+        self.wheel_y = 0
+        self.text_in = ""
+        self.key_activate = False
+        self.key_cancel = False
+        self.clicked_id = 0
+        self.modifiers = inp.modifiers
+        self.press_started = False
+        self._clear_keys()
+        sc: list[int] = []
+        self.scrolls = sc
+        wn: list[int] = []
+        self.wins = wn
+        self.next_w = 0
+        self.tip_seen = False
+        self.tip_show = False
+        self.popup_begun = False
+        self.cancel_open = False
+        self.ev_repaint = False
+        self.press_id = 0
+        self.release_id = 0
+        self.drag_start_id = 0
+        self.drag_end_id = 0
+        self.drag_dx = 0
+        self.drag_dy = 0
+        self.sec_clicked_id = 0
+        self.mid_clicked_id = 0
+        self.active_seen = False
+        self.focus_prev_seen = self.focus_seen_id
+        self.focus_seen_id = 0
+        self.dis_depth = 0
+        dst: list[int] = []
+        self.dis_stack = dst
+        self.anim_touched = 0
+        self.anim_cursor = 0
+        self.grid_laid = 0
+        self.grid_open = False
+        self.grid_item_open = False
+        mseen: list[int] = []
+        self.modals_seen = mseen
+        mopen: list[int] = []
+        self.mods = mopen
+        self.band_show = False
+        evc: list[int] = []
+        self.events = evc
+        for v in inp.events:
+            self.events.append(v)
+        evt: list[str] = []
+        self.event_texts = evt
+        for s in inp.texts:
+            self.event_texts.append(s)
+        self._process_events(inp)
+        self.pointer_x = inp.pointer_x
+        self.pointer_y = inp.pointer_y
+        self.pointer_present = inp.pointer_present
+        self.pointer_down = (inp.buttons & (1 << DUI_BTN_PRIMARY)) != 0
+        self.btn_down = self.pointer_down
+        if (inp.buttons & (1 << DUI_BTN_SECONDARY)) == 0:
+            self.sec_active_id = 0
+        if (inp.buttons & (1 << DUI_BTN_MIDDLE)) == 0:
+            self.mid_active_id = 0
+        if not self.pointer_down:
+            self.active_id = 0
+            self.dragging = False
+        elif not self.dragging:
+            # A press becomes a drag once the pointer has left a small square
+            # around where it went down, and stays one until the release.
+            # (Normally found by `_on_move`; this covers a back end that
+            # moved the pointer without a move event.)
+            if self._past_drag_threshold(self.pointer_x, self.pointer_y):
+                self._drag_begin()
+        if self.dragging:
+            # Travel since the last frame of this drag (the first frame: since
+            # the press, so that the deltas add up to the total).
+            self.drag_dx = self.pointer_x - self.drag_last_x
+            self.drag_dy = self.pointer_y - self.drag_last_y
+            self.drag_tx = self.pointer_x - self.press_x
+            self.drag_ty = self.pointer_y - self.press_y
+            self.drag_last_x = self.pointer_x
+            self.drag_last_y = self.pointer_y
+        self.hot_id = 0
+        self.hot_key = DUI_LAYER_CONTENT
+        if self.pointer_present:
+            hi = self._hit_index(self.pointer_x, self.pointer_y)
+            if hi >= 0:
+                self.hot_id = self.prev_hits[hi]
+                # (bound first: `//` inside the index of a list field is a compiler
+                # ICE, see repros/ice_field_index_with_floordiv.tg)
+                slot = hi // _DUI_HIT_STRIDE
+                self.hot_key = self.prev_hit_keys[slot]
+
+        # Reset per-frame output and stacks; paint the background.
+        self.draw.clear()
+        self.out.reset()
+        if self.ev_repaint:
+            self.out.request_repaint(0)
+        ids: list[int] = []
+        self.id_stack = ids
+        cl: list[int] = []
+        self.clips = cl
+        self.clip_x = 0
+        self.clip_y = 0
+        self.clip_w = self.screen_w
+        self.clip_h = self.screen_h
+        self.draw.clip(0, 0, self.screen_w, self.screen_h)
+        self.draw.rect(0, 0, self.screen_w, self.screen_h, self.style.col_window, 0)
+
+        m = self.px(self.style.margin_pt)
+        lay: list[int] = []
+        self.layouts = lay
+        self._push_layout(DUI_DIR_VERTICAL, m, m, self.screen_w - m)
+        self._reset_last(0, 0, 0, 0, 0)
+
+    def end_frame(self):
+        assert self.in_frame, "end_frame called without begin_frame"
+        assert len(self.layouts) == _DUI_LAY_STRIDE, "unbalanced begin_row/begin_column"
+        assert len(self.id_stack) == 0, "unbalanced push_id/pop_id"
+        assert len(self.clips) == 0, "unbalanced push_clip/pop_clip"
+        assert len(self.scrolls) == 0, "unbalanced begin_scroll/end_scroll"
+        assert len(self.wins) == 0, "unbalanced begin_window/end_window"
+        assert len(self.pops) == 0, "unbalanced begin_popup/end_popup"
+        assert len(self.lay_stack) == 0, "unbalanced layers (begin_overlay/end_overlay)"
+        assert len(self.dis_stack) == 0, "unbalanced begin_disabled/end_disabled"
+        assert len(self.mods) == 0, "unbalanced begin_modal/end_modal"
+        assert not self.grid_open, "unbalanced grid_begin/grid_end"
+        # The widget that owns the press was not submitted this frame (it
+        # disappeared, or its container did): the press is nobody's now, so
+        # the rest of the interface is not left without hover until the
+        # button goes up, and the release clicks nothing.
+        if self.active_id > 0 and not self.active_seen:
+            self.active_id = 0
+            self.dragging = False
+            self.out.request_repaint(0)
+        # A focused widget that was not submitted this frame loses focus.
+        if self.focus_id != 0 and self._find_hit(self.focus_id) < 0:
+            self.focus_id = 0
+        # So does one that an open modal now covers.
+        if self.focus_id != 0 and len(self.modals) > 0:
+            fi = self._find_hit(self.focus_id)
+            if fi >= 0:
+                slot = fi // _DUI_HIT_STRIDE
+                fk = self.hit_keys[slot]
+                if fk < DUI_LAYER_MODAL + len(self.modals) - 1:
+                    self.focus_id = 0
+                    self.out.request_repaint(0)
+        # An Escape that nothing used (no popup, no modal, no text field, no
+        # `take_cancel`) takes the keyboard focus away.
+        if self.cancel_open and self.focus_id != 0:
+            self.focus_id = 0
+            self.out.request_repaint(0)
+        # The text-edit state belongs to the focused field only.
+        if self.edit.owner != 0 and self.edit.owner != self.focus_id:
+            self.edit.blur()
+        # --- ONO-0446: a Tab claim lasts while its widget renews it ---
+        if not self.tab_keep_seen:
+            self.tab_keep_id = 0
+        self.tab_keep_seen = False
+        # A popup nobody submitted this frame is gone.
+        if self.popup_id != 0 and not self.popup_seen:
+            self.popup_id = 0
+        if not self.pointer_down:
+            self.popup_closed_id = 0
+        # So is a modal.
+        self._modals_sweep()
+        # Animations nobody asked about this frame are forgotten.
+        self._anim_sweep()
+        # The rubber band of `drag_select` goes on top of its own layer.
+        if self.band_show:
+            self._paint_band()
+        # Layers: bring windows and popups above the content submitted after
+        # them. A frame with only plain content has one segment and is left
+        # exactly as it was emitted.
+        if len(self.segs) > _DUI_SEG_STRIDE:
+            self._sort_layers()
+        # The tooltip is painted last so that it lies on top of everything.
+        if self.tip_show:
+            self._paint_tooltip()
+        if not self.tip_seen:
+            self.tip_id = 0
+        # Pointer events were resolved against last frame's rectangles. If the
+        # layout changed, run one more frame so hover matches what is shown.
+        if self.frame_no == 0 or self._hits_changed():
+            self.out.request_repaint(0)
+        wp = self.hot_id != 0 or self.active_id > 0 or self.sec_active_id > 0 or self.mid_active_id > 0
+        self.out.set_wants(wp, self.focus_id != 0)
+        self.frame_no += 1
+        self.in_frame = False
+
+    def _process_events(self, inp: UiInput):
+        n = len(inp.events)
+        i = 0
+        while i < n:
+            kind = inp.events[i]
+            a = inp.events[i + 1]
+            b = inp.events[i + 2]
+            c = inp.events[i + 3]
+            if kind == DUI_EV_POINTER_MOVE:
+                self._on_move(a, b)
+            elif kind == DUI_EV_POINTER_DOWN:
+                if a == DUI_BTN_PRIMARY:
+                    self._on_press(b, c)
+                elif a == DUI_BTN_SECONDARY or a == DUI_BTN_MIDDLE:
+                    self._on_press_other(a, b, c)
+            elif kind == DUI_EV_POINTER_UP:
+                if a == DUI_BTN_PRIMARY:
+                    self._on_release(b, c)
+                elif a == DUI_BTN_SECONDARY or a == DUI_BTN_MIDDLE:
+                    self._on_release_other(a, b, c)
+            elif kind == DUI_EV_WHEEL:
+                self.wheel_x += a
+                self.wheel_y += b
+            elif kind == DUI_EV_KEY_DOWN:
+                # --- ONO-0446: Tab goes to a focused widget that asked for it ---
+                tab_keeper = self.tab_keep_id != 0 and self.focus_id == self.tab_keep_id
+                tab_kept = a == DUI_KEY_TAB and tab_keeper and (b & DUI_MOD_CTRL) == 0
+                # --- ONO-0448: Ctrl+Tab is left to tab widgets (raw events), it does not move the focus ---
+                # (merge of the two: from a widget that keeps Tab, Ctrl+Tab is the way out and does move it)
+                if a == DUI_KEY_TAB and (b & DUI_MOD_CTRL) != 0:
+                    if tab_keeper:
+                        self._move_focus((b & DUI_MOD_SHIFT) != 0)
+                        self._clear_keys()
+                # --- end ONO-0448 ---
+                elif tab_kept:
+                    self.key_ev.append(1)
+                    self.key_ev.append(a)
+                    self.key_ev.append(b)
+                elif a == DUI_KEY_TAB:
+                    self._move_focus((b & DUI_MOD_SHIFT) != 0)
+                    self._clear_keys()
+                elif a == DUI_KEY_ESCAPE and self._cancel_route():
+                    # Used up: it closed the popup or the top-most modal, and
+                    # is not delivered to the focused widget.
+                    self.key_cancel = True
+                else:
+                    self.key_ev.append(1)
+                    self.key_ev.append(a)
+                    self.key_ev.append(b)
+                    if a == DUI_KEY_ENTER or a == DUI_KEY_SPACE:
+                        self.key_activate = True
+                    elif a == DUI_KEY_ESCAPE:
+                        self.key_cancel = True
+                        self.cancel_open = True
+            elif kind == DUI_EV_TEXT or kind == DUI_EV_IME_COMMIT:
+                s = inp.texts[a]
+                self.text_in = self.text_in + s
+                self.key_strs.append(s)
+                self.key_ev.append(2)
+                self.key_ev.append(len(self.key_strs) - 1)
+                self.key_ev.append(0)
+            i += DUI_EV_STRIDE
+
+    def _clear_keys(self):
+        ke: list[int] = []
+        self.key_ev = ke
+        ks: list[str] = []
+        self.key_strs = ks
+
+    def key_count(self, key: int) -> int:
+        """How many key-down events for `key` (a `DUI_KEY_*` value or an
+        upper-case ASCII letter/digit) arrived this frame, auto-repeats
+        included. Widgets call this while they have focus."""
+        c = 0
+        i = 0
+        n = len(self.key_ev)
+        while i < n:
+            if self.key_ev[i] == 1 and self.key_ev[i + 1] == key:
+                c += 1
+            i += _DUI_KEY_STRIDE
+        return c
+
+    def take_cancel(self) -> bool:
+        """True once per Escape press that nothing has used yet: not a popup
+        or a modal (they close first, top-most first), and no earlier caller
+        of this method. Application layers call it top-most first, so one
+        Escape closes one thing:
+
+            if large_view_open and ui.take_cancel():
+                large_view_open = False
+
+        An Escape nobody takes removes the keyboard focus at `end_frame`."""
+        if self.cancel_open:
+            self.cancel_open = False
+            return True
+        return False
+
+    def _cancel_route(self) -> bool:
+        """Escape went down: close the popup, else the top-most modal.
+        Returns True when it closed something."""
+        if self.popup_id != 0:
+            self.popup_id = 0
+            self.ev_repaint = True
+            return True
+        if len(self.modals) > 0:
+            self.modals.pop()
+            self.ev_repaint = True
+            return True
+        return False
+
+    def _past_drag_threshold(self, x: int, y: int) -> bool:
+        thr = self.px(self.style.drag_threshold_pt)
+        ddx = x - self.press_x
+        if ddx < 0:
+            ddx = 0 - ddx
+        ddy = y - self.press_y
+        if ddy < 0:
+            ddy = 0 - ddy
+        return ddx > thr or ddy > thr
+
+    def _drag_begin(self):
+        """The current primary press has just become a drag."""
+        self.dragging = True
+        if self.active_id > 0 and (self.active_sense & DUI_SENSE_DRAG) == 0 and self.under_drag_id != 0:
+            # It began on a click-only widget that lies on a DRAG_THROUGH
+            # one: the drag, and the press with it, belong to the latter.
+            self.active_id = self.under_drag_id
+            self.active_sense = self.under_drag_sense
+            self.under_drag_id = 0
+        if self.active_id > 0:
+            self.drag_start_id = self.active_id
+
+    def _on_move(self, x: int, y: int):
+        if self.btn_down and not self.dragging:
+            if self._past_drag_threshold(x, y):
+                self._drag_begin()
+
+    def _on_press(self, x: int, y: int):
+        hi = self._hit_index(x, y)
+        old_focus = self.focus_id
+        self.active_id = DUI_ID_BLOCKED
+        self.active_sense = 0
+        self.under_drag_id = 0
+        self.focus_id = 0
+        self.press_started = True
+        self.press_x = x
+        self.press_y = y
+        self.drag_last_x = x
+        self.drag_last_y = y
+        self.dragging = False
+        self.btn_down = True
+        key = DUI_LAYER_CONTENT
+        owner = 0
+        if hi >= 0:
+            sense = self.prev_hits[hi + 5]
+            slot = hi // _DUI_HIT_STRIDE
+            key = self.prev_hit_keys[slot]
+            owner = self.prev_hit_owners[slot]
+            if (sense & (DUI_SENSE_CLICK | DUI_SENSE_DRAG)) != 0:
+                self.active_id = self.prev_hits[hi]
+                self.active_sense = sense
+                self.press_id = self.active_id
+                if (sense & DUI_SENSE_DRAG) == 0:
+                    self._find_under_drag(hi, x, y, key)
+            if (sense & DUI_SENSE_FOCUS) != 0:
+                self.focus_id = self.prev_hits[hi]
+        if self.focus_id != old_focus:
+            self._clear_keys()
+        # A press on a window brings it to the front (when it is submitted).
+        if key >= DUI_LAYER_WINDOW and key < DUI_LAYER_MODAL:
+            self.front_id = owner
+        # A press outside the open popup closes it.
+        self.popup_closed_id = 0
+        if self.popup_id != 0 and owner != self.popup_id:
+            self.popup_closed_id = self.popup_id
+            self.popup_id = 0
+        # Double click: a second press on the same widget, soon after the
+        # first and close to it. A third press starts over.
+        thr = self.px(self.style.double_click_dist_pt)
+        ddx = x - self.last_press_x
+        if ddx < 0:
+            ddx = 0 - ddx
+        ddy = y - self.last_press_y
+        if ddy < 0:
+            ddy = 0 - ddy
+        near = ddx <= thr and ddy <= thr
+        soon = self.time_ms - self.last_press_t <= self.style.double_click_ms
+        if self.last_press_ok and near and soon and self.active_id > 0 and self.active_id == self.last_press_id:
+            self.dbl_id = self.active_id
+            self.last_press_ok = False
+        else:
+            self.last_press_ok = True
+            self.last_press_t = self.time_ms
+            self.last_press_x = x
+            self.last_press_y = y
+            self.last_press_id = self.active_id
+
+    def _find_under_drag(self, hi: int, x: int, y: int, key: int):
+        """The press landed on the click-only rectangle at offset `hi`: note
+        the nearest DRAG_THROUGH widget of the same layer lying under it."""
+        j = hi - _DUI_HIT_STRIDE
+        while j >= 0:
+            sj = self.prev_hits[j + 5]
+            if (sj & DUI_SENSE_DRAG_THROUGH) != 0 and (sj & DUI_SENSE_DRAG) != 0:
+                hx = self.prev_hits[j + 1]
+                hy = self.prev_hits[j + 2]
+                if x >= hx and y >= hy and x < hx + self.prev_hits[j + 3] and y < hy + self.prev_hits[j + 4]:
+                    slot = j // _DUI_HIT_STRIDE
+                    if self.prev_hit_keys[slot] == key:
+                        self.under_drag_id = self.prev_hits[j]
+                        self.under_drag_sense = sj
+                        return
+            j -= _DUI_HIT_STRIDE
+
+    def _on_release(self, x: int, y: int):
+        self.btn_down = False
+        if self.active_id > 0:
+            self.release_id = self.active_id
+            was_drag = self.dragging
+            if was_drag:
+                self.drag_end_id = self.active_id
+                self.dend_dx = x - self.drag_last_x
+                self.dend_dy = y - self.drag_last_y
+                self.dend_tx = x - self.press_x
+                self.dend_ty = y - self.press_y
+            hi = self._hit_index(x, y)
+            if hi >= 0 and self.prev_hits[hi] == self.active_id:
+                # A widget that senses both click and drag is not clicked by
+                # the release that ends a drag.
+                both = (self.active_sense & DUI_SENSE_CLICK) != 0 and (self.active_sense & DUI_SENSE_DRAG) != 0
+                if not (was_drag and both):
+                    self.clicked_id = self.active_id
+        self.active_id = 0
+        self.dragging = False
+
+    def _on_press_other(self, button: int, x: int, y: int):
+        """Secondary or middle button down: it gets an owner like a primary
+        press, but moves neither the keyboard focus nor the drag state."""
+        hi = self._hit_index(x, y)
+        wid = 0
+        key = DUI_LAYER_CONTENT
+        owner = 0
+        if hi >= 0:
+            sense = self.prev_hits[hi + 5]
+            if (sense & (DUI_SENSE_CLICK | DUI_SENSE_DRAG)) != 0:
+                wid = self.prev_hits[hi]
+            slot = hi // _DUI_HIT_STRIDE
+            key = self.prev_hit_keys[slot]
+            owner = self.prev_hit_owners[slot]
+        if button == DUI_BTN_SECONDARY:
+            self.sec_active_id = wid
+        else:
+            self.mid_active_id = wid
+        if key >= DUI_LAYER_WINDOW and key < DUI_LAYER_MODAL:
+            self.front_id = owner
+        # Like a primary press, one outside the open popup closes it.
+        if self.popup_id != 0 and owner != self.popup_id:
+            self.popup_id = 0
+            self.ev_repaint = True
+
+    def _on_release_other(self, button: int, x: int, y: int):
+        wid = self.mid_active_id
+        if button == DUI_BTN_SECONDARY:
+            wid = self.sec_active_id
+        hit = False
+        if wid > 0:
+            hi = self._hit_index(x, y)
+            if hi >= 0 and self.prev_hits[hi] == wid:
+                hit = True
+        if button == DUI_BTN_SECONDARY:
+            self.sec_active_id = 0
+            if hit:
+                self.sec_clicked_id = wid
+                self.sec_x = x
+                self.sec_y = y
+        else:
+            self.mid_active_id = 0
+            if hit:
+                self.mid_clicked_id = wid
+
+    def _move_focus(self, backwards: bool):
+        """Tab / Shift+Tab over last frame's focusable widgets, in order.
+        While a modal is open, only over the widgets on it and above it."""
+        min_key = -1
+        if len(self.modals) > 0:
+            min_key = DUI_LAYER_MODAL + len(self.modals) - 1
+        stops: list[int] = []
+        i = 0
+        while i < len(self.prev_hits):
+            if (self.prev_hits[i + 5] & DUI_SENSE_FOCUS) != 0:
+                slot = i // _DUI_HIT_STRIDE
+                if self.prev_hit_keys[slot] >= min_key:
+                    stops.append(self.prev_hits[i])
+            i += _DUI_HIT_STRIDE
+        n = len(stops)
+        if n == 0:
+            self.focus_id = 0
+            return
+        cur = -1
+        j = 0
+        while j < n:
+            if stops[j] == self.focus_id:
+                cur = j
+            j += 1
+        if backwards:
+            if cur <= 0:
+                cur = n - 1
+            else:
+                cur = cur - 1
+        else:
+            if cur < 0 or cur == n - 1:
+                cur = 0
+            else:
+                cur = cur + 1
+        self.focus_id = stops[cur]
+
+    def _hit_index(self, x: int, y: int) -> int:
+        """Offset into prev_hits of the top-most rectangle containing the
+        point (the last one submitted), or -1."""
+        if len(self.xf_prev) > 6:    # --- ONO-0444: some rectangles lie under a transform ---
+            return self._xf_hit_index(x, y)
+        found = -1
+        i = 0
+        n = len(self.prev_hits)
+        while i < n:
+            hx = self.prev_hits[i + 1]
+            hy = self.prev_hits[i + 2]
+            if x >= hx and y >= hy and x < hx + self.prev_hits[i + 3] and y < hy + self.prev_hits[i + 4]:
+                found = i
+            i += _DUI_HIT_STRIDE
+        return found
+
+    # --- ONO-0444: transform stack (DESIGN.md 3.13) ---
+
+    def _xf_frame(self):
+        """begin_frame: last frame's inverse matrices become the reference
+        for pointer events; start this frame's list (slot 0 = no transform)."""
+        pv: list[int] = []
+        for v in self.xf_inv:
+            pv.append(v)
+        self.xf_prev = pv
+        nv: list[int] = [65536, 0, 0, 65536, 0, 0]
+        self.xf_inv = nv
+        st: list[int] = []
+        self.xf_stack = st
+        ly: list[int] = []
+        self.xf_lay = ly
+        idm: list[int] = [65536, 0, 0, 65536, 0, 0, 65536, 0, 0, 65536, 0, 0]
+        self.xf_m = idm
+        self.xf_depth = 0
+        self.xf_slot = 0
+        self.xf_off = 0
+
+    def _xf_hit_index(self, x: int, y: int) -> int:
+        """`_hit_index` when rectangles were registered under transforms: the
+        point is mapped into each rectangle's own space first."""
+        found = -1
+        i = 0
+        n = len(self.prev_hits)
+        qx = x * 256 + 128
+        qy = y * 256 + 128
+        last = 0
+        lx = x
+        ly = y
+        nslots = len(self.xf_prev)
+        while i < n:
+            s = self.prev_hits[i + 5] >> 8
+            if s != last:
+                last = s
+                k = s * 6
+                if s == 0 or k + 6 > nslots:
+                    lx = x
+                    ly = y
+                else:
+                    lx = (((self.xf_prev[k] * qx + self.xf_prev[k + 2] * qy) >> 16) + self.xf_prev[k + 4]) >> 8
+                    ly = (((self.xf_prev[k + 1] * qx + self.xf_prev[k + 3] * qy) >> 16) + self.xf_prev[k + 5]) >> 8
+            hx = self.prev_hits[i + 1]
+            hy = self.prev_hits[i + 2]
+            if lx >= hx and ly >= hy and lx < hx + self.prev_hits[i + 3] and ly < hy + self.prev_hits[i + 4]:
+                found = i
+            i += _DUI_HIT_STRIDE
+        return found
+
+    def _xf_save(self):
+        k = 0
+        while k < 12:
+            v = self.xf_m[k]
+            self.xf_stack.append(v)
+            k += 1
+        self.xf_stack.append(self.xf_slot)
+        self.xf_stack.append(self.pointer_x)
+        self.xf_stack.append(self.pointer_y)
+        self.xf_stack.append(self.xf_depth)
+        self.xf_stack.append(self.xf_bx)
+        self.xf_stack.append(self.xf_by)
+        self.xf_stack.append(self.xf_bw)
+        self.xf_stack.append(self.xf_bh)
+        self.xf_stack.append(self.xf_off)
+
+    def _xf_restore(self):
+        self.xf_off = self.xf_stack.pop()
+        self.xf_bh = self.xf_stack.pop()
+        self.xf_bw = self.xf_stack.pop()
+        self.xf_by = self.xf_stack.pop()
+        self.xf_bx = self.xf_stack.pop()
+        self.xf_depth = self.xf_stack.pop()
+        self.pointer_y = self.xf_stack.pop()
+        self.pointer_x = self.xf_stack.pop()
+        self.xf_slot = self.xf_stack.pop()
+        k = 11
+        while k >= 0:
+            v = self.xf_stack.pop()
+            self.xf_m[k] = v
+            k -= 1
+
+    def _xf_layer(self, enter: bool):
+        """A layer (popup, window, overlay) begun under a transform is not
+        transformed: the transform is suspended until the layer ends."""
+        if enter:
+            if self.xf_depth > 0:
+                self._xf_save()
+                self.xf_lay.append(1)
+                self.pointer_x = self.xf_px
+                self.pointer_y = self.xf_py
+                self.xf_depth = 0
+                self.xf_slot = 0
+                idm: list[int] = [65536, 0, 0, 65536, 0, 0, 65536, 0, 0, 65536, 0, 0]
+                self.xf_m = idm
+            else:
+                self.xf_lay.append(0)
+        elif len(self.xf_lay) > 0:
+            was = self.xf_lay.pop()
+            if was == 1:
+                self._xf_restore()
+
+    def xform_push(self, a: int, b: int, c: int, d: int, e: int, f: int, ia: int, ib: int, ic: int, jd: int, ie: int, jf: int):
+        """Everything painted and every rectangle registered until the
+        matching `xform_pop` is seen through the affine map
+        x' = (a x + c y) / 65536 + e, y' = (b x + d y) / 65536 + f
+        (a..d 16.16; e, f 24.8 pixels), composed with the transforms already
+        open; (ia .. jf) is its inverse in the same layout. Widget code does
+        not call this: use `dfx_transform_begin` (dui_fx.tg), which builds
+        both matrices. Inside, `pointer_x` / `pointer_y` and the clip
+        rectangle are in the transformed space, so widgets hit-test, hover and
+        drag unchanged. A layer begun inside (popup, window) is not
+        transformed."""
+        self._xf_save()
+        if self.xf_depth == 0:
+            self.xf_px = self.pointer_x
+            self.xf_py = self.pointer_y
+            self.xf_bx = self.clip_x
+            self.xf_by = self.clip_y
+            self.xf_bw = self.clip_w
+            self.xf_bh = self.clip_h
+        self.xf_depth += 1
+        ma = self.xf_m[0]
+        mb = self.xf_m[1]
+        mc = self.xf_m[2]
+        md = self.xf_m[3]
+        me = self.xf_m[4]
+        mf = self.xf_m[5]
+        mia = self.xf_m[6]
+        mib = self.xf_m[7]
+        mic = self.xf_m[8]
+        mjd = self.xf_m[9]
+        mie = self.xf_m[10]
+        mjf = self.xf_m[11]
+        nm: list[int] = []
+        nm.append((ma * a + mc * b) >> 16)
+        nm.append((mb * a + md * b) >> 16)
+        nm.append((ma * c + mc * d) >> 16)
+        nm.append((mb * c + md * d) >> 16)
+        nm.append(((ma * e + mc * f) >> 16) + me)
+        nm.append(((mb * e + md * f) >> 16) + mf)
+        nm.append((ia * mia + ic * mib) >> 16)
+        nm.append((ib * mia + jd * mib) >> 16)
+        nm.append((ia * mic + ic * mjd) >> 16)
+        nm.append((ib * mic + jd * mjd) >> 16)
+        nm.append(((ia * mie + ic * mjf) >> 16) + ie)
+        nm.append(((ib * mie + jd * mjf) >> 16) + jf)
+        self.xf_slot = len(self.xf_inv) // 6
+        off = self.draw.ext_at()
+        k = 0
+        while k < 12:
+            v = nm[k]
+            self.draw.ext_push(v)
+            if k >= 6:
+                self.xf_inv.append(v)
+            k += 1
+        self.xf_m = nm
+        self.xf_off = off
+        # The pointer and the clip rectangle, seen from inside.
+        qx = self.pointer_x * 256 + 128
+        qy = self.pointer_y * 256 + 128
+        self.pointer_x = (((ia * qx + ic * qy) >> 16) + ie) >> 8
+        self.pointer_y = (((ib * qx + jd * qy) >> 16) + jf) >> 8
+        self.clips.append(self.clip_x)
+        self.clips.append(self.clip_y)
+        self.clips.append(self.clip_w)
+        self.clips.append(self.clip_h)
+        cx0 = self.clip_x * 256
+        cy0 = self.clip_y * 256
+        cx1 = cx0 + self.clip_w * 256
+        cy1 = cy0 + self.clip_h * 256
+        x0 = (ia * cx0 + ic * cy0) >> 16
+        y0 = (ib * cx0 + jd * cy0) >> 16
+        x1 = x0
+        y1 = y0
+        k = 1
+        while k < 4:
+            px = cx1
+            py = cy0
+            if k == 2:
+                py = cy1
+            elif k == 3:
+                px = cx0
+                py = cy1
+            tx = (ia * px + ic * py) >> 16
+            ty = (ib * px + jd * py) >> 16
+            if tx < x0:
+                x0 = tx
+            if tx > x1:
+                x1 = tx
+            if ty < y0:
+                y0 = ty
+            if ty > y1:
+                y1 = ty
+            k += 1
+        self.clip_x = (x0 + ie) >> 8
+        self.clip_y = (y0 + jf) >> 8
+        self.clip_w = ((x1 + ie + 255) >> 8) - self.clip_x
+        self.clip_h = ((y1 + jf + 255) >> 8) - self.clip_y
+        self.draw.push(DUI_CMD_XFORM, self.xf_bx, self.xf_by, self.xf_bw, self.xf_bh, 0, off, 0)
+        self.draw.clip(self.clip_x, self.clip_y, self.clip_w, self.clip_h)
+
+    def xform_pop(self):
+        """End the transform begun by the matching `xform_push`."""
+        assert len(self.xf_stack) >= 21 and self.xf_depth > 0, "xform_pop without xform_push"
+        self._xf_restore()
+        if self.xf_depth > 0:
+            self.draw.push(DUI_CMD_XFORM, self.xf_bx, self.xf_by, self.xf_bw, self.xf_bh, 0, self.xf_off, 0)
+        else:
+            self.draw.push(DUI_CMD_XFORM, 0, 0, 0, 0, 0, 0, 0)
+        self.pop_clip()
+
+    # --- end ONO-0444 ---
+
+    def _find_hit(self, wid: int) -> int:
+        i = 0
+        n = len(self.hits)
+        while i < n:
+            if self.hits[i] == wid:
+                return i
+            i += _DUI_HIT_STRIDE
+        return -1
+
+    # ----------------------------------------------------------- layers ---
+
+    def _layer_begin(self, key: int, owner: int):
+        """Start emitting into layer `key` on behalf of `owner` (a window or
+        popup id). The clip becomes the whole surface: a layer is not
+        clipped by the container it was submitted in."""
+        self.lay_stack.append(self.lay_key)
+        self.lay_stack.append(self.lay_owner)
+        self.lay_key = key
+        self.lay_owner = owner
+        at = self.draw.size()
+        self.segs.append(key)
+        self.segs.append(at)
+        self.clips.append(self.clip_x)
+        self.clips.append(self.clip_y)
+        self.clips.append(self.clip_w)
+        self.clips.append(self.clip_h)
+        self.clip_x = 0
+        self.clip_y = 0
+        self.clip_w = self.screen_w
+        self.clip_h = self.screen_h
+        self.draw.clip(0, 0, self.screen_w, self.screen_h)
+        self._xf_layer(True)         # --- ONO-0444 ---
+
+    def _layer_end(self):
+        """Return to the layer that was current before `_layer_begin`. The
+        resumed segment starts with a CLIP (emitted by `pop_clip`), so it
+        does not depend on what is painted before it after sorting."""
+        self._xf_layer(False)        # --- ONO-0444 ---
+        self.lay_owner = self.lay_stack.pop()
+        self.lay_key = self.lay_stack.pop()
+        at = self.draw.size()
+        self.segs.append(self.lay_key)
+        self.segs.append(at)
+        self.pop_clip()
+
+    def _sort_layers(self):
+        """Stable-sort this frame's draw commands and hit rectangles by
+        layer key, so later means nearer in both lists."""
+        sg: list[int] = []
+        for v in self.segs:
+            sg.append(v)
+        self.draw.sort_segments(sg)
+        n = len(self.hit_keys)
+        nh: list[int] = []
+        nk: list[int] = []
+        no: list[int] = []
+        last = -1
+        going = True
+        while going:
+            best = -1
+            i = 0
+            while i < n:
+                k = self.hit_keys[i]
+                if k > last and (best < 0 or k < best):
+                    best = k
+                i += 1
+            if best < 0:
+                going = False
+            else:
+                i = 0
+                while i < n:
+                    if self.hit_keys[i] == best:
+                        j = 0
+                        while j < _DUI_HIT_STRIDE:
+                            nh.append(self.hits[i * _DUI_HIT_STRIDE + j])
+                            j += 1
+                        nk.append(best)
+                        no.append(self.hit_owners[i])
+                    i += 1
+                last = best
+        self.hits = nh
+        self.hit_keys = nk
+        self.hit_owners = no
+
+    def _hits_changed(self) -> bool:
+        n = len(self.hits)
+        if n != len(self.prev_hits):
+            return True
+        # --- ONO-0444: a transform that moved changes what is under the pointer ---
+        nx = len(self.xf_inv)
+        if nx != len(self.xf_prev):
+            return True
+        if nx > 6:
+            k = 6
+            while k < nx:
+                if self.xf_inv[k] != self.xf_prev[k]:
+                    return True
+                k += 1
+        # --- end ONO-0444 ---
+        i = 0
+        while i < n:
+            if self.hits[i] != self.prev_hits[i]:
+                return True
+            i += 1
+        return False
+
+    # --------------------------------------------------------- identity ---
+
+    def _seed(self) -> int:
+        n = len(self.id_stack)
+        if n == 0:
+            return 0
+        return self.id_stack[n - 1]
+
+    def make_id(self, label: str) -> int:
+        """Widget id = hash(id part of the label) chained on the id stack."""
+        part = dui_label_id_part(label)
+        return dui_hash_str(self._seed(), part)
+
+    def push_id_str(self, s: str):
+        wid = dui_hash_str(self._seed(), s)
+        self.id_stack.append(wid)
+
+    def push_id_int(self, n: int):
+        wid = dui_hash_int(self._seed(), n)
+        self.id_stack.append(wid)
+
+    def pop_id(self):
+        assert len(self.id_stack) > 0, "pop_id without push_id"
+        self.id_stack.pop()
+
+    # ----------------------------------------------------------- memory ---
+
+    def mem_get(self, wid: int, key: int, default: int) -> int:
+        i = 0
+        n = len(self.mem_ids)
+        while i < n:
+            if self.mem_ids[i] == wid and self.mem_keys[i] == key:
+                return self.mem_vals[i]
+            i += 1
+        return default
+
+    def mem_set(self, wid: int, key: int, value: int):
+        i = 0
+        n = len(self.mem_ids)
+        while i < n:
+            if self.mem_ids[i] == wid and self.mem_keys[i] == key:
+                self.mem_vals[i] = value
+                return
+            i += 1
+        self.mem_ids.append(wid)
+        self.mem_keys.append(key)
+        self.mem_vals.append(value)
+
+    # ----------------------------------------------------------- layout ---
+
+    def _push_layout(self, direction: int, x: int, y: int, bound_r: int):
+        self.layouts.append(direction)
+        self.layouts.append(x)
+        self.layouts.append(y)
+        self.layouts.append(x)
+        self.layouts.append(y)
+        self.layouts.append(x)
+        self.layouts.append(y)
+        self.layouts.append(bound_r)
+
+    def _row_height(self) -> int:
+        h = dui_text_height(self.font) + 2 * self.px(self.style.pad_y_pt)
+        if self.style.kit_look:
+            # [ONO-0403] the kit look's controls are `control_h_pt` high
+            c = self.px(self.style.control_h_pt)
+            if c > h:
+                return c
+        return h
+
+    def allocate(self, w: int, h: int):
+        """Reserve a w x h pixel rectangle at the layout cursor and advance
+        it. The rectangle is left in `ax, ay, aw, ah`."""
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        sp = self.px(self.style.spacing_pt)
+        cx = self.layouts[b + 3]
+        cy = self.layouts[b + 4]
+        x = cx
+        y = cy
+        # --- ONO-0448: a wrapped row moves to its next line when w does not fit ---
+        if self.layouts[b] == DUI_DIR_WRAP and cx > self.layouts[b + 1] and cx + w > self.layouts[b + 7]:
+            x = self.layouts[b + 1]
+            cx = x
+            cy = self.layouts[b + 6] + sp
+            y = cy
+            self.layouts[b + 4] = cy
+        # --- end ONO-0448 ---
+        bottom = cy + h
+        if self.layouts[b] == DUI_DIR_VERTICAL:
+            self.layouts[b + 4] = cy + h + sp
+        else:
+            rh = self._row_height()
+            if h < rh:
+                y = cy + (rh - h) // 2
+                bottom = cy + rh
+            self.layouts[b + 3] = cx + w + sp
+        if x + w > self.layouts[b + 5]:
+            self.layouts[b + 5] = x + w
+        if bottom > self.layouts[b + 6]:
+            self.layouts[b + 6] = bottom
+        self.ax = x
+        self.ay = y
+        self.aw = w
+        self.ah = h
+
+    def _begin_layout(self, direction: int):
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        self._push_layout(direction, self.layouts[b + 3], self.layouts[b + 4], self.layouts[b + 7])
+
+    def _end_layout(self):
+        assert len(self.layouts) > _DUI_LAY_STRIDE, "end_row/end_column without begin"
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        w = self.layouts[b + 5] - self.layouts[b + 1]
+        h = self.layouts[b + 6] - self.layouts[b + 2]
+        i = 0
+        while i < _DUI_LAY_STRIDE:
+            self.layouts.pop()
+            i += 1
+        # The child started at the parent's cursor; account for its extent.
+        pb = len(self.layouts) - _DUI_LAY_STRIDE
+        sp = self.px(self.style.spacing_pt)
+        cx = self.layouts[pb + 3]
+        cy = self.layouts[pb + 4]
+        if self.layouts[pb] == DUI_DIR_VERTICAL:
+            self.layouts[pb + 4] = cy + h + sp
+        else:
+            self.layouts[pb + 3] = cx + w + sp
+        if cx + w > self.layouts[pb + 5]:
+            self.layouts[pb + 5] = cx + w
+        if cy + h > self.layouts[pb + 6]:
+            self.layouts[pb + 6] = cy + h
+        self.ax = cx
+        self.ay = cy
+        self.aw = w
+        self.ah = h
+
+    def begin_row(self):
+        """Following widgets are placed left to right until `end_row`."""
+        self._begin_layout(DUI_DIR_HORIZONTAL)
+
+    def end_row(self):
+        self._end_layout()
+
+    def begin_column(self):
+        """Following widgets are placed top to bottom until `end_column`."""
+        self._begin_layout(DUI_DIR_VERTICAL)
+
+    def end_column(self):
+        self._end_layout()
+
+    # --- ONO-0448: wrapped rows, layouts placed by containers, layers, string store ---
+    def begin_row_wrapped(self):
+        """A row that starts a new line whenever the next widget does not
+        fit in the width left (under the lowest widget of the line so far).
+        A widget wider than the whole row gets a line of its own. Close with
+        `end_row`. (dui_containers.tg: `dct_flow_begin`.)"""
+        self._begin_layout(DUI_DIR_WRAP)
+
+    def wrap_fit(self, w: int):
+        """In a wrapped row: start the next line now unless `w` more pixels
+        fit on this one. For an item made of several widgets (a column),
+        whose width is known only from last frame."""
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        if self.layouts[b] != DUI_DIR_WRAP:
+            return
+        cx = self.layouts[b + 3]
+        if cx > self.layouts[b + 1] and cx + w > self.layouts[b + 7]:
+            sp = self.px(self.style.spacing_pt)
+            self.layouts[b + 3] = self.layouts[b + 1]
+            self.layouts[b + 4] = self.layouts[b + 6] + sp
+
+    def push_layout_at(self, direction: int, x: int, y: int, bound_r: int):
+        """Open a layout (`DUI_DIR_*`) at the pixel position (x, y) whose
+        widgets may reach `bound_r`, without reserving anything in the
+        current layout: for containers that place their regions themselves
+        (grid cells, splitter panes, tab pages). Close with
+        `pop_layout_measure`."""
+        self._push_layout(direction, x, y, bound_r)
+
+    def pop_layout_measure(self):
+        """Close the layout of `push_layout_at`; the one under it does not
+        move. Leaves its origin in `ax, ay` and the extent of what was laid
+        out in it in `aw, ah` (pixels)."""
+        assert len(self.layouts) > _DUI_LAY_STRIDE, "pop_layout_measure without push_layout_at"
+        lb = len(self.layouts) - _DUI_LAY_STRIDE
+        x0 = self.layouts[lb + 1]
+        y0 = self.layouts[lb + 2]
+        w = self.layouts[lb + 5] - x0
+        h = self.layouts[lb + 6] - y0
+        self._pop_layout_raw()
+        self.ax = x0
+        self.ay = y0
+        self.aw = w
+        self.ah = h
+
+    def begin_layer(self, key: int, owner: int):
+        """Emit into layer `key` (`DUI_LAYER_*` plus an offset) on behalf of
+        `owner` (an id; presses on it count as presses on that owner, so a
+        sub-menu with the open popup's id as owner does not close it). The
+        clip is the whole surface until `end_layer`."""
+        self._layer_begin(key, owner)
+
+    def end_layer(self):
+        self._layer_end()
+
+    def mem_str_get(self, wid: int, key: int, default: str) -> str:
+        """Retained text per (id, key), next to the int store (`mem_get`)."""
+        i = 0
+        n = len(self.mstr_ids)
+        while i < n:
+            if self.mstr_ids[i] == wid and self.mstr_keys[i] == key:
+                return self.mstr_vals[i]
+            i += 1
+        return default
+
+    def mem_str_set(self, wid: int, key: int, value: str):
+        i = 0
+        n = len(self.mstr_ids)
+        while i < n:
+            if self.mstr_ids[i] == wid and self.mstr_keys[i] == key:
+                self.mstr_vals[i] = value
+                return
+            i += 1
+        self.mstr_ids.append(wid)
+        self.mstr_keys.append(key)
+        self.mstr_vals.append(value)
+    # --- end ONO-0448 ---
+
+    def add_space(self, pt: int):
+        """Extra gap along the current layout direction."""
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        d = self.px(pt)
+        if self.layouts[b] == DUI_DIR_VERTICAL:
+            self.layouts[b + 4] = self.layouts[b + 4] + d
+        else:
+            self.layouts[b + 3] = self.layouts[b + 3] + d
+
+    def available_width(self) -> int:
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        w = self.layouts[b + 7] - self.layouts[b + 3]
+        if w < 0:
+            return 0
+        return w
+
+    def spacing(self):
+        """One more standard gap (`style.spacing_pt`) along the layout."""
+        self.add_space(self.style.spacing_pt)
+
+    def indent_by(self, pt: int):
+        """Shift the left edge of the current vertical layout by `pt` points
+        (negative: back). Applies to the widgets that follow, until the
+        layout ends or the opposite call."""
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        d = self.px(pt)
+        if pt < 0:
+            d = 0 - self.px(0 - pt)
+        if self.layouts[b] == DUI_DIR_VERTICAL:
+            self.layouts[b + 3] = self.layouts[b + 3] + d
+
+    def indent(self):
+        """Indent the following widgets by one step (`style.indent_pt`)."""
+        self.indent_by(self.style.indent_pt)
+
+    def unindent(self):
+        """Undo one `indent()`."""
+        self.indent_by(0 - self.style.indent_pt)
+
+    def set_next_width(self, pt: int):
+        """Width, in points, of the next sizable widget (`text_edit` field,
+        `slider` track, `progress` bar) instead of the style default."""
+        self.next_w = self.px(pt)
+
+    def set_next_width_fill(self):
+        """The next sizable widget takes all the width left in the layout."""
+        self.next_w = self.available_width()
+
+    def _take_w(self, default_px: int) -> int:
+        w = default_px
+        if self.next_w > 0:
+            w = self.next_w
+        self.next_w = 0
+        return w
+
+    def _pop_layout_raw(self):
+        """Drop the top layout without advancing its parent (containers that
+        reserved their own rectangle beforehand)."""
+        i = 0
+        while i < _DUI_LAY_STRIDE:
+            self.layouts.pop()
+            i += 1
+
+    def _pointer_in(self, x: int, y: int, w: int, h: int) -> bool:
+        """Pointer inside the rectangle and inside the current clip."""
+        if not self.pointer_present:
+            return False
+        px = self.pointer_x
+        py = self.pointer_y
+        if px < x or py < y or px >= x + w or py >= y + h:
+            return False
+        if px < self.clip_x or py < self.clip_y:
+            return False
+        return px < self.clip_x + self.clip_w and py < self.clip_y + self.clip_h
+
+    # ------------------------------------------------------------- clip ---
+
+    def push_clip(self, x: int, y: int, w: int, h: int):
+        """Restrict painting and hit-testing to the intersection of the
+        current clip rectangle and (x, y, w, h)."""
+        self.clips.append(self.clip_x)
+        self.clips.append(self.clip_y)
+        self.clips.append(self.clip_w)
+        self.clips.append(self.clip_h)
+        x1 = x + w
+        y1 = y + h
+        cx1 = self.clip_x + self.clip_w
+        cy1 = self.clip_y + self.clip_h
+        if x < self.clip_x:
+            x = self.clip_x
+        if y < self.clip_y:
+            y = self.clip_y
+        if x1 > cx1:
+            x1 = cx1
+        if y1 > cy1:
+            y1 = cy1
+        if x1 < x:
+            x1 = x
+        if y1 < y:
+            y1 = y
+        self.clip_x = x
+        self.clip_y = y
+        self.clip_w = x1 - x
+        self.clip_h = y1 - y
+        self.draw.clip(self.clip_x, self.clip_y, self.clip_w, self.clip_h)
+
+    def pop_clip(self):
+        assert len(self.clips) >= 4, "pop_clip without push_clip"
+        self.clip_h = self.clips.pop()
+        self.clip_w = self.clips.pop()
+        self.clip_y = self.clips.pop()
+        self.clip_x = self.clips.pop()
+        self.draw.clip(self.clip_x, self.clip_y, self.clip_w, self.clip_h)
+
+    # ------------------------------------------------------ interaction ---
+
+    def _reset_last(self, wid: int, x: int, y: int, w: int, h: int):
+        self.last.reset(wid, x, y, w, h)
+        if self.dis_depth > 0:
+            self.last.set_enabled(False)
+
+    def interact(self, wid: int, x: int, y: int, w: int, h: int, sense: int):
+        """Register widget `wid` at the given rectangle (pixels) and compute
+        its response for this frame into `self.last`. Paints nothing. Every
+        interactive widget, built-in or custom, calls this exactly once per
+        frame; a custom-painted widget then draws with `self.draw` according
+        to `self.last` (see also `area`, which allocates the rectangle too).
+
+        `sense` is a set of `DUI_SENSE_*` bits; the usual sets are
+        `DUI_SENSE_ONLY_HOVER`, `DUI_SENSE_ONLY_CLICK`, `DUI_SENSE_ONLY_DRAG`
+        and `DUI_SENSE_CLICK_DRAG`, plus `DUI_SENSE_FOCUS` for a Tab stop.
+
+        Who gets a press: the top-most rectangle under the pointer (the one
+        submitted last on the nearest layer), if it senses CLICK or DRAG;
+        a hover-only rectangle on top swallows the press. So a clickable
+        child submitted after the draggable area it lies on wins the press,
+        and the area gets presses on its bare parts. If the area also has
+        `DUI_SENSE_DRAG_THROUGH`, a press on a click-only child that turns
+        into a drag passes to the area (the child is then not clicked).
+
+        Inside a disabled scope the rectangle still blocks what is under it
+        but reports nothing except `last.contains_pointer`."""
+        self._reset_last(wid, x, y, w, h)
+        enabled = self.dis_depth == 0
+        if enabled:
+            if self.active_id == wid:
+                self.active_seen = True
+        else:
+            # Inside a disabled scope: the rectangle still stops the pointer
+            # from reaching what is under it, and senses nothing else.
+            sense = DUI_SENSE_HOVER
+            if self.active_id == wid:
+                self.active_id = 0
+                self.dragging = False
+            if self.focus_id == wid:
+                self.focus_id = 0
+        # Visible part of the rectangle (hit-testing honours the clip).
+        vx = x
+        vy = y
+        vx1 = x + w
+        vy1 = y + h
+        if vx < self.clip_x:
+            vx = self.clip_x
+        if vy < self.clip_y:
+            vy = self.clip_y
+        if vx1 > self.clip_x + self.clip_w:
+            vx1 = self.clip_x + self.clip_w
+        if vy1 > self.clip_y + self.clip_h:
+            vy1 = self.clip_y + self.clip_h
+        if vx1 <= vx or vy1 <= vy:
+            return
+        if self._find_hit(wid) >= 0:
+            self.id_clashes += 1
+        self.hits.append(wid)
+        self.hits.append(vx)
+        self.hits.append(vy)
+        self.hits.append(vx1 - vx)
+        self.hits.append(vy1 - vy)
+        self.hits.append(sense + self.xf_slot * 256)     # (ONO-0444: transform slot in the high bits)
+        self.hit_keys.append(self.lay_key)
+        self.hit_owners.append(self.lay_owner)
+
+        inside = self.pointer_present and self.pointer_x >= vx and self.pointer_y >= vy and self.pointer_x < vx1 and self.pointer_y < vy1
+        top = inside and self.hot_id == wid
+        rx = self.pointer_x - x
+        ry = self.pointer_y - y
+        self.last.set_pointer(top, rx, ry)
+        if not enabled:
+            return
+        free = self.active_id == 0 or self.active_id == wid
+        hovered = top and free
+        pressed = self.active_id == wid and self.pointer_down
+        focused = self.focus_id == wid
+        clicked = self.clicked_id == wid
+        if focused and self.key_activate and (sense & DUI_SENSE_CLICK) != 0:
+            clicked = True
+        self.last.set_state(hovered, pressed, clicked, focused)
+        # (bound first: `and` inside the arguments of a method call on an
+        # object-typed field is a compiler ICE, see
+        # repros/ice_field_method_with_and_arg.tg)
+        dbl = self.dbl_id == wid
+        dragged = pressed and self.dragging
+        self.last.set_gesture(dbl, dragged)
+        sec = self.sec_clicked_id == wid
+        mid = self.mid_clicked_id == wid
+        began = self.press_id == wid
+        rel = self.release_id == wid
+        self.last.set_buttons(sec, mid, began, rel)
+        d_start = self.drag_start_id == wid
+        d_end = self.drag_end_id == wid
+        if d_end:
+            self.last.set_drag(d_start, True, self.dend_dx, self.dend_dy, self.dend_tx, self.dend_ty)
+        elif dragged:
+            self.last.set_drag(d_start, False, self.drag_dx, self.drag_dy, self.drag_tx, self.drag_ty)
+        if focused:
+            self.focus_seen_id = wid
+        was_focused = self.focus_prev_seen == wid
+        if focused != was_focused:
+            gained = focused and not was_focused
+            lost = was_focused and not focused
+            self.last.set_focus_change(gained, lost)
+        if hovered and (sense & DUI_SENSE_CLICK) != 0 and (sense & DUI_SENSE_DRAG) == 0:
+            # (a setter, not `self.out.cursor = ...`: writing a field of a nested
+            # object in a function that has any branch is a compiler ICE today,
+            # see repros/ice_nested_field_write_with_branch.tg)
+            self.out.set_cursor(DUI_CURSOR_HAND)
+
+    def _focus_ring(self):
+        if self.last.focused and self.style.kit_look:
+            rk = self.px(self.style.radius_pt)
+            self._kit_ring(self.last.x, self.last.y, self.last.w, self.last.h, rk)
+            return
+        if self.last.focused:
+            bw = self.px(self.style.border_pt)
+            if bw < 1:
+                bw = 1
+            r = self.px(self.style.radius_pt)
+            self.draw.rect_stroke(self.last.x - bw, self.last.y - bw, self.last.w + 2 * bw, self.last.h + 2 * bw, self.style.col_focus, r + bw, bw)
+
+    def focus_ring(self):
+        """Draw the standard keyboard-focus outline around `self.last` if it
+        has focus (for custom widgets; the built-in ones do this already)."""
+        self._focus_ring()
+
+    def area(self, label: str, w: int, h: int, sense: int) -> bool:
+        """A custom widget in one call: reserve `w` x `h` PIXELS at the
+        layout cursor (like `allocate`; use `px()` for points), register the
+        rectangle under the id of `label` with `sense`, paint nothing.
+        Returns True on the frame it is clicked; everything else is in
+        `self.last` (the rectangle too):
+
+            if ui.area("tile##7", tw, th, DUI_SENSE_CLICK_DRAG):
+                open(7)
+            fill = ui.style.col_widget
+            if ui.last.hovered:
+                fill = ui.style.col_widget_hover
+            ui.draw.rect(ui.last.x, ui.last.y, ui.last.w, ui.last.h, fill, 0)"""
+        wid = self.make_id(label)
+        self.allocate(w, h)
+        self.interact(wid, self.ax, self.ay, w, h, sense)
+        return self.last.clicked
+
+    def set_cursor(self, cursor: int):
+        """Ask for a pointer shape (`DUI_CURSOR_*`) for this frame; the last
+        request of the frame wins. Typical use, right after a widget:
+
+            if ui.last.hovered:
+                ui.set_cursor(DUI_CURSOR_GRAB)
+            if ui.last.dragged:
+                ui.set_cursor(DUI_CURSOR_GRABBING)
+
+        Widgets that sense a click (and not a drag) ask for the hand while
+        hovered, a text field for the I-beam; everything else is the arrow."""
+        self.out.set_cursor(cursor)
+
+    def mod_ctrl(self) -> bool:
+        """Ctrl was held at the end of this frame's event batch (so: during
+        the click being reported). Same for `mod_shift`, `mod_alt`."""
+        return (self.modifiers & DUI_MOD_CTRL) != 0
+
+    def mod_shift(self) -> bool:
+        return (self.modifiers & DUI_MOD_SHIFT) != 0
+
+    def mod_alt(self) -> bool:
+        return (self.modifiers & DUI_MOD_ALT) != 0
+
+    def request_focus(self, wid: int):
+        """Give the keyboard focus to widget `wid` (it must be submitted
+        with `DUI_SENSE_FOCUS` this frame, or the focus is dropped again at
+        `end_frame`). Call before the widget to have it focused this frame."""
+        if self.focus_id != wid:
+            self.focus_id = wid
+            self._clear_keys()
+            self.out.request_repaint(0)
+
+    def clear_focus(self):
+        """Take the keyboard focus away from whatever has it."""
+        if self.focus_id != 0:
+            self.focus_id = 0
+            self.out.request_repaint(0)
+
+    # --- ONO-0446: Tab for the focused widget ---
+    def keep_tab(self, wid: int):
+        """While widget `wid` has the keyboard focus, deliver Tab and
+        Shift+Tab to it as key events (`key_count(DUI_KEY_TAB)`) instead of
+        moving the focus; Ctrl+Tab / Ctrl+Shift+Tab still move it. Call it
+        every frame the widget wants this (a text area that indents);
+        the claim lapses at the end of a frame in which nobody renewed it."""
+        self.tab_keep_id = wid
+        self.tab_keep_seen = True
+
+    def take_wheel_y(self) -> int:
+        """The vertical wheel travel of this frame that no scroll area has
+        used yet, in pixels (positive scrolls content up); it is then used
+        up. A widget inside a scroll area that calls this while hovered
+        gets the wheel before the area does (the area takes what is left in
+        `end_scroll`); an area that cannot scroll further leaves the wheel
+        for the area around it, and what nobody took is still in
+        `ui.wheel_y` at the end of the frame."""
+        v = self.wheel_y
+        self.wheel_y = 0
+        return v
+
+    def take_wheel_x(self) -> int:
+        v = self.wheel_x
+        self.wheel_x = 0
+        return v
+
+    def raw_key_downs(self, key: int) -> int:
+        """Key-down events for `key` in this frame's batch, auto-repeats
+        included, whatever has the keyboard focus (unlike `key_count`,
+        which is for the focused widget). See also `ui.events`."""
+        c = 0
+        i = 0
+        n = len(self.events)
+        while i < n:
+            if self.events[i] == DUI_EV_KEY_DOWN and self.events[i + 1] == key:
+                c += 1
+            i += DUI_EV_STRIDE
+        return c
+
+    def raw_key_ups(self, key: int) -> int:
+        """Key-up events for `key` in this frame's batch."""
+        c = 0
+        i = 0
+        n = len(self.events)
+        while i < n:
+            if self.events[i] == DUI_EV_KEY_UP and self.events[i + 1] == key:
+                c += 1
+            i += DUI_EV_STRIDE
+        return c
+
+    # ---------------------------------------------------- disabled scope ---
+
+    def begin_disabled(self, disabled: bool):
+        """Start a scope whose widgets do not react while `disabled` is True
+        (or while an enclosing scope is disabled: a scope cannot re-enable):
+
+            ui.begin_disabled(not logged_in)
+            if ui.button("Send"): ...
+            ui.end_disabled()
+
+        Inside, `interact` reports nothing but `last.contains_pointer`, the
+        widgets are not Tab stops, and a widget that held the focus or a
+        press loses it. Everything painted in the scope, by built-in and
+        custom widgets alike, is faded to `style.disabled_alpha`. Always
+        close with `end_disabled`."""
+        raised = 0
+        fade_from = -1
+        if disabled or self.dis_depth > 0:
+            if self.dis_depth == 0:
+                fade_from = self.draw.size()
+            self.dis_depth += 1
+            raised = 1
+        self.dis_stack.append(raised)
+        self.dis_stack.append(fade_from)
+
+    def end_disabled(self):
+        assert len(self.dis_stack) >= 2, "end_disabled without begin_disabled"
+        fade_from = self.dis_stack.pop()
+        raised = self.dis_stack.pop()
+        if raised != 0:
+            self.dis_depth -= 1
+        if fade_from >= 0:
+            end = self.draw.size()
+            alpha = self.style.disabled_alpha
+            # --- ONO-0451: skip what a `:disabled` rule painted ---
+            if len(self.dis_keep) > 0:
+                self._fade_except(fade_from, end, alpha)
+                keep: list[int] = []
+                self.dis_keep = keep
+                return
+            # --- end ONO-0451 ---
+            self.draw.fade_range(fade_from, end, alpha)
+
+    # --- ONO-0451: a styled widget's `:disabled` rule decides alone ---
+    def fade_exempt(self, start: int, end: int):
+        """Inside a disabled scope: the draw commands `start` .. `end` (draw
+        list indices) are not faded by `end_disabled`. The style sheet calls
+        this for a widget whose `:disabled` rule matched, so that the rule
+        alone decides how the disabled widget looks."""
+        if self.dis_depth > 0 and end > start:
+            self.dis_keep.append(start)
+            self.dis_keep.append(end)
+
+    def _fade_except(self, start: int, end: int, alpha: int):
+        """`draw.fade_range(start, end, alpha)` except the ranges in `dis_keep`."""
+        n = len(self.dis_keep)
+        i = start
+        run = -1
+        while i < end:
+            kept = False
+            k = 0
+            while k < n:
+                if i >= self.dis_keep[k] and i < self.dis_keep[k + 1]:
+                    kept = True
+                k += 2
+            if kept:
+                if run >= 0:
+                    self.draw.fade_range(run, i, alpha)
+                    run = -1
+            elif run < 0:
+                run = i
+            i += 1
+        if run >= 0:
+            self.draw.fade_range(run, end, alpha)
+    # --- end ONO-0451 ---
+
+    def is_enabled(self) -> bool:
+        """False inside a disabled scope."""
+        return self.dis_depth == 0
+
+    # -------------------------------------------------------- animation ---
+
+    def anim_id(self, wid: int, slot: int) -> int:
+        """An id for the `slot`-th animation of widget `wid`, for a widget
+        that animates more than one thing."""
+        return dui_hash_int(wid, slot)
+
+    def _anim_find(self, aid: int) -> int:
+        n = len(self.anims)
+        i = self.anim_cursor
+        seen = 0
+        while seen < n:
+            if i >= n:
+                i = 0
+            if self.anims[i] == aid:
+                self.anim_cursor = i + _DUI_ANIM_STRIDE
+                return i
+            i += _DUI_ANIM_STRIDE
+            seen += _DUI_ANIM_STRIDE
+        return -1
+
+    def _anim_step(self, aid: int, target: int, duration_ms: int, easing: int, per_range: int) -> int:
+        """Shared state machine. An entry holds (from, to, start, span); the
+        value is `from` .. `to` over `span` ms, `to` once the span is over.
+        `per_range` > 0: `duration_ms` is the time for a change of that
+        size and shorter changes take proportionally less (animate_bool);
+        0: every change takes `duration_ms` and `easing` shapes it."""
+        if duration_ms == DUI_ANIM_DEFAULT_MS:
+            duration_ms = self.style.anim_ms
+        now = self.time_ms
+        i = self._anim_find(aid)
+        if i < 0:
+            # First sight of this id: start at the target, no movement.
+            self.anims.append(aid)
+            self.anims.append(target)
+            self.anims.append(target)
+            self.anims.append(now)
+            self.anims.append(0)
+            self.anims.append(self.frame_no)
+            self.anim_touched += 1
+            return target
+        if self.anims[i + 5] != self.frame_no:
+            self.anims[i + 5] = self.frame_no
+            self.anim_touched += 1
+        frm = self.anims[i + 1]
+        to = self.anims[i + 2]
+        span = self.anims[i + 4]
+        cur = to
+        if span > 0:
+            el = now - self.anims[i + 3]
+            if el >= span:
+                span = 0
+                self.anims[i + 1] = to
+                self.anims[i + 4] = 0
+            else:
+                t = dui_progress(el, span)
+                if per_range == 0:
+                    t = dui_ease(easing, t)
+                cur = dui_lerp(frm, to, t)
+        if target != to:
+            # A new target: go on from where the value is now.
+            dist = target - cur
+            if dist < 0:
+                dist = 0 - dist
+            span = duration_ms
+            if per_range > 0:
+                span = (duration_ms * dist) // per_range
+                if span < 1 and duration_ms > 0:
+                    span = 1
+            if span <= 0 or dist == 0:
+                span = 0
+                cur = target
+            self.anims[i + 1] = cur
+            self.anims[i + 2] = target
+            self.anims[i + 3] = now
+            self.anims[i + 4] = span
+        if span > 0:
+            # Still moving: one more frame, soon. At rest nothing is asked.
+            wait = self.style.anim_frame_ms
+            self.out.request_repaint(wait)
+        return cur
+
+    def animate_bool_eased(self, aid: int, target: bool, duration_ms: int, easing: int) -> int:
+        """How far the two-state thing `aid` is towards "on": 0 .. 1000
+        permille, moving towards `target` over `duration_ms` of the
+        injected time (`UiInput.time_ms`) and shaped by `easing`
+        (`DUI_EASE_*`). Call it every frame the thing is shown:
+
+            t = ui.animate_bool(ui.last.id, on, 150)
+            knob_x = dui_lerp(x0, x1, t)
+            fill = dui_lerp_color(col_off, col_on, t)
+
+        The first call for an id returns the target at once (nothing moves
+        when a widget appears). Turning back half-way takes half the time.
+        While the value is moving a repaint is requested within
+        `style.anim_frame_ms`; at rest nothing is requested, so an idle
+        interface stays idle. The state of an id that is not asked about
+        for a frame is dropped. `duration_ms` = `DUI_ANIM_DEFAULT_MS` uses
+        `style.anim_ms`; 0 switches at once."""
+        goal = 0
+        if target:
+            goal = 1000
+        p = self._anim_step(aid, goal, duration_ms, DUI_EASE_LINEAR, 1000)
+        return dui_ease(easing, p)
+
+    def animate_bool(self, aid: int, target: bool, duration_ms: int) -> int:
+        """`animate_bool_eased` with the style's easing (`style.anim_easing`)."""
+        return self.animate_bool_eased(aid, target, duration_ms, self.style.anim_easing)
+
+    def animate_value_eased(self, aid: int, target: int, duration_ms: int, easing: int) -> int:
+        """An int that follows `target`: when the target changes, the
+        returned value moves from where it is to the new target over
+        `duration_ms`, shaped by `easing`. For a progress bar that fills
+        smoothly, a tile that slides to its new place, a panel that opens:
+
+            shown = ui.animate_value(ui.make_id("bar"), percent * 10, 400)
+
+        Integers only: animate in the unit you paint in (pixels, permille).
+        First call, repaint requests and clean-up as for `animate_bool`."""
+        return self._anim_step(aid, target, duration_ms, easing, 0)
+
+    def animate_value(self, aid: int, target: int, duration_ms: int) -> int:
+        """`animate_value_eased` with the style's easing."""
+        return self._anim_step(aid, target, duration_ms, self.style.anim_easing, 0)
+
+    def anim_count(self) -> int:
+        """Animation entries held right now (one per id animated during
+        the last frame)."""
+        return len(self.anims) // _DUI_ANIM_STRIDE
+
+    def anim_moving(self, aid: int) -> bool:
+        """True while the animation `aid` has not reached its target."""
+        n = len(self.anims)
+        i = 0
+        while i < n:
+            if self.anims[i] == aid:
+                return self.anims[i + 4] > 0
+            i += _DUI_ANIM_STRIDE
+        return False
+
+    def _anim_sweep(self):
+        n = len(self.anims)
+        if self.anim_touched * _DUI_ANIM_STRIDE == n:
+            return
+        keep: list[int] = []
+        i = 0
+        while i < n:
+            if self.anims[i + 5] == self.frame_no:
+                j = 0
+                while j < _DUI_ANIM_STRIDE:
+                    keep.append(self.anims[i + j])
+                    j += 1
+            i += _DUI_ANIM_STRIDE
+        self.anims = keep
+        self.anim_cursor = 0
+
+    # ---------------------------------------------------------- overlay ---
+
+    def begin_overlay(self):
+        """Start painting above everything except the tooltip: windows,
+        modals and popups included. For what follows the pointer or floats
+        over the interface: a drag ghost, a count pill, touch dots, a
+        magnifier.
+
+            ui.begin_overlay()
+            ui.draw.rect(ui.pointer_x + 12, ui.pointer_y + 12, 40, 20, col, 4)
+            ui.end_overlay()
+
+        The clip is the whole surface until `end_overlay`. Paint with
+        `ui.draw`; widgets submitted here are on the overlay layer too."""
+        self._layer_begin(DUI_LAYER_OVERLAY, 0)
+
+    def end_overlay(self):
+        self._layer_end()
+
+    # ------------------------------------------------------ drag select ---
+
+    def drag_select(self, label: str, x: int, y: int, w: int, h: int) -> bool:
+        """A rubber-band selection area over the rectangle (x, y, w, h)
+        (pixels; pass the rectangle of the grid's CONTENT, which moves when
+        it is scrolled, so the band stays anchored to the content). Submit
+        it BEFORE the items, so that the items lie on it and win their own
+        presses:
+
+            if ui.drag_select("band", gx, gy, gw, gh):
+                for each item: inside = dui_rects_overlap(ui.sel_x, ui.sel_y, ui.sel_w, ui.sel_h, ix, iy, iw, ih)
+            cleared = ui.last.clicked         # a plain click on the bare area
+            ...items...
+
+        A press on a bare part of the area that becomes a drag pulls out a
+        rectangle from the press point to the pointer. A press on an item
+        that senses only clicks does the same once it becomes a drag (that
+        item is then not clicked); an item that senses drags keeps its own.
+        Returns True on every frame the rectangle exists, the frame of the
+        release included; the rectangle, limited to the area and at least
+        one pixel in each direction, is in `ui.sel_x, sel_y, sel_w, sel_h`. `self.last` is the area's
+        response: `drag_started`, `dragged`, `drag_released` (commit the
+        selection), `clicked`, `secondary_clicked`. The band is painted by
+        the toolkit above the items of its layer."""
+        wid = self.make_id(label)
+        self.interact(wid, x, y, w, h, DUI_SENSE_HOVER | DUI_SENSE_CLICK | DUI_SENSE_DRAG | DUI_SENSE_DRAG_THROUGH)
+        if self.last.drag_started:
+            self.sel_ax = self.press_x - x
+            self.sel_ay = self.press_y - y
+        if not self.last.dragged and not self.last.drag_released:
+            return False
+        x0 = x + self.sel_ax
+        y0 = y + self.sel_ay
+        x1 = x + self.last.rel_x
+        y1 = y + self.last.rel_y
+        if self.last.drag_released:
+            # Where the button went up (the pointer may have moved on since).
+            x1 = self.press_x + self.last.drag_total_x
+            y1 = self.press_y + self.last.drag_total_y
+        if x1 < x0:
+            t = x0
+            x0 = x1
+            x1 = t
+        if y1 < y0:
+            t = y0
+            y0 = y1
+            y1 = t
+        if x0 < x:
+            x0 = x
+        if y0 < y:
+            y0 = y
+        if x1 > x + w:
+            x1 = x + w
+        if y1 > y + h:
+            y1 = y + h
+        # Never empty: a drag straight along a row (or a column) still
+        # selects what it crosses.
+        if x1 <= x0:
+            if x0 >= x + w:
+                x0 = x + w - 1
+            x1 = x0 + 1
+        if y1 <= y0:
+            if y0 >= y + h:
+                y0 = y + h - 1
+            y1 = y0 + 1
+        self.sel_x = x0
+        self.sel_y = y0
+        self.sel_w = x1 - x0
+        self.sel_h = y1 - y0
+        if self.last.dragged:
+            # Painted in end_frame, after the items, clipped as the area is.
+            self.band_show = True
+            self.band_key = self.lay_key
+            self.band_cx = self.clip_x
+            self.band_cy = self.clip_y
+            self.band_cw = self.clip_w
+            self.band_ch = self.clip_h
+        return True
+
+    def _paint_band(self):
+        if self.sel_w <= 0 or self.sel_h <= 0:
+            return
+        at = self.draw.size()
+        self.segs.append(self.band_key)
+        self.segs.append(at)
+        self.draw.clip(self.band_cx, self.band_cy, self.band_cw, self.band_ch)
+        bw = self.px(self.style.border_pt)
+        if bw < 1:
+            bw = 1
+        self.draw.rect(self.sel_x, self.sel_y, self.sel_w, self.sel_h, self.style.col_select, 0)
+        self.draw.rect_stroke(self.sel_x, self.sel_y, self.sel_w, self.sel_h, self.style.col_accent, 0, bw)
+
+    # ----------------------------------------------- painting [ONO-0403] ---
+    #
+    # Custom painting inside the layout, the `ui.painter()` of egui: every
+    # call appends one anti-aliased painter command to `self.draw`, in the
+    # current layer and under the current clip, so it is sorted, clipped and
+    # faded (disabled scope) like everything else. EVERY geometric argument
+    # is 24.8 fixed point: 256 = one pixel (`DUI_PX`), and angles are 24.8
+    # degrees (256 = one degree; arcs clockwise from +x, gradients CSS
+    # angles: 0 = to top, 90 = to right). Convert a pixel rectangle from
+    # `self.last` with `* 256`. Shapes entirely outside the clip are dropped.
+
+    def _fx_visible(self, x: int, y: int, w: int, h: int) -> bool:
+        cx = self.clip_x * 256
+        cy = self.clip_y * 256
+        if x >= cx + self.clip_w * 256 or y >= cy + self.clip_h * 256:
+            return False
+        return x + w > cx and y + h > cy
+
+    def paint_rrect(self, x: int, y: int, w: int, h: int, r: int, color: int):
+        """Filled rounded rectangle (r = 0: square corners; r >= h/2: pill)."""
+        if self._fx_visible(x, y, w, h):
+            self.draw.rrect(x, y, w, h, r, r, r, r, color, 0)
+
+    def paint_rrect4(self, x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, color: int):
+        """Filled rounded rectangle with a radius per corner."""
+        if self._fx_visible(x, y, w, h):
+            self.draw.rrect(x, y, w, h, tl, tr, br, bl, color, 0)
+
+    def paint_gradient(self, x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, deg: int, c0: int, c1: int):
+        """Rounded rectangle filled with a CSS linear gradient c0 -> c1 at
+        angle `deg` over the shape's own box."""
+        if self._fx_visible(x, y, w, h):
+            g = self.draw.gradient(x, y, w, h, deg, c0, c1)
+            self.draw.rrect(x, y, w, h, tl, tr, br, bl, 0xFFFFFFFF, g)
+
+    def paint_gradient_in(self, x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, gx: int, gy: int, gw: int, gh: int, deg: int, c0: int, c1: int, opacity: int):
+        """As `paint_gradient`, with the gradient laid over the box (gx, gy,
+        gw, gh) (a header that continues a larger gradient) and an opacity
+        0..255."""
+        if self._fx_visible(x, y, w, h):
+            g = self.draw.gradient(gx, gy, gw, gh, deg, c0, c1)
+            col = (opacity << 24) | 0xFFFFFF
+            self.draw.rrect(x, y, w, h, tl, tr, br, bl, col, g)
+
+    def paint_stroke(self, x: int, y: int, w: int, h: int, r: int, width: int, align: int, color: int):
+        """Outline of a rounded rectangle, `width` wide, `align` =
+        DUI_STROKE_INSIDE (a CSS border), _CENTER or _OUTSIDE (a ring)."""
+        if self._fx_visible(x - width, y - width, w + 2 * width, h + 2 * width):
+            self.draw.rrect_stroke(x, y, w, h, r, r, r, r, width, align, color, 0)
+
+    def paint_stroke4(self, x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, width: int, align: int, color: int):
+        if self._fx_visible(x - width, y - width, w + 2 * width, h + 2 * width):
+            self.draw.rrect_stroke(x, y, w, h, tl, tr, br, bl, width, align, color, 0)
+
+    def paint_shadow1(self, x: int, y: int, w: int, h: int, r: int, dx: int, dy: int, blur: int, spread: int, color: int, occluded: bool):
+        """One CSS box-shadow layer of the box (x, y, w, h, r). `occluded`:
+        an opaque box of the same geometry is painted right after (the
+        pixels under it are skipped)."""
+        fl = 0
+        if occluded:
+            fl = 1
+        self.draw.shadow(x, y, w, h, r, r, r, r, dx, dy, blur, spread, color, fl)
+
+    def paint_shadow(self, x: int, y: int, w: int, h: int, r: int, layers: list[int], occluded: bool):
+        """A multi-layer shadow: `layers` holds five ints per layer (dx, dy,
+        blur, spread, colour), painted in order (the style's form)."""
+        n = len(layers) // 5
+        fl = 0
+        if occluded:
+            fl = 1
+        i = 0
+        while i < n:
+            b = i * 5
+            dx = layers[b]
+            dy = layers[b + 1]
+            blur = layers[b + 2]
+            sp = layers[b + 3]
+            col = layers[b + 4]
+            self.draw.shadow(x, y, w, h, r, r, r, r, dx, dy, blur, sp, col, fl)
+            i += 1
+
+    def shadow_layers(self, which: int) -> list[int]:
+        """A copy of the style's shadow preset `which` (DUI_SHADOW_*)."""
+        return self.style.shadow_copy(which)
+
+    def paint_shadow_preset(self, x: int, y: int, w: int, h: int, r: int, which: int, occluded: bool):
+        """The style's shadow preset `which` (DUI_SHADOW_SMALL, _MODAL,
+        _POPUP, _TILE_HOVER, _TOAST, _KNOB) under the box."""
+        layers = self.shadow_layers(which)
+        self.paint_shadow(x, y, w, h, r, layers, occluded)
+
+    def paint_circle(self, cx: int, cy: int, r: int, color: int):
+        if self._fx_visible(cx - r, cy - r, 2 * r, 2 * r):
+            self.draw.ellipse(cx - r, cy - r, 2 * r, 2 * r, 0, color, 0)
+
+    def paint_circle_stroke(self, cx: int, cy: int, r: int, width: int, color: int):
+        """Circle outline centred on radius `r`."""
+        e = r + width
+        if self._fx_visible(cx - e, cy - e, 2 * e, 2 * e):
+            self.draw.ellipse(cx - r, cy - r, 2 * r, 2 * r, width, color, 0)
+
+    def paint_ellipse(self, cx: int, cy: int, rx: int, ry: int, color: int):
+        if self._fx_visible(cx - rx, cy - ry, 2 * rx, 2 * ry):
+            self.draw.ellipse(cx - rx, cy - ry, 2 * rx, 2 * ry, 0, color, 0)
+
+    def paint_arc(self, cx: int, cy: int, r: int, width: int, a0: int, a1: int, cap: int, color: int):
+        """Ring segment from angle a0 to a1 (24.8 degrees, clockwise from
+        +x; 270 = up); cap DUI_CAP_BUTT or DUI_CAP_ROUND."""
+        e = r + width
+        if self._fx_visible(cx - e, cy - e, 2 * e, 2 * e):
+            self.draw.arc(cx, cy, r, width, a0, a1, cap, color)
+
+    def paint_sweep(self, x: int, y: int, w: int, h: int, r: int, width: int, t0: int, t1: int, cap: int, color: int):
+        """Part of a rounded rectangle's outline (centred on it), from t0 to
+        t1 in 1/65536 of the perimeter, clockwise from the left end of the
+        top edge: a moving highlight on a ring."""
+        if self._fx_visible(x - width, y - width, w + 2 * width, h + 2 * width):
+            self.draw.sweep(x, y, w, h, r, width, t0, t1, cap, color)
+
+    def paint_line(self, x0: int, y0: int, x1: int, y1: int, width: int, cap: int, color: int):
+        """Anti-aliased line segment."""
+        xs: list[int] = [x0, x1]
+        ys: list[int] = [y0, y1]
+        fl = 0
+        if cap == DUI_CAP_BUTT:
+            fl = 4
+        self.draw.path(xs, ys, width, fl, color)
+
+    def paint_polyline(self, xs: list[int], ys: list[int], width: int, closed: bool, color: int):
+        """Polyline with round joins and caps; a translucent one has no
+        darker joints."""
+        fl = 0
+        if closed:
+            fl = 2
+        self.draw.path(xs, ys, width, fl, color)
+
+    def paint_polygon(self, xs: list[int], ys: list[int], color: int):
+        """Filled polygon (convex or not, either orientation)."""
+        self.draw.path(xs, ys, 0, 1, color)
+
+    def paint_text(self, x: int, y: int, s: str, font: int, color: int) -> int:
+        """One line of text with the top of its box at (x, y) PIXELS (text
+        positions are whole pixels); returns its width in pixels."""
+        tw = dui_text_width(s, font)
+        th = dui_text_height(font)
+        if tw > 0:
+            self.draw.text(x, y, tw, th, color, s, font)
+        return tw
+
+    def paint_image(self, image: int, x: int, y: int, w: int, h: int, r: int, tint: int, sampling: int):
+        """[ONO-0407] The whole of image `image` (an id of the application's
+        `UiImages`) into the box (x, y, w, h), 24.8, corner radius `r`
+        (anti-aliased through the painter's coverage), `tint` 0xAARRGGBB
+        (0xFFFFFFFF = as is; the alpha is the opacity) and `sampling`
+        DUI_SAMPLE_NEAREST (0) or DUI_SAMPLE_BILINEAR (1)."""
+        if self._fx_visible(x, y, w, h):
+            self.draw.image_ex(x, y, w, h, image, 0, 0, 0, 0, r, r, r, r, tint, sampling)
+
+    def paint_image_ex(self, image: int, x: int, y: int, w: int, h: int, sx: int, sy: int, sw: int, sh: int, tl: int, tr: int, br: int, bl: int, tint: int, sampling: int):
+        """`paint_image` of the source rectangle (sx, sy, sw, sh) of the image
+        (24.8 image pixels; sw = 0: all of it), with a radius per corner:
+        crops (cover fit), atlases, a zoomed part of a video frame."""
+        if self._fx_visible(x, y, w, h):
+            self.draw.image_ex(x, y, w, h, image, sx, sy, sw, sh, tl, tr, br, bl, tint, sampling)
+
+    def image(self, image: int, w_pt: int, h_pt: int):
+        """[ONO-0407] The image widget: reserve `w_pt` x `h_pt` points at the
+        layout cursor and show the whole image there, bilinear. It senses
+        nothing (`ui.last` is its rectangle with id 0); put an `interact` on
+        the same rectangle for a clickable picture."""
+        w = self.px(w_pt)
+        h = self.px(h_pt)
+        self.allocate(w, h)
+        x = self.ax
+        y = self.ay
+        self._reset_last(0, x, y, w, h)
+        self.paint_image(image, x * 256, y * 256, w * 256, h * 256, 0, 0xFFFFFFFF, 1)
+
+    def font_of(self, size_pt: int, bold: bool) -> int:
+        """Font handle for kit text of `size_pt` (points-as-pixels: 14 is
+        14 px at 100 %) in the body face or, with `bold`, the semibold one.
+        With the built-in bitmap font: the body font (`self.font`)."""
+        if self.font < 65536:
+            return self.font
+        fid = self.style.font_id
+        if bold and self.style.font_bold_id > 0:
+            fid = self.style.font_bold_id
+        spx = self.px(size_pt)
+        return dui_font_handle(fid, spx)
+
+    def take_width(self, default_px: int) -> int:
+        """The width given by `set_next_width` / `set_next_width_fill` for
+        this widget (and forget it), else `default_px`. For custom widgets."""
+        return self._take_w(default_px)
+
+    def add_space_px(self, d: int):
+        """`add_space` in pixels (may be negative)."""
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        if self.layouts[b] == DUI_DIR_VERTICAL:
+            self.layouts[b + 4] = self.layouts[b + 4] + d
+        else:
+            self.layouts[b + 3] = self.layouts[b + 3] + d
+
+    def request_repaint(self, after_ms: int):
+        """Ask for another frame within `after_ms` (0 = at once); the
+        smallest request of the frame wins. For custom animations."""
+        self.out.request_repaint(after_ms)
+
+    def begin_group(self, label: str, w: int, pad: int) -> int:
+        """[ONO-0403] Start a container `w` pixels wide (0: the width left in
+        the layout) at the layout cursor, whose content is laid out
+        vertically `pad` pixels inside it. Its rectangle, with the height
+        measured last frame, is in `cont_x / cont_y / cont_w / cont_h`
+        right after this call: paint the background then (it lies under
+        the content). Close with `end_group`, which advances the parent
+        layout by the real size and asks for one more frame when it
+        changed. Returns the group's id. (dui_kit's card is one.)"""
+        wid = self.make_id(label)
+        if w <= 0:
+            w = self.available_width()
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        x = self.layouts[b + 3]
+        y = self.layouts[b + 4]
+        h = self.mem_get(wid, DUI_MEM_CONTENT_H, 0) + 2 * pad
+        self.cont_x = x
+        self.cont_y = y
+        self.cont_w = w
+        self.cont_h = h
+        self.lay_stack.append(wid)
+        self.lay_stack.append(pad)
+        self.lay_stack.append(-7)
+        self._push_layout(DUI_DIR_VERTICAL, x + pad, y + pad, x + w - pad)
+        return wid
+
+    def end_group(self):
+        """Close `begin_group`. `self.last` becomes the group's rectangle."""
+        assert len(self.lay_stack) >= 3, "end_group without begin_group"
+        mark = self.lay_stack.pop()
+        assert mark == -7, "end_group does not match begin_group"
+        pad = self.lay_stack.pop()
+        wid = self.lay_stack.pop()
+        lb = len(self.layouts) - _DUI_LAY_STRIDE
+        x = self.layouts[lb + 1] - pad
+        y = self.layouts[lb + 2] - pad
+        w = self.layouts[lb + 7] - x + pad
+        ch = self.layouts[lb + 6] - self.layouts[lb + 2]
+        self._pop_layout_raw()
+        h = ch + 2 * pad
+        self.allocate(w, h)
+        old = self.mem_get(wid, DUI_MEM_CONTENT_H, -1)
+        if old != ch:
+            self.mem_set(wid, DUI_MEM_CONTENT_H, ch)
+            self.out.request_repaint(0)
+        self._reset_last(wid, x, y, w, h)
+
+    def paint_check(self, x: int, y: int, size: int, state: int, hover: bool):
+        """Kit look check box at (x, y), `size` pixels: state 0 = empty (a
+        1.5 px border, accent on hover), 1 = some (accent fill, minus),
+        2 = all (accent fill, check mark)."""
+        bxf = x * 256
+        byf = y * 256
+        bsf = size * 256
+        rc = self.px(self.style.radius_check_pt) * 256
+        if state == 0:
+            border = self.style.col_border
+            if hover:
+                border = self.style.col_accent
+            self.draw.rrect(bxf, byf, bsf, bsf, rc, rc, rc, rc, self.style.col_field, 0)
+            self.draw.rrect_stroke(bxf, byf, bsf, bsf, rc, rc, rc, rc, self.style.border_select_fx, DUI_STROKE_INSIDE, border, 0)
+            return
+        fill = self.style.col_accent
+        if hover:
+            fill = self.style.col_accent_strong
+        self.draw.rrect(bxf, byf, bsf, bsf, rc, rc, rc, rc, fill, 0)
+        cx = bxf + bsf // 2
+        cy = byf + bsf // 2
+        hh = (bsf - 768) // 2
+        sw = (bsf - 768) // 12 + 64
+        if state == 1:
+            self.paint_line(cx - hh + sw, cy, cx + hh - sw, cy, sw, DUI_CAP_ROUND, self.style.col_on_accent)
+            return
+        xs: list[int] = [cx - (hh * 6) // 10, cx - hh // 6, cx + (hh * 7) // 10]
+        ys: list[int] = [cy, cy + (hh * 5) // 10, cy - (hh * 5) // 10]
+        self.paint_polyline(xs, ys, sw, False, self.style.col_on_accent)
+
+    def paint_radio(self, x: int, y: int, size: int, selected: bool, hover: bool):
+        """Kit look radio circle at (x, y), `size` pixels."""
+        rr = size * 128
+        cx = x * 256 + rr
+        cy = y * 256 + rr
+        if selected:
+            fill = self.style.col_accent
+            if hover:
+                fill = self.style.col_accent_strong
+            self.paint_circle(cx, cy, rr, fill)
+            self.paint_circle(cx, cy, (rr * 4) // 10, self.style.col_on_accent)
+            return
+        border = self.style.col_border
+        if hover:
+            border = self.style.col_accent
+        bw = self.style.border_select_fx
+        self.paint_circle(cx, cy, rr, self.style.col_field)
+        self.paint_circle_stroke(cx, cy, rr - bw // 2, bw, border)
+
+    def _kit_ring(self, x: int, y: int, w: int, h: int, r: int):
+        """Kit look: the focus halo outside the rectangle (pixels)."""
+        hw = self.px(self.style.focus_halo_pt) * 256
+        self.draw.rrect_stroke(x * 256, y * 256, w * 256, h * 256, r * 256, r * 256, r * 256, r * 256, hw, DUI_STROKE_OUTSIDE, self.style.col_focus_halo, 0)
+
+    # ---------------------------------------------------------- widgets ---
+
+    def label(self, text: str):
+        """Static text. A "\\n" in `text` starts a new line; the lines are
+        left-aligned and never wrapped (see `label_wrap`)."""
+        if text.find("\n") >= 0:
+            lines = dui_text_split_lines(text)
+            self._label_lines(lines, 0, DUI_ALIGN_LEFT)
+            return
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        self.allocate(tw, th)
+        self._reset_last(0, self.ax, self.ay, tw, th)
+        self.draw.text(self.ax, self.ay, tw, th, self.style.col_text, text, self.font)
+
+    def _label_lines(self, lines: list[str], box_w: int, align: int):
+        """Lay out and draw a block of lines, one TEXT command per non-empty
+        line. Left-aligned blocks are as wide as their widest line; centred
+        and right-aligned ones occupy `box_w`. `self.last` is the block."""
+        lh = dui_text_line_height(self.font)
+        th = dui_text_height(self.font)
+        n = len(lines)
+        bw = box_w
+        if align == DUI_ALIGN_LEFT or bw <= 0:
+            bw = dui_text_block_width(lines, self.font)
+        h = th
+        if n > 1:
+            h = (n - 1) * lh + th
+        self.allocate(bw, h)
+        x = self.ax
+        y = self.ay
+        self._reset_last(0, x, y, bw, h)
+        i = 0
+        for ln in lines:
+            lw = dui_text_width(ln, self.font)
+            if lw > 0:
+                lx = dui_text_align_x(x, bw, lw, align)
+                ly = y + i * lh
+                self.draw.text(lx, ly, lw, th, self.style.col_text, ln, self.font)
+            i += 1
+
+    def label_wrap(self, text: str, align: int):
+        """A paragraph: `text` broken into lines that fit the width left in
+        the layout (or `set_next_width`), each line placed by `align`
+        (`DUI_ALIGN_LEFT / CENTER / RIGHT`). Breaks at spaces and at "\\n";
+        a word wider than the whole width is broken between code points.
+        `self.last` is the block's rectangle."""
+        aw = self.available_width()
+        w = self._take_w(aw)
+        lines = dui_text_wrap(text, self.font, w)
+        self._label_lines(lines, w, align)
+
+    def label_fit(self, text: str, align: int):
+        """One line that never exceeds the width left in the layout (or
+        `set_next_width`): text that is too long is cut and ends in "...".
+        `align` places it in that width."""
+        aw = self.available_width()
+        w = self._take_w(aw)
+        s = dui_text_ellipsis(text, self.font, w)
+        one: list[str] = []
+        one.append(s)
+        self._label_lines(one, w, align)
+
+    def selectable(self, label: str, selected: bool) -> bool:
+        """A row of text that can be clicked, as wide as the layout allows:
+        the item of a list, a combo or a menu. Drawn highlighted while
+        `selected`. Returns True on the frame it is clicked. Consecutive
+        selectables in a vertical layout touch (no spacing between rows)."""
+        wid = self.make_id(label)
+        text = dui_label_text(label)
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        pad = self.px(self.style.pad_x_pt)
+        h = self._row_height()
+        if self.style.kit_look:
+            h = self.px(self.style.menu_row_h_pt)
+        w = tw + 2 * pad
+        aw = self.available_width()
+        if aw > w:
+            w = aw
+        self.allocate(w, h)
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        if self.layouts[b] == DUI_DIR_VERTICAL:
+            self.layouts[b + 4] = self.layouts[b + 4] - self.px(self.style.spacing_pt)
+        self.interact(wid, self.ax, self.ay, w, h, DUI_SENSE_HOVER | DUI_SENSE_CLICK)
+        x = self.last.x
+        y = self.last.y
+        if self.style.kit_look:
+            # [ONO-0403] menu-row look: rounded tint on hover, accent text
+            rt = self.px(self.style.radius_tile_pt) * 256
+            ink = self.style.col_text
+            if selected:
+                self.paint_rrect(x * 256, y * 256, w * 256, h * 256, rt, self.style.col_select)
+            if self.last.pressed:
+                self.paint_rrect(x * 256, y * 256, w * 256, h * 256, rt, self.style.col_widget)
+                ink = self.style.col_accent
+            elif self.last.hovered:
+                self.paint_rrect(x * 256, y * 256, w * 256, h * 256, rt, self.style.col_menu_hover)
+                ink = self.style.col_accent
+            self.draw.text(x + pad, y + (h - th) // 2, tw, th, ink, text, self.font)
+            return self.last.clicked
+        if selected:
+            self.draw.rect(x, y, w, h, self.style.col_select, 0)
+        if self.last.pressed:
+            self.draw.rect(x, y, w, h, self.style.col_widget_active, 0)
+        elif self.last.hovered:
+            self.draw.rect(x, y, w, h, self.style.col_widget_hover, 0)
+        self.draw.text(x + pad, y + (h - th) // 2, tw, th, self.style.col_text, text, self.font)
+        return self.last.clicked
+
+    def button(self, label: str) -> bool:
+        """A push button. Returns True on the frame it is clicked; details
+        are in `self.last`."""
+        pad_x = self.px(self.style.pad_x_pt)
+        pad_y = self.px(self.style.pad_y_pt)
+        return self._button_impl(label, pad_x, pad_y, True)
+
+    def small_button(self, label: str) -> bool:
+        """A button with tight padding, for toolbars and table rows."""
+        pad_x = self.px(self.style.pad_x_pt) // 2
+        pad_y = self.px(self.style.pad_y_pt) // 3
+        return self._button_impl(label, pad_x, pad_y, True)
+
+    def text_button(self, label: str) -> bool:
+        """A button with no frame: accent-coloured text, underlined while
+        hovered (a link). Returns True on the frame it is clicked."""
+        pad_y = self.px(self.style.pad_y_pt) // 3
+        return self._button_impl(label, 0, pad_y, False)
+
+    def _button_impl(self, label: str, pad_x: int, pad_y: int, framed: bool) -> bool:
+        wid = self.make_id(label)
+        text = dui_label_text(label)
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        w = tw + 2 * pad_x
+        h = th + 2 * pad_y
+        ink_btn = self.style.col_text
+        if self.style.kit_look and framed:
+            # [ONO-0403] kit look: control height, accent text on the tint
+            ink_btn = self.style.col_accent
+            if pad_y == self.px(self.style.pad_y_pt):
+                ch = self.px(self.style.control_h_pt)
+                if ch > h:
+                    h = ch
+        self.allocate(w, h)
+        self.interact(wid, self.ax, self.ay, w, h, DUI_SENSE_HOVER | DUI_SENSE_CLICK | DUI_SENSE_FOCUS)
+        x = self.last.x
+        y = self.last.y
+        if framed:
+            fill = self.style.col_widget
+            if self.last.pressed:
+                fill = self.style.col_widget_active
+            elif self.last.hovered:
+                fill = self.style.col_widget_hover
+            # (bound first: a call inside the arguments of `self.draw.<m>(...)` is a
+            # compiler ICE today, see repros/ice_field_method_with_call_arg.tg)
+            r = self.px(self.style.radius_pt)
+            self.draw.rect(x, y, w, h, fill, r)
+            self.draw.text(x + (w - tw) // 2, y + (h - th) // 2, tw, th, ink_btn, text, self.font)
+        else:
+            ink = self.style.col_accent
+            if self.last.pressed:
+                ink = self.style.col_text
+            self.draw.text(x, y + pad_y, tw, th, ink, text, self.font)
+            if self.last.hovered:
+                t = self.px(1)
+                if t < 1:
+                    t = 1
+                self.draw.rect(x, y + pad_y + th, tw, t, ink, 0)
+        self._focus_ring()
+        return self.last.clicked
+
+    def checkbox(self, label: str, checked: bool) -> bool:
+        """A check box with a text label. Pass the current value, store the
+        returned one: `opt = ui.checkbox("Option", opt)`. `self.last.changed`
+        is True on the frame the value flipped."""
+        wid = self.make_id(label)
+        text = dui_label_text(label)
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        box = self._row_height()
+        gap = self.px(self.style.spacing_pt)
+        w = box + gap + tw
+        kb = self.px(self.style.check_pt)
+        if self.style.kit_look:
+            w = kb + gap + tw
+        self.allocate(w, box)
+        self.interact(wid, self.ax, self.ay, w, box, DUI_SENSE_HOVER | DUI_SENSE_CLICK | DUI_SENSE_FOCUS)
+        value = checked
+        if self.last.clicked:
+            value = not checked
+        self.last.set_changed(value != checked)
+        if self.style.kit_look:
+            st = 0
+            if value:
+                st = 2
+            hv = self.last.hovered or self.last.pressed
+            kx = self.last.x
+            ky = self.last.y + (box - kb) // 2
+            self.paint_check(kx, ky, kb, st, hv)
+            self.draw.text(kx + kb + gap, self.last.y + (box - th) // 2, tw, th, self.style.col_text, text, self.font)
+            self._focus_ring()
+            return value
+        fill = self.style.col_widget
+        if self.last.pressed:
+            fill = self.style.col_widget_active
+        elif self.last.hovered:
+            fill = self.style.col_widget_hover
+        x = self.last.x
+        y = self.last.y
+        r = self.px(self.style.radius_pt)
+        bw = self.px(self.style.border_pt)
+        if bw < 1:
+            bw = 1
+        self.draw.rect(x, y, box, box, fill, r)
+        self.draw.rect_stroke(x, y, box, box, self.style.col_border, r, bw)
+        if value:
+            # Check mark: two strokes inside the box.
+            t = box // 8
+            if t < 1:
+                t = 1
+            q = box // 4
+            self.draw.line(x + q, y + box // 2, x + box // 2 - t, y + box - q - t, self.style.col_accent, 2 * t)
+            self.draw.line(x + box // 2 - t, y + box - q - t, x + box - q, y + q, self.style.col_accent, 2 * t)
+        self.draw.text(x + box + gap, y + (box - th) // 2, tw, th, self.style.col_text, text, self.font)
+        self._focus_ring()
+        return value
+
+    def separator(self):
+        """A thin rule across the current layout (vertical layout: a
+        horizontal line over the available width; row: a vertical line)."""
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        t = self.px(self.style.border_pt)
+        if t < 1:
+            t = 1
+        if self.layouts[b] == DUI_DIR_VERTICAL:
+            w = self.available_width()
+            self.allocate(w, t)
+        else:
+            self.allocate(t, self._row_height())
+        self._reset_last(0, self.ax, self.ay, self.aw, self.ah)
+        sc = self.style.col_border
+        if self.style.kit_look:
+            sc = self.style.col_line
+        self.draw.rect(self.ax, self.ay, self.aw, self.ah, sc, 0)
+
+    def collapsing(self, label: str) -> bool:
+        """A header that opens and closes. Returns True while open; the
+        open/closed state is retained by the toolkit under the widget id:
+
+            if ui.collapsing("Advanced"):
+                ui.label("...")"""
+        wid = self.make_id(label)
+        is_open = self.mem_get(wid, DUI_MEM_OPEN, 0) != 0
+        text = "+ " + dui_label_text(label)
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        w = tw + 2 * self.px(self.style.pad_x_pt)
+        h = self._row_height()
+        self.allocate(w, h)
+        self.interact(wid, self.ax, self.ay, w, h, DUI_SENSE_HOVER | DUI_SENSE_CLICK | DUI_SENSE_FOCUS)
+        self.last.set_changed(self.last.clicked)
+        if self.last.clicked:
+            is_open = not is_open
+            if is_open:
+                self.mem_set(wid, DUI_MEM_OPEN, 1)
+            else:
+                self.mem_set(wid, DUI_MEM_OPEN, 0)
+            # The content below appears / disappears: paint again.
+            self.out.request_repaint(0)
+        if is_open:
+            text = "- " + dui_label_text(label)
+        fill = self.style.col_window
+        if self.last.pressed:
+            fill = self.style.col_widget_active
+        elif self.last.hovered:
+            fill = self.style.col_widget_hover
+        r = self.px(self.style.radius_pt)
+        pad = self.px(self.style.pad_x_pt)
+        self.draw.rect(self.last.x, self.last.y, w, h, fill, r)
+        self.draw.text(self.last.x + pad, self.last.y + (h - th) // 2, tw, th, self.style.col_text, text, self.font)
+        self._focus_ring()
+        return is_open
+
+    def radio(self, label: str, current: int, value: int) -> int:
+        """A radio button standing for `value` in a group that shares one int:
+
+            mode = ui.radio("Small", mode, 0)
+            mode = ui.radio("Large", mode, 1)
+
+        Drawn selected when `current == value`. Returns `value` on the frame
+        it is clicked, else `current`; `self.last.changed` says which."""
+        wid = self.make_id(label)
+        text = dui_label_text(label)
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        box = self._row_height()
+        gap = self.px(self.style.spacing_pt)
+        w = box + gap + tw
+        kb = self.px(self.style.check_pt)
+        if self.style.kit_look:
+            w = kb + gap + tw
+        self.allocate(w, box)
+        self.interact(wid, self.ax, self.ay, w, box, DUI_SENSE_HOVER | DUI_SENSE_CLICK | DUI_SENSE_FOCUS)
+        result = current
+        if self.last.clicked:
+            result = value
+        self.last.set_changed(result != current)
+        if result != current:
+            # The radios of the group submitted before this one were painted
+            # with the old value: paint again.
+            self.out.request_repaint(0)
+        if self.style.kit_look:
+            hv = self.last.hovered or self.last.pressed
+            kx = self.last.x
+            ky = self.last.y + (box - kb) // 2
+            sel = result == value
+            self.paint_radio(kx, ky, kb, sel, hv)
+            self.draw.text(kx + kb + gap, self.last.y + (box - th) // 2, tw, th, self.style.col_text, text, self.font)
+            self._focus_ring()
+            return result
+        fill = self.style.col_widget
+        if self.last.pressed:
+            fill = self.style.col_widget_active
+        elif self.last.hovered:
+            fill = self.style.col_widget_hover
+        x = self.last.x
+        y = self.last.y
+        bw = self.px(self.style.border_pt)
+        if bw < 1:
+            bw = 1
+        d = box - 2 * (box // 8)
+        o = (box - d) // 2
+        self.draw.rect(x + o, y + o, d, d, fill, d // 2)
+        self.draw.rect_stroke(x + o, y + o, d, d, self.style.col_border, d // 2, bw)
+        if result == value:
+            q = box // 3
+            dd = box - 2 * q
+            self.draw.rect(x + q, y + q, dd, dd, self.style.col_accent, dd // 2)
+        self.draw.text(x + box + gap, y + (box - th) // 2, tw, th, self.style.col_text, text, self.font)
+        self._focus_ring()
+        return result
+
+    def slider(self, label: str, value: int, lo: int, hi: int) -> int:
+        """An int slider over `lo..hi` (inclusive). Pass the current value,
+        store the returned one: `vol = ui.slider("Volume", vol, 0, 100)`.
+
+        Drag the knob or press anywhere on the track. With keyboard focus:
+        Left/Down and Right/Up step by 1, PageDown/PageUp by a tenth of the
+        range, Home/End jump to the ends. `self.last.changed` is True on a
+        frame the value changed. The track is `style.slider_w_pt` wide unless
+        `set_next_width` was called; the label is drawn to its right.
+        `self.last` is the track's rectangle."""
+        wid = self.make_id(label)
+        text = dui_label_text(label)
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        gap = self.px(self.style.spacing_pt)
+        dw = self.px(self.style.slider_w_pt)
+        cw = self._take_w(dw)
+        h = self._row_height()
+        w = cw
+        if tw > 0:
+            w = cw + gap + tw
+        self.allocate(w, h)
+        x = self.ax
+        y = self.ay
+        self.interact(wid, x, y, cw, h, DUI_SENSE_HOVER | DUI_SENSE_DRAG | DUI_SENSE_FOCUS)
+        d = h - 2 * (h // 6)             # knob diameter
+        if self.style.kit_look:
+            d = self.px(self.style.slider_knob_pt)
+        span = cw - d                    # knob travel
+        rng = hi - lo
+        v = value
+        if self.last.pressed and rng > 0 and span > 0:
+            rel = self.pointer_x - x - d // 2
+            if rel < 0:
+                rel = 0
+            if rel > span:
+                rel = span
+            v = lo + (rel * rng + span // 2) // span
+        if self.last.focused:
+            page = rng // 10
+            if page < 1:
+                page = 1
+            v = v - self.key_count(DUI_KEY_LEFT) - self.key_count(DUI_KEY_DOWN)
+            v = v + self.key_count(DUI_KEY_RIGHT) + self.key_count(DUI_KEY_UP)
+            v = v - page * self.key_count(DUI_KEY_PAGE_DOWN)
+            v = v + page * self.key_count(DUI_KEY_PAGE_UP)
+            if self.key_count(DUI_KEY_HOME) > 0:
+                v = lo
+            if self.key_count(DUI_KEY_END) > 0:
+                v = hi
+        if v > hi:
+            v = hi
+        if v < lo:
+            v = lo
+        self.last.set_changed(v != value)
+        kx = x
+        if rng > 0 and span > 0:
+            kx = x + ((v - lo) * span + rng // 2) // rng
+        if self.style.kit_look:
+            # [ONO-0403] 4 px track, accent up to the knob, white knob with
+            # the knob shadow and an accent centre.
+            tk = self.px(self.style.slider_track_pt)
+            tyk = (y + (h - tk) // 2) * 256
+            kc = (kx + d // 2) * 256
+            self.paint_rrect(x * 256, tyk, cw * 256, tk * 256, tk * 128, self.style.col_border)
+            self.paint_rrect(x * 256, tyk, kc - x * 256, tk * 256, tk * 128, self.style.col_accent)
+            kyf = (y + (h - d) // 2) * 256
+            self.paint_shadow_preset(kx * 256, kyf, d * 256, d * 256, d * 128, DUI_SHADOW_KNOB, True)
+            kcol = 0xFFFFFFFF
+            if self.last.pressed:
+                kcol = self.style.col_accent_light
+            self.paint_circle(kc, kyf + d * 128, d * 128, kcol)
+            dot = self.px(self.style.slider_dot_pt) * 128
+            if self.last.hovered or self.last.pressed:
+                dot = dot + 64
+            self.paint_circle(kc, kyf + d * 128, dot, self.style.col_accent)
+            if tw > 0:
+                self.draw.text(x + cw + gap, y + (h - th) // 2, tw, th, self.style.col_text, text, self.font)
+            self._focus_ring()
+            return v
+        knob = self.style.col_accent
+        if self.last.pressed:
+            knob = self.style.col_widget_active
+        elif self.last.hovered:
+            knob = self.style.col_text
+        t = self.px(4)
+        if t < 2:
+            t = 2
+        ty = y + (h - t) // 2
+        self.draw.rect(x, ty, cw, t, self.style.col_field, t // 2)
+        self.draw.rect(x, ty, kx + d // 2 - x, t, self.style.col_accent, t // 2)
+        self.draw.rect(kx, y + (h - d) // 2, d, d, knob, d // 2)
+        if tw > 0:
+            self.draw.text(x + cw + gap, y + (h - th) // 2, tw, th, self.style.col_text, text, self.font)
+        self._focus_ring()
+        return v
+
+    def progress(self, value: int, total: int):
+        """A progress bar showing `value` out of `total` (clamped), with the
+        percentage as text. Not interactive. `style.slider_w_pt` wide unless
+        `set_next_width` / `set_next_width_fill` was called."""
+        dw = self.px(self.style.slider_w_pt)
+        w = self._take_w(dw)
+        h = self._row_height()
+        self.allocate(w, h)
+        x = self.ax
+        y = self.ay
+        self._reset_last(0, x, y, w, h)
+        pm = 0                           # permille done
+        if total > 0:
+            pm = (value * 1000) // total
+        if pm < 0:
+            pm = 0
+        if pm > 1000:
+            pm = 1000
+        if self.style.kit_look:
+            # [ONO-0403] a 6 px bar centred in the row, no text
+            ph = self.px(self.style.progress_h_pt)
+            pyf = (y + (h - ph) // 2) * 256
+            self.paint_rrect(x * 256, pyf, w * 256, ph * 256, ph * 128, self.style.col_line)
+            fwf = (w * 256 * pm) // 1000
+            if fwf > 0:
+                self.paint_rrect(x * 256, pyf, fwf, ph * 256, ph * 128, self.style.col_accent)
+            return
+        r = self.px(self.style.radius_pt)
+        fw = (w * pm) // 1000
+        self.draw.rect(x, y, w, h, self.style.col_field, r)
+        if fw > 0:
+            self.draw.rect(x, y, fw, h, self.style.col_accent, r)
+        text = str((pm + 5) // 10) + "%"
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        self.draw.text(x + (w - tw) // 2, y + (h - th) // 2, tw, th, self.style.col_text, text, self.font)
+
+    # ------------------------------------------------------- text field ---
+
+    def _edit_run(self, wid: int, text: str, tx: int, inner_w: int) -> str:
+        """Feed this frame's pointer, key and text events to the edit state
+        of the focused field `wid` and return its text."""
+        if self.edit.owner != wid:
+            # Focus arrived by Tab: select everything. By a press: the caret
+            # is placed below.
+            by_key = self.active_id != wid
+            self.edit.focus(wid, text, by_key)
+            self.edit_t0 = self.time_ms
+        else:
+            self.edit.sync(text)
+            self.edit.begin_batch()
+        use_ptr = False
+        ptr_x = 0
+        if self.active_id == wid and self.pointer_down:
+            use_ptr = True
+            ptr_x = self.pointer_x
+        elif self.press_started and self.clicked_id == wid:
+            # A tap whose down and up arrived in one frame.
+            use_ptr = True
+            ptr_x = self.press_x
+        if use_ptr:
+            rel = ptr_x - tx + self.edit.scroll_px
+            cur_text = self.edit.text
+            idx = dui_text_index_at(cur_text, self.font, rel)
+            shift = (self.modifiers & DUI_MOD_SHIFT) != 0
+            if self.press_started:
+                if self.dbl_id == wid and not shift:
+                    # Double click: select the word under the pointer.
+                    self.edit.select_word(idx)
+                    self.edit_word = True
+                else:
+                    self.edit.set_cursor(idx, shift)
+                    self.edit_word = False
+            elif self.dragging or not self.edit_word:
+                # Dragging extends the selection. After a double click the
+                # word stays selected until the pointer really moves.
+                self.edit.set_cursor(idx, True)
+        i = 0
+        n = len(self.key_ev)
+        while i < n:
+            kind = self.key_ev[i]
+            a = self.key_ev[i + 1]
+            b = self.key_ev[i + 2]
+            if kind == 1:
+                used = self.edit.key(a, b)
+            else:
+                s = self.key_strs[a]
+                self.edit.text_input(s)
+            i += _DUI_KEY_STRIDE
+        value = self.edit.text
+        if self.edit.copy_requested:
+            ct = self.edit.copy_text
+            self.out.request_copy(ct)
+        if self.edit.paste_requested:
+            self.out.request_paste()
+        if self.edit.cancelled:
+            # Escape leaves the field (the text typed so far is kept).
+            self.focus_id = 0
+            self.out.request_repaint(0)
+        c = self.edit.cursor
+        pre = value[0:c]
+        caret_px = dui_text_advance(pre, self.font)
+        total_px = dui_text_advance(value, self.font)
+        self.edit.keep_visible(caret_px, total_px, inner_w)
+        if self.edit.moved or self.edit.changed:
+            self.edit_t0 = self.time_ms
+        return value
+
+    def text_edit(self, label: str, text: str) -> str:
+        """A single-line text field. Pass the current text, store the
+        returned one: `name = ui.text_edit("Name", name)`.
+
+        Click or Tab to focus. While focused it consumes the frame's text
+        and key events: typing, Backspace/Delete, Left/Right/Home/End (Ctrl:
+        by word), Shift to select, Ctrl+A, Ctrl+C/X (sets `out.copy_*`),
+        Ctrl+V (sets `out.paste_requested`; the back end answers with
+        `UiInput.text`), Ctrl+Z/Y, Escape to leave. Click places the caret,
+        dragging selects. `self.last.changed` is True when the text changed
+        this frame, `self.last.submitted` when Enter was pressed. The field
+        is `style.edit_w_pt` wide unless `set_next_width` was called; the
+        label is drawn to its right (use "##id" for a field with no label).
+        `self.last` is the field's rectangle. The caret rectangle is
+        reported in `out.ime_*` with `out.ime_wanted`."""
+        return self.text_edit_ex(label, text, "", 0)
+
+    def text_edit_ex(self, label: str, text: str, hint: str, lead_pt: int) -> str:
+        """[ONO-0403] `text_edit` with a `hint` shown while the text is
+        empty and `lead_pt` points of room before the text (for an icon the
+        caller paints, e.g. a search field's magnifier)."""
+        wid = self.make_id(label)
+        shown = dui_label_text(label)
+        tw = dui_text_width(shown, self.font)
+        th = dui_text_height(self.font)
+        gap = self.px(self.style.spacing_pt)
+        dw = self.px(self.style.edit_w_pt)
+        fw = self._take_w(dw)
+        h = self._row_height()
+        w = fw
+        if tw > 0:
+            w = fw + gap + tw
+        self.allocate(w, h)
+        x = self.ax
+        y = self.ay
+        self.interact(wid, x, y, fw, h, DUI_SENSE_HOVER | DUI_SENSE_DRAG | DUI_SENSE_FOCUS)
+        if self.last.hovered:
+            self.out.set_cursor(DUI_CURSOR_TEXT)
+        focused = self.last.focused
+        pad = self.px(self.style.pad_x_pt)
+        cw = self.px(1)                  # caret width
+        if cw < 1:
+            cw = 1
+        ey = self.px(2)                  # caret / selection overhang above and below the text
+        lead = self.px(lead_pt)
+        inner_w = fw - 2 * pad - lead
+        tx = x + pad + lead
+        ty = y + (h - th) // 2
+        value = text
+        scroll = 0
+        sel_x = 0
+        sel_w = 0
+        caret_x = 0
+        caret_on = False
+        submitted = False
+        if focused:
+            value = self._edit_run(wid, text, tx, inner_w)
+            submitted = self.edit.submitted
+            scroll = self.edit.scroll_px
+            sa = self.edit.sel_start()
+            sb = self.edit.sel_end()
+            sc = self.edit.cursor
+            pre_a = value[0:sa]
+            pre_b = value[0:sb]
+            pre_c = value[0:sc]
+            adv_a = dui_text_advance(pre_a, self.font)
+            adv_b = dui_text_advance(pre_b, self.font)
+            adv_c = dui_text_advance(pre_c, self.font)
+            sel_x = tx - scroll + adv_a
+            sel_w = adv_b - adv_a
+            caret_x = tx - scroll + adv_c - cw
+            self.out.set_ime(caret_x, ty - ey, cw, th + 2 * ey)
+            blink = self.style.caret_blink_ms
+            caret_on = True
+            if blink > 0:
+                el = self.time_ms - self.edit_t0
+                caret_on = (el // blink) % 2 == 0
+                # (bound first: `%` by a variable inside the arguments of a method
+                # call on a field is a compiler ICE, see
+                # repros/ice_field_method_with_mod_arg.tg)
+                wait = blink - el % blink
+                self.out.request_repaint(wait)
+        r = self.px(self.style.radius_pt)
+        bw = self.px(self.style.border_pt)
+        if bw < 1:
+            bw = 1
+        kit = self.style.kit_look
+        if kit:
+            # [ONO-0403] line2 border, accent at 0.45 on hover, accent with
+            # the halo (_focus_ring) when focused
+            fb = self.style.col_border
+            if focused:
+                fb = self.style.col_accent
+            elif self.last.hovered:
+                fb = self.style.col_field_border_hover
+            self.paint_rrect(x * 256, y * 256, fw * 256, h * 256, r * 256, self.style.col_field)
+            self.paint_stroke(x * 256, y * 256, fw * 256, h * 256, r * 256, bw * 256, DUI_STROKE_INSIDE, fb)
+        else:
+            self.draw.rect(x, y, fw, h, self.style.col_field, r)
+            self.draw.rect_stroke(x, y, fw, h, self.style.col_border, r, bw)
+        self.push_clip(tx - cw, y, inner_w + 2 * cw, h)
+        if sel_w > 0:
+            self.draw.rect(sel_x, ty - ey, sel_w, th + 2 * ey, self.style.col_select, 0)
+        vw = dui_text_width(value, self.font)
+        if vw > 0:
+            self.draw.text(tx - scroll, ty, vw, th, self.style.col_text, value, self.font)
+        elif hint != "":
+            hw = dui_text_width(hint, self.font)
+            hc = self.style.col_text_dim
+            if kit:
+                hc = self.style.col_hint
+            self.draw.text(tx, ty, hw, th, hc, hint, self.font)
+        if caret_on and kit:
+            self.paint_rrect((caret_x + cw) * 256 - self.style.caret_fx // 2, (ty - ey) * 256, self.style.caret_fx, (th + 2 * ey) * 256, 0, self.style.col_accent)
+        elif caret_on:
+            self.draw.rect(caret_x, ty - ey, cw, th + 2 * ey, self.style.col_text, 0)
+        self.pop_clip()
+        if tw > 0:
+            self.draw.text(x + fw + gap, ty, tw, th, self.style.col_text, shown, self.font)
+        self._focus_ring()
+        self.last.set_changed(value != text)
+        self.last.set_submitted(submitted)
+        return value
+
+    # ----------------------------------------------------- scroll areas ---
+
+    def begin_scroll(self, label: str, w_pt: int, h_pt: int):
+        """Open a scroll area `w_pt` x `h_pt` points (0 = the width left in
+        the layout / the height left on the surface). Widgets up to
+        `end_scroll` are laid out in a vertical layout inside it, clipped to
+        it and shifted by the retained scroll offset. `label` is only an id
+        (it is not drawn) and scopes the ids of the content.
+
+        Scrolls with the wheel while the pointer is over it, by dragging its
+        background, and with its scrollbars (drag the thumb or press on the
+        track). Bars appear when last frame's content was larger than the
+        view. Offset and measured content size are in the retained store:
+        `DUI_MEM_SCROLL_X/Y`, `DUI_MEM_CONTENT_W/H` under `make_id(label)`."""
+        sid = self.make_id(label)
+        w = self.px(w_pt)
+        if w_pt <= 0:
+            w = self.available_width()
+        h = self.px(h_pt)
+        if h_pt <= 0:
+            b = len(self.layouts) - _DUI_LAY_STRIDE
+            h = self.screen_h - self.layouts[b + 4] - self.px(self.style.margin_pt)
+            if h < self._row_height():
+                h = self._row_height()
+        self.allocate(w, h)
+        x = self.ax
+        y = self.ay
+        self.interact(sid, x, y, w, h, DUI_SENSE_HOVER | DUI_SENSE_DRAG)
+        sx = self.mem_get(sid, DUI_MEM_SCROLL_X, 0)
+        sy = self.mem_get(sid, DUI_MEM_SCROLL_Y, 0)
+        cw = self.mem_get(sid, DUI_MEM_CONTENT_W, 0)
+        ch = self.mem_get(sid, DUI_MEM_CONTENT_H, 0)
+        bar = self.px(self.style.scrollbar_pt)
+        vw = w
+        vh = h
+        need_v = 0
+        need_h = 0
+        if ch > vh:
+            need_v = 1
+            vw = w - bar
+        if cw > vw:
+            need_h = 1
+            vh = h - bar
+            if need_v == 0 and ch > vh:
+                need_v = 1
+                vw = w - bar
+        # Dragging the background moves the content with the pointer, once
+        # the press has become a drag (style.drag_threshold_pt); from then on
+        # the content follows the pointer exactly, back under the threshold too.
+        if self.active_id == sid and self.pointer_down:
+            if self.press_started:
+                self.drag_ref_x = sx + self.press_x
+                self.drag_ref_y = sy + self.press_y
+            if self.dragging:
+                sx = self.drag_ref_x - self.pointer_x
+                sy = self.drag_ref_y - self.pointer_y
+        sx = dui_scroll_clamp(sx, cw, vw)
+        sy = dui_scroll_clamp(sy, ch, vh)
+        self.scrolls.append(sid)
+        self.scrolls.append(x)
+        self.scrolls.append(y)
+        self.scrolls.append(w)
+        self.scrolls.append(h)
+        self.scrolls.append(vw)
+        self.scrolls.append(vh)
+        self.scrolls.append(need_v)
+        self.scrolls.append(need_h)
+        self.scrolls.append(sx)
+        self.scrolls.append(sy)
+        self.push_clip(x, y, vw, vh)
+        self.id_stack.append(sid)
+        self._push_layout(DUI_DIR_VERTICAL, x - sx, y - sy, x - sx + vw)
+
+    def end_scroll(self):
+        """Close the scroll area opened by `begin_scroll`: measure the
+        content, apply the wheel, draw and run the scrollbars, store the new
+        offset. `self.last` becomes the area's rectangle."""
+        assert len(self.scrolls) >= _DUI_SCR_STRIDE, "end_scroll without begin_scroll"
+        lb = len(self.layouts) - _DUI_LAY_STRIDE
+        cw = self.layouts[lb + 5] - self.layouts[lb + 1]
+        ch = self.layouts[lb + 6] - self.layouts[lb + 2]
+        self._pop_layout_raw()
+        self.id_stack.pop()
+        self.pop_clip()
+        sb = len(self.scrolls) - _DUI_SCR_STRIDE
+        sid = self.scrolls[sb]
+        x = self.scrolls[sb + 1]
+        y = self.scrolls[sb + 2]
+        w = self.scrolls[sb + 3]
+        h = self.scrolls[sb + 4]
+        vw = self.scrolls[sb + 5]
+        vh = self.scrolls[sb + 6]
+        need_v = self.scrolls[sb + 7]
+        need_h = self.scrolls[sb + 8]
+        sx0 = self.scrolls[sb + 9]
+        sy0 = self.scrolls[sb + 10]
+        i = 0
+        while i < _DUI_SCR_STRIDE:
+            self.scrolls.pop()
+            i += 1
+        sx = dui_scroll_clamp(sx0, cw, vw)
+        sy = dui_scroll_clamp(sy0, ch, vh)
+        # Wheel: taken only if this area can move that way, so an inner area
+        # at its end lets the wheel through to the area around it. An area
+        # covered by a window or popup (another layer is under the pointer)
+        # does not see the wheel.
+        if self._pointer_in(x, y, w, h) and self.hot_key == self.lay_key:
+            if self.wheel_y != 0:
+                ny = dui_scroll_clamp(sy + self.wheel_y, ch, vh)
+                if ny != sy:
+                    sy = ny
+                    self.wheel_y = 0
+            if self.wheel_x != 0:
+                nx = dui_scroll_clamp(sx + self.wheel_x, cw, vw)
+                if nx != sx:
+                    sx = nx
+                    self.wheel_x = 0
+        bar = self.px(self.style.scrollbar_pt)
+        if need_v != 0:
+            vid = dui_hash_str(sid, "##vbar")
+            sy = self._scrollbar(vid, False, x + w - bar, y, bar, vh, ch, vh, sy)
+        if need_h != 0:
+            hid = dui_hash_str(sid, "##hbar")
+            sx = self._scrollbar(hid, True, x, y + h - bar, vw, bar, cw, vw, sx)
+        old_cw = self.mem_get(sid, DUI_MEM_CONTENT_W, 0)
+        old_ch = self.mem_get(sid, DUI_MEM_CONTENT_H, 0)
+        old_sx = self.mem_get(sid, DUI_MEM_SCROLL_X, 0)
+        old_sy = self.mem_get(sid, DUI_MEM_SCROLL_Y, 0)
+        if sx != old_sx or sy != old_sy or sx != sx0 or sy != sy0 or cw != old_cw or ch != old_ch:
+            # What was painted this frame used the old offset / bar layout
+            # (or, for a drag, the hit rectangles moved): paint again.
+            self.out.request_repaint(0)
+        self.mem_set(sid, DUI_MEM_SCROLL_X, sx)
+        self.mem_set(sid, DUI_MEM_SCROLL_Y, sy)
+        self.mem_set(sid, DUI_MEM_CONTENT_W, cw)
+        self.mem_set(sid, DUI_MEM_CONTENT_H, ch)
+        self._reset_last(sid, x, y, w, h)
+
+    def _scrollbar(self, bid: int, horizontal: bool, tx: int, ty: int, tw: int, th: int, content: int, view: int, offset: int) -> int:
+        """One scrollbar occupying the track (tx, ty, tw, th). Returns the
+        offset after the user's dragging."""
+        self.interact(bid, tx, ty, tw, th, DUI_SENSE_HOVER | DUI_SENSE_DRAG)
+        track = th
+        p = self.pointer_y - ty
+        if horizontal:
+            track = tw
+            p = self.pointer_x - tx
+        min_len = self.px(16)
+        thumb = dui_scroll_thumb_len(track, content, view, min_len)
+        max_off = dui_scroll_max(content, view)
+        off = offset
+        pos = dui_scroll_thumb_pos(track, thumb, max_off, off)
+        if self.last.pressed:
+            if self.press_started:
+                # Grab the thumb where it was pressed; a press on the bare
+                # track centres the thumb on the pointer.
+                self.drag_grab = thumb // 2
+                if p >= pos and p < pos + thumb:
+                    self.drag_grab = p - pos
+            off = dui_scroll_offset_from_thumb(track, thumb, max_off, p - self.drag_grab)
+            pos = dui_scroll_thumb_pos(track, thumb, max_off, off)
+        # --- ONO-0477: a style sheet paints the bar (see `skin_bars`) ---
+        bst = 0
+        if self.last.pressed:
+            bst = 2
+        elif self.last.hovered:
+            bst = 1
+        if self.skin_bars:
+            hz = 0
+            if horizontal:
+                hz = 1
+            self.bar_log.append(bid)
+            self.bar_log.append(hz)
+            self.bar_log.append(tx)
+            self.bar_log.append(ty)
+            self.bar_log.append(tw)
+            self.bar_log.append(th)
+            self.bar_log.append(pos)
+            self.bar_log.append(thumb)
+            self.bar_log.append(bst)
+            return off
+        self.scrollbar_paint(horizontal, tx, ty, tw, th, pos, thumb, bst)
+        return off
+
+    def scrollbar_paint(self, horizontal: bool, tx: int, ty: int, tw: int, th: int, pos: int, thumb: int, state: int):
+        """[ONO-0477] The stock look of a scroll bar: the track (tx, ty, tw,
+        th) and the thumb at `pos` along it, `thumb` long; `state` 1 hovered,
+        2 pressed."""
+        fill = self.style.col_widget
+        if state == 2:
+            fill = self.style.col_widget_active
+        elif state == 1:
+            fill = self.style.col_widget_hover
+        self.draw.rect(tx, ty, tw, th, self.style.col_field, 0)
+        if horizontal:
+            self.draw.rect(tx + pos, ty, thumb, th, fill, th // 2)
+        else:
+            self.draw.rect(tx, ty + pos, tw, thumb, fill, tw // 2)
+        # --- end ONO-0477 ---
+
+    def scroll_offset_y(self, label: str) -> int:
+        """Vertical offset, in pixels, of the scroll area `label` (call at
+        the id-stack level where its `begin_scroll` is called)."""
+        sid = self.make_id(label)
+        return self.mem_get(sid, DUI_MEM_SCROLL_Y, 0)
+
+    def set_scroll_y(self, label: str, offset_px: int):
+        """Set the vertical offset of the scroll area `label`; it is clamped
+        to the content when the area is next submitted."""
+        sid = self.make_id(label)
+        self.mem_set(sid, DUI_MEM_SCROLL_Y, offset_px)
+
+    # -------------------------------------------- virtualized grid [ONO-0407] ---
+
+    def grid_begin(self, label: str, item_w: int, item_h: int, gap: int, count: int):
+        """Start a grid of `count` items, each `item_w` x `item_h` PIXELS with
+        `gap` pixels between them, as many columns as fit the width left in
+        the layout. The grid reserves its whole content size at once (so a
+        scroll area around it has the right scrollbar range), but only the
+        rows that intersect the current clip, plus `grid_overscan` rows on
+        each side, are submitted:
+
+            ui.begin_scroll("wall", 0, 0)
+            ui.grid_begin("devices", tw, th, gap, len(devices))
+            i = ui.grid_first
+            while i < ui.grid_last:
+                ui.grid_item(i)              # layout cursor at item i, id scope i
+                dk_tile(ui, "tile", tw, th, ...)
+                i += 1
+            ui.grid_end()
+            ui.end_scroll()
+
+        So 1,000 items cost only the visible ones. Ids inside an item are
+        scoped by its index (stable while scrolling). While the pointer is
+        over the grid's area and no widget has the keyboard focus, Page Up /
+        Page Down / Home / End / Up / Down scroll the enclosing scroll area
+        (applied at `end_scroll`, like the wheel). The content rectangle is
+        in `grid_x, grid_y, grid_w, grid_h` right after this call: submit a
+        `drag_select` over it before the items for rubber-band selection
+        (`grid_select_range` then names the rows the band covers, visible or
+        not). One grid open at a time."""
+        assert not self.grid_open, "grid_begin inside a grid"
+        gid = self.make_id(label)
+        if item_w < 1:
+            item_w = 1
+        if item_h < 1:
+            item_h = 1
+        if gap < 0:
+            gap = 0
+        if count < 0:
+            count = 0
+        avail = self.available_width()
+        cols = (avail + gap) // (item_w + gap)
+        if cols < 1:
+            cols = 1
+        rows = (count + cols - 1) // cols
+        gw = cols * item_w + (cols - 1) * gap
+        gh = 0
+        if rows > 0:
+            gh = rows * item_h + (rows - 1) * gap
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        gx = self.layouts[b + 3]
+        gy = self.layouts[b + 4]
+        self.allocate(gw, gh)
+        gx = self.ax
+        gy = self.ay
+        self.grid_cols = cols
+        self.grid_rows = rows
+        self.grid_x = gx
+        self.grid_y = gy
+        self.grid_w = gw
+        self.grid_h = gh
+        self.grid_iw = item_w
+        self.grid_ih = item_h
+        self.grid_gap = gap
+        self.grid_count = count
+        self.grid_open = True
+        self.grid_item_open = False
+        self.grid_key_dy = 0
+        pitch = item_h + gap
+        first = 0
+        last = 0
+        if rows > 0 and self.clip_h > 0:
+            r0 = (self.clip_y - gy) // pitch - self.grid_overscan
+            r1 = (self.clip_y + self.clip_h - 1 - gy) // pitch + self.grid_overscan
+            if r0 < 0:
+                r0 = 0
+            if r1 > rows - 1:
+                r1 = rows - 1
+            if r1 >= r0:
+                first = r0 * cols
+                last = (r1 + 1) * cols
+                if last > count:
+                    last = count
+        self.grid_first = first
+        self.grid_last = last
+        # Keyboard scrolling of the enclosing scroll area.
+        if len(self.scrolls) >= _DUI_SCR_STRIDE and self.focus_id == 0 and self.hot_key == self.lay_key:
+            if self._pointer_in(self.clip_x, self.clip_y, self.clip_w, self.clip_h):
+                page = self.clip_h - pitch
+                if page < pitch:
+                    page = pitch
+                dy = 0
+                dy += self.raw_key_downs(DUI_KEY_PAGE_DOWN) * page
+                dy -= self.raw_key_downs(DUI_KEY_PAGE_UP) * page
+                dy += self.raw_key_downs(DUI_KEY_DOWN) * pitch
+                dy -= self.raw_key_downs(DUI_KEY_UP) * pitch
+                if self.raw_key_downs(DUI_KEY_END) > 0:
+                    dy = gh + self.clip_h
+                if self.raw_key_downs(DUI_KEY_HOME) > 0:
+                    dy = 0 - gh - self.clip_h
+                self.grid_key_dy = dy
+        self.id_stack.append(gid)
+
+    def list_begin(self, label: str, item_h: int, gap: int, count: int):
+        """`grid_begin` with one column as wide as the layout: a virtualized
+        list of `count` rows `item_h` pixels high. Items are submitted with
+        `grid_item` and the list is closed with `grid_end`."""
+        w = self.available_width()
+        if w < 1:
+            w = 1
+        self.grid_begin(label, w, item_h, gap, count)
+
+    def grid_item_box(self, i: int):
+        """The rectangle of item `i` of the open grid, in screen pixels, into
+        `ax, ay, aw, ah` (pure arithmetic: for items that are not laid out,
+        e.g. to test them against a selection band)."""
+        cols = self.grid_cols
+        if cols < 1:
+            cols = 1
+        row = i // cols
+        col = i - row * cols
+        self.ax = self.grid_x + col * (self.grid_iw + self.grid_gap)
+        self.ay = self.grid_y + row * (self.grid_ih + self.grid_gap)
+        self.aw = self.grid_iw
+        self.ah = self.grid_ih
+
+    def grid_item(self, i: int):
+        """Lay out item `i` next: the layout cursor goes to its top-left (a
+        vertical layout as wide as the item), the id stack is scoped by `i`
+        until the next `grid_item` or `grid_end`, and its rectangle is in
+        `ax, ay, aw, ah` for painting directly."""
+        assert self.grid_open, "grid_item outside grid_begin / grid_end"
+        if self.grid_item_open:
+            self._pop_layout_raw()
+            self.id_stack.pop()
+        self.grid_item_box(i)
+        x = self.ax
+        y = self.ay
+        self.push_id_int(i)
+        self._push_layout(DUI_DIR_VERTICAL, x, y, x + self.grid_iw)
+        self.grid_item_open = True
+        self.grid_laid += 1
+        self.ax = x
+        self.ay = y
+        self.aw = self.grid_iw
+        self.ah = self.grid_ih
+
+    def grid_select_range(self, x: int, y: int, w: int, h: int):
+        """The index range of the rows of the open grid that the rectangle
+        (x, y, w, h) (screen pixels, e.g. `sel_x .. sel_h` of `drag_select`)
+        touches, into `grid_sel_first` .. `grid_sel_last` (empty when it
+        misses). Test the items in it with `grid_item_box` +
+        `dui_rects_overlap`: rows scrolled out of view are included."""
+        self.grid_sel_first = 0
+        self.grid_sel_last = 0
+        if self.grid_rows <= 0 or h <= 0:
+            return
+        pitch = self.grid_ih + self.grid_gap
+        r0 = (y - self.grid_y) // pitch
+        r1 = (y + h - 1 - self.grid_y) // pitch
+        if r0 < 0:
+            r0 = 0
+        if r1 > self.grid_rows - 1:
+            r1 = self.grid_rows - 1
+        if r1 < r0:
+            return
+        last = (r1 + 1) * self.grid_cols
+        if last > self.grid_count:
+            last = self.grid_count
+        self.grid_sel_first = r0 * self.grid_cols
+        self.grid_sel_last = last
+
+    def grid_end(self):
+        """Close the grid opened by `grid_begin`. `self.last` becomes the
+        grid's content rectangle (id of its label)."""
+        assert self.grid_open, "grid_end without grid_begin"
+        if self.grid_item_open:
+            self._pop_layout_raw()
+            self.id_stack.pop()
+        self.grid_item_open = False
+        gid = self.id_stack.pop()
+        self.grid_open = False
+        dy = self.grid_key_dy
+        self.grid_key_dy = 0
+        if dy != 0 and len(self.scrolls) >= _DUI_SCR_STRIDE:
+            sb = len(self.scrolls) - _DUI_SCR_STRIDE
+            self.scrolls[sb + 10] = self.scrolls[sb + 10] + dy
+        self._reset_last(gid, self.grid_x, self.grid_y, self.grid_w, self.grid_h)
+
+    # --- ONO-0445: item views (dui_views.tg) need a layout at a pixel
+    # rectangle (an in-place editor or a combo over a cell) and the stock
+    # scrollbar for their own viewport. ---
+
+    def begin_at(self, x: int, y: int, w: int):
+        """Lay out the following widgets in a vertical layout whose top-left
+        corner is (x, y) PIXELS and whose width is `w`, without taking any
+        room in the current layout. Close with `end_at`."""
+        self._push_layout(DUI_DIR_VERTICAL, x, y, x + w)
+
+    def end_at(self):
+        """Close `begin_at` (the parent layout does not move)."""
+        assert len(self.layouts) > _DUI_LAY_STRIDE, "end_at without begin_at"
+        self._pop_layout_raw()
+
+    def scrollbar(self, bid: int, horizontal: bool, tx: int, ty: int, tw: int, th: int, content: int, view: int, offset: int) -> int:
+        """The stock scrollbar (the one `end_scroll` draws) on the track
+        (tx, ty, tw, th) pixels, for `content` pixels seen through `view`
+        pixels at `offset`; registers widget `bid` and returns the offset
+        after the user's dragging or track press."""
+        return self._scrollbar(bid, horizontal, tx, ty, tw, th, content, view, offset)
+
+    # --- end ONO-0445 ---
+
+    # ---------------------------------------------------------- windows ---
+
+    def begin_window(self, title: str, x_pt: int, y_pt: int, w_pt: int, h_pt: int) -> bool:
+        """Open a floating panel with a title bar at (`x_pt`, `y_pt`),
+        `w_pt` wide. `h_pt` is the height of the body; 0 fits the body to
+        its content (measured last frame). Widgets up to `end_window` are
+        laid out vertically inside the body and clipped to it; the title
+        scopes their ids. The user can drag the window by its title bar; the
+        position is then retained (`DUI_MEM_WIN_X/Y`, pixels).
+
+        A window takes no space in the surrounding layout and is not
+        clipped by it. It lies on its own layer above the ordinary content,
+        whatever the submission order; among windows, the one pressed most
+        recently is in front (`DUI_MEM_WIN_Z`), and a new window starts in
+        front. Returns True (the content should be submitted); always close
+        with `end_window`."""
+        return self._window_begin(title, x_pt, y_pt, w_pt, h_pt, False, True)
+
+    def begin_window_closable(self, title: str, is_open: bool, x_pt: int, y_pt: int, w_pt: int, h_pt: int) -> bool:
+        """A window with a close button in its title bar. Pass whether it
+        is open and store the result:
+
+            show = ui.begin_window_closable("Tools", show, 40, 40, 200, 0)
+            if show:
+                ...content...
+            ui.end_window()
+
+        While `is_open` is False nothing is shown and False is returned.
+        Returns False on the frame the close button is clicked. Always
+        close with `end_window`, whatever was returned."""
+        return self._window_begin(title, x_pt, y_pt, w_pt, h_pt, True, is_open)
+
+    def _window_begin(self, title: str, x_pt: int, y_pt: int, w_pt: int, h_pt: int, closable: bool, is_open: bool) -> bool:
+        wid = self.make_id(title)
+        if not is_open:
+            self.wins.append(wid)
+            self.wins.append(0)
+            self.wins.append(0)
+            self.wins.append(0)
+            self.wins.append(0)
+            self.wins.append(0)
+            self.wins.append(1)
+            return False
+        text = dui_label_text(title)
+        title_h = self._row_height()
+        pad = self.px(self.style.margin_pt)
+        w = self.px(w_pt)
+        x0 = self.px(x_pt)
+        y0 = self.px(y_pt)
+        x = self.mem_get(wid, DUI_MEM_WIN_X, x0)
+        y = self.mem_get(wid, DUI_MEM_WIN_Y, y0)
+        if self.active_id == wid and self.pointer_down:
+            if self.press_started:
+                self.drag_ref_x = x - self.pointer_x
+                self.drag_ref_y = y - self.pointer_y
+            else:
+                nx = self.pointer_x + self.drag_ref_x
+                ny = self.pointer_y + self.drag_ref_y
+                # Keep the title bar reachable.
+                if nx > self.screen_w - title_h:
+                    nx = self.screen_w - title_h
+                if nx < title_h - w:
+                    nx = title_h - w
+                if ny > self.screen_h - title_h:
+                    ny = self.screen_h - title_h
+                if ny < 0:
+                    ny = 0
+                x = nx
+                y = ny
+                self.mem_set(wid, DUI_MEM_WIN_X, x)
+                self.mem_set(wid, DUI_MEM_WIN_Y, y)
+        body_h = self.px(h_pt)
+        if h_pt <= 0:
+            body_h = self.mem_get(wid, DUI_MEM_CONTENT_H, 0) + 2 * pad
+        total_h = title_h + body_h
+        # Stacking order: a new window, or one that was just pressed, goes
+        # in front of the others.
+        z = self.mem_get(wid, DUI_MEM_WIN_Z, -1)
+        if z < 0 or (self.front_id == wid and z != self.z_next - 1):
+            z = self.z_next
+            self.z_next += 1
+            self.mem_set(wid, DUI_MEM_WIN_Z, z)
+        self._layer_begin(DUI_LAYER_WINDOW + z, wid)
+        # The whole window stops the pointer from reaching what is under it;
+        # the title bar on top of that is the drag handle.
+        bid = dui_hash_str(wid, "##body")
+        self.interact(bid, x, y, w, total_h, DUI_SENSE_HOVER)
+        self.interact(wid, x, y, w, title_h, DUI_SENSE_HOVER | DUI_SENSE_DRAG)
+        tfill = self.style.col_title
+        if self.last.pressed:
+            tfill = self.style.col_widget_active
+        r = self.px(self.style.radius_pt)
+        bw = self.px(self.style.border_pt)
+        if bw < 1:
+            bw = 1
+        # The title is cut with "..." when the bar is too narrow for it.
+        inset = self.px(4)
+        cb = title_h - 2 * inset         # close button side
+        room = w - 2 * pad
+        if closable:
+            room = room - cb - inset
+        text = dui_text_ellipsis(text, self.font, room)
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        if self.style.kit_look:
+            # [ONO-0403] popup shadow, panel fill, title bar with rounded top
+            # corners, 1 px line
+            rw = self.px(self.style.radius_modal_pt) * 256
+            self.paint_shadow_preset(x * 256, y * 256, w * 256, total_h * 256, rw, DUI_SHADOW_POPUP, True)
+            self.paint_rrect(x * 256, y * 256, w * 256, total_h * 256, rw, self.style.col_panel)
+            self.paint_rrect4(x * 256, y * 256, w * 256, title_h * 256, rw, rw, 0, 0, tfill)
+            self.paint_stroke(x * 256, y * 256, w * 256, total_h * 256, rw, 256, DUI_STROKE_INSIDE, self.style.col_line)
+        else:
+            self.draw.rect(x, y, w, total_h, self.style.col_panel, r)
+            self.draw.rect(x, y, w, title_h, tfill, r)
+            if r > 0:
+                # Square off the title bar's lower corners.
+                self.draw.rect(x, y + title_h - r, w, r, tfill, 0)
+            self.draw.rect_stroke(x, y, w, total_h, self.style.col_border, r, bw)
+        self.draw.text(x + pad, y + (title_h - th) // 2, tw, th, self.style.col_text, text, self.font)
+        flags = 0
+        if closable:
+            cid = dui_hash_str(wid, "##close")
+            cx = x + w - inset - cb
+            cy = y + inset
+            self.interact(cid, cx, cy, cb, cb, DUI_SENSE_HOVER | DUI_SENSE_CLICK)
+            if self.last.pressed:
+                self.draw.rect(cx, cy, cb, cb, self.style.col_widget_active, r)
+            elif self.last.hovered:
+                self.draw.rect(cx, cy, cb, cb, self.style.col_widget_hover, r)
+            q = cb // 4
+            lt = self.px(2)
+            if lt < 1:
+                lt = 1
+            self.draw.line(cx + q, cy + q, cx + cb - 1 - q, cy + cb - 1 - q, self.style.col_text, lt)
+            self.draw.line(cx + cb - 1 - q, cy + q, cx + q, cy + cb - 1 - q, self.style.col_text, lt)
+            if self.last.clicked:
+                # Closed: the caller gets False now and passes it back from
+                # the next frame on. This frame's (empty) body is not measured.
+                flags = 2
+                self.out.request_repaint(0)
+        self.wins.append(wid)
+        self.wins.append(x)
+        self.wins.append(y)
+        self.wins.append(w)
+        self.wins.append(title_h)
+        self.wins.append(body_h)
+        self.wins.append(flags)
+        self.push_clip(x + bw, y + title_h, w - 2 * bw, body_h - bw)
+        self.id_stack.append(wid)
+        self._push_layout(DUI_DIR_VERTICAL, x + pad, y + title_h + pad, x + w - pad)
+        return flags == 0
+
+    def end_window(self):
+        """Close the window opened by `begin_window`. `self.last` becomes
+        the window's rectangle (title bar included)."""
+        assert len(self.wins) >= _DUI_WIN_STRIDE, "end_window without begin_window"
+        wb = len(self.wins) - _DUI_WIN_STRIDE
+        wid = self.wins[wb]
+        x = self.wins[wb + 1]
+        y = self.wins[wb + 2]
+        w = self.wins[wb + 3]
+        title_h = self.wins[wb + 4]
+        body_h = self.wins[wb + 5]
+        flags = self.wins[wb + 6]
+        i = 0
+        while i < _DUI_WIN_STRIDE:
+            self.wins.pop()
+            i += 1
+        if flags == 1:
+            # A closed window: `begin` pushed nothing but its record.
+            self._reset_last(wid, 0, 0, 0, 0)
+            return
+        lb = len(self.layouts) - _DUI_LAY_STRIDE
+        ch = self.layouts[lb + 6] - self.layouts[lb + 2]
+        self._pop_layout_raw()
+        self.id_stack.pop()
+        self.pop_clip()
+        self._layer_end()
+        old_ch = self.mem_get(wid, DUI_MEM_CONTENT_H, -1)
+        if ch != old_ch and flags == 0:
+            # An auto-sized body was painted with last frame's height.
+            self.mem_set(wid, DUI_MEM_CONTENT_H, ch)
+            self.out.request_repaint(0)
+        self._reset_last(wid, x, y, w, title_h + body_h)
+
+    # ----------------------------------------------------------- popups ---
+
+    def _popup_open(self, pid: int, ax: int, ay: int, aw: int, ah: int, min_w: int, is_menu: bool):
+        self.popup_id = pid
+        self.popup_ax = ax
+        self.popup_ay = ay
+        self.popup_aw = aw
+        self.popup_ah = ah
+        self.popup_min_w = min_w
+        self.popup_menu = is_menu
+        self.popup_seen = True
+        self.popup_begun = False
+        self.out.request_repaint(0)
+
+    def open_popup_at(self, name: str, x: int, y: int):
+        """Open the popup `name` with its top-left corner at the point
+        (x, y), pixels; it is moved as needed to stay on the surface.
+        Submit it with `begin_popup(name)` / `end_popup()` as usual."""
+        pid = self.make_id(name)
+        self._popup_open(pid, x, y, 0, 0, 0, False)
+
+    def begin_context_menu(self, name: str) -> bool:
+        """A context menu for the widget submitted just before this call:
+        a secondary (right) click on that widget opens the popup `name` at
+        the pointer. Returns True while it is open; then submit the items
+        and call `end_context_menu` (only then):
+
+            ui.button("File 1")
+            if ui.begin_context_menu("file_menu"):
+                if ui.menu_item("Open"): ...
+                ui.menu_separator()
+                if ui.menu_item_enabled("Delete", can_delete): ...
+                ui.end_context_menu()
+
+        It is an ordinary popup: it closes on a press outside it (either
+        button; a right click elsewhere opens it there instead), on Escape,
+        or when an item is chosen. In a loop over many widgets either scope
+        each call with `push_id_*` (one menu per widget) or open one shared
+        popup yourself: `if ui.last.secondary_clicked:
+        ui.open_popup_at("menu", ui.sec_x, ui.sec_y)`."""
+        pid = self.make_id(name)
+        if self.last.secondary_clicked:
+            mw = self.px(self.style.menu_min_w_pt)
+            self._popup_open(pid, self.sec_x, self.sec_y, 0, 0, mw, False)
+        return self._popup_begin(pid)
+
+    def end_context_menu(self):
+        """Close a context menu whose `begin_context_menu` returned True."""
+        self.end_popup()
+
+    def menu_separator(self):
+        """A thin rule between groups of menu items."""
+        gap = self.px(3)
+        b = len(self.layouts) - _DUI_LAY_STRIDE
+        sp = self.px(self.style.spacing_pt)
+        self.layouts[b + 4] = self.layouts[b + 4] + gap
+        self.separator()
+        self.layouts[b + 4] = self.layouts[b + 4] - sp + gap
+
+    def menu_item_enabled(self, label: str, enabled: bool) -> bool:
+        """`menu_item` that is shown faded and does nothing while `enabled`
+        is False."""
+        self.begin_disabled(not enabled)
+        clicked = self.menu_item(label)
+        self.end_disabled()
+        return clicked
+
+    # ----------------------------------------------------------- modals ---
+
+    def _modal_id(self, name: str) -> int:
+        """Modal names are global: the id does not depend on the id stack, so
+        a modal can be opened from inside a window, a popup or another modal
+        and submitted at the top level of the frame."""
+        return dui_hash_str(_DUI_MODAL_SEED, dui_label_id_part(name))
+
+    def _modal_index(self, mid: int) -> int:
+        i = 0
+        n = len(self.modals)
+        while i < n:
+            if self.modals[i] == mid:
+                return i
+            i += 1
+        return -1
+
+    def open_modal(self, name: str):
+        """Open the modal `name` on top of whatever is open (see
+        `begin_modal`). Opening one that is open already does nothing."""
+        mid = self._modal_id(name)
+        if self._modal_index(mid) < 0:
+            self.modals.append(mid)
+            self.out.request_repaint(0)
+        self.modals_seen.append(mid)
+
+    def close_modal(self):
+        """Close the top-most open modal, if any."""
+        if len(self.modals) > 0:
+            self.modals.pop()
+            self.out.request_repaint(0)
+
+    def modal_is_open(self, name: str) -> bool:
+        mid = self._modal_id(name)
+        return self._modal_index(mid) >= 0
+
+    def begin_modal(self, name: str, w_pt: int) -> bool:
+        """Submit the modal `name` if it is open. Returns True while it is;
+        then submit its content and call `end_modal` (only then):
+
+            if ui.button("Delete"):
+                ui.open_modal("confirm")
+            if ui.begin_modal("confirm", 280):
+                ui.label("Delete 3 devices?")
+                if ui.button("OK"):
+                    delete()
+                    ui.close_modal()
+                ui.end_modal()
+
+        A modal is a panel `w_pt` points wide, as high as its content
+        (measured last frame), centred on the surface, on a layer above the
+        windows. Under it a scrim (`style.col_scrim`) covers the whole
+        surface and takes the pointer, so nothing below reacts: no hover,
+        no click, no wheel, no tooltip; Tab moves only among the modal's
+        widgets and a widget below that had the focus loses it. Popups
+        (combo lists, menus) opened from the modal lie above it. Modals
+        stack: one opened while another is open goes on top. Escape closes
+        the top-most one (after an open popup); so does `close_modal`, or
+        not submitting it for a frame. Its name scopes the ids inside it,
+        and is itself global (not scoped by `push_id_*`, a window or
+        another modal), so `open_modal` may be called from anywhere."""
+        mid = self._modal_id(name)
+        idx = self._modal_index(mid)
+        if idx < 0:
+            return False
+        self.modals_seen.append(mid)
+        pad = self.px(self.style.margin_pt)
+        bw = self.px(self.style.border_pt)
+        if bw < 1:
+            bw = 1
+        r = self.px(self.style.radius_pt)
+        w = self.px(w_pt)
+        if w > self.screen_w - 2 * pad:
+            w = self.screen_w - 2 * pad
+        h = self.mem_get(mid, DUI_MEM_CONTENT_H, 0) + 2 * pad
+        x = (self.screen_w - w) // 2
+        y = (self.screen_h - h) // 2
+        if y < 0:
+            y = 0
+        self._layer_begin(DUI_LAYER_MODAL + idx, mid)
+        sid = dui_hash_str(mid, "##scrim")
+        self.interact(sid, 0, 0, self.screen_w, self.screen_h, DUI_SENSE_HOVER)
+        self.draw.rect(0, 0, self.screen_w, self.screen_h, self.style.col_scrim, 0)
+        bid = dui_hash_str(mid, "##body")
+        self.interact(bid, x, y, w, h, DUI_SENSE_HOVER)
+        if self.style.kit_look:
+            # [ONO-0403] three-layer dialog shadow, dialog fill, 2 px border, radius 8
+            rm = self.px(self.style.radius_modal_pt) * 256
+            self.paint_shadow_preset(x * 256, y * 256, w * 256, h * 256, rm, DUI_SHADOW_MODAL, True)
+            self.paint_rrect(x * 256, y * 256, w * 256, h * 256, rm, self.style.col_modal)
+            self.paint_stroke(x * 256, y * 256, w * 256, h * 256, rm, self.style.border_modal_fx, DUI_STROKE_INSIDE, self.style.col_modal_border)
+            bw = self.style.border_modal_fx // 256
+        else:
+            self.draw.rect(x, y, w, h, self.style.col_panel, r)
+            self.draw.rect_stroke(x, y, w, h, self.style.col_border, r, bw)
+        self.cont_x = x
+        self.cont_y = y
+        self.cont_w = w
+        self.cont_h = h
+        self.mods.append(mid)
+        self.mods.append(x)
+        self.mods.append(y)
+        self.mods.append(w)
+        self.mods.append(h)
+        self.push_clip(x + bw, y + bw, w - 2 * bw, h - 2 * bw)
+        self.id_stack.append(mid)
+        self._push_layout(DUI_DIR_VERTICAL, x + pad, y + pad, x + w - pad)
+        return True
+
+    def end_modal(self):
+        """Close the modal opened by a `begin_modal` that returned True.
+        `self.last` becomes the panel's rectangle."""
+        assert len(self.mods) >= _DUI_MOD_STRIDE, "end_modal without begin_modal"
+        lb = len(self.layouts) - _DUI_LAY_STRIDE
+        ch = self.layouts[lb + 6] - self.layouts[lb + 2]
+        self._pop_layout_raw()
+        self.id_stack.pop()
+        self.pop_clip()
+        mb = len(self.mods) - _DUI_MOD_STRIDE
+        mid = self.mods[mb]
+        x = self.mods[mb + 1]
+        y = self.mods[mb + 2]
+        w = self.mods[mb + 3]
+        h = self.mods[mb + 4]
+        i = 0
+        while i < _DUI_MOD_STRIDE:
+            self.mods.pop()
+            i += 1
+        self._layer_end()
+        old_ch = self.mem_get(mid, DUI_MEM_CONTENT_H, -1)
+        if ch != old_ch:
+            # The panel was painted with last frame's height.
+            self.mem_set(mid, DUI_MEM_CONTENT_H, ch)
+            self.out.request_repaint(0)
+        self._reset_last(mid, x, y, w, h)
+
+    def _modals_sweep(self):
+        """A modal nobody submitted (or opened) this frame is gone."""
+        n = len(self.modals)
+        if n == 0:
+            return
+        keep: list[int] = []
+        for m in self.modals:
+            found = False
+            for s in self.modals_seen:
+                if s == m:
+                    found = True
+            if found:
+                keep.append(m)
+        changed = len(keep) != n
+        self.modals = keep
+        if changed:
+            self.out.request_repaint(0)
+
+    def open_popup(self, name: str):
+        """Open the popup `name`, anchored under the widget submitted just
+        before this call (`self.last`):
+
+            if ui.button("Options"):
+                ui.open_popup("opts")
+            if ui.begin_popup("opts"):
+                if ui.menu_item("Reset"):
+                    ...
+                ui.end_popup()
+
+        One popup is open at a time; opening another replaces it."""
+        pid = self.make_id(name)
+        self._popup_open(pid, self.last.x, self.last.y, self.last.w, self.last.h, 0, False)
+
+    def close_popup(self):
+        """Close the open popup, if any."""
+        if self.popup_id != 0:
+            self.popup_id = 0
+            self.out.request_repaint(0)
+
+    def popup_is_open(self, name: str) -> bool:
+        return self.popup_id != 0 and self.popup_id == self.make_id(name)
+
+    def begin_popup(self, name: str) -> bool:
+        """Submit the popup `name` if it is open. Returns True while it is;
+        then submit its content and call `end_popup` (only then).
+
+        A popup is a panel on the popup layer, above windows and content,
+        placed under its anchor (above it when there is no room below) and
+        sized to its content as measured last frame. It closes on a press
+        outside it, on Escape, by `close_popup`, by a `menu_item`, or when it
+        is not submitted for a frame. Its name scopes the ids inside it."""
+        pid = self.make_id(name)
+        return self._popup_begin(pid)
+
+    def _popup_begin(self, pid: int) -> bool:
+        if self.popup_id != pid:
+            return False
+        if self.popup_begun:
+            # Already submitted this frame (two call sites share one name).
+            return False
+        self.popup_seen = True
+        if self.cancel_open:
+            # Escape arrived in the frame the popup was opened in.
+            self.cancel_open = False
+            self.popup_id = 0
+            self.out.request_repaint(0)
+            return False
+        self.popup_begun = True
+        pad = self.px(4)
+        if self.style.kit_look:
+            pad = self.px(self.style.menu_margin_pt)
+        if self.skin_popup and self.skin_pad >= 0:
+            pad = self.skin_pad          # ONO-0477: the sheet's padding
+        bw = self.px(self.style.border_pt)
+        if bw < 1:
+            bw = 1
+        r = self.px(self.style.radius_pt)
+        w = self.mem_get(pid, DUI_MEM_CONTENT_W, 0) + 2 * pad
+        if w < self.popup_min_w:
+            w = self.popup_min_w
+        h = self.mem_get(pid, DUI_MEM_CONTENT_H, 0) + 2 * pad
+        x = self.popup_ax
+        y = self.popup_ay + self.popup_ah
+        if x + w > self.screen_w:
+            x = self.screen_w - w
+        if x < 0:
+            x = 0
+        if y + h > self.screen_h and self.popup_ay - h >= 0:
+            y = self.popup_ay - h
+        if self.popup_aw == 0 and self.popup_ah == 0:
+            # Anchored to a point (a context menu): keep it on the surface.
+            if y + h > self.screen_h:
+                y = self.screen_h - h
+            if y < 0:
+                y = 0
+        depth = len(self.pops) // _DUI_POP_STRIDE
+        self._layer_begin(DUI_LAYER_POPUP + depth, pid)
+        # The panel stops the pointer from reaching what is under it.
+        bid = dui_hash_str(pid, "##body")
+        self.interact(bid, x, y, w, h, DUI_SENSE_HOVER)
+        if self.skin_popup:
+            pass                     # ONO-0477: the caller paints the panel (a style sheet)
+        elif self.style.kit_look:
+            # [ONO-0403] popup shadow, dialog fill, 1 px line, radius 8
+            rm = self.px(self.style.radius_modal_pt) * 256
+            self.paint_shadow_preset(x * 256, y * 256, w * 256, h * 256, rm, DUI_SHADOW_POPUP, True)
+            self.paint_rrect(x * 256, y * 256, w * 256, h * 256, rm, self.style.col_modal)
+            self.paint_stroke(x * 256, y * 256, w * 256, h * 256, rm, 256, DUI_STROKE_INSIDE, self.style.col_line)
+        else:
+            self.draw.rect(x, y, w, h, self.style.col_panel, r)
+            self.draw.rect_stroke(x, y, w, h, self.style.col_border, r, bw)
+        self.cont_x = x
+        self.cont_y = y
+        self.cont_w = w
+        self.cont_h = h
+        self.pops.append(pid)
+        self.pops.append(x)
+        self.pops.append(y)
+        self.pops.append(w)
+        self.pops.append(h)
+        self.push_clip(x + bw, y + bw, w - 2 * bw, h - 2 * bw)
+        self.id_stack.append(pid)
+        self._push_layout(DUI_DIR_VERTICAL, x + pad, y + pad, x + w - pad)
+        return True
+
+    def end_popup(self):
+        """Close the popup opened by a `begin_popup` that returned True.
+        `self.last` becomes the popup's rectangle."""
+        assert len(self.pops) >= _DUI_POP_STRIDE, "end_popup without begin_popup"
+        lb = len(self.layouts) - _DUI_LAY_STRIDE
+        cw = self.layouts[lb + 5] - self.layouts[lb + 1]
+        ch = self.layouts[lb + 6] - self.layouts[lb + 2]
+        self._pop_layout_raw()
+        self.id_stack.pop()
+        self.pop_clip()
+        pb = len(self.pops) - _DUI_POP_STRIDE
+        pid = self.pops[pb]
+        x = self.pops[pb + 1]
+        y = self.pops[pb + 2]
+        w = self.pops[pb + 3]
+        h = self.pops[pb + 4]
+        i = 0
+        while i < _DUI_POP_STRIDE:
+            self.pops.pop()
+            i += 1
+        self._layer_end()
+        old_cw = self.mem_get(pid, DUI_MEM_CONTENT_W, -1)
+        old_ch = self.mem_get(pid, DUI_MEM_CONTENT_H, -1)
+        if cw != old_cw or ch != old_ch:
+            # The panel was painted with last frame's size.
+            self.mem_set(pid, DUI_MEM_CONTENT_W, cw)
+            self.mem_set(pid, DUI_MEM_CONTENT_H, ch)
+            self.out.request_repaint(0)
+        self._reset_last(pid, x, y, w, h)
+
+    def menu_item(self, label: str) -> bool:
+        """A `selectable` row that also closes the open popup when clicked.
+        Returns True on the frame it is clicked."""
+        clicked = self.selectable(label, False)
+        if clicked:
+            self.close_popup()
+        return clicked
+
+    def begin_menu(self, label: str) -> bool:
+        """A menu: a button that opens a popup under itself. Returns True
+        while the popup is open; then submit `menu_item`s (or any widgets)
+        and call `end_menu` (only then). Put several in a `begin_row` for a
+        menu bar: while one menu is open, hovering another switches to it.
+
+            ui.begin_row()
+            if ui.begin_menu("File"):
+                if ui.menu_item("Open"):
+                    ...
+                ui.end_menu()
+            ui.end_row()
+
+        `self.last` is the button when False is returned."""
+        wid = self.make_id(label)
+        pid = dui_hash_str(wid, "##popup")
+        pad_x = self.px(self.style.pad_x_pt)
+        pad_y = self.px(self.style.pad_y_pt)
+        clicked = self._button_impl(label, pad_x, pad_y, True)
+        hovered = self.last.hovered
+        bx = self.last.x
+        by = self.last.y
+        bwid = self.last.w
+        bh = self.last.h
+        is_open = self.popup_id == pid
+        if clicked:
+            if is_open:
+                self.popup_id = 0
+                self.out.request_repaint(0)
+            elif self.popup_closed_id != pid:
+                self._popup_open(pid, bx, by, bwid, bh, bwid, True)
+        elif hovered and self.popup_id != 0 and self.popup_menu and not is_open:
+            self._popup_open(pid, bx, by, bwid, bh, bwid, True)
+        if self.popup_id == pid:
+            # The popup stays under its button if the layout moves.
+            self.popup_ax = bx
+            self.popup_ay = by
+        return self._popup_begin(pid)
+
+    def end_menu(self):
+        """Close a menu whose `begin_menu` returned True."""
+        self.end_popup()
+
+    def combo(self, label: str, current: int, items: list[str]) -> int:
+        """A drop-down list: a box showing `items[current]` that opens a
+        popup with every item. Pass the selected index, store the returned
+        one: `mode = ui.combo("Mode", mode, names)`.
+
+        Click (or Enter/Space when focused) opens and closes the list; a
+        click on an item selects it and closes; a press elsewhere or Escape
+        closes without selecting. With focus and the list closed, Up/Down
+        step through the items. `self.last.changed` is True on the frame
+        the index changed. The box is `style.slider_w_pt` wide unless
+        `set_next_width` was called; the label is drawn to its right.
+        `self.last` is the box. An index outside the list shows an empty
+        box."""
+        wid = self.make_id(label)
+        shown = dui_label_text(label)
+        tw = dui_text_width(shown, self.font)
+        th = dui_text_height(self.font)
+        gap = self.px(self.style.spacing_pt)
+        dw = self.px(self.style.slider_w_pt)
+        cw = self._take_w(dw)
+        h = self._row_height()
+        w = cw
+        if tw > 0:
+            w = cw + gap + tw
+        self.allocate(w, h)
+        x = self.ax
+        y = self.ay
+        self.interact(wid, x, y, cw, h, DUI_SENSE_HOVER | DUI_SENSE_CLICK | DUI_SENSE_FOCUS)
+        hovered = self.last.hovered
+        pressed = self.last.pressed
+        clicked = self.last.clicked
+        focused = self.last.focused
+        pid = dui_hash_str(wid, "##popup")
+        n = len(items)
+        v = current
+        is_open = self.popup_id == pid
+        if clicked:
+            if is_open:
+                self.popup_id = 0
+                is_open = False
+                self.out.request_repaint(0)
+            elif self.popup_closed_id != pid:
+                self._popup_open(pid, x, y, cw, h, cw, False)
+                is_open = True
+        if focused and not is_open and n > 0:
+            v = v - self.key_count(DUI_KEY_UP) + self.key_count(DUI_KEY_DOWN)
+            if v > n - 1:
+                v = n - 1
+            if v < 0:
+                v = 0
+        fill = self.style.col_widget
+        if pressed:
+            fill = self.style.col_widget_active
+        elif hovered:
+            fill = self.style.col_widget_hover
+        r = self.px(self.style.radius_pt)
+        pad = self.px(self.style.pad_x_pt)
+        a = h // 5                       # half width of the arrow
+        if a < 2:
+            a = 2
+        lt = self.px(2)
+        if lt < 1:
+            lt = 1
+        if self.style.kit_look:
+            # [ONO-0403] a field-like box: input fill, line2 border (accent
+            # at 0.45 on hover, accent while open), chevron
+            cb = self.style.col_border
+            if is_open:
+                cb = self.style.col_accent
+            elif hovered:
+                cb = self.style.col_field_border_hover
+            self.paint_rrect(x * 256, y * 256, cw * 256, h * 256, r * 256, self.style.col_field)
+            self.paint_stroke(x * 256, y * 256, cw * 256, h * 256, r * 256, 256, DUI_STROKE_INSIDE, cb)
+        else:
+            self.draw.rect(x, y, cw, h, fill, r)
+        value = ""
+        if v >= 0 and v < n:
+            value = items[v]
+        value = dui_text_ellipsis(value, self.font, cw - 3 * pad - 2 * a)
+        vw = dui_text_width(value, self.font)
+        if vw > 0:
+            self.draw.text(x + pad, y + (h - th) // 2, vw, th, self.style.col_text, value, self.font)
+        ax = x + cw - pad - 2 * a
+        ay = y + (h - a) // 2
+        if self.style.kit_look:
+            cxs: list[int] = [ax * 256, (ax + a) * 256, (ax + 2 * a) * 256]
+            cys: list[int] = [ay * 256 + 128, (ay + a) * 256, ay * 256 + 128]
+            self.paint_polyline(cxs, cys, 384, False, self.style.col_text_dim)
+        else:
+            self.draw.line(ax, ay, ax + a, ay + a, self.style.col_text, lt)
+            self.draw.line(ax + a, ay + a, ax + 2 * a, ay, self.style.col_text, lt)
+        if tw > 0:
+            self.draw.text(x + cw + gap, y + (h - th) // 2, tw, th, self.style.col_text, shown, self.font)
+        self._focus_ring()
+        if is_open:
+            # The list stays under its box if the layout moves (scrolling).
+            self.popup_ax = x
+            self.popup_ay = y
+            if self._popup_begin(pid):
+                i = 0
+                while i < n:
+                    self.push_id_int(i)
+                    item = items[i]
+                    if self.selectable(item, i == v):
+                        v = i
+                        self.popup_id = 0
+                    self.pop_id()
+                    i += 1
+                self.end_popup()
+        self._reset_last(wid, x, y, cw, h)
+        self.last.set_state(hovered, pressed, clicked, focused)
+        self.last.set_changed(v != current)
+        if v != current:
+            # The box was painted with the old item.
+            self.out.request_repaint(0)
+        return v
+
+    # ---------------------------------------------------------- tooltip ---
+
+    def tooltip(self, text: str) -> bool:
+        """Attach a tooltip to the widget submitted just before this call:
+
+            ui.button("Save")
+            ui.tooltip("Write the file to disk")
+
+        It appears after the pointer has rested on that widget for
+        `style.tooltip_delay_ms` (measured with `UiInput.time_ms`) and is
+        painted on top of the frame, near the pointer. Returns True on the
+        frames it is shown. `self.last` is left unchanged.
+
+        It works for any response: a built-in widget, a custom one made
+        with `interact` / `area`, a widget with no id (label, progress),
+        and a disabled widget (to say why it is disabled)."""
+        return self.tooltip_after(text, self.style.tooltip_delay_ms)
+
+    def tooltip_after(self, text: str, delay_ms: int) -> bool:
+        """`tooltip` with its own delay in milliseconds (0: at once)."""
+        key = self.last.id
+        hov = self.last.hovered
+        if key == 0:
+            # A widget with no id (label, progress): identify it by position.
+            key = dui_hash_int(dui_hash_int(0x7717, self.last.x), self.last.y)
+            hov = self.active_id == 0 and self.hot_key == self.lay_key and self._pointer_in(self.last.x, self.last.y, self.last.w, self.last.h)
+        elif not self.last.enabled:
+            hov = self.last.contains_pointer and self.active_id == 0
+        if not hov:
+            return False
+        self.tip_seen = True
+        if self.tip_id != key or self.pointer_down:
+            self.tip_id = key
+            self.tip_t0 = self.time_ms
+        el = self.time_ms - self.tip_t0
+        delay = delay_ms
+        if el < delay:
+            # Come back when the delay is over, even with no further input.
+            self.out.request_repaint(delay - el)
+            return False
+        self.tip_show = True
+        self.tip_text = text
+        self.tip_x = self.pointer_x + self.px(12)
+        self.tip_y = self.pointer_y + self.px(18)
+        return True
+
+    def _paint_tooltip(self):
+        pad = self.px(4)
+        text = self.tip_text
+        tw = dui_text_width(text, self.font)
+        th = dui_text_height(self.font)
+        w = tw + 2 * pad
+        h = th + 2 * pad
+        x = self.tip_x
+        y = self.tip_y
+        if x + w > self.screen_w:
+            x = self.screen_w - w
+        if y + h > self.screen_h:
+            y = self.tip_y - self.px(18) - h - self.px(4)
+        if x < 0:
+            x = 0
+        if y < 0:
+            y = 0
+        r = self.px(self.style.radius_pt)
+        bw = self.px(self.style.border_pt)
+        if bw < 1:
+            bw = 1
+        self.draw.clip(0, 0, self.screen_w, self.screen_h)
+        if self.style.kit_look:
+            rt = self.px(self.style.radius_toast_pt) * 256
+            self.paint_shadow_preset(x * 256, y * 256, w * 256, h * 256, rt, DUI_SHADOW_SMALL, True)
+            self.paint_rrect(x * 256, y * 256, w * 256, h * 256, rt, self.style.col_tooltip)
+            self.paint_stroke(x * 256, y * 256, w * 256, h * 256, rt, 256, DUI_STROKE_INSIDE, self.style.col_line)
+        else:
+            self.draw.rect(x, y, w, h, self.style.col_tooltip, r)
+            self.draw.rect_stroke(x, y, w, h, self.style.col_border, r, bw)
+        self.draw.text(x + pad, y + pad, tw, th, self.style.col_text, text, self.font)

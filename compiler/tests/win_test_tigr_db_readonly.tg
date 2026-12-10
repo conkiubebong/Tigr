@@ -1,0 +1,172 @@
+# win_test_tigr_db_readonly.tg (TDB-2): exercises the tigr-db read-only B+tree engine
+# (compiler/rt/tigr_db_btree.tg) end to end through its real OS layer (tigr_db_os.tg,
+# TDB-0) and page format (tigr_db_format.tg, TDB-1): build a fixture file with the bulk
+# builder, open it read-only, point lookups (hit/miss), range and prefix cursor scans,
+# first/last, overflow-value round trip, dump, and `verify` on both a clean file and a
+# deliberately corrupted one. Page size 512 (not the 4096 default) on purpose, to force a
+# multi-level tree (design doc section 7's "page size 512 forces deep trees and many
+# splits/merges" test-strategy note, applied here to force multi-level *reads*).
+#
+# Only `from rt.tigr_db_btree import ...`: this program lives in compiler/tests/, a
+# different folder from compiler/rt/, so the generic module loader's "next to the
+# importing file" rule (which is how tigr_db_btree.tg itself reaches its sibling
+# tigr_db_os.tg/tigr_db_format.tg) does not reach across to rt/ from here on its own. The
+# dotted form (`rt.tigr_db_btree` -> `<search folder>/rt/tigr_db_btree.tg`, pipeline_v2.tg
+# mod_rel_file/mod_locate) resolves this with `self_hosting` itself (the parent of rt/, not
+# rt/ directly) on the search path -- deliberately NOT bare `compiler/rt`, which would
+# make every one of rt/'s generically named files (random.tg, json.tg, time.tg, crypto.tg,
+# re.tg, str.tg, fs.tg, collections.tg, ...) resolve as if it were the matching *built-in*
+# stdlib module for every other program on the same search path (pipeline_v2.tg mod_resolve:
+# a file found by mod_locate always wins over mod_is_reserved, even for a reserved name) --
+# a real regression this file's first draft caused and this comment is here to not repeat.
+# tigr_db_btree.tg's small wrapper functions (rt_tigr_db_exists/_delete/_encode_str/
+# _decode_str/_test_corrupt_byte) cover what this test needs from the OS layer and codecs so
+# it does not have to import those two sibling modules a second way.
+#
+# No tuple with a list/class element (this oracle does not support it yet -- see
+# tigr_db_btree.tg's header comment): every multi-value result from the engine is read
+# through a class and plain field access (`.found`, `.key`, `.value`, ...), never
+# `a, b = f()` destructuring of an owned element.
+
+from rt.tigr_db_btree import (
+    rt_tigr_db_bulk_build_file, rt_tigr_db_open_readonly, rt_tigr_db_close, rt_tigr_db_table_get,
+    rt_tigr_db_catalog_lookup, rt_tigr_db_range_items, rt_tigr_db_prefix_items, rt_tigr_db_first,
+    rt_tigr_db_last, rt_tigr_db_verify, rt_tigr_db_dump, rt_tigr_db_hex, TigrDbKV,
+    rt_tigr_db_exists, rt_tigr_db_delete, rt_tigr_db_encode_str, rt_tigr_db_decode_str,
+    rt_tigr_db_test_corrupt_byte,
+)
+
+PATH: str = "win_test_tigr_db_readonly.out.tdb"
+PAGE_SIZE: int = 512
+TABLE: str = "users"
+
+def key_of(i: int) -> list[u8]:
+    # Fixed-width, zero-padded decimal keys so byte order == numeric order (this test's own
+    # choice, not a tigr-db requirement: any sortable encoding would do for a fixture).
+    s: str = str(i)
+    while len(s) < 5:
+        s = "0" + s
+    return rt_tigr_db_encode_str(s)
+
+OVERFLOW_KEY: int = 77  # inside [0, N): build_pairs must actually insert this index
+
+def value_of(i: int) -> list[u8]:
+    if i == OVERFLOW_KEY:
+        # One large value, well past page_size // 4 (128 bytes at page_size=512), to force
+        # the overflow-page path end to end (encode in the builder, decode on read).
+        out: list[u8] = []
+        j: int = 0
+        while j < 1000:
+            out.append(u8((i + j) % 256))
+            j += 1
+        return out
+    return rt_tigr_db_encode_str("value-" + str(i))
+
+def build_pairs(n: int) -> list[TigrDbKV]:
+    out: list[TigrDbKV] = []
+    i: int = 0
+    while i < n:
+        out.append(TigrDbKV(key_of(i), value_of(i)))
+        i += 1
+    return out
+
+if rt_tigr_db_exists(PATH):
+    rt_tigr_db_delete(PATH)
+
+N: int = 120
+pairs: list[TigrDbKV] = build_pairs(N)
+rt_tigr_db_bulk_build_file(PATH, PAGE_SIZE, TABLE, pairs)
+
+print("verify clean: " + str(rt_tigr_db_verify(PATH)))
+
+db = rt_tigr_db_open_readonly(PATH)
+print("page_size: " + str(db.page_size))
+print("catalog_root set: " + str(db.catalog_root != 0))
+
+lookup0 = rt_tigr_db_catalog_lookup(db, TABLE)
+print("catalog has table: " + str(lookup0.found))
+print("table entries: " + str(lookup0.entry.entries))
+print("table height>=1 (multi-level, page_size=512): " + str(lookup0.entry.height >= 1))
+table_root: int = lookup0.entry.root
+
+# Point lookups: hit (including the overflow value), and miss.
+got1 = rt_tigr_db_table_get(db, TABLE, key_of(42))
+print("get(42) hit: " + str(got1.found) + " value: " + rt_tigr_db_decode_str(got1.value))
+
+got2 = rt_tigr_db_table_get(db, TABLE, key_of(OVERFLOW_KEY))
+print("get(overflow) hit: " + str(got2.found) + " overflow value len: " + str(len(got2.value)))
+ov_ok: bool = len(got2.value) == 1000
+j: int = 0
+while j < 1000 and ov_ok:
+    if int(got2.value[j]) != ((OVERFLOW_KEY + j) % 256):
+        ov_ok = False
+    j += 1
+print("get(overflow) value correct: " + str(ov_ok))
+
+miss_key: list[u8] = rt_tigr_db_encode_str("99999")
+got3 = rt_tigr_db_table_get(db, TABLE, miss_key)
+print("get(missing) hit: " + str(got3.found))
+
+# first()/last().
+fl_first = rt_tigr_db_first(db, table_root)
+print("first key: " + rt_tigr_db_decode_str(fl_first.key))
+
+fl_last = rt_tigr_db_last(db, table_root)
+print("last key: " + rt_tigr_db_decode_str(fl_last.key))
+
+# Range scan [key_of(10), key_of(15)).
+start: list[u8] = key_of(10)
+stop: list[u8] = key_of(15)
+range_rows: list[TigrDbKV] = rt_tigr_db_range_items(db, table_root, start, True, stop, True, -1)
+print("range[10,15) count: " + str(len(range_rows)))
+r: int = 0
+while r < len(range_rows):
+    print("  range row: " + rt_tigr_db_decode_str(range_rows[r].key))
+    r += 1
+
+# Range scan with a limit.
+dummy_stop: list[u8] = key_of(0)
+limited: list[TigrDbKV] = rt_tigr_db_range_items(db, table_root, key_of(0), True, dummy_stop, False, 3)
+print("limited(3) count: " + str(len(limited)))
+
+# Prefix scan: all 5-digit keys share no prefix across the "10"-"19" boundary except "0001".
+prefix_rows: list[TigrDbKV] = rt_tigr_db_prefix_items(db, table_root, rt_tigr_db_encode_str("0001"), -1)
+print("prefix('0001') count: " + str(len(prefix_rows)))
+
+# Full scan count via unbounded range.
+all_empty: list[u8] = []
+all_rows: list[TigrDbKV] = rt_tigr_db_range_items(db, table_root, all_empty, False, all_empty, False, -1)
+print("full scan count: " + str(len(all_rows)))
+print("full scan count matches N: " + str(len(all_rows) == N))
+
+# Sortedness check over the full scan (plain str comparison -- avoids needing the format
+# module's byte-level `bytes_lt` from this cross-directory test program).
+sorted_ok: bool = True
+si: int = 1
+while si < len(all_rows):
+    prev_s: str = rt_tigr_db_decode_str(all_rows[si - 1].key)
+    cur_s: str = rt_tigr_db_decode_str(all_rows[si].key)
+    if not (prev_s < cur_s):
+        sorted_ok = False
+    si += 1
+print("full scan strictly sorted: " + str(sorted_ok))
+
+dump_text: str = rt_tigr_db_dump(PATH)
+has_table_line: bool = False
+dl: int = 0
+dump_lines: list[str] = dump_text.split("\n")
+while dl < len(dump_lines):
+    if dump_lines[dl].find("table '" + TABLE + "'") >= 0:
+        has_table_line = True
+    dl += 1
+print("dump mentions table: " + str(has_table_line))
+
+rt_tigr_db_close(db)
+
+# Corrupt one byte of a data page (page 2, well past both meta pages) and confirm `verify`
+# catches it -- without ever needing the engine itself to raise on a plain `verify` call.
+rt_tigr_db_test_corrupt_byte(PATH, PAGE_SIZE * 2 + 100)
+print("verify after corruption: " + str(rt_tigr_db_verify(PATH)))
+
+rt_tigr_db_delete(PATH)
+print("done")

@@ -1,0 +1,391 @@
+# compiler/native/linux_elf2.tg
+#
+# LINUXSSA-05: a multi-segment ELF64 writer for the Linux SSA-pipeline back
+# end (compiler/native/linux_runtime2.tg, LINUXSSA-03/04), parallel to
+# win_pe.tg's two-phase PeImage writer
+# (.scratch/new-repos/tigr-pe/pe_writer.tg) for the Windows SSA pipeline.
+#
+# See docs/development/design/linux-ssa-rewire-design-2026-12-06.md S2-S4: the SSA
+# pipeline needs writable globals (g_argc/g_argv today; more will follow once
+# LINUXSSA-04's collections land a heap-cache/class-table equivalent), which
+# the EXISTING compiler/native/linux_elf.tg cannot provide -- it maps
+# exactly one RX PT_LOAD with the whole image (headers + code) inline, no
+# writable memory at all. That file is UNCHANGED and UNTOUCHED by this one:
+# it stays linux_x64.tg's fallback "stack back end" writer, exactly as this
+# design doc's S3 says. This file is purely additive.
+#
+# Two-phase use (mirrors pe_writer.tg's documented pattern exactly, down to
+# the function names differing only in the "elf_"/"pe_" prefix, so a reader
+# who knows one reads the other for free):
+#
+#   elf = elf_new()
+#   argc_off = elf_add_bss(elf, 8, 8)      # a g_argc-sized RW global
+#   argv_off = elf_add_bss(elf, 8, 8)      # a g_argv-sized RW global
+#   elf_layout(elf, 65536)                  # 65536 = upper bound of the code size
+#   ... build `code` via X64Asm(elf_text_rva(elf)), using
+#       elf_rdata_rva(elf, off) / elf_bss_rva(elf, off) for data addresses ...
+#   image = elf_emit(elf, code, 0)          # 0 = offset of the entry point in code
+#   if elf.error != "": ...
+#
+# What is new/Linux-specific here, and why a second PT_LOAD is the right
+# shape (not a bigger single segment): ELF (like PE) will not let one mapped
+# region be both the loader's source of *initial* bytes (the RX code +
+# rodata, which must come from the file) and a *freshly zero-filled* writable
+# region (bss) without either wasting file space writing junk the program
+# will overwrite anyway, or -- the design actually used here, see
+# elf_emit's comment -- simply writing explicit zero bytes for bss in the
+# file (acceptable: these are two 8-byte words today, not pages of a real
+# heap). Using a single RWX segment instead (the "lazy" alternative) was
+# rejected: W^X-respecting kernels (and `execstack`-style hardening checks a
+# future CI/fuzzer step might run) reject or warn on an executable+writable
+# mapping, and linux_elf.tg already goes out of its way to mark its own
+# PT_GNU_STACK non-executable for the same reason -- a writable *data*
+# segment should get the same care, not less.
+#
+# What is reused rather than re-derived (the "eliminate duplicate
+# infrastructure" rule, tigr-compiler-dev skill S0): elf_put_uint/elf_append,
+# the exact byte-level primitives linux_elf.tg already has and this file's
+# ELF structure matches field-for-field (ELF identification, e_type/
+# e_machine/e_version, PT_LOAD/PT_GNU_STACK encoding), are imported from
+# linux_elf.tg rather than copied. The page-alignment/two-phase-RVA pattern
+# (reserve space for inputs, fix every address in one `_layout` call, let the
+# caller build code against those fixed addresses, then `_emit` the final
+# bytes) is pe_writer.tg's, reused here in miniature. Static output needs no
+# loader tables. Opt-in shared-library output uses linux_dyn.tg to register
+# imports and fill the ELF relocation slots.
+#
+# NOT verified by executing a Linux binary: this development machine is
+# Windows and cannot run ELF64 executables (same caveat linux_runtime2.tg's
+# header already states for LINUXSSA-03). This file's ELF structure was
+# verified the way objdump/readelf would show it: a standalone test program
+# (compiler/tests/linux_elf2_layout_check.tg, see this task's completion
+# report) builds a real two-segment image with linux_rt_emit_entry +
+# linux_runtime2.tg's routines and prints/asserts every ELF/program header
+# field byte-by-byte against the values this file's layout math predicts.
+# Execution readiness (LINUXSSA-06: wiring this + linux_rt_emit_entry +
+# linux_runtime2.tg into an actual linux_codegen.tg driver, and LINUXSSA-08:
+# running the result under a real Linux environment) is explicitly NOT this
+# task's scope -- see the completion report for exactly what remains open.
+
+from linux_elf import elf_put_uint, elf_append
+
+ELF_PAGE: int = 4096
+ELF_PT_LOAD: int = 1
+ELF_PT_DYNAMIC: int = 2
+ELF_PT_INTERP: int = 3
+ELF_PT_PHDR: int = 6
+ELF_PT_GNU_STACK: int = 1685382481
+ELF_PT_GNU_RELRO: int = 1685382482
+ELF_PF_X: int = 1
+ELF_PF_W: int = 2
+ELF_PF_R: int = 4
+ELF_HEADER_SIZE: int = 232  # Ehdr (64) + 3 Phdr (56 each): RX, RW, GNU_STACK
+
+class ElfImage:
+
+    """A Linux ELF64 executable image under construction: inputs (rodata
+    bytes, a bss size) are added before elf_layout fixes every address;
+    code is then built against those fixed addresses and handed to
+    elf_emit. Mirrors pe_writer.tg's PeImage (see this file's header)."""
+
+    image_base: int
+    machine: int
+    page_size: int
+    pie: bool
+    shared: bool
+    rdata: list[int]
+    bss_size: int
+    laid_out: bool
+    text_rva: int
+    text_reserved: int
+    rdata_rva: int
+    rdata_size: int
+    data_rva: int
+    data_size: int
+    interp_off: int
+    interp_size: int
+    dynamic_off: int
+    dynamic_size: int
+    relro_off: int
+    relro_size: int
+    dynamic_ready: bool
+    dynamic_data: list[int]
+    error: str
+
+    def __init__(self) -> None:
+        self.image_base = 4194304  # 0x400000: the same fixed base linux_elf.tg uses
+        self.machine = 62  # EM_X86_64
+        self.page_size = ELF_PAGE
+        self.pie = False
+        self.shared = False
+        self.rdata = []
+        self.bss_size = 0
+        self.laid_out = False
+        self.text_rva = 0
+        self.text_reserved = 0
+        self.rdata_rva = 0
+        self.rdata_size = 0
+        self.data_rva = 0
+        self.data_size = 0
+        self.interp_off = 0
+        self.interp_size = 0
+        self.dynamic_off = 0
+        self.dynamic_size = 0
+        self.relro_off = 0
+        self.relro_size = 0
+        self.dynamic_ready = False
+        self.dynamic_data = []
+        self.error = ""
+
+def elf_fail(elf: ElfImage, message: str) -> None:
+    """Record the first error; later ones are dropped (matches pe_fail)."""
+    if elf.error == "":
+        elf.error = message
+
+def elf_align(value: int, alignment: int) -> int:
+    """Round `value` up to a multiple of `alignment`."""
+    return ((value + alignment - 1) // alignment) * alignment
+
+# ------------------------------------------------------------------ inputs
+
+def elf_new() -> ElfImage:
+    """A new image description. Options (image_base) are a plain field;
+    change it before elf_layout if ever needed -- no caller does today."""
+    return ElfImage()
+
+def elf_add_rdata(elf: ElfImage, content: list[int], alignment: int) -> int:
+    """Place read-only bytes (shared by the RX segment, before the code) at a
+    multiple of `alignment`; returns their offset (see elf_rdata_rva).
+    Nothing uses this yet (LINUXSSA-03/04 have no static strings), but the
+    seam exists for when they do, exactly as win_add_str uses pe_add_rdata."""
+    if elf.laid_out:
+        elf_fail(elf, "elf_add_rdata after elf_layout")
+        return -1
+    while len(elf.rdata) % alignment != 0:
+        elf.rdata.append(0)
+    offset: int = len(elf.rdata)
+    for b in content:
+        elf.rdata.append(b % 256)
+    return offset
+
+def elf_add_bss(elf: ElfImage, size: int, alignment: int) -> int:
+    """Reserve `size` zero-filled read/write bytes in the RW segment (see
+    elf_bss_rva); returns their offset within it. The file still spends
+    `size` real bytes on them (elf_emit writes explicit zeros) -- fine at
+    today's scale (g_argc/g_argv, 16 bytes total); a real bump-allocated
+    heap/class table belongs in its own runtime-managed mmap, not here, same
+    as win_pe.tg's own small, fixed .bss (g_heap/g_stdout) versus the
+    runtime's separately-mmap'd/HeapAlloc'd heap."""
+    if elf.laid_out:
+        elf_fail(elf, "elf_add_bss after elf_layout")
+        return -1
+    offset: int = elf_align(elf.bss_size, alignment)
+    elf.bss_size = offset + size
+    return offset
+
+# ------------------------------------------------------------------ layout
+
+def elf_layout(elf: ElfImage, code_capacity: int) -> None:
+    """Fix virtual addresses using an upper bound for the code size.
+    Read-only data precedes the 16-byte-aligned code in the RX segment.
+    The bound reserves virtual addresses before the page-aligned RW segment.
+    File offsets use the emitted code length. After layout, adding input
+    data, reserving bss or laying out again records an error."""
+    if elf.laid_out:
+        elf_fail(elf, "elf_layout called twice")
+        return
+    if code_capacity < 1:
+        elf_fail(elf, "the code capacity must be at least 1 byte")
+        return
+    if elf.page_size != ELF_PAGE and elf.page_size != 16384:
+        elf_fail(elf, "unsupported ELF page size")
+        return
+    if elf.pie and (elf.shared or elf.image_base != 0):
+        elf_fail(elf, "ELF PIE requires an executable with zero preferred base")
+        return
+    if elf.image_base % elf.page_size != 0 or (not elf.shared and not elf.pie and elf.image_base < elf.page_size):
+        elf_fail(elf, "the image base is not a page-aligned, nonzero address")
+        return
+
+    elf.text_reserved = code_capacity
+    header_size: int = ELF_HEADER_SIZE
+    if elf.interp_size > 0:
+        header_size += 4 * 56
+    elif elf.shared:
+        header_size += 56
+        if elf.relro_size > 0:
+            header_size += 56
+    elf.rdata_rva = elf.image_base + elf_align(header_size, 16)
+    elf.rdata_size = len(elf.rdata)
+    elf.text_rva = elf_align(elf.rdata_rva + elf.rdata_size, 16)
+    rw_unaligned: int = elf.text_rva + elf.text_reserved
+    elf.data_rva = elf_align(rw_unaligned, elf.page_size)
+    elf.data_size = elf.bss_size
+    elf.laid_out = True
+
+def elf_text_rva(elf: ElfImage) -> int:
+    """RVA (here, a real virtual address: ELF has no separate image-base-
+    relative RVA concept the way PE does) of the first code byte."""
+    return elf.text_rva
+
+def elf_rdata_rva(elf: ElfImage, offset: int) -> int:
+    """Address of an offset returned by elf_add_rdata."""
+    if not elf.laid_out or offset < 0 or offset > len(elf.rdata):
+        elf_fail(elf, "elf_rdata_rva: not laid out yet, or offset out of range")
+        return 0
+    return elf.rdata_rva + offset
+
+def elf_bss_rva(elf: ElfImage, offset: int) -> int:
+    """Address of an offset returned by elf_add_bss."""
+    if not elf.laid_out or offset < 0 or offset > elf.bss_size:
+        elf_fail(elf, "elf_bss_rva: not laid out yet, or offset out of range")
+        return 0
+    return elf.data_rva + offset
+
+# -------------------------------------------------------------------- emit
+
+def elf_phdr(out: list[int], kind: int, flags: int, offset: int, address: int, size: int, alignment: int) -> None:
+    """Append a program header whose mapped size equals its file size."""
+    elf_put_uint(out, kind, 4)
+    elf_put_uint(out, flags, 4)
+    elf_put_uint(out, offset, 8)
+    elf_put_uint(out, address, 8)
+    elf_put_uint(out, address, 8)
+    elf_put_uint(out, size, 8)
+    elf_put_uint(out, size, 8)
+    elf_put_uint(out, alignment, 8)
+
+def elf_emit(elf: ElfImage, code: list[int], entry_offset: int) -> list[int]:
+    """The bytes of the ELF64 executable. `code` is the final machine code
+    (it must fit the capacity given to elf_layout) and `entry_offset` the
+    offset in it of the first instruction to run (today always 0: the Linux
+    entry stub, linux_rt_emit_entry, is emitted first -- same convention
+    win_pe.tg's win_build_image uses for win_rt_emit_entry, pe_emit(pe,
+    a.code, 0)). On failure `elf.error` says why and the result must not be
+    used: always check `elf.error == ""`."""
+    image: list[int] = []
+    if elf.error != "":
+        return image
+    if not elf.laid_out:
+        elf_fail(elf, "elf_emit before elf_layout")
+        return image
+    code_size: int = len(code)
+    if code_size < 1 or code_size > elf.text_reserved:
+        elf_fail(elf, "the code is empty or larger than the capacity given to elf_layout")
+        return image
+    if entry_offset < 0 or entry_offset >= code_size:
+        elf_fail(elf, "the entry offset is outside the code")
+        return image
+    phnum: int = 3
+    if elf.interp_size > 0:
+        if not elf.dynamic_ready:
+            elf_fail(elf, "elf_emit before dynamic imports were finalized")
+            return image
+        phnum += 4
+    elif elf.shared:
+        if not elf.dynamic_ready or len(elf.dynamic_data) != elf.dynamic_size:
+            elf_fail(elf, "elf_emit before shared-library tables were finalized")
+            return image
+        phnum += 1
+        if elf.relro_size > 0:
+            phnum += 1
+
+    text_file_offset: int = elf.text_rva - elf.image_base
+    seg1_filesz: int = text_file_offset + code_size
+    # ELF requires file offsets and virtual addresses to be congruent modulo
+    # p_align. Both starts of the RW segment are page-aligned independently.
+    seg2_file_offset: int = elf_align(seg1_filesz, elf.page_size)
+    seg2_filesz: int = elf.data_size
+
+    # ---- ELF identification + Ehdr
+    ident: list[int] = [127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    elf_append(image, ident)
+    elf_put_uint(image, 3 if elf.shared or elf.pie else 2, 2)  # ET_DYN or ET_EXEC
+    elf_put_uint(image, elf.machine, 2)                    # e_machine
+    elf_put_uint(image, 1, 4)                              # e_version
+    elf_put_uint(image, 0 if elf.shared else elf.text_rva + entry_offset, 8)
+    elf_put_uint(image, 64, 8)                             # e_phoff
+    elf_put_uint(image, 0, 8)                              # e_shoff
+    elf_put_uint(image, 0, 4)                              # e_flags
+    elf_put_uint(image, 64, 2)                             # e_ehsize
+    elf_put_uint(image, 56, 2)                             # e_phentsize
+    elf_put_uint(image, phnum, 2)                           # e_phnum
+    elf_put_uint(image, 0, 2)                              # e_shentsize
+    elf_put_uint(image, 0, 2)                              # e_shnum
+    elf_put_uint(image, 0, 2)                              # e_shstrndx
+
+    if elf.interp_size > 0:
+        # These headers must precede the loadable segments.
+        elf_phdr(image, ELF_PT_PHDR, ELF_PF_R, 64, elf.image_base + 64, phnum * 56, 8)
+        interp: int = elf.rdata_rva + elf.interp_off
+        elf_phdr(image, ELF_PT_INTERP, ELF_PF_R, interp - elf.image_base, interp, elf.interp_size, 1)
+
+    # ---- RX (headers + code + rodata), file offset == vaddr - base
+    elf_put_uint(image, ELF_PT_LOAD, 4)                    # p_type
+    elf_put_uint(image, ELF_PF_R + ELF_PF_X, 4)            # p_flags
+    elf_put_uint(image, 0, 8)                              # p_offset
+    elf_put_uint(image, elf.image_base, 8)                 # p_vaddr
+    elf_put_uint(image, elf.image_base, 8)                 # p_paddr
+    elf_put_uint(image, seg1_filesz, 8)                    # p_filesz
+    elf_put_uint(image, seg1_filesz, 8)                    # p_memsz
+    elf_put_uint(image, elf.page_size, 8)                  # p_align
+
+    # ---- Phdr 2: RW (bss-only today), zero-filled explicitly in the file
+    elf_put_uint(image, ELF_PT_LOAD, 4)
+    elf_put_uint(image, ELF_PF_R + ELF_PF_W, 4)
+    elf_put_uint(image, seg2_file_offset, 8)
+    elf_put_uint(image, elf.data_rva, 8)
+    elf_put_uint(image, elf.data_rva, 8)
+    elf_put_uint(image, seg2_filesz, 8)
+    elf_put_uint(image, seg2_filesz, 8)
+    elf_put_uint(image, elf.page_size, 8)
+
+    # ---- Phdr 3: PT_GNU_STACK, non-executable (matches linux_elf.tg)
+    elf_put_uint(image, ELF_PT_GNU_STACK, 4)
+    elf_put_uint(image, ELF_PF_R + ELF_PF_W, 4)
+    elf_put_uint(image, 0, 8)
+    elf_put_uint(image, 0, 8)
+    elf_put_uint(image, 0, 8)
+    elf_put_uint(image, 0, 8)
+    elf_put_uint(image, 0, 8)
+    elf_put_uint(image, 16, 8)
+
+    if elf.interp_size > 0:
+        table: int = elf.rdata_rva + elf.dynamic_off
+        elf_phdr(image, ELF_PT_DYNAMIC, ELF_PF_R, table - elf.image_base, table, elf.dynamic_size, 8)
+    elif elf.shared:
+        elf_phdr(image, ELF_PT_DYNAMIC, ELF_PF_R + ELF_PF_W, seg2_file_offset + elf.dynamic_off,
+                 elf.data_rva + elf.dynamic_off, elf.dynamic_size, 8)
+    if elf.relro_size > 0:
+        # Import slots are writable for relocation and read-only before entry.
+        elf_phdr(image, ELF_PT_GNU_RELRO, ELF_PF_R, seg2_file_offset + elf.relro_off,
+                 elf.data_rva + elf.relro_off, elf.relro_size, 1)
+
+    if len(image) != 64 + phnum * 56:
+        elf_fail(elf, "internal: the headers have an unexpected size")
+        return image
+
+    # ---- aligned rodata, then exactly the emitted code
+    rdata_file_offset: int = elf.rdata_rva - elf.image_base
+    while len(image) < rdata_file_offset:
+        image.append(0)
+    elf_append(image, elf.rdata)
+    while len(image) < text_file_offset:
+        image.append(0)
+    elf_append(image, code)
+
+    # ---- page-alignment gap, then the RW segment's explicit zero bytes
+    while len(image) < seg2_file_offset:
+        image.append(0)
+    i: int = 0
+    while i < seg2_filesz:
+        if elf.shared and i >= elf.dynamic_off and i < elf.dynamic_off + elf.dynamic_size:
+            image.append(elf.dynamic_data[i - elf.dynamic_off])
+        else:
+            image.append(0)
+        i += 1
+
+    if len(image) != seg2_file_offset + seg2_filesz:
+        elf_fail(elf, "internal: the file has an unexpected size")
+        return image
+    return image

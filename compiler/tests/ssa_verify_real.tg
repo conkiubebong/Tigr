@@ -1,0 +1,292 @@
+# compiler/tests/ssa_verify_real.tg  (SSA-01)
+#
+# Runs the SSA verifier (native/ssa_verify.tg) and the analyses (native/ssa_analysis.tg)
+# on the real SSA of real programs, without touching the back end: the program is compiled
+# to MIR by the front end (pipeline_v2.compile_program), scanned (win_codegen.win_scan) and
+# handed to the SSA back end's tables exactly as win_cg_program does (win_cg_ssa_begin and
+# the call_virtual stubs), and then every function, and the module-level code, goes through
+# the same steps as ssa_driver.ssa_backend_pipeline, up to the machine code:
+#
+#   ssa_front                      -> verify ("built")
+#   ssa_run_passes                 -> verify ("optimised")
+#   ssa_float_tidy                 -> verify ("float"), effects compared with "built",
+#                                     loops / irreducible cycles / critical edges counted
+#
+# A function the builder leaves to the stack back end is counted, not verified. The
+# verifier runs without strict_edges; the strict check (no critical br edge) is run as
+# well and only counted, because the passes after the builder do not promise it.
+#
+# Work list `ssa_verify_real.job` in the current directory, one line each:
+#   path <folder>      a folder to search for imported modules (as tigrc --path)
+#   <source.tg>        a program to check
+# Output per program:
+#   ssa-verify-real: <source> functions=<n> built=<n> stack=<n> ok=<n> bad=<n> errors=<n>
+#   followed by the first errors, then the analysis and effect counts, and finally
+#   `SUMMARY programs=<n> functions=<n> built=<n> bad=<n> fail=<n>` (fail = programs with an
+#   error, or that did not compile).
+
+import fs
+from pipeline_v2 import Compilation, compile_program
+from win_runtime import WinEnv
+from win_codegen import WinProgram, win_scan, win_cg_ssa_begin
+from ssa_ir import SsaBackend, SsaFn, SSA_BIG_LINES
+from ssa_build import ssa_text_op, ssa_text_arg, ssa_is_int, ssa_parse_int
+from ssa_front import ssa_front
+from ssa_passes import ssa_run_passes
+from ssa_float import ssa_float_tidy
+from ssa_driver import ssa_opt_switch, ssa_backend_cover
+from ssa_cfg import SsaCfg, ssa_cfg_build
+from ssa_analysis import SsaDomTree, SsaLoops, ssa_dt_build, ssa_lp_build, ssa_an_critical_edges
+from ssa_verify import SsaVerify, SsaEffects, ssa_vf_run, ssa_vf_effects, ssa_vf_effects_lost
+
+class RvStats:
+    functions: int
+    built: int
+    stack: int
+    ok: int
+    bad: int
+    errors: int
+    shown: int
+    err_built: int
+    err_opt: int
+    err_float: int
+    strict_bad: int
+    loops: int
+    max_depth: int
+    irr_fns: int
+    irr_built: int
+    critical: int
+    unreachable: int
+    uses: int
+    drop_calls: int
+    drop_stores: int
+    drop_fails: int
+    drop_traps: int
+    drop_rets: int
+
+    def __init__(self) -> None:
+        self.functions = 0
+        self.built = 0
+        self.stack = 0
+        self.ok = 0
+        self.bad = 0
+        self.errors = 0
+        self.shown = 0
+        self.err_built = 0
+        self.err_opt = 0
+        self.err_float = 0
+        self.strict_bad = 0
+        self.loops = 0
+        self.max_depth = 0
+        self.irr_fns = 0
+        self.irr_built = 0
+        self.critical = 0
+        self.unreachable = 0
+        self.uses = 0
+        self.drop_calls = 0
+        self.drop_stores = 0
+        self.drop_fails = 0
+        self.drop_traps = 0
+        self.drop_rets = 0
+
+def rv_verify(f: SsaFn, rs: RvStats, stage: str) -> int:
+    """Verifies `f` after `stage`; the number of errors (the first few are printed)."""
+    vf: SsaVerify = SsaVerify()
+    ssa_vf_run(f, vf)
+    rs.uses += vf.n_uses
+    n: int = len(vf.errors)
+    k: int = 0
+    while k < n and rs.shown < 20:
+        print("  error (" + stage + "): " + vf.errors[k])
+        rs.shown += 1
+        k += 1
+    return n
+
+def rv_function(rs: RvStats, ssa: SsaBackend, e: WinEnv, lines: list[str], first: int, last: int, name: str, params: str, is_top: bool, own: int) -> None:
+    """One body through the steps of ssa_backend_pipeline, verified after each."""
+    rs.functions += 1
+    saved: int = ssa.opt_off
+    if last - first > SSA_BIG_LINES:
+        ssa.opt_off = ssa_opt_switch("--ssa-no-opt")
+    f: SsaFn = ssa_front(ssa, e, lines, first, last, name, params, is_top)
+    if f.error != "":
+        rs.stack += 1
+        ssa.opt_off = saved
+        return
+    rs.built += 1
+    before: SsaEffects = SsaEffects()
+    ssa_vf_effects(f, before)
+    e1: int = rv_verify(f, rs, "built")
+    if e1 == 0:
+        c0: SsaCfg = SsaCfg()
+        ssa_cfg_build(f, c0)
+        t0: SsaDomTree = SsaDomTree()
+        ssa_dt_build(c0, t0)
+        lp0: SsaLoops = SsaLoops()
+        ssa_lp_build(c0, t0, lp0)
+        if lp0.irreducible:
+            rs.irr_built += 1
+    ssa_run_passes(f, ssa, e, lines, own)
+    e2: int = rv_verify(f, rs, "optimised")
+    ssa_float_tidy(f)
+    e3: int = rv_verify(f, rs, "float")
+    ssa.opt_off = saved
+    rs.err_built += e1
+    rs.err_opt += e2
+    rs.err_float += e3
+    if e1 + e2 + e3 == 0:
+        rs.ok += 1
+    else:
+        rs.bad += 1
+        rs.errors += e1 + e2 + e3
+    strict: SsaVerify = SsaVerify()
+    strict.strict_edges = 1
+    if not ssa_vf_run(f, strict):
+        rs.strict_bad += 1
+    # analyses of the final SSA
+    c: SsaCfg = SsaCfg()
+    ssa_cfg_build(f, c)
+    t: SsaDomTree = SsaDomTree()
+    ssa_dt_build(c, t)
+    lp: SsaLoops = SsaLoops()
+    ssa_lp_build(c, t, lp)
+    rs.loops += lp.n
+    k: int = 0
+    while k < lp.n:
+        if lp.depth[k] > rs.max_depth:
+            rs.max_depth = lp.depth[k]
+        k += 1
+    if lp.irreducible:
+        rs.irr_fns += 1
+        if rs.irr_fns <= 10:
+            print("  irreducible cycle in " + name + " (" + str(lp.n_irr_edges) + " retreating edge(s) whose target does not dominate their source)")
+    rs.critical += ssa_an_critical_edges(c)
+    rs.unreachable += len(f.order) - len(c.rpo)
+    after: SsaEffects = SsaEffects()
+    ssa_vf_effects(f, after)
+    if after.calls < before.calls:
+        rs.drop_calls += 1
+    if after.stores < before.stores:
+        rs.drop_stores += 1
+    if after.fails < before.fails:
+        rs.drop_fails += 1
+    if after.traps < before.traps:
+        rs.drop_traps += 1
+    if after.rets < before.rets:
+        rs.drop_rets += 1
+
+def rv_program(src: str, paths: list[str], total: RvStats) -> bool:
+    """Checks one program; True when it compiled and every built body verified."""
+    if not fs.exists(src):
+        print("ssa-verify-real: ERROR " + src + ": source file not found")
+        return False
+    comp: Compilation = compile_program(src, paths)
+    if len(comp.errors) > 0:
+        print("ssa-verify-real: ERROR " + src + ": " + str(len(comp.errors)) + " compile error(s); first: " + comp.errors[0])
+        return False
+    lines: list[str] = comp.mir.instrs
+    p: WinProgram = win_scan(lines)
+    if p.error != "":
+        print("ssa-verify-real: ERROR " + src + ": " + p.error)
+        return False
+    # The tables of win_cg_program: a label per function, then win_cg_ssa_begin and the
+    # call_virtual stubs of win_cg_ssa_cover (label numbers only name things here).
+    label: int = 1
+    k: int = 0
+    while k < len(p.fn_names):
+        p.fn_labels.append(label)
+        label += 1
+        k += 1
+    p.l_none = label
+    label += 1
+    # The C boundary: an import slot per `extern_c` (win_ffi_add_imports) and a label per
+    # callback and bulk routine (win_ffi_declare), as numbers.
+    k = 0
+    while k < len(p.ffi.ext_names):
+        p.ffi.ext_iat.append(4096 + 8 * k)
+        k += 1
+    k = 0
+    while k < len(p.ffi.cb_names):
+        p.ffi.cb_labels.append(label)
+        label += 1
+        k += 1
+    k = 0
+    while k < len(p.ffi.bulk_names):
+        p.ffi.bulk_labels.append(label)
+        label += 1
+        k += 1
+    ssa: SsaBackend = SsaBackend()
+    ssa.enabled = 1
+    win_cg_ssa_begin(p, ssa)
+    k = 0
+    while k < len(lines):
+        if ssa_text_op(lines[k]) == "call_virtual":
+            arg: str = ssa_text_arg(lines[k])
+            key: str = ssa_text_op(arg)
+            count_text: str = ssa_text_arg(arg)
+            seen: bool = False
+            j: int = 0
+            while j < len(p.virtuals):
+                if p.virtuals[j] == key:
+                    seen = True
+                j += 1
+            if ssa_is_int(count_text) and not seen:
+                p.virtuals.append(key)
+                p.virtual_argc.append(ssa_parse_int(count_text))
+                p.virtual_labels.append(label)
+                label += 1
+        k += 1
+    ssa_backend_cover(ssa, p.virtuals, p.virtual_argc, p.virtual_labels, p.ffi.ext_names, p.ffi.ext_iat, p.ffi.cb_names, p.ffi.cb_labels, p.ffi.l_alloc, p.ffi.l_free, p.ffi.l_copy, p.ffi.l_fill, p.ffi.bulk_names, p.ffi.bulk_labels)
+    e: WinEnv = WinEnv()
+    rs: RvStats = RvStats()
+    top_lines: list[str] = []
+    k = 0
+    while k < len(p.top):
+        top_lines.append(lines[p.top[k]])
+        k += 1
+    rv_function(rs, ssa, e, top_lines, 0, len(top_lines), "@top", "", True, -1)
+    k = 0
+    while k < len(p.fn_names):
+        ssa.seen = k + 1
+        rv_function(rs, ssa, e, lines, p.fn_first[k], p.fn_last[k], p.fn_names[k], p.fn_params[k], False, k)
+        k += 1
+    print("ssa-verify-real: " + src + " functions=" + str(rs.functions) + " built=" + str(rs.built) + " stack=" + str(rs.stack) + " ok=" + str(rs.ok) + " bad=" + str(rs.bad) + " errors=" + str(rs.errors))
+    print("  errors by stage: built=" + str(rs.err_built) + " optimised=" + str(rs.err_opt) + " float=" + str(rs.err_float) + "; dominance-checked uses=" + str(rs.uses))
+    print("  final SSA: loops=" + str(rs.loops) + " max-depth=" + str(rs.max_depth) + " irreducible-functions=" + str(rs.irr_fns) + " (as built: " + str(rs.irr_built) + ") critical-edges=" + str(rs.critical) + " unreachable-blocks=" + str(rs.unreachable) + " strict-edge-violations=" + str(rs.strict_bad))
+    print("  functions with fewer effects after the passes: calls=" + str(rs.drop_calls) + " stores=" + str(rs.drop_stores) + " fails=" + str(rs.drop_fails) + " traps=" + str(rs.drop_traps) + " rets=" + str(rs.drop_rets))
+    total.functions += rs.functions
+    total.built += rs.built
+    total.bad += rs.bad
+    return rs.bad == 0
+
+def rv_main() -> None:
+    if not fs.exists("ssa_verify_real.job"):
+        print("ssa-verify-real: ERROR ssa_verify_real.job not found in the current directory")
+        return
+    text: str = fs.read_text("ssa_verify_real.job")
+    paths: list[str] = []
+    total: RvStats = RvStats()
+    programs: int = 0
+    fail: int = 0
+    start: int = 0
+    i: int = 0
+    n: int = len(text)
+    while i <= n:
+        at_end: bool = i == n
+        if not at_end:
+            at_end = text[i] == "\n"
+        if at_end:
+            line: str = text[start:i]
+            if len(line) > 0 and line[len(line) - 1] == "\r":
+                line = line[0:len(line) - 1]
+            if len(line) > 5 and line[0:5] == "path ":
+                paths.append(line[5:len(line)])
+            elif line != "":
+                programs += 1
+                if not rv_program(line, paths, total):
+                    fail += 1
+            start = i + 1
+        i += 1
+    print("SUMMARY programs=" + str(programs) + " functions=" + str(total.functions) + " built=" + str(total.built) + " bad=" + str(total.bad) + " fail=" + str(fail))
+
+rv_main()

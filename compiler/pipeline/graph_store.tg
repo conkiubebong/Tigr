@@ -1,0 +1,353 @@
+"""daomai graph - binary storage format: writer/reader (DAOMAI-GRAPH-2).
+
+Design: `planning/design/daomai-graph-design-2026-12-06.md` (control repo), sections 4 and 7.
+Takes DAOMAI-GRAPH-1's `GraphWriter` (a flat list of `GraphEdge`s with `(kind, name)` pairs for
+each endpoint, no explicit node table) and turns it into the on-disk layout section 4 names -
+`nodes.bin`/`edges.bin`/`strings.bin`, flat fixed-size records referencing a deduplicated string
+pool - plus the reader that reconstructs the same in-memory tables from those three files.
+
+Scope of this task (not a spec ambiguity, the design doc's own task breakdown, section 9):
+whole-program-only, full write/read every time - no manifest, no incremental splice (that is
+DAOMAI-GRAPH-8/9's job), and no directory orchestration (`/Tigr-Graph/` layout, the `daomai
+graph` CLI entry point) - that is DAOMAI-GRAPH-5's job; this module's callers choose the three
+file paths themselves. Node records here carry only `kind` and `name` (an interned string id) -
+the `file`/`line`/`type_id` columns the design doc's node table (section 3) names are deferred:
+DAOMAI-GRAPH-1's `GraphWriter` does not track a per-node file/line/type (only per-edge line), and
+DAOMAI-GRAPH-3 is the task that wires `TypeInfo`-derived `TYPE_OF` data (the thing a node-level
+type column would need) into the extractor in the first place. Edge records do carry `line`
+(`GraphWriter` already has it per edge).
+
+Encoding: everything is little-endian fixed-width records of `u32` fields (as plain `int` -
+Tigr's `int` is 64-bit, so no overflow risk holding a 32-bit unsigned value), built with the
+plain `list[int]` byte-buffer idiom `compiler/tests/win_test_files.tg` already uses for
+`fs.write_bytes`/`fs.read_bytes` (not the `bytearray` fixed-width accessors from ONO-0424 -
+those are a real option but would need a `list[u8]`<->`list[int]` conversion at the `fs.*`
+boundary that plain `list[int]` sidesteps entirely; see this file's `push_u32_le`/`read_u32_le`,
+the same idiom `rt/wide.tg`'s `to_le_bytes`/`from_le_bytes` follow for 128-bit integers, just
+inlined here for `u32` since no such builtin exists for that width).
+
+Layout:
+
+  strings.bin:  u32 count
+                count * (u32 offset, u32 length)   -- offset/length into the blob below
+                u32 blob_len
+                blob_len bytes                      -- UTF-8, concatenated, no separators
+
+  nodes.bin:    u32 count
+                count * (u32 kind_code, u32 name_string_id)
+
+  edges.bin:    u32 count
+                count * (u32 rel_code, u32 src_node_id, u32 dst_node_id, u32 line)
+
+`kind_code`/`rel_code` are small dense integers assigned by this file's own `NK_NAMES`/
+`REL_NAMES` tables (index = code), not by `graph_extract.tg`'s string constants directly - a
+fixed, reviewable mapping so the on-disk format never depends on string comparisons to decode.
+`REL_NAMES` is ordered exactly as the design doc's section 3 table (`CALLS` first through
+`MOVES` last) so that the six relations DAOMAI-GRAPH-3 adds later (`TYPE_OF`.."MOVES") get
+codes 6..11 without reassigning the six DAOMAI-GRAPH-1 already produces - old `edges.bin` files
+stay decodable once more relations exist.
+"""
+
+import fs
+from graph_extract import GraphWriter, GraphEdge
+from graph_extract import REL_CALLS, REL_REFERENCES, REL_IMPORTS, REL_READS, REL_WRITES, REL_RETURNS
+from graph_extract import REL_TYPE_OF, REL_INHERITS, REL_ALLOCATES, REL_DEALLOCATES, REL_BORROWS, REL_MOVES
+from graph_extract import NK_MODULE, NK_FUNCTION, NK_CLASS, NK_VARIABLE, NK_TYPE, NK_ALLOC_SITE
+
+# --- code tables: index = on-disk code, matching the design doc's section 3 ordering ---
+# DAOMAI-GRAPH-3: codes 6..11 were reserved (comment above, unchanged) for exactly these six
+# relations - filled in now with the real imported constants instead of the literal strings
+# DAOMAI-GRAPH-2 placeholdered them with, so this table can never drift from
+# `graph_extract.tg`'s own spelling of each relation name.
+REL_NAMES: list[str] = [
+    REL_CALLS, REL_REFERENCES, REL_IMPORTS, REL_READS, REL_WRITES, REL_RETURNS,
+    REL_TYPE_OF, REL_INHERITS, REL_ALLOCATES, REL_DEALLOCATES, REL_BORROWS, REL_MOVES,
+]
+NK_NAMES: list[str] = [NK_MODULE, NK_FUNCTION, NK_CLASS, NK_VARIABLE, NK_TYPE, NK_ALLOC_SITE]
+
+def rel_code(rel: str) -> int:
+    """The on-disk code of relation name `rel`, or -1 when it is not one of the 12 (a bug in
+    the caller, not a storage-format gap - every relation `graph_extract.tg` can produce is
+    listed in `REL_NAMES`)."""
+    i: int = 0
+    while i < len(REL_NAMES):
+        if REL_NAMES[i] == rel:
+            return i
+        i += 1
+    return -1
+
+def rel_name(code: int) -> str:
+    return REL_NAMES[code]
+
+def nk_code(kind: str) -> int:
+    i: int = 0
+    while i < len(NK_NAMES):
+        if NK_NAMES[i] == kind:
+            return i
+        i += 1
+    return -1
+
+def nk_name(code: int) -> str:
+    return NK_NAMES[code]
+
+# ---------------------------------------------------------------------------
+# byte-buffer helpers: little-endian u32 on a plain list[int] (0..255 per element)
+# ---------------------------------------------------------------------------
+
+def push_u8(buf: list[int], v: int) -> None:
+    buf.append(v & 255)
+
+def push_u32_le(buf: list[int], v: int) -> None:
+    push_u8(buf, v)
+    push_u8(buf, v >> 8)
+    push_u8(buf, v >> 16)
+    push_u8(buf, v >> 24)
+
+def read_u32_le(buf: list[int], off: int) -> int:
+    return buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | (buf[off + 3] << 24)
+
+def str_to_bytes(s: str) -> list[int]:
+    """`s` as plain `int` bytes (0..255), UTF-8, no terminator - `encode_utf8z()` (rt/utf.tg)
+    minus its trailing 0, with each `u8` widened to `int` since the rest of this file (and
+    `fs.write_bytes`) works in `list[int]`."""
+    raw: list[u8] = s.encode_utf8z()
+    out: list[int] = []
+    n: int = len(raw) - 1
+    i: int = 0
+    while i < n:
+        out.append(int(raw[i]))
+        i += 1
+    return out
+
+def bytes_to_str(buf: list[int], off: int, length: int) -> str:
+    """The reverse of `str_to_bytes`: decodes `length` bytes of `buf` starting at `off`."""
+    raw: list[u8] = []
+    i: int = 0
+    while i < length:
+        raw.append(u8(buf[off + i]))
+        i += 1
+    return raw.decode_utf8(length)
+
+# ---------------------------------------------------------------------------
+# GraphStore: the in-memory mirror of the three files, and the only thing that
+# knows how to go from a GraphWriter's edge list to this shape.
+# ---------------------------------------------------------------------------
+
+class GraphStore:
+    """Flat parallel-list tables - one node table, one edge table, one string pool - mirroring
+    the on-disk layout exactly (this class's fields serialize/deserialize 1:1 with
+    `write_store`/`read_store`, no extra in-memory-only bookkeeping survives a round trip)."""
+
+    strings: list[str]
+    node_kind: list[int]
+    node_name: list[int]
+    edge_rel: list[int]
+    edge_src: list[int]
+    edge_dst: list[int]
+    edge_line: list[int]
+
+    def __init__(self) -> None:
+        self.strings = []
+        self.node_kind = []
+        self.node_name = []
+        self.edge_rel = []
+        self.edge_src = []
+        self.edge_dst = []
+        self.edge_line = []
+
+    def dump_text(self) -> str:
+        """A deterministic text dump (node table, then edge table, each in storage order) -
+        the same `dump_text` idiom `OwnershipChecker`/`GraphWriter` already use, used here
+        purely to let `graph_store_test.tg` compare a freshly built store against one read
+        back from disk without a field-by-field diff."""
+        out: str = ""
+        i: int = 0
+        while i < len(self.node_kind):
+            out = out + "NODE " + str(i) + " " + nk_name(self.node_kind[i]) + " " + self.strings[self.node_name[i]] + "\n"
+            i += 1
+        i = 0
+        while i < len(self.edge_rel):
+            out = out + "EDGE " + rel_name(self.edge_rel[i]) + " " + str(self.edge_src[i]) + " -> " + str(self.edge_dst[i]) + " @" + str(self.edge_line[i]) + "\n"
+            i += 1
+        return out
+
+def intern_str(store: GraphStore, str_index: dict[str, int], s: str) -> int:
+    """The string-pool id of `s` in `store`, interning it (appending to `store.strings`) the
+    first time it is seen. `str_index` is a build-time-only helper (name -> string id) that
+    lives in the caller's locals, not as a field of `GraphStore`: the self-hosted front end
+    does not yet support `self.field[key] = value` (only a plain local/global name as the
+    subscript target - `error[E0290]`, itself marked "planned for G2" by the compiler), so
+    `build_store`'s two intern tables are threaded through as ordinary parameters instead of
+    living on the class; `read_store` never needs them (nothing is interned when reading a
+    store back from disk)."""
+    if s in str_index:
+        return str_index[s]
+    sid: int = len(store.strings)
+    store.strings.append(s)
+    str_index[s] = sid
+    return sid
+
+def intern_node(store: GraphStore, str_index: dict[str, int], node_index: dict[str, int], kind: str, name: str) -> int:
+    """The node id of the `(kind, name)` pair in `store`, interning it the first time it is
+    seen (so that every edge endpoint naming the same `(kind, name)` collapses onto one node,
+    per the design doc's node table, section 3)."""
+    kc: int = nk_code(kind)
+    key: str = str(kc) + "|" + name
+    if key in node_index:
+        return node_index[key]
+    nid: int = len(store.node_kind)
+    store.node_kind.append(kc)
+    store.node_name.append(intern_str(store, str_index, name))
+    node_index[key] = nid
+    return nid
+
+def build_store(gw: GraphWriter) -> GraphStore:
+    """Builds a `GraphStore` from `graph_extract.extract_module`'s output: every edge's two
+    `(kind, name)` endpoints become (or reuse) a node, in first-seen order - deterministic
+    because `gw.edges` itself is produced by one sequential AST walk (`graph_extract.tg`'s own
+    module docstring)."""
+    store: GraphStore = GraphStore()
+    str_index: dict[str, int] = {}
+    node_index: dict[str, int] = {}
+    for edge in gw.edges:
+        rc: int = rel_code(edge.rel)
+        sid: int = intern_node(store, str_index, node_index, edge.src_kind, edge.src_name)
+        did: int = intern_node(store, str_index, node_index, edge.dst_kind, edge.dst_name)
+        store.edge_rel.append(rc)
+        store.edge_src.append(sid)
+        store.edge_dst.append(did)
+        store.edge_line.append(edge.line)
+    return store
+
+# ---------------------------------------------------------------------------
+# write_store / read_store
+# ---------------------------------------------------------------------------
+
+def write_strings(store: GraphStore, path: str) -> None:
+    buf: list[int] = []
+    push_u32_le(buf, len(store.strings))
+    blob: list[int] = []
+    offsets: list[int] = []
+    lengths: list[int] = []
+    for s in store.strings:
+        b: list[int] = str_to_bytes(s)
+        offsets.append(len(blob))
+        lengths.append(len(b))
+        i: int = 0
+        while i < len(b):
+            blob.append(b[i])
+            i += 1
+    i = 0
+    while i < len(store.strings):
+        push_u32_le(buf, offsets[i])
+        push_u32_le(buf, lengths[i])
+        i += 1
+    push_u32_le(buf, len(blob))
+    i = 0
+    while i < len(blob):
+        buf.append(blob[i])
+        i += 1
+    fs.write_bytes(path, buf)
+
+def read_strings(path: str) -> list[str]:
+    buf: list[int] = fs.read_bytes(path)
+    pos: int = 0
+    count: int = read_u32_le(buf, pos)
+    pos += 4
+    offsets: list[int] = []
+    lengths: list[int] = []
+    i: int = 0
+    while i < count:
+        offsets.append(read_u32_le(buf, pos))
+        pos += 4
+        lengths.append(read_u32_le(buf, pos))
+        pos += 4
+        i += 1
+    pos += 4  # blob_len: redundant with the file's own remaining length, read but not needed
+    blob_start: int = pos
+    out: list[str] = []
+    i = 0
+    while i < count:
+        out.append(bytes_to_str(buf, blob_start + offsets[i], lengths[i]))
+        i += 1
+    return out
+
+def write_nodes(store: GraphStore, path: str) -> None:
+    buf: list[int] = []
+    push_u32_le(buf, len(store.node_kind))
+    i: int = 0
+    while i < len(store.node_kind):
+        push_u32_le(buf, store.node_kind[i])
+        push_u32_le(buf, store.node_name[i])
+        i += 1
+    fs.write_bytes(path, buf)
+
+def read_nodes_into(store: GraphStore, path: str) -> None:
+    """Appends every node record of `path` onto `store.node_kind`/`store.node_name` (assumed
+    empty on entry - `read_store` calls this once on a fresh `GraphStore`). A function
+    returning two `list[int]` as a `tuple[list[int], list[int]]` would be the more obviously
+    symmetric mirror of `write_nodes`, but the self-hosted front end does not yet support a
+    list as a tuple element (`error[E0390]`, also marked "planned for G2") - appending
+    directly onto the target store's own fields sidesteps that gap and needs no tuple at
+    all."""
+    buf: list[int] = fs.read_bytes(path)
+    pos: int = 0
+    count: int = read_u32_le(buf, pos)
+    pos += 4
+    i: int = 0
+    while i < count:
+        store.node_kind.append(read_u32_le(buf, pos))
+        pos += 4
+        store.node_name.append(read_u32_le(buf, pos))
+        pos += 4
+        i += 1
+
+def write_edges(store: GraphStore, path: str) -> None:
+    buf: list[int] = []
+    push_u32_le(buf, len(store.edge_rel))
+    i: int = 0
+    while i < len(store.edge_rel):
+        push_u32_le(buf, store.edge_rel[i])
+        push_u32_le(buf, store.edge_src[i])
+        push_u32_le(buf, store.edge_dst[i])
+        push_u32_le(buf, store.edge_line[i])
+        i += 1
+    fs.write_bytes(path, buf)
+
+def read_edges_into(store: GraphStore, path: str) -> None:
+    """The edge-table counterpart of `read_nodes_into`: appends onto `store.edge_rel`/
+    `edge_src`/`edge_dst`/`edge_line` directly, same reason (no `list` as a `tuple` element
+    yet)."""
+    buf: list[int] = fs.read_bytes(path)
+    pos: int = 0
+    count: int = read_u32_le(buf, pos)
+    pos += 4
+    i: int = 0
+    while i < count:
+        store.edge_rel.append(read_u32_le(buf, pos))
+        pos += 4
+        store.edge_src.append(read_u32_le(buf, pos))
+        pos += 4
+        store.edge_dst.append(read_u32_le(buf, pos))
+        pos += 4
+        store.edge_line.append(read_u32_le(buf, pos))
+        pos += 4
+        i += 1
+
+def write_store(store: GraphStore, nodes_path: str, edges_path: str, strings_path: str) -> None:
+    """Writes all three files. Order (strings, then nodes, then edges) does not matter for
+    correctness (each file is self-contained and self-describing) - this order just matches
+    the design doc's own listing in section 4."""
+    write_strings(store, strings_path)
+    write_nodes(store, nodes_path)
+    write_edges(store, edges_path)
+
+def read_store(nodes_path: str, edges_path: str, strings_path: str) -> GraphStore:
+    """Reconstructs a `GraphStore` from the three files `write_store` produced. Nothing calls
+    `intern_str`/`intern_node` again on a store read back from disk in this task's
+    whole-program-only scope - the records are appended in on-disk order as is."""
+    store: GraphStore = GraphStore()
+    store.strings = read_strings(strings_path)
+    read_nodes_into(store, nodes_path)
+    read_edges_into(store, edges_path)
+    return store

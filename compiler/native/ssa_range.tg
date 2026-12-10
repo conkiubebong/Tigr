@@ -1,0 +1,1024 @@
+# compiler/native/ssa_range.tg
+#
+# Integer range analysis (ONO-0441, `--ssa-no-range` switches it off).
+#
+# Every value gets an interval [lo, hi] of the 64-bit word it holds, read as a
+# signed integer (so an interval is a true statement about any value, also one
+# that is not an integer; nothing is assumed from the position of a value).
+#   - A block parameter is the union of the arguments that arrive; around a
+#     loop the union is widened to the end of the range after two changes, and
+#     two more sweeps then recompute every interval from the result (the usual
+#     narrowing: the result of a sweep over a sound state is sound).
+#   - An instruction this file knows gets the interval of its result (a
+#     checked operation that would leave the range of int traps, so its result
+#     is the mathematical interval cut to the range); any other instruction
+#     gets the whole range.
+#   - At a use, the interval is cut by the compares that guard the block: a
+#     block that is the one successor of a `br x < y` taken (or not taken)
+#     knows that, and so does every block it dominates. At most 24 such
+#     compares up the dominator tree are looked at.
+#
+# What is done with it (ssa_range_apply):
+#   - `add`, `sub`, `mul`, `neg`, `shl` by a constant that cannot leave the
+#     range get aux = 1: x64_emit.tg then emits no overflow test;
+#   - `div`/`mod` (ONO-OPT-DIV32) by something other than a suitable constant
+#     (ssa_div.tg handles those) get aux = 2 when both operands are proven
+#     in [0, 2**31): x64_emit.tg then emits a bare 32-bit unsigned `div`
+#     straight away, with neither the sign-extension setup `idiv` needs nor
+#     the runtime width guard that ssa_div.tg's aux = 1 fallback still
+#     checks for an unproven divisor;
+#   - `idx_fix i, len` with i >= 0 is i;
+#   - `bound_chk i, len` goes when 0 <= i and i < len are proven. i < len is
+#     proven by the intervals, or by a guarding compare `i < len` on the same
+#     two values, or through a bound: i < n and n <= len; for a block parameter
+#     (a loop variable) i < n holds when it holds for every argument where it
+#     is passed. For an index `p + i` the guard that ssa_loop.tg writes in
+#     front of a versioned loop, n <= len - p, is recognised;
+#   - a compare whose outcome the intervals decide becomes a constant.
+# The intervals stay available (SsaRange.lo) for ssa_div.tg.
+#
+# Nothing here moves or reorders a trap: a check is removed only when it is
+# proven never to fire at that place.
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `Ssa`.
+
+from ssa_ir import SsaFn
+from ssa_ir import SSA_NOP, SSA_CONST, SSA_PARAM, SSA_BR, SSA_JUMP, SSA_CALL, SSA_LOAD, ssa_name_id
+from ssa_ir import SSA_ADD, SSA_SUB, SSA_MUL, SSA_AND, SSA_OR, SSA_XOR, SSA_DIV, SSA_MOD, SSA_SHL, SSA_SHR
+from ssa_ir import SSA_NEG, SSA_BNOT, SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE
+from ssa_ir import SSA_LOADB, SSA_INSTOF, SSA_BOUNDCHK, SSA_IDXFIX
+from ssa_ir import SSA_LOAD_PACKED_FILE_LENGTH, SSA_T_I64
+from ssa_cfg import SsaCfg, ssa_cfg_dom
+from ssa_opt import SsaOpt, ssa_opt_new, ssa_opt_rewrite
+from ssa_gvn import ssa_writes, SSA_W_ALL
+
+SSA_RG_HOPS: int = 24
+
+class SsaRange:
+    mn: int
+    mx: int
+    lo: list[int]
+    hi: list[int]
+    has: list[int]
+    cnt: list[int]
+    cond_v: list[int]     # per block: the compare that guards it, or -1
+    cond_s: list[int]     # 1 = the block is entered when the compare holds
+    cup: list[int]        # per block: the next guarded block up the dominator tree, or -1
+    rlo: int
+    rhi: int
+    rok: bool
+    changed: bool
+    narrowing: bool
+    n_ovf: int
+    n_bound: int
+    n_fix: int
+
+    def __init__(self) -> None:
+        self.mx = 9223372036854775807
+        self.mn = (0 - 9223372036854775807) - 1
+        self.lo = []
+        self.hi = []
+        self.has = []
+        self.cnt = []
+        self.cond_v = []
+        self.cond_s = []
+        self.cup = []
+        self.rlo = 0
+        self.rhi = 0
+        self.rok = False
+        self.changed = False
+        self.narrowing = False
+        self.n_ovf = 0
+        self.n_bound = 0
+        self.n_fix = 0
+
+# ------------------------------------------------- arithmetic that saturates
+
+def ssa_rg_add(st: SsaRange, a: int, b: int) -> int:
+    if b >= 0:
+        if a > st.mx - b:
+            return st.mx
+    elif a < st.mn - b:
+        return st.mn
+    return a + b
+
+def ssa_rg_sub(st: SsaRange, a: int, b: int) -> int:
+    if b >= 0:
+        if a < st.mn + b:
+            return st.mn
+    elif a > st.mx + b:
+        return st.mx
+    return a - b
+
+def ssa_rg_mul(st: SsaRange, a: int, b: int) -> int:
+    if a == 0 or b == 0:
+        return 0
+    if a == 1:
+        return b
+    if b == 1:
+        return a
+    negative: bool = (a < 0) != (b < 0)
+    if a == st.mn or b == st.mn:
+        if negative:
+            return st.mn
+        return st.mx
+    aa: int = a
+    if aa < 0:
+        aa = 0 - aa
+    bb: int = b
+    if bb < 0:
+        bb = 0 - bb
+    if aa > st.mx // bb:
+        if negative:
+            return st.mn
+        return st.mx
+    return a * b
+
+def ssa_rg_min(a: int, b: int) -> int:
+    if a < b:
+        return a
+    return b
+
+def ssa_rg_max(a: int, b: int) -> int:
+    if a > b:
+        return a
+    return b
+
+# ------------------------------------------------------------------- guards
+
+def ssa_rg_negate(rel: int) -> int:
+    if rel == SSA_EQ:
+        return SSA_NE
+    if rel == SSA_NE:
+        return SSA_EQ
+    if rel == SSA_LT:
+        return SSA_GE
+    if rel == SSA_GE:
+        return SSA_LT
+    if rel == SSA_LE:
+        return SSA_GT
+    return SSA_LE
+
+def ssa_rg_swap(rel: int) -> int:
+    if rel == SSA_LT:
+        return SSA_GT
+    if rel == SSA_GT:
+        return SSA_LT
+    if rel == SSA_LE:
+        return SSA_GE
+    if rel == SSA_GE:
+        return SSA_LE
+    return rel
+
+def ssa_rg_guard(f: SsaFn, st: SsaRange, a: int, v: int) -> int:
+    """The relation `v rel other` that the guard of block `a` states about value
+    `v` (the other side is left in st.rlo), or -1 when the guard is not about `v`."""
+    cmp: int = st.cond_v[a]
+    op: int = f.op[cmp]
+    if op < SSA_EQ or op > SSA_GE:
+        return -1
+    x: int = f.pool[f.arg_at[cmp]]
+    y: int = f.pool[f.arg_at[cmp] + 1]
+    if x == y:
+        return -1
+    rel: int = op
+    if st.cond_s[a] == 0:
+        rel = ssa_rg_negate(rel)
+    if x == v:
+        st.rlo = y
+        return rel
+    if y == v:
+        st.rlo = x
+        return ssa_rg_swap(rel)
+    return -1
+
+def ssa_rg_first(st: SsaRange, b: int) -> int:
+    """The first guarded block at or above block `b`."""
+    if st.cond_v[b] >= 0:
+        return b
+    return st.cup[b]
+
+def ssa_rg_at(f: SsaFn, st: SsaRange, v: int, b: int) -> None:
+    """st.rlo / st.rhi: the interval of value `v` for a use in block `b`.
+    st.rok is False when nothing is known about `v` yet (first sweeps)."""
+    if st.has[v] == 0:
+        st.rok = False
+        return
+    lo: int = st.lo[v]
+    hi: int = st.hi[v]
+    a: int = ssa_rg_first(st, b)
+    hops: int = 0
+    while a >= 0 and hops < SSA_RG_HOPS:
+        rel: int = ssa_rg_guard(f, st, a, v)
+        if rel >= 0:
+            other: int = st.rlo
+            if st.has[other] != 0:
+                olo: int = st.lo[other]
+                ohi: int = st.hi[other]
+                if rel == SSA_LT:
+                    if ohi > st.mn:
+                        hi = ssa_rg_min(hi, ohi - 1)
+                elif rel == SSA_LE:
+                    hi = ssa_rg_min(hi, ohi)
+                elif rel == SSA_GT:
+                    if olo < st.mx:
+                        lo = ssa_rg_max(lo, olo + 1)
+                elif rel == SSA_GE:
+                    lo = ssa_rg_max(lo, olo)
+                elif rel == SSA_EQ:
+                    lo = ssa_rg_max(lo, olo)
+                    hi = ssa_rg_min(hi, ohi)
+                elif olo == ohi:
+                    if lo == olo and lo < st.mx:
+                        lo += 1
+                    if hi == olo and hi > st.mn:
+                        hi -= 1
+        a = st.cup[a]
+        hops += 1
+    if lo > hi:
+        # A path that cannot be taken: any statement holds; keep the plain one.
+        lo = st.lo[v]
+        hi = st.hi[v]
+    st.rlo = lo
+    st.rhi = hi
+    st.rok = True
+
+# --------------------------------------------------------------- evaluation
+
+def ssa_rg_put(st: SsaRange, v: int, lo: int, hi: int) -> None:
+    """Records the interval of `v`. While ascending an interval only grows;
+    while narrowing it is replaced."""
+    if st.has[v] == 0:
+        st.has[v] = 1
+        st.lo[v] = lo
+        st.hi[v] = hi
+        st.changed = True
+        return
+    if st.narrowing:
+        if st.lo[v] != lo or st.hi[v] != hi:
+            st.lo[v] = lo
+            st.hi[v] = hi
+        return
+    if lo < st.lo[v]:
+        st.lo[v] = lo
+        st.changed = True
+    if hi > st.hi[v]:
+        st.hi[v] = hi
+        st.changed = True
+
+def ssa_rg_bits(st: SsaRange, v: int) -> int:
+    """The smallest 2**k - 1 that is >= v (v >= 0)."""
+    m: int = 1
+    while m <= v and m < 4611686018427387904:
+        m = m * 2
+    if m <= v:
+        return st.mx
+    return m - 1
+
+def ssa_rg_eval(f: SsaFn, st: SsaRange, i: int, b: int) -> None:
+    """The interval of the result of instruction `i` of block `b`."""
+    op: int = f.op[i]
+    at: int = f.arg_at[i]
+    if op == SSA_CONST:
+        ssa_rg_put(st, i, f.imm[i], f.imm[i])
+        return
+    if (op >= SSA_EQ and op <= SSA_GE) or op == SSA_BNOT or op == SSA_INSTOF:
+        ssa_rg_put(st, i, 0, 1)
+        return
+    if op == SSA_LOADB:
+        ssa_rg_put(st, i, 0, 255)
+        return
+    if op == SSA_NEG:
+        ssa_rg_at(f, st, f.pool[at], b)
+        if not st.rok:
+            return
+        ssa_rg_put(st, i, ssa_rg_sub(st, 0, st.rhi), ssa_rg_sub(st, 0, st.rlo))
+        return
+    if (op >= SSA_ADD and op <= SSA_SHR) or op == SSA_IDXFIX:
+        ssa_rg_at(f, st, f.pool[at], b)
+        if not st.rok:
+            return
+        alo: int = st.rlo
+        ahi: int = st.rhi
+        ssa_rg_at(f, st, f.pool[at + 1], b)
+        if not st.rok:
+            return
+        blo: int = st.rlo
+        bhi: int = st.rhi
+        lo: int = st.mn
+        hi: int = st.mx
+        if op == SSA_ADD:
+            lo = ssa_rg_add(st, alo, blo)
+            hi = ssa_rg_add(st, ahi, bhi)
+        elif op == SSA_SUB:
+            lo = ssa_rg_sub(st, alo, bhi)
+            hi = ssa_rg_sub(st, ahi, blo)
+        elif op == SSA_MUL:
+            p1: int = ssa_rg_mul(st, alo, blo)
+            p2: int = ssa_rg_mul(st, alo, bhi)
+            p3: int = ssa_rg_mul(st, ahi, blo)
+            p4: int = ssa_rg_mul(st, ahi, bhi)
+            lo = ssa_rg_min(ssa_rg_min(p1, p2), ssa_rg_min(p3, p4))
+            hi = ssa_rg_max(ssa_rg_max(p1, p2), ssa_rg_max(p3, p4))
+        elif op == SSA_AND:
+            if alo >= 0 and blo >= 0:
+                lo = 0
+                hi = ssa_rg_min(ahi, bhi)
+            elif alo >= 0:
+                lo = 0
+                hi = ahi
+            elif blo >= 0:
+                lo = 0
+                hi = bhi
+        elif op == SSA_OR or op == SSA_XOR:
+            if alo >= 0 and blo >= 0:
+                lo = 0
+                hi = ssa_rg_bits(st, ssa_rg_max(ahi, bhi))
+        elif op == SSA_DIV:
+            if blo >= 1:
+                if alo >= 0:
+                    lo = alo // bhi
+                else:
+                    lo = alo
+                if ahi >= 0:
+                    hi = ahi // blo
+                else:
+                    hi = -1
+        elif op == SSA_MOD:
+            if blo >= 1:
+                lo = 0
+                hi = bhi - 1
+                if alo >= 0 and ahi < hi:
+                    hi = ahi
+            elif bhi <= -1:
+                lo = blo + 1
+                hi = 0
+        elif op == SSA_SHR:
+            if blo == bhi and blo >= 0:
+                k: int = blo
+                if k > 63:
+                    k = 63
+                lo = alo >> k
+                hi = ahi >> k
+            elif alo >= 0:
+                lo = 0
+                hi = ahi
+            else:
+                lo = alo
+                hi = ssa_rg_max(ahi, 0)
+        elif op == SSA_SHL:
+            if blo == bhi and blo >= 0 and blo <= 62:
+                m: int = 1
+                k2: int = 0
+                while k2 < blo:
+                    m = m * 2
+                    k2 += 1
+                lo = ssa_rg_mul(st, alo, m)
+                hi = ssa_rg_mul(st, ahi, m)
+        elif op == SSA_IDXFIX:
+            if alo >= 0:
+                lo = alo
+                hi = ahi
+        ssa_rg_put(st, i, lo, hi)
+        return
+    ssa_rg_put(st, i, st.mn, st.mx)
+
+def ssa_rg_param(f: SsaFn, st: SsaRange, o: SsaOpt, p: int, b: int, slot: int) -> None:
+    """The interval of block parameter `p`: the union of what arrives."""
+    lo: int = st.mx
+    hi: int = st.mn
+    seen: bool = False
+    j: int = 0
+    while j < o.pred_n[b]:
+        jump: int = o.preds[o.pred_at[b] + j]
+        x: int = f.pool[f.arg_at[jump] + slot]
+        if x != p:
+            ssa_rg_at(f, st, x, f.blk[jump])
+            if st.rok:
+                seen = True
+                if st.rlo < lo:
+                    lo = st.rlo
+                if st.rhi > hi:
+                    hi = st.rhi
+        j += 1
+    if not seen:
+        return
+    if st.narrowing or st.has[p] == 0:
+        ssa_rg_put(st, p, lo, hi)
+        return
+    grew: bool = lo < st.lo[p] or hi > st.hi[p]
+    if grew:
+        st.cnt[p] = st.cnt[p] + 1
+        if st.cnt[p] >= 2:
+            if lo < st.lo[p]:
+                lo = st.mn
+            if hi > st.hi[p]:
+                hi = st.mx
+        ssa_rg_put(st, p, lo, hi)
+
+def ssa_rg_sweep(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt) -> None:
+    r: int = 0
+    while r < len(c.rpo):
+        b: int = c.rpo[r]
+        k: int = 0
+        while k < f.b_np[b]:
+            p: int = f.bparams[f.b_pat[b] + k]
+            if p >= 0:
+                ssa_rg_param(f, st, o, p, b, k)
+            k += 1
+        i: int = f.b_head[b]
+        while i >= 0:
+            if f.op[i] != SSA_NOP and f.ty[i] != 0:
+                ssa_rg_eval(f, st, i, b)
+            i = f.nxt[i]
+        r += 1
+
+def ssa_range_run(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt) -> bool:
+    """Computes the intervals of `f` (`c` and `o` must describe it as it is
+    now). False when no fixed point was reached: nothing may be used then."""
+    n: int = len(f.op)
+    k: int = 0
+    while k < n:
+        st.lo.append(st.mn)
+        st.hi.append(st.mx)
+        st.has.append(0)
+        st.cnt.append(0)
+        k += 1
+    k = 0
+    while k < c.nb:
+        st.cond_v.append(-1)
+        st.cond_s.append(0)
+        st.cup.append(-1)
+        k += 1
+    # The guard of every block, and the chain of guarded blocks.
+    r: int = 0
+    while r < len(c.rpo):
+        b: int = c.rpo[r]
+        if r > 0:
+            d: int = c.idom[b]
+            if st.cond_v[d] >= 0:
+                st.cup[b] = d
+            else:
+                st.cup[b] = st.cup[d]
+            if c.pr_n[b] == 1:
+                t: int = f.b_tail[c.prs[c.pr_at[b]]]
+                if f.op[t] == SSA_BR and f.imm[t] != f.aux[t]:
+                    cond: int = f.pool[f.arg_at[t]]
+                    if f.op[cond] >= SSA_EQ and f.op[cond] <= SSA_GE:
+                        st.cond_v[b] = cond
+                        if f.imm[t] == b:
+                            st.cond_s[b] = 1
+        r += 1
+    # Values the sweeps never visit (instructions without a result type are
+    # skipped; arguments and anything else): the whole range.
+    rounds: int = 0
+    st.changed = True
+    while st.changed and rounds < 20:
+        st.changed = False
+        ssa_rg_sweep(f, c, st, o)
+        rounds += 1
+    if st.changed:
+        return False
+    st.narrowing = True
+    ssa_rg_sweep(f, c, st, o)
+    ssa_rg_sweep(f, c, st, o)
+    st.narrowing = False
+    return True
+
+# ------------------------------------------------------- symbolic "x < y"
+
+def ssa_rg_lt(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt, v: int, y: int, b: int, depth: int) -> bool:
+    """True when v < y is proven for a use in block `b`."""
+    if v == y:
+        return False
+    a: int = ssa_rg_first(st, b)
+    hops: int = 0
+    while a >= 0 and hops < SSA_RG_HOPS:
+        if ssa_rg_guard(f, st, a, v) == SSA_LT and st.rlo == y:
+            return True
+        a = st.cup[a]
+        hops += 1
+    ssa_rg_at(f, st, v, b)
+    if st.rok:
+        vhi: int = st.rhi
+        ssa_rg_at(f, st, y, b)
+        if st.rok and vhi < st.rlo:
+            return True
+    if depth > 0 and f.op[v] == SSA_PARAM:
+        pb: int = f.blk[v]
+        # y must be one value for the whole loop: defined in a block above the parameter's.
+        if f.blk[y] == pb or not ssa_cfg_dom(c, f.blk[y], pb):
+            return False
+        if o.pred_n[pb] == 0:
+            return False
+        slot: int = f.imm[v]
+        j: int = 0
+        while j < o.pred_n[pb]:
+            jump: int = o.preds[o.pred_at[pb] + j]
+            x: int = f.pool[f.arg_at[jump] + slot]
+            if x != v:
+                if not ssa_rg_lt(f, c, st, o, x, y, f.blk[jump], depth - 1):
+                    return False
+            j += 1
+        return True
+    return False
+
+def ssa_rg_le(f: SsaFn, st: SsaRange, v: int, y: int, b: int) -> bool:
+    """True when v <= y is proven for a use in block `b`."""
+    if v == y:
+        return True
+    a: int = ssa_rg_first(st, b)
+    hops: int = 0
+    while a >= 0 and hops < SSA_RG_HOPS:
+        rel: int = ssa_rg_guard(f, st, a, v)
+        if (rel == SSA_LE or rel == SSA_LT or rel == SSA_EQ) and st.rlo == y:
+            return True
+        a = st.cup[a]
+        hops += 1
+    ssa_rg_at(f, st, v, b)
+    if st.rok:
+        vhi: int = st.rhi
+        ssa_rg_at(f, st, y, b)
+        if st.rok and vhi <= st.rlo:
+            return True
+    return False
+
+def ssa_rg_bounds(f: SsaFn, st: SsaRange, o: SsaOpt, v: int, b: int, out: list[int]) -> None:
+    """Appends to `out` the values n for which a guard `v < n` is in sight: at
+    block `b`, and, for a block parameter, where its first argument is passed."""
+    a: int = ssa_rg_first(st, b)
+    hops: int = 0
+    while a >= 0 and hops < SSA_RG_HOPS:
+        if ssa_rg_guard(f, st, a, v) == SSA_LT:
+            out.append(st.rlo)
+        a = st.cup[a]
+        hops += 1
+    if f.op[v] == SSA_PARAM:
+        pb: int = f.blk[v]
+        j: int = 0
+        while j < o.pred_n[pb]:
+            jump: int = o.preds[o.pred_at[pb] + j]
+            x: int = f.pool[f.arg_at[jump] + f.imm[v]]
+            if x != v:
+                a = ssa_rg_first(st, f.blk[jump])
+                hops = 0
+                while a >= 0 and hops < SSA_RG_HOPS:
+                    if ssa_rg_guard(f, st, a, x) == SSA_LT:
+                        out.append(st.rlo)
+                    a = st.cup[a]
+                    hops += 1
+            j += 1
+
+def ssa_rg_offset(f: SsaFn, v: int) -> int:
+    """The right operand of an ordinary signed sum with a nonnegative
+    constant offset, or -1."""
+    if f.op[v] == SSA_ADD and f.ty[v] == SSA_T_I64:
+        offset: int = f.pool[f.arg_at[v] + 1]
+        if f.op[offset] == SSA_CONST and f.imm[offset] >= 0:
+            return offset
+    return -1
+
+def ssa_rg_room_guard(f: SsaFn, st: SsaRange, a: int, base: int, delta: int, length: int) -> bool:
+    """Prove base + delta < length from a dominating signed length - base guard.
+    A checked subtraction that overflows traps before reaching this edge."""
+    cmp: int = st.cond_v[a]
+    op: int = f.op[cmp]
+    if op < SSA_EQ or op > SSA_GE:
+        return False
+    at: int = f.arg_at[cmp]
+    room: int = f.pool[at]
+    if f.op[room] != SSA_SUB:
+        room = f.pool[at + 1]
+    if f.op[room] != SSA_SUB or f.ty[room] != SSA_T_I64:
+        return False
+    args: int = f.arg_at[room]
+    if f.pool[args] != length or f.pool[args + 1] != base:
+        return False
+    rel: int = ssa_rg_guard(f, st, a, room)
+    if rel != SSA_GE and rel != SSA_GT and rel != SSA_EQ:
+        return False
+    bound: int = st.rlo
+    if f.op[bound] != SSA_CONST or f.ty[bound] != SSA_T_I64:
+        return False
+    # Compare against delta directly so a maximal offset cannot wrap here.
+    return f.imm[bound] > delta or (rel == SSA_GT and f.imm[bound] == delta)
+
+def ssa_rg_offset_lt(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt, base: int, delta: int, length: int, b: int, depth: int) -> bool:
+    """A dominating base + upper < length bounds every smaller nonnegative
+    offset. For a loop parameter, test each incoming base with the same
+    invariant length. Explicitly wrapping sums never serve as witnesses."""
+    a: int = ssa_rg_first(st, b)
+    hops: int = 0
+    while a >= 0 and hops < SSA_RG_HOPS:
+        cmp: int = st.cond_v[a]
+        if f.op[cmp] == SSA_LT and st.cond_s[a] == 1 and f.pool[f.arg_at[cmp] + 1] == length:
+            upper: int = f.pool[f.arg_at[cmp]]
+            offset: int = ssa_rg_offset(f, upper)
+            if offset >= 0 and f.pool[f.arg_at[upper]] == base and f.imm[offset] >= delta:
+                return True
+        if ssa_rg_room_guard(f, st, a, base, delta, length):
+            return True
+        a = st.cup[a]
+        hops += 1
+    if depth == 0 or f.op[base] != SSA_PARAM:
+        return False
+    param_block: int = f.blk[base]
+    if f.blk[length] == param_block or not ssa_cfg_dom(c, f.blk[length], param_block) or o.pred_n[param_block] == 0:
+        return False
+    k: int = 0
+    while k < o.pred_n[param_block]:
+        jump: int = o.preds[o.pred_at[param_block] + k]
+        incoming: int = f.pool[f.arg_at[jump] + f.imm[base]]
+        if incoming == base or not ssa_rg_offset_lt(f, c, st, o, incoming, delta, length, f.blk[jump], depth - 1):
+            return False
+        k += 1
+    return True
+
+def ssa_rg_below(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt, ix: int, length: int, b: int) -> bool:
+    """True when ix < length is proven for a use in block `b`."""
+    if ssa_rg_lt(f, c, st, o, ix, length, b, 2):
+        return True
+    if f.op[length] == SSA_LOAD and f.aux[length] == SSA_LOAD_PACKED_FILE_LENGTH:
+        offset: int = ssa_rg_offset(f, ix)
+        base: int = ix
+        delta: int = 0
+        if offset >= 0:
+            base = f.pool[f.arg_at[ix]]
+            delta = f.imm[offset]
+        if ssa_rg_offset_lt(f, c, st, o, base, delta, length, b, 2):
+            return True
+    cands: list[int] = []
+    ssa_rg_bounds(f, st, o, ix, b, cands)
+    k: int = 0
+    while k < len(cands) and k < 6:
+        n: int = cands[k]
+        if n != length and ssa_rg_le(f, st, n, length, b) and ssa_rg_lt(f, c, st, o, ix, n, b, 2):
+            return True
+        k += 1
+    # ix = p + i with a guard n <= length - p in sight (the guard of a versioned loop).
+    if f.op[ix] == SSA_ADD:
+        turn: int = 0
+        while turn < 2:
+            p: int = f.pool[f.arg_at[ix] + turn]
+            i: int = f.pool[f.arg_at[ix] + 1 - turn]
+            a: int = ssa_rg_first(st, b)
+            hops: int = 0
+            while a >= 0 and hops < SSA_RG_HOPS:
+                cmp: int = st.cond_v[a]
+                if f.op[cmp] == SSA_LE and st.cond_s[a] == 1:
+                    n2: int = f.pool[f.arg_at[cmp]]
+                    room: int = f.pool[f.arg_at[cmp] + 1]
+                    if f.op[room] == SSA_SUB and f.pool[f.arg_at[room]] == length and f.pool[f.arg_at[room] + 1] == p:
+                        if ssa_rg_lt(f, c, st, o, i, n2, b, 2):
+                            return True
+                a = st.cup[a]
+                hops += 1
+            turn += 1
+    return False
+
+# -------------------------------------------------------------------- apply
+
+def ssa_rg_length_stable(f: SsaFn, c: SsaCfg, length: int, b: int, stop: int, depth: int) -> bool:
+    """Proves that every path from the length read to the point before stop
+    preserves the header. At block end stop is -1. Bounded search declines
+    at backedges, unknown instructions, general stores and calls."""
+    # Inside the defining block only the suffix after the read matters. If
+    # the stop precedes the definition, the two reads cannot be related.
+    i: int = f.b_head[b]
+    if b == f.blk[length]:
+        i = f.nxt[length]
+    while i >= 0 and i != stop:
+        if ssa_writes(f, i) == SSA_W_ALL:
+            return False
+        i = f.nxt[i]
+    if i != stop:
+        return False
+    if b == f.blk[length]:
+        return True
+    if depth == 0 or c.pr_n[b] == 0 or c.pr_n[b] > 2:
+        return False
+    j: int = 0
+    while j < c.pr_n[b]:
+        p: int = c.prs[c.pr_at[b] + j]
+        if c.rpo_ix[p] >= c.rpo_ix[b] or not ssa_rg_length_stable(f, c, length, p, -1, depth - 1):
+            return False
+        j += 1
+    return True
+
+def ssa_rg_same_length(f: SsaFn, c: SsaCfg, length: int, point: int, box: int, str_len: int) -> bool:
+    """Tests whether length at the guard equals the length at point.
+    For lists point is the header reload, for strings it is the index call."""
+    if str_len >= 0:
+        if f.op[length] != SSA_CALL or f.imm[length] != str_len:
+            return False
+    elif f.op[length] != SSA_LOAD or f.imm[length] != 8:
+        return False
+    if f.pool[f.arg_at[length]] != box:
+        return False
+    if length == point:
+        return True
+    b: int = f.blk[point]
+    return ssa_cfg_dom(c, f.blk[length], b) and ssa_rg_length_stable(f, c, length, b, point, 6)
+
+def ssa_rg_edge_bound(f: SsaFn, c: SsaCfg, st: SsaRange, x: int, jump: int, point: int, box: int, str_len: int) -> bool:
+    """Checks a strict guard for the value supplied on one incoming edge."""
+    b: int = f.blk[jump]
+    a: int = ssa_rg_first(st, b)
+    hops: int = 0
+    while a >= 0 and hops < SSA_RG_HOPS:
+        if ssa_rg_guard(f, st, a, x) == SSA_LT:
+            n: int = st.rlo
+            if str_len < 0 and n == point:
+                return True
+            if str_len >= 0 and f.op[n] == SSA_CALL and f.imm[n] == str_len:
+                if f.pool[f.arg_at[n]] == box and ssa_cfg_dom(c, f.blk[n], b):
+                    if ssa_rg_length_stable(f, c, n, b, jump, 6):
+                        return True
+        a = st.cup[a]
+        hops += 1
+    return False
+
+def ssa_rg_access_bound(f: SsaFn, c: SsaCfg, st: SsaRange, ix: int, use_block: int, point: int, box: int, str_len: int) -> bool:
+    """Proves the upper bound for ix at the access. The caller proves ix >= 0."""
+    # Container lengths are nonnegative, so subtracting one cannot underflow.
+    if f.op[ix] == SSA_SUB:
+        step: int = f.pool[f.arg_at[ix] + 1]
+        if f.op[step] == SSA_CONST and f.imm[step] == 1:
+            if ssa_rg_same_length(f, c, f.pool[f.arg_at[ix]], point, box, str_len):
+                return True
+    a: int = ssa_rg_first(st, use_block)
+    hops: int = 0
+    while a >= 0 and hops < SSA_RG_HOPS:
+        if ssa_rg_guard(f, st, a, ix) == SSA_LT:
+            if ssa_rg_same_length(f, c, st.rlo, point, box, str_len):
+                return True
+        a = st.cup[a]
+        hops += 1
+    # Rotated loop: the header takes the first and subsequent indices as
+    # separate arguments. Each incoming edge must independently prove its
+    # argument safe, including the backedge. There is no inductive assumption.
+    if f.op[ix] == SSA_PARAM and f.blk[ix] == use_block and f.blk[box] != use_block:
+        if not ssa_cfg_dom(c, f.blk[box], use_block) or c.pr_n[use_block] == 0:
+            return False
+        if str_len < 0 and (f.blk[point] == use_block or not ssa_cfg_dom(c, f.blk[point], use_block)):
+            return False
+        if str_len >= 0:
+            i: int = f.b_head[use_block]
+            while i >= 0 and i != point:
+                if ssa_writes(f, i) == SSA_W_ALL:
+                    return False
+                i = f.nxt[i]
+            if i != point:
+                return False
+        j: int = 0
+        while j < c.pr_n[use_block]:
+            jump: int = f.b_tail[c.prs[c.pr_at[use_block] + j]]
+            if f.op[jump] != SSA_JUMP or f.imm[jump] != use_block or f.arg_n[jump] <= f.imm[ix]:
+                return False
+            x: int = f.pool[f.arg_at[jump] + f.imm[ix]]
+            if not ssa_rg_edge_bound(f, c, st, x, jump, point, box, str_len):
+                return False
+            j += 1
+        return True
+    return False
+
+def ssa_rg_fits_add(st: SsaRange, op: int, alo: int, ahi: int, blo: int, bhi: int) -> bool:
+    """True when `a op b` cannot leave the range of int for a in [alo, ahi], b in [blo, bhi]."""
+    if op == SSA_ADD:
+        # hi + hi <= mx and lo + lo >= mn
+        if bhi > 0 and ahi > st.mx - bhi:
+            return False
+        if blo < 0 and alo < st.mn - blo:
+            return False
+        return True
+    if op == SSA_SUB:
+        # hi - lo <= mx and lo - hi >= mn
+        if blo < 0 and ahi > st.mx + blo:
+            return False
+        if bhi > 0 and alo < st.mn + bhi:
+            return False
+        return True
+    # mul: the four corner products
+    k: int = 0
+    while k < 4:
+        x: int = alo
+        y: int = blo
+        if k == 1 or k == 3:
+            y = bhi
+        if k >= 2:
+            x = ahi
+        if x != 0 and y != 0 and x != 1 and y != 1:
+            if x == st.mn or y == st.mn:
+                return False
+            xx: int = x
+            if xx < 0:
+                xx = 0 - xx
+            yy: int = y
+            if yy < 0:
+                yy = 0 - yy
+            if xx > st.mx // yy:
+                return False
+        k += 1
+    return True
+
+def ssa_rg_index_floor(f: SsaFn, st: SsaRange, v: int, b: int, depth: int) -> int:
+    """Refine the signed lower bound of an affine subscript without rewriting its arithmetic."""
+    ssa_rg_at(f, st, v, b)
+    lower: int = st.rlo if st.rok else st.mn
+    if depth == 0 or lower >= 1:
+        return lower
+    op: int = f.op[v]
+    at: int = f.arg_at[v]
+    if f.ty[v] == SSA_T_I64 and (op == SSA_ADD or op == SSA_SUB or op == SSA_MUL):
+        left: int = f.pool[at]
+        right: int = f.pool[at + 1]
+        if op == SSA_SUB and f.op[left] == SSA_ADD and f.ty[left] == SSA_T_I64:
+            # (coefficient * stride + offset) - stride >= offset when
+            # coefficient >= 1 and stride >= 0. Keep every checked operation.
+            pos: int = f.arg_at[left]
+            for side in range(2):
+                product: int = f.pool[pos + side]
+                if f.op[product] == SSA_MUL and f.ty[product] == SSA_T_I64:
+                    start: int = f.arg_at[product]
+                    for factor in range(2):
+                        if f.pool[start + factor] == right and ssa_rg_index_floor(f, st, right, b, depth - 1) >= 0:
+                            other: int = f.pool[start + 1 - factor]
+                            if ssa_rg_index_floor(f, st, other, b, depth - 1) >= 1:
+                                offset: int = f.pool[pos + 1 - side]
+                                return ssa_rg_max(lower, ssa_rg_index_floor(f, st, offset, b, depth - 1))
+        left_floor: int = ssa_rg_index_floor(f, st, left, b, depth - 1)
+        if op == SSA_SUB:
+            ssa_rg_at(f, st, right, b)
+            if st.rok:
+                return ssa_rg_max(lower, ssa_rg_sub(st, left_floor, st.rhi))
+        else:
+            right_floor: int = ssa_rg_index_floor(f, st, right, b, depth - 1)
+            if op == SSA_ADD:
+                return ssa_rg_max(lower, ssa_rg_add(st, left_floor, right_floor))
+            if left_floor >= 0 and right_floor >= 0:
+                return ssa_rg_max(lower, ssa_rg_mul(st, left_floor, right_floor))
+    # A signed checked v +/- constant can constrain v at a guarded use.
+    guard: int = ssa_rg_first(st, b)
+    hops: int = 0
+    while guard >= 0 and hops < SSA_RG_HOPS:
+        cmp_at: int = f.arg_at[st.cond_v[guard]]
+        for side2 in range(2):
+            expr: int = f.pool[cmp_at + side2]
+            kind: int = f.op[expr]
+            if f.ty[expr] == SSA_T_I64 and (kind == SSA_ADD or kind == SSA_SUB):
+                expr_at: int = f.arg_at[expr]
+                delta: int = f.pool[expr_at + 1]
+                if f.pool[expr_at] == v and f.op[delta] == SSA_CONST:
+                    relation: int = ssa_rg_guard(f, st, guard, expr)
+                    bound: int = st.rlo
+                    if (relation == SSA_GT or relation == SSA_GE or relation == SSA_EQ) and st.has[bound] != 0:
+                        floor: int = st.lo[bound]
+                        if relation == SSA_GT:
+                            floor = ssa_rg_add(st, floor, 1)
+                        if kind == SSA_ADD:
+                            lower = ssa_rg_max(lower, ssa_rg_sub(st, floor, f.imm[delta]))
+                        else:
+                            lower = ssa_rg_max(lower, ssa_rg_add(st, floor, f.imm[delta]))
+        guard = st.cup[guard]
+        hops += 1
+    return lower
+
+
+def ssa_range_apply(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt, str_len: int, str_index: int, str_index_valid: int) -> bool:
+    """Uses the intervals (see the head of this file). Matching runtime labels
+    enable the additional collection proofs; pass -1 to disable them.
+    Returns True when something changed."""
+    did: bool = False
+    r: int = 0
+    while r < len(c.rpo):
+        b: int = c.rpo[r]
+        i: int = f.b_head[b]
+        while i >= 0:
+            op: int = f.op[i]
+            at: int = f.arg_at[i]
+            if (op == SSA_ADD or op == SSA_SUB or op == SSA_MUL) and f.aux[i] == 0:
+                ssa_rg_at(f, st, f.pool[at], b)
+                alo: int = st.rlo
+                ahi: int = st.rhi
+                ok: bool = st.rok
+                ssa_rg_at(f, st, f.pool[at + 1], b)
+                if ok and st.rok and ssa_rg_fits_add(st, op, alo, ahi, st.rlo, st.rhi):
+                    f.aux[i] = 1
+                    st.n_ovf += 1
+                    did = True
+            elif op == SSA_NEG and f.aux[i] == 0:
+                ssa_rg_at(f, st, f.pool[at], b)
+                if st.rok and st.rlo > st.mn:
+                    f.aux[i] = 1
+                    st.n_ovf += 1
+                    did = True
+            elif op == SSA_SHL and f.aux[i] == 0:
+                cnt: int = f.pool[at + 1]
+                if f.op[cnt] == SSA_CONST and f.imm[cnt] >= 0 and f.imm[cnt] <= 62:
+                    m: int = 1
+                    k: int = 0
+                    while k < f.imm[cnt]:
+                        m = m * 2
+                        k += 1
+                    ssa_rg_at(f, st, f.pool[at], b)
+                    if st.rok and ssa_rg_fits_add(st, SSA_MUL, st.rlo, st.rhi, m, m):
+                        f.aux[i] = 1
+                        st.n_ovf += 1
+                        did = True
+            elif (op == SSA_DIV or op == SSA_MOD) and f.aux[i] == 0:
+                # ONO-OPT-DIV32: a non-constant divisor (ssa_div.tg handles a suitable
+                # constant one on its own). When both operands are proven non-negative
+                # and below 2**31, a 32-bit unsigned `div` already gives the exact same
+                # quotient and remainder as the 64-bit signed `idiv` x64_emit.tg would
+                # otherwise emit, so mark it for the guardless fast path there.
+                ssa_rg_at(f, st, f.pool[at], b)
+                xlo: int = st.rlo
+                xhi: int = st.rhi
+                xok: bool = st.rok
+                ssa_rg_at(f, st, f.pool[at + 1], b)
+                if xok and st.rok and xlo >= 0 and xhi < 2147483648 and st.rlo >= 0 and st.rhi < 2147483648:
+                    f.aux[i] = 2
+                    st.n_ovf += 1
+                    did = True
+            elif op == SSA_IDXFIX:
+                if ssa_rg_index_floor(f, st, f.pool[at], b, 5) >= 0:
+                    o.repl[i] = f.pool[at]
+                    f.op[i] = SSA_NOP
+                    st.n_fix += 1
+                    did = True
+            elif op == SSA_BOUNDCHK:
+                ix: int = f.pool[at]
+                if o.repl[ix] >= 0:
+                    ix = o.repl[ix]
+                length: int = f.pool[at + 1]
+                ssa_rg_at(f, st, ix, b)
+                if st.rok and st.rlo >= 0:
+                    below: bool = ssa_rg_below(f, c, st, o, ix, length, b)
+                    if not below and str_len >= 0 and f.op[length] == SSA_LOAD and f.imm[length] == 8:
+                        below = ssa_rg_access_bound(f, c, st, ix, b, length, f.pool[f.arg_at[length]], -1)
+                    if below:
+                        offset: int = -1
+                        if f.op[length] == SSA_LOAD and f.aux[length] == SSA_LOAD_PACKED_FILE_LENGTH:
+                            offset = ssa_rg_offset(f, ix)
+                        if offset >= 0 and f.aux[ix] == 0:
+                            # The witness must hold at the add's definition,
+                            # where its overflow trap could originally fire.
+                            if ssa_rg_offset_lt(f, c, st, o, f.pool[f.arg_at[ix]], f.imm[offset], length, f.blk[ix], 2):
+                                f.aux[ix] = 1
+                                st.n_ovf += 1
+                        f.op[i] = SSA_NOP
+                        st.n_bound += 1
+                        did = True
+            elif op == SSA_CALL and str_index >= 0 and f.imm[i] == str_index:
+                sx: int = f.pool[at + 1]
+                ssa_rg_at(f, st, sx, b)
+                if st.rok and st.rlo >= 0 and ssa_rg_access_bound(f, c, st, sx, b, i, f.pool[at], str_len):
+                    f.imm[i] = str_index_valid
+                    f.aux[i] = ssa_name_id(f, "rt.str_index_valid")
+                    st.n_bound += 1
+                    did = True
+            elif op >= SSA_EQ and op <= SSA_GE:
+                ssa_rg_at(f, st, f.pool[at], b)
+                xlo: int = st.rlo
+                xhi: int = st.rhi
+                ok2: bool = st.rok
+                ssa_rg_at(f, st, f.pool[at + 1], b)
+                if ok2 and st.rok:
+                    ylo: int = st.rlo
+                    yhi: int = st.rhi
+                    res: int = -1
+                    if op == SSA_LT:
+                        if xhi < ylo:
+                            res = 1
+                        elif xlo >= yhi:
+                            res = 0
+                    elif op == SSA_LE:
+                        if xhi <= ylo:
+                            res = 1
+                        elif xlo > yhi:
+                            res = 0
+                    elif op == SSA_GT:
+                        if xlo > yhi:
+                            res = 1
+                        elif xhi <= ylo:
+                            res = 0
+                    elif op == SSA_GE:
+                        if xlo >= yhi:
+                            res = 1
+                        elif xhi < ylo:
+                            res = 0
+                    elif xhi < ylo or xlo > yhi:
+                        if op == SSA_EQ:
+                            res = 0
+                        else:
+                            res = 1
+                    if res >= 0:
+                        f.op[i] = SSA_CONST
+                        f.imm[i] = res
+                        f.arg_n[i] = 0
+                        did = True
+            i = f.nxt[i]
+        r += 1
+    if did:
+        ssa_opt_rewrite(f, o)
+    return did

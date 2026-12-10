@@ -1,0 +1,523 @@
+"""A32 file runtime for Android Bionic and static Linux probes."""
+
+from armv7_asm import Armv7Asm, ARM32_AL, ARM32_EQ, ARM32_GE, ARM32_GT, ARM32_HI, ARM32_HS, ARM32_LT, ARM32_NE
+from armv7_asm import ARM32_ADD, ARM32_RSB, ARM32_SUB
+from armv7_heap import Armv7Heap, ARM32_ALLOC_MAX
+from armv7_list import ARM32_LIST_MAX
+from armv7_text_header import armv7_text_allocation_size, armv7_emit_text_header
+from win_runtime import TargetEnv, WIN_TAG_STR, WIN_TAG_LIST
+
+
+class Armv7Files:
+    """Entrypoints, import addresses and target diagnostics for file operations."""
+
+    code: int
+    slots: list[int]
+    errno: int
+    fail: int
+    path_copy: int
+    opening: int
+    open_fd: int
+    close_fd: int
+    read_fd: int
+    write_fd: int
+    seek_fd: int
+    chmod_fd: int
+    read_all: int
+    write_all: int
+    write_path: int
+
+    def __init__(self, a: Armv7Asm, code: int, slots: list[int], errno: int, fail: int, path_copy: int) -> None:
+        """Reserve runtime labels. Empty slots select the Linux syscall path."""
+        self.code = code
+        self.slots = slots
+        self.errno = errno
+        self.fail = fail
+        self.path_copy = path_copy
+        self.opening = a.new_label()
+        self.open_fd = a.new_label()
+        self.close_fd = a.new_label()
+        self.read_fd = a.new_label()
+        self.write_fd = a.new_label()
+        self.seek_fd = a.new_label()
+        self.chmod_fd = a.new_label()
+        self.read_all = a.new_label()
+        self.write_all = a.new_label()
+        self.write_path = a.new_label()
+
+
+def armv7_emit_files(a: Armv7Asm, e: TargetEnv, files: Armv7Files, heap: Armv7Heap) -> None:
+    """Emit UTF-8 paths, retrying descriptor I/O and file-to-list conversions."""
+    raw_read: int = a.new_label()
+    tag_text: int = a.new_label()
+    labels: list[int] = [files.open_fd, files.close_fd, files.read_fd, files.write_fd]
+    syscalls: list[int] = [322, 6, 3, 4]  # openat, close, read, write
+    for i in range(len(labels)):
+        slot: int = files.slots[i] if len(files.slots) != 0 else 0
+        _emit_posix(a, files, labels[i], syscalls[i], slot)
+    _emit_seek(a, files)
+    if e.l_fs_write_executable != 0:
+        chmod_slot: int = files.slots[5] if len(files.slots) != 0 else 0
+        _emit_posix(a, files, files.chmod_fd, 94, chmod_slot)
+    else:
+        a.bind(files.chmod_fd)
+    _emit_open(a, files, heap)
+    _emit_transfer(a, files.read_all, files.read_fd)
+    _emit_transfer(a, files.write_all, files.write_fd)
+    _emit_exists(a, e, files)
+    _emit_read(a, e, files, heap, raw_read, tag_text)
+    _emit_write(a, e, files)
+    _emit_read_bytes(a, e, files, heap, raw_read)
+    _emit_write_bytes(a, e, files, heap)
+    armv7_emit_text_header(a, tag_text)
+
+
+def _emit_posix(a: Armv7Asm, files: Armv7Files, label: int, number: int, slot: int) -> None:
+    a.bind(label)
+    if slot == 0:
+        a.stack_words(4224, False)  # r7 and r12 keep SP aligned.
+        a.mov_bits(7, u32(number))
+        a.svc(0)
+        a.stack_words(4224, True)
+        a.ret()
+    else:
+        a.enter(0)
+        a.call_slot(files.code, slot)
+        done: int = a.new_label()
+        a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+        a.branch(done, ARM32_GE)
+        _negative_errno(a, files)
+        a.bind(done)
+        a.leave()
+
+
+def _negative_errno(a: Armv7Asm, files: Armv7Files) -> None:
+    a.call_slot(files.code, files.errno)
+    a.mem32(0, 0, 0, False)
+    a.alu_byte(ARM32_RSB, 0, 0, 0)
+
+
+def _emit_seek(a: Armv7Asm, files: Armv7Files) -> None:
+    # The internal operation seeks to an absolute boundary with offset zero.
+    a.bind(files.seek_fd)
+    if len(files.slots) == 0:
+        a.stack_words(4224, False)
+        a.alu_byte(ARM32_ADD, 2, 1, 0)
+        a.mov_byte(1, 0)
+        a.mov_byte(7, 19)  # lseek; EOVERFLOW on a position outside signed off_t.
+        a.svc(0)
+        a.stack_words(4224, True)
+        a.ret()
+    else:
+        a.enter(8)
+        a.mem32(1, 13, 0, True)  # lseek64(int fd, off64_t offset, int whence)
+        a.mov_byte(2, 0)
+        a.mov_byte(3, 0)
+        a.call_slot(files.code, files.slots[4])
+        error: int = a.new_label()
+        too_large: int = a.new_label()
+        a.alu_byte(ARM32_SUB, 12, 1, 0, True)
+        a.branch(error, ARM32_LT)
+        a.branch(too_large, ARM32_NE)
+        a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+        a.branch(too_large, ARM32_LT)
+        a.leave()
+        a.bind(error)
+        _negative_errno(a, files)
+        a.leave()
+        a.bind(too_large)
+        _negative(a, 27)  # EFBIG; the runtime objects have a signed A32 size limit.
+        a.leave()
+
+
+def _negative(a: Armv7Asm, value: int) -> None:
+    a.mov_byte(0, value)
+    a.alu_byte(ARM32_RSB, 0, 0, 0)
+
+
+def _retry_eintr(a: Armv7Asm, target: int) -> None:
+    a.alu_byte(ARM32_ADD, 12, 0, 4, True)
+    a.branch(target, ARM32_EQ)
+
+
+def armv7_emit_path_copy(a: Armv7Asm, entry: int, heap: Armv7Heap) -> None:
+    """Copy a path with a terminal NUL. Return a block for heap.free, or zero."""
+    failed: int = a.new_label()
+    copy: int = a.new_label()
+    path_done: int = a.new_label()
+    bad_path: int = a.new_label()
+    a.bind(entry)
+    a.enter(8)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(failed, ARM32_EQ)
+    a.mem32(0, 13, 0, True)
+    a.mem32(0, 0, 8, False)
+    a.alu_byte(ARM32_ADD, 0, 0, 1)
+    a.mov_byte(1, 0)
+    a.branch(heap.try_alloc, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(failed, ARM32_EQ)
+    a.mem32(0, 13, 4, True)
+    a.mem32(2, 13, 0, False)
+    a.mem32(3, 2, 8, False)
+    a.alu_byte(ARM32_ADD, 2, 2, 16)
+    a.bind(copy)
+    a.alu_byte(ARM32_SUB, 12, 3, 0, True)
+    a.branch(path_done, ARM32_EQ)
+    a.load_byte(1, 2)
+    a.alu_byte(ARM32_SUB, 12, 1, 0, True)
+    a.branch(bad_path, ARM32_EQ)
+    a.store_byte(1, 0)
+    a.alu_byte(ARM32_ADD, 0, 0, 1)
+    a.alu_byte(ARM32_ADD, 2, 2, 1)
+    a.alu_byte(ARM32_SUB, 3, 3, 1)
+    a.branch(copy)
+    a.bind(path_done)
+    a.mov_byte(1, 0)
+    a.store_byte(1, 0)
+    a.mem32(0, 13, 4, False)
+    a.leave()
+    a.bind(bad_path)
+    a.mem32(0, 13, 4, False)
+    a.branch(heap.free, ARM32_AL, True)
+    a.bind(failed)
+    a.mov_byte(0, 0)
+    a.leave()
+
+
+def _emit_open(a: Armv7Asm, files: Armv7Files, heap: Armv7Heap) -> None:
+    # r0 is the source string; r1 selects O_RDONLY or O_WRONLY | O_CREAT | O_TRUNC.
+    allocate_fail: int = a.new_label()
+    open_again: int = a.new_label()
+    a.bind(files.opening)
+    a.enter(16)
+    a.mem32(1, 13, 4, True)
+    a.branch(files.path_copy, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(allocate_fail, ARM32_EQ)
+    a.mem32(0, 13, 8, True)
+    a.bind(open_again)
+    _negative(a, 100)  # AT_FDCWD
+    a.mem32(1, 13, 8, False)
+    a.mov_bits(2, u32(524288))  # O_CLOEXEC
+    a.mem32(3, 13, 4, False)
+    read_only: int = a.new_label()
+    a.alu_byte(ARM32_SUB, 12, 3, 0, True)
+    a.branch(read_only, ARM32_EQ)
+    a.mov_bits(2, u32(524865))  # O_CLOEXEC | O_WRONLY | O_CREAT | O_TRUNC
+    a.bind(read_only)
+    a.mov_bits(3, u32(438))  # 0666 before umask.
+    a.branch(files.open_fd, ARM32_AL, True)
+    _retry_eintr(a, open_again)
+    a.mem32(0, 13, 12, True)
+    a.mem32(0, 13, 8, False)
+    a.branch(heap.free, ARM32_AL, True)
+    a.mem32(0, 13, 12, False)
+    a.leave()
+    a.bind(allocate_fail)
+    _negative(a, 12)
+    a.leave()
+
+
+def _emit_transfer(a: Armv7Asm, label: int, operation: int) -> None:
+    # r0 = fd, r1 = cursor, r2 = bytes remaining. A zero-byte partial transfer is a failure.
+    loop: int = a.new_label()
+    advance: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(label)
+    a.enter(16)
+    a.pair32(0, 13, 0, True)
+    a.mem32(2, 13, 8, True)
+    a.bind(loop)
+    a.mem32(2, 13, 8, False)
+    a.alu_byte(ARM32_SUB, 12, 2, 0, True)
+    a.branch(done, ARM32_EQ)
+    a.pair32(0, 13, 0, False)
+    a.branch(operation, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(advance, ARM32_GT)
+    _retry_eintr(a, loop)
+    _negative(a, 5)
+    a.leave()
+    a.bind(advance)
+    a.mem32(1, 13, 4, False)
+    a.mem32(2, 13, 8, False)
+    a.alu(ARM32_ADD, 1, 1, 0, False)
+    a.alu(ARM32_SUB, 2, 2, 0, False)
+    a.mem32(1, 13, 4, True)
+    a.mem32(2, 13, 8, True)
+    a.branch(loop)
+    a.bind(done)
+    a.mov_byte(0, 0)
+    a.leave()
+
+
+def _emit_exists(a: Armv7Asm, e: TargetEnv, files: Armv7Files) -> None:
+    missing: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_fs_exists)
+    a.enter(0)
+    a.mov_byte(1, 0)
+    a.branch(files.opening, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(missing, ARM32_LT)
+    a.branch(files.close_fd, ARM32_AL, True)
+    a.mov_byte(0, 1)
+    a.branch(done)
+    a.bind(missing)
+    a.mov_byte(0, 0)
+    a.bind(done)
+    a.mov_byte(1, 0)
+    a.leave()
+
+
+def _emit_read(a: Armv7Asm, e: TargetEnv, files: Armv7Files, heap: Armv7Heap, raw_read: int, tag_text: int) -> None:
+    start: int = a.new_label()
+    size: int = a.new_label()
+    rewind: int = a.new_label()
+    close_failed: int = a.new_label()
+    release: int = a.new_label()
+    plain: int = a.new_label()
+    allocate: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_fs_read_text)
+    a.mov_byte(2, 1)
+    a.branch(start)
+    a.bind(raw_read)
+    a.mov_byte(2, 0)
+    a.bind(start)
+    a.enter(16)
+    a.mem32(2, 13, 12, True)
+    a.mov_byte(1, 0)
+    a.mem32(1, 13, 8, True)  # No result buffer until allocation succeeds.
+    a.branch(files.opening, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(files.fail, ARM32_LT)
+    a.mem32(0, 13, 0, True)
+    a.bind(size)
+    a.mem32(0, 13, 0, False)
+    a.mov_byte(1, 2)
+    a.branch(files.seek_fd, ARM32_AL, True)
+    _retry_eintr(a, size)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(close_failed, ARM32_LT)
+    a.mov_bits(12, u32(ARM32_ALLOC_MAX - 16))
+    a.cmp(0, 12)
+    a.branch(close_failed, ARM32_HI)
+    a.mem32(0, 13, 4, True)
+    a.bind(rewind)
+    a.mem32(0, 13, 0, False)
+    a.mov_byte(1, 0)
+    a.branch(files.seek_fd, ARM32_AL, True)
+    _retry_eintr(a, rewind)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(close_failed, ARM32_LT)
+    a.mem32(0, 13, 4, False)
+    a.mem32(1, 13, 12, False)
+    a.alu_byte(ARM32_SUB, 12, 1, 0, True)
+    a.branch(plain, ARM32_EQ)
+    armv7_text_allocation_size(a)
+    a.branch(allocate)
+    a.bind(plain)
+    a.alu_byte(ARM32_ADD, 0, 0, 16)
+    a.bind(allocate)
+    a.mov_byte(1, 0)
+    a.branch(heap.try_alloc, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(close_failed, ARM32_EQ)
+    a.mem32(0, 13, 8, True)
+    a.mov_byte(12, WIN_TAG_STR)
+    a.mem32(12, 0, 0, True)
+    a.mem32(2, 13, 4, False)
+    a.mem32(2, 0, 8, True)
+    a.alu_byte(ARM32_ADD, 1, 0, 16)
+    a.mem32(0, 13, 0, False)
+    a.branch(files.read_all, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(close_failed, ARM32_LT)
+    a.mem32(0, 13, 0, False)
+    a.branch(files.close_fd, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(release, ARM32_LT)
+    a.mem32(0, 13, 8, False)
+    a.mem32(2, 13, 12, False)
+    a.alu_byte(ARM32_SUB, 12, 2, 0, True)
+    a.branch(done, ARM32_EQ)
+    a.branch(tag_text, ARM32_AL, True)
+    a.bind(done)
+    a.mov_byte(1, 0)
+    a.leave()
+    a.bind(close_failed)
+    a.mem32(0, 13, 0, False)
+    a.branch(files.close_fd, ARM32_AL, True)
+    a.bind(release)
+    a.mem32(0, 13, 8, False)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(files.fail, ARM32_EQ)
+    a.branch(heap.free, ARM32_AL, True)
+    a.branch(files.fail)
+
+
+def _emit_write(a: Armv7Asm, e: TargetEnv, files: Armv7Files) -> None:
+    a.bind(e.l_fs_write_text)
+    a.enter(0)
+    a.alu_byte(ARM32_SUB, 12, 2, 0, True)
+    a.branch(files.fail, ARM32_EQ)
+    a.mem32(3, 2, 8, False)
+    a.alu_byte(ARM32_ADD, 2, 2, 16)
+    if e.l_fs_write_executable != 0:
+        a.mov_byte(12, 0)
+    a.branch(files.write_path, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(files.fail, ARM32_LT)
+    a.mov_byte(1, 0)
+    a.leave()
+
+    # r0 = path, r2 = payload, r3 = length, r12 = executable mode flag.
+    done: int = a.new_label()
+    a.bind(files.write_path)
+    a.enter(24)
+    if e.l_fs_write_executable != 0:
+        a.mem32(12, 13, 16, True)
+    a.pair32(2, 13, 0, True)
+    a.mov_byte(1, 1)
+    a.branch(files.opening, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(done, ARM32_LT)
+    a.mem32(0, 13, 8, True)
+    a.pair32(2, 13, 0, False)
+    a.alu_byte(ARM32_ADD, 1, 2, 0)
+    a.alu_byte(ARM32_ADD, 2, 3, 0)
+    a.branch(files.write_all, ARM32_AL, True)
+    if e.l_fs_write_executable != 0:
+        close: int = a.new_label()
+        a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+        a.branch(close, ARM32_LT)
+        a.mem32(12, 13, 16, False)
+        a.alu_byte(ARM32_SUB, 12, 12, 0, True)
+        a.branch(close, ARM32_EQ)
+        a.mem32(0, 13, 8, False)
+        a.mov_bits(1, u32(448))  # 0700: private executable.
+        a.branch(files.chmod_fd, ARM32_AL, True)
+        a.bind(close)
+    a.mem32(0, 13, 12, True)
+    a.mem32(0, 13, 8, False)
+    a.branch(files.close_fd, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(done, ARM32_LT)
+    a.mem32(0, 13, 12, False)
+    a.bind(done)
+    a.leave()
+
+
+def _emit_read_bytes(a: Armv7Asm, e: TargetEnv, files: Armv7Files, heap: Armv7Heap, raw_read: int) -> None:
+    loop: int = a.new_label()
+    cleanup: int = a.new_label()
+    a.bind(e.l_fs_read_bytes)
+    a.enter(16)
+    a.branch(raw_read, ARM32_AL, True)
+    a.mem32(0, 13, 0, True)
+    a.mov_byte(1, 0)
+    a.mem32(1, 13, 4, True)
+    a.mem32(0, 0, 8, False)
+    a.mov_bits(12, u32(ARM32_LIST_MAX))
+    a.cmp(0, 12)
+    a.branch(cleanup, ARM32_HI)
+    a.mem32(0, 13, 8, True)
+    a.lsl(0, 0, 3)
+    a.alu_byte(ARM32_ADD, 0, 0, 32)
+    a.branch(heap.try_alloc, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(cleanup, ARM32_EQ)
+    a.mem32(0, 13, 4, True)
+    a.mov_byte(12, WIN_TAG_LIST)
+    a.mem32(12, 0, 0, True)
+    a.mem32(1, 13, 8, False)
+    a.mem32(1, 0, 8, True)
+    a.mem32(1, 0, 16, True)
+    a.alu_byte(ARM32_ADD, 3, 0, 32)
+    a.mem32(3, 0, 24, True)
+    a.mem32(2, 13, 0, False)
+    a.alu_byte(ARM32_ADD, 2, 2, 16)
+    a.bind(loop)
+    a.alu_byte(ARM32_SUB, 12, 1, 0, True)
+    a.branch(cleanup, ARM32_EQ)
+    a.load_byte(12, 2)
+    a.mem32(12, 3, 0, True)
+    a.alu_byte(ARM32_ADD, 2, 2, 1)
+    a.alu_byte(ARM32_ADD, 3, 3, 8)
+    a.alu_byte(ARM32_SUB, 1, 1, 1)
+    a.branch(loop)
+    a.bind(cleanup)
+    a.mem32(0, 13, 0, False)
+    a.branch(heap.free, ARM32_AL, True)
+    a.mem32(0, 13, 4, False)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(files.fail, ARM32_EQ)
+    a.mov_byte(1, 0)
+    a.leave()
+
+
+def _emit_write_bytes(a: Armv7Asm, e: TargetEnv, files: Armv7Files, heap: Armv7Heap) -> None:
+    loop: int = a.new_label()
+    emit: int = a.new_label()
+    invalid: int = a.new_label()
+    cleanup: int = a.new_label()
+    a.bind(e.l_fs_write_bytes)
+    if e.l_fs_write_executable != 0:
+        bytes_entry: int = a.new_label()
+        a.mov_byte(12, 0)
+        a.branch(bytes_entry)
+        a.bind(e.l_fs_write_executable)
+        a.mov_byte(12, 1)
+        a.bind(bytes_entry)
+    a.enter(24)
+    if e.l_fs_write_executable != 0:
+        a.mem32(12, 13, 16, True)
+    a.alu_byte(ARM32_SUB, 12, 2, 0, True)
+    a.branch(files.fail, ARM32_EQ)
+    a.mem32(0, 13, 0, True)
+    a.mem32(2, 13, 4, True)
+    a.mem32(0, 2, 8, False)
+    a.mov_byte(1, 0)
+    a.branch(heap.try_alloc, ARM32_AL, True)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(files.fail, ARM32_EQ)
+    a.mem32(0, 13, 8, True)
+    a.mem32(2, 13, 4, False)
+    a.mem32(3, 2, 8, False)
+    a.mem32(3, 13, 12, True)
+    a.mem32(2, 2, 24, False)
+    a.bind(loop)
+    a.alu_byte(ARM32_SUB, 12, 3, 0, True)
+    a.branch(emit, ARM32_EQ)
+    a.mem32(1, 2, 4, False)
+    a.alu_byte(ARM32_SUB, 12, 1, 0, True)
+    a.branch(invalid, ARM32_NE)
+    a.mem32(1, 2, 0, False)
+    a.alu_byte(ARM32_SUB, 12, 1, 255, True)
+    a.branch(invalid, ARM32_HI)
+    a.store_byte(1, 0)
+    a.alu_byte(ARM32_ADD, 0, 0, 1)
+    a.alu_byte(ARM32_ADD, 2, 2, 8)
+    a.alu_byte(ARM32_SUB, 3, 3, 1)
+    a.branch(loop)
+    a.bind(emit)
+    a.mem32(0, 13, 0, False)
+    a.mem32(2, 13, 8, False)
+    a.mem32(3, 13, 12, False)
+    if e.l_fs_write_executable != 0:
+        a.mem32(12, 13, 16, False)
+    a.branch(files.write_path, ARM32_AL, True)
+    a.branch(cleanup)
+    a.bind(invalid)
+    _negative(a, 22)
+    a.bind(cleanup)
+    a.mem32(0, 13, 12, True)
+    a.mem32(0, 13, 8, False)
+    a.branch(heap.free, ARM32_AL, True)
+    a.mem32(0, 13, 12, False)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(files.fail, ARM32_LT)
+    a.mov_byte(1, 0)
+    a.leave()

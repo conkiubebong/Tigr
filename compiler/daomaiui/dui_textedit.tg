@@ -1,0 +1,562 @@
+# DaomaiUI core: single-line text-edit state machine. No drawing, no layout,
+# no platform calls: its inputs are key events, committed text and caret
+# placements; its outputs are the new string, the caret, the selection and a
+# few request flags (copy / paste / submit / cancel) that `Ui.text_edit`
+# forwards to `UiOutput`. Testable on its own (test_dui_textedit.tg).
+# Importing this module runs nothing. See DESIGN.md 8.1 (phase I1).
+#
+# Positions are CODE-POINT indices: 0 = before the first code point,
+# len(text) = after the last. A Tigr `str` is indexed by code point, so
+# precomposed Vietnamese ("chào bạn") edits correctly: one key press moves or
+# deletes one visible character. Decomposed sequences (base letter + combining
+# mark) are two caret stops until grapheme clusters arrive (phase I4).
+
+from dui_types import DUI_MOD_SHIFT, DUI_MOD_CTRL, DUI_MOD_CMD, DUI_KEY_ENTER, DUI_KEY_ESCAPE, DUI_KEY_BACKSPACE, DUI_KEY_DELETE, DUI_KEY_LEFT, DUI_KEY_RIGHT, DUI_KEY_UP, DUI_KEY_DOWN, DUI_KEY_HOME, DUI_KEY_END
+
+# Kind of the last modifying operation (consecutive typing is one undo step).
+_DUI_TE_OP_NONE = 0
+_DUI_TE_OP_TYPE = 1
+_DUI_TE_OP_OTHER = 2
+
+_DUI_TE_UNDO_MAX = 200
+
+# Letter keys used by the editing chords (upper-case ASCII, see dui_types).
+_DUI_TE_KEY_A = 65
+_DUI_TE_KEY_C = 67
+_DUI_TE_KEY_V = 86
+_DUI_TE_KEY_X = 88
+_DUI_TE_KEY_Y = 89
+_DUI_TE_KEY_Z = 90
+
+
+def dui_te_clean(s: str) -> str:
+    """Text as a single-line field accepts it: line breaks and tabs become a
+    space, other control characters (below 32, and 127) are dropped."""
+    out = ""
+    for ch in s:
+        cp = ord(ch)
+        if cp == 10 or cp == 9:
+            out = out + " "
+        elif cp >= 32 and cp != 127:
+            out = out + ch
+    return out
+
+
+def dui_te_is_word_cp(cp: int) -> bool:
+    """True for code points that belong to a word for Ctrl+Left/Right:
+    ASCII letters, digits and '_', and everything outside ASCII (so accented
+    Vietnamese letters never split a word)."""
+    if cp >= 128:
+        return True
+    if cp >= 48 and cp <= 57:
+        return True
+    if cp >= 65 and cp <= 90:
+        return True
+    if cp >= 97 and cp <= 122:
+        return True
+    return cp == 95
+
+
+def _dui_te_cp_at(text: str, i: int) -> int:
+    return ord(text[i:i + 1])
+
+
+def dui_te_prev_word(text: str, i: int) -> int:
+    """Caret stop at the start of the word before position `i`."""
+    j = i
+    while j > 0 and not dui_te_is_word_cp(_dui_te_cp_at(text, j - 1)):
+        j -= 1
+    while j > 0 and dui_te_is_word_cp(_dui_te_cp_at(text, j - 1)):
+        j -= 1
+    return j
+
+
+def dui_te_next_word(text: str, i: int) -> int:
+    """Caret stop at the end of the word after position `i`."""
+    n = len(text)
+    j = i
+    while j < n and not dui_te_is_word_cp(_dui_te_cp_at(text, j)):
+        j += 1
+    while j < n and dui_te_is_word_cp(_dui_te_cp_at(text, j)):
+        j += 1
+    return j
+
+
+class UiTextEdit:
+    """Editing state of ONE text field (the focused one; `owner` is its
+    widget id, 0 when no field is being edited).
+
+    Drive it with `key`, `text_input`, `set_cursor`; read `text`, `cursor`,
+    `anchor`. The flags in the second group are outputs of the calls made
+    since the last `begin_batch()`."""
+
+    owner: int
+    text: str
+    cursor: int              # caret position, 0..len(text)
+    anchor: int              # other end of the selection; == cursor: none
+    scroll_px: int           # horizontal scroll of the field, pixels
+    max_len: int             # 0 = unlimited; else the most code points kept
+
+    changed: bool            # the text changed
+    moved: bool              # the caret or selection changed (restart blink)
+    submitted: bool          # Enter
+    cancelled: bool          # Escape
+    copy_requested: bool     # put `copy_text` on the clipboard
+    copy_text: str
+    paste_requested: bool    # deliver the clipboard as text next frame
+
+    undo_text: list[str]
+    undo_cur: list[int]
+    redo_text: list[str]
+    redo_cur: list[int]
+    last_op: int
+    # --- ONO-0446: checkpoint of one edit, for validators that refuse it ---
+    ck_text: str
+    ck_cur: int
+    ck_anchor: int
+    ck_undo_n: int
+    ck_op: int
+
+    def __init__(self):
+        self.ck_text = ""
+        self.ck_cur = 0
+        self.ck_anchor = 0
+        self.ck_undo_n = 0
+        self.ck_op = 0
+        self.owner = 0
+        self.text = ""
+        self.cursor = 0
+        self.anchor = 0
+        self.scroll_px = 0
+        self.max_len = 0
+        self.changed = False
+        self.moved = False
+        self.submitted = False
+        self.cancelled = False
+        self.copy_requested = False
+        self.copy_text = ""
+        self.paste_requested = False
+        self.undo_text = []
+        self.undo_cur = []
+        self.redo_text = []
+        self.redo_cur = []
+        self.last_op = 0
+
+    # -------------------------------------------------------- lifecycle ---
+
+    def _clear_history(self):
+        ut: list[str] = []
+        self.undo_text = ut
+        uc: list[int] = []
+        self.undo_cur = uc
+        rt: list[str] = []
+        self.redo_text = rt
+        rc: list[int] = []
+        self.redo_cur = rc
+        self.last_op = _DUI_TE_OP_NONE
+
+    def focus(self, owner: int, text: str, select_all: bool):
+        """Start editing `text` for widget `owner`. The caret goes to the end;
+        `select_all` selects everything (keyboard focus), else nothing."""
+        self.owner = owner
+        self.text = text
+        self.cursor = len(text)
+        self.anchor = self.cursor
+        if select_all:
+            self.anchor = 0
+        self.scroll_px = 0
+        self.max_len = 0
+        self._clear_history()
+        self.begin_batch()
+        self.moved = True
+
+    def blur(self):
+        """Stop editing (the field lost focus)."""
+        self.owner = 0
+        self.anchor = self.cursor
+        self.scroll_px = 0
+        self._clear_history()
+
+    def sync(self, text: str):
+        """The application passed `text` as the field's value this frame. If
+        it differs from what the editor holds (the application changed it),
+        adopt it, keep the caret in range and drop the undo history."""
+        if text != self.text:
+            self.text = text
+            n = len(text)
+            if self.cursor > n:
+                self.cursor = n
+            if self.anchor > n:
+                self.anchor = n
+            self._clear_history()
+
+    def begin_batch(self):
+        """Clear the output flags before feeding one frame's events."""
+        self.changed = False
+        self.moved = False
+        self.submitted = False
+        self.cancelled = False
+        self.copy_requested = False
+        self.copy_text = ""
+        self.paste_requested = False
+
+    # -------------------------------------------------------- selection ---
+
+    def has_selection(self) -> bool:
+        return self.cursor != self.anchor
+
+    def sel_start(self) -> int:
+        if self.anchor < self.cursor:
+            return self.anchor
+        return self.cursor
+
+    def sel_end(self) -> int:
+        if self.anchor > self.cursor:
+            return self.anchor
+        return self.cursor
+
+    def selected_text(self) -> str:
+        a = self.sel_start()
+        b = self.sel_end()
+        return self.text[a:b]
+
+    def set_cursor(self, pos: int, extend: bool):
+        """Move the caret to `pos` (clamped). `extend` keeps the anchor, so
+        the selection grows or shrinks (Shift+arrow, mouse drag)."""
+        p = pos
+        n = len(self.text)
+        if p < 0:
+            p = 0
+        if p > n:
+            p = n
+        if p != self.cursor or ((not extend) and self.anchor != p):
+            self.moved = True
+        self.cursor = p
+        if not extend:
+            self.anchor = p
+        self.last_op = _DUI_TE_OP_NONE
+
+    def select_all(self):
+        self.anchor = 0
+        self.cursor = len(self.text)
+        self.moved = True
+        self.last_op = _DUI_TE_OP_NONE
+
+    def select_word(self, pos: int):
+        """Select the word at caret stop `pos` (a double click): the run of
+        word code points (`dui_te_is_word_cp`) that contains the code point
+        after `pos`, else the one that ends at `pos`; when neither side is
+        a word, the single code point after `pos` (before it at the end).
+        The anchor goes to the start, the caret to the end."""
+        n = len(self.text)
+        if n == 0:
+            return
+        p = pos
+        if p < 0:
+            p = 0
+        if p > n:
+            p = n
+        a = p
+        b = p
+        if p < n and dui_te_is_word_cp(_dui_te_cp_at(self.text, p)):
+            while a > 0 and dui_te_is_word_cp(_dui_te_cp_at(self.text, a - 1)):
+                a -= 1
+            while b < n and dui_te_is_word_cp(_dui_te_cp_at(self.text, b)):
+                b += 1
+        elif p > 0 and dui_te_is_word_cp(_dui_te_cp_at(self.text, p - 1)):
+            while a > 0 and dui_te_is_word_cp(_dui_te_cp_at(self.text, a - 1)):
+                a -= 1
+        elif p < n:
+            b = p + 1
+        else:
+            a = p - 1
+        self.anchor = a
+        self.cursor = b
+        self.moved = True
+        self.last_op = _DUI_TE_OP_NONE
+
+    def keep_visible(self, caret_px: int, total_px: int, view_px: int):
+        """Adjust `scroll_px` so the caret (at `caret_px` from the start of
+        the text, whose full advance is `total_px`) lies inside a view
+        `view_px` wide, without leaving empty space after the text."""
+        s = self.scroll_px
+        if caret_px - s > view_px:
+            s = caret_px - view_px
+        if caret_px - s < 0:
+            s = caret_px
+        if total_px - s < view_px:
+            s = total_px - view_px
+        if s < 0:
+            s = 0
+        self.scroll_px = s
+
+    # ---------------------------------------------------------- editing ---
+
+    def _snapshot(self, op: int):
+        """Record the current text for undo. A run of typing is one step."""
+        if op == _DUI_TE_OP_TYPE and self.last_op == _DUI_TE_OP_TYPE:
+            return
+        self.undo_text.append(self.text)
+        self.undo_cur.append(self.cursor)
+        if len(self.undo_text) > _DUI_TE_UNDO_MAX:
+            keep_t: list[str] = []
+            keep_c: list[int] = []
+            i = _DUI_TE_UNDO_MAX // 2
+            while i < len(self.undo_text):
+                keep_t.append(self.undo_text[i])
+                keep_c.append(self.undo_cur[i])
+                i += 1
+            self.undo_text = keep_t
+            self.undo_cur = keep_c
+        rt: list[str] = []
+        self.redo_text = rt
+        rc: list[int] = []
+        self.redo_cur = rc
+        self.last_op = op
+
+    def _replace_range(self, a: int, b: int, s: str):
+        """Replace code points [a, b) by `s`; caret after the inserted text."""
+        head = self.text[0:a]
+        tail = self.text[b:]
+        self.text = head + s + tail
+        self.cursor = a + len(s)
+        self.anchor = self.cursor
+        self.changed = True
+        self.moved = True
+
+    def insert(self, s: str):
+        """Insert `s` at the caret, replacing the selection. `s` is cleaned
+        with `dui_te_clean`; with `max_len` set, the part that does not fit
+        is dropped."""
+        t = dui_te_clean(s)
+        a = self.sel_start()
+        b = self.sel_end()
+        if self.max_len > 0:
+            room = self.max_len - (len(self.text) - (b - a))
+            if room < 0:
+                room = 0
+            if len(t) > room:
+                t = t[0:room]
+        if len(t) == 0 and a == b:
+            return
+        if len(t) == 1 and a == b:
+            self._snapshot(_DUI_TE_OP_TYPE)
+        else:
+            self._snapshot(_DUI_TE_OP_OTHER)
+            self.last_op = _DUI_TE_OP_NONE
+        self._replace_range(a, b, t)
+
+    def text_input(self, s: str):
+        """Committed text from the keyboard, an IME or a paste."""
+        self.insert(s)
+
+    def delete_selection(self) -> bool:
+        """Delete the selected text. Returns False if nothing was selected."""
+        if self.cursor == self.anchor:
+            return False
+        a = self.sel_start()
+        b = self.sel_end()
+        self._snapshot(_DUI_TE_OP_OTHER)
+        self._replace_range(a, b, "")
+        return True
+
+    def backspace(self, word: bool):
+        """Delete the selection, else the code point (or word) before the caret."""
+        if self.delete_selection():
+            return
+        if self.cursor == 0:
+            return
+        a = self.cursor - 1
+        if word:
+            a = dui_te_prev_word(self.text, self.cursor)
+        self._snapshot(_DUI_TE_OP_OTHER)
+        self._replace_range(a, self.cursor, "")
+
+    def delete_forward(self, word: bool):
+        """Delete the selection, else the code point (or word) after the caret."""
+        if self.delete_selection():
+            return
+        n = len(self.text)
+        if self.cursor >= n:
+            return
+        b = self.cursor + 1
+        if word:
+            b = dui_te_next_word(self.text, self.cursor)
+        self._snapshot(_DUI_TE_OP_OTHER)
+        self._replace_range(self.cursor, b, "")
+
+    def copy(self):
+        """Request a clipboard copy of the selection (nothing if empty)."""
+        if self.cursor != self.anchor:
+            self.copy_text = self.selected_text()
+            self.copy_requested = True
+
+    def cut(self):
+        if self.cursor != self.anchor:
+            self.copy()
+            self.delete_selection()
+
+    def paste(self):
+        """Ask for the clipboard; the back end delivers it as text input."""
+        self.paste_requested = True
+
+    def undo(self):
+        n = len(self.undo_text)
+        if n == 0:
+            return
+        self.redo_text.append(self.text)
+        self.redo_cur.append(self.cursor)
+        self.text = self.undo_text.pop()
+        self.cursor = self.undo_cur.pop()
+        self.anchor = self.cursor
+        self.changed = True
+        self.moved = True
+        self.last_op = _DUI_TE_OP_NONE
+
+    def redo(self):
+        n = len(self.redo_text)
+        if n == 0:
+            return
+        self.undo_text.append(self.text)
+        self.undo_cur.append(self.cursor)
+        self.text = self.redo_text.pop()
+        self.cursor = self.redo_cur.pop()
+        self.anchor = self.cursor
+        self.changed = True
+        self.moved = True
+        self.last_op = _DUI_TE_OP_NONE
+
+    # --- ONO-0446: checkpoint / rollback and programmatic edits ---
+    # A validating field (dui_inputs.tg) applies one event, checks the new
+    # text and, when the validator calls it invalid, rolls the edit back:
+    # text, caret, selection and the undo step it pushed are restored (a
+    # redo history cleared by the refused edit stays cleared).
+
+    def checkpoint(self):
+        self.ck_text = self.text
+        self.ck_cur = self.cursor
+        self.ck_anchor = self.anchor
+        self.ck_undo_n = len(self.undo_text)
+        self.ck_op = self.last_op
+
+    def rollback(self):
+        self.text = self.ck_text
+        self.cursor = self.ck_cur
+        self.anchor = self.ck_anchor
+        while len(self.undo_text) > self.ck_undo_n:
+            self.undo_text.pop()
+            self.undo_cur.pop()
+        self.last_op = self.ck_op
+
+    def set_text_undoable(self, text: str, cursor: int):
+        """Replace the whole text as one undo step (masked fields edit
+        position by position, outside `insert`). Caret at `cursor`, no
+        selection."""
+        if text == self.text:
+            self.set_cursor(cursor, False)
+            return
+        self._snapshot(_DUI_TE_OP_OTHER)
+        self.last_op = _DUI_TE_OP_NONE
+        self.text = text
+        n = len(text)
+        c = cursor
+        if c > n:
+            c = n
+        if c < 0:
+            c = 0
+        self.cursor = c
+        self.anchor = c
+        self.changed = True
+        self.moved = True
+
+    def set_selection(self, anchor: int, cursor: int):
+        """Select [anchor, cursor) (clamped); the caret is at `cursor`
+        (inline completion selects the completed suffix)."""
+        n = len(self.text)
+        a = anchor
+        c = cursor
+        if a < 0:
+            a = 0
+        if a > n:
+            a = n
+        if c < 0:
+            c = 0
+        if c > n:
+            c = n
+        self.anchor = a
+        self.cursor = c
+        self.moved = True
+        self.last_op = _DUI_TE_OP_NONE
+
+    # ------------------------------------------------------------- keys ---
+
+    def key(self, key: int, mods: int) -> bool:
+        """Apply one key-down event (`DUI_KEY_*` or an upper-case ASCII
+        letter, with `DUI_MOD_*` bits). Returns True if the key was used.
+
+        Left/Right (Ctrl: by word), Home/End (also Up/Down), Shift extends
+        the selection, Backspace/Delete (Ctrl: by word), Ctrl+A/C/X/V/Z/Y,
+        Shift+Ctrl+Z = redo, Shift+Delete = cut, Enter = submit, Escape =
+        cancel. Cmd counts as Ctrl."""
+        shift = (mods & DUI_MOD_SHIFT) != 0
+        ctrl = (mods & (DUI_MOD_CTRL | DUI_MOD_CMD)) != 0
+        if key == DUI_KEY_LEFT:
+            if ctrl:
+                self.set_cursor(dui_te_prev_word(self.text, self.cursor), shift)
+            elif self.cursor != self.anchor and not shift:
+                self.set_cursor(self.sel_start(), False)
+            else:
+                self.set_cursor(self.cursor - 1, shift)
+            return True
+        if key == DUI_KEY_RIGHT:
+            if ctrl:
+                self.set_cursor(dui_te_next_word(self.text, self.cursor), shift)
+            elif self.cursor != self.anchor and not shift:
+                self.set_cursor(self.sel_end(), False)
+            else:
+                self.set_cursor(self.cursor + 1, shift)
+            return True
+        if key == DUI_KEY_HOME or key == DUI_KEY_UP:
+            self.set_cursor(0, shift)
+            return True
+        if key == DUI_KEY_END or key == DUI_KEY_DOWN:
+            self.set_cursor(len(self.text), shift)
+            return True
+        if key == DUI_KEY_BACKSPACE:
+            self.backspace(ctrl)
+            return True
+        if key == DUI_KEY_DELETE:
+            if shift and self.cursor != self.anchor:
+                self.cut()
+            else:
+                self.delete_forward(ctrl)
+            return True
+        if key == DUI_KEY_ENTER:
+            self.submitted = True
+            return True
+        if key == DUI_KEY_ESCAPE:
+            self.cancelled = True
+            return True
+        if ctrl:
+            if key == _DUI_TE_KEY_A:
+                self.select_all()
+                return True
+            if key == _DUI_TE_KEY_C:
+                self.copy()
+                return True
+            if key == _DUI_TE_KEY_X:
+                self.cut()
+                return True
+            if key == _DUI_TE_KEY_V:
+                self.paste()
+                return True
+            if key == _DUI_TE_KEY_Z:
+                if shift:
+                    self.redo()
+                else:
+                    self.undo()
+                return True
+            if key == _DUI_TE_KEY_Y:
+                self.redo()
+                return True
+        return False

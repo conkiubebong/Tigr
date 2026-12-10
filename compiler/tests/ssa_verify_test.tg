@@ -1,0 +1,837 @@
+# compiler/tests/ssa_verify_test.tg  (SSA-01)
+#
+# Tests of native/ssa_analysis.tg (dominator-tree intervals, loop facts, irreducible
+# cycles, critical edges) and native/ssa_verify.tg (the SSA verifier) on hand-built SSA
+# functions:
+#
+#   1. the acceptance scenarios of 01_SSA_ANALYSIS.md section A: diamond, nested loops,
+#      multiple latches, unreachable blocks, phi (block parameter) cycle, critical edges,
+#      irreducible CFG; each with hand-derived immediate dominators and loop facts
+#   2. every scenario, and 300 pseudo-random block graphs, cross-checked against
+#      brute-force computations written independently here: dominator sets by iterative
+#      set intersection, natural loop bodies by backward walks from each back edge,
+#      reducibility as "the graph without its back edges is acyclic"
+#   3. broken functions the verifier must reject, one defect each, and the effect counts
+#
+# Output: one line per check, `PASS <name>` or `FAIL <name>: <detail>`, the verifier's
+# messages for the rejected functions, and last `ssa-verify-test: passed=<n> failed=<n>`.
+#
+#   tigr run ssa_verify_test.tg   with TIGR_PATH listing compiler/native
+#   tigrc ssa_verify_test.tg --path compiler/native -o t.exe
+
+from ssa_ir import SsaFn, ssa_new_block, ssa_ins, ssa_ins1, ssa_ins2, ssa_raw, ssa_add_arg
+from ssa_ir import SSA_NOP, SSA_CONST, SSA_UNDEF, SSA_PARAM, SSA_ADD, SSA_LT, SSA_STORE, SSA_CALL, SSA_ITOF
+from ssa_ir import SSA_JUMP, SSA_BR, SSA_RET
+from ssa_ir import SSA_T_NONE, SSA_T_I64, SSA_T_BOOL, SSA_T_ANY, SSA_T_F64, SSA_B_LABEL, SSA_B_CONT
+from ssa_cfg import SsaCfg, ssa_cfg_build, ssa_cfg_in_loop
+from ssa_analysis import SsaDomTree, SsaLoops, ssa_dt_build, ssa_dt_dom, ssa_lp_build, ssa_an_critical_edges
+from ssa_verify import SsaVerify, SsaEffects, ssa_vf_run, ssa_vf_effects, ssa_vf_effects_lost
+
+class TState:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+def t_check(st: TState, name: str, ok: bool, detail: str) -> None:
+    if ok:
+        st.passed += 1
+        print("PASS " + name)
+    else:
+        st.failed += 1
+        print("FAIL " + name + ": " + detail)
+
+def t_same(st: TState, name: str, got: str, want: str) -> None:
+    t_check(st, name, got == want, "got [" + got + "] want [" + want + "]")
+
+def t_contains(text: str, part: str) -> bool:
+    n: int = len(part)
+    i: int = 0
+    while i + n <= len(text):
+        if text[i:i + n] == part:
+            return True
+        i += 1
+    return False
+
+# ------------------------------------------------------------ building functions
+
+def t_new(n: int) -> SsaFn:
+    """A function with blocks b0..b(n-1), all in the layout, b0 the entry (it holds the
+    `undef`)."""
+    f: SsaFn = SsaFn()
+    f.name = "t"
+    k: int = 0
+    while k < n:
+        if k == 0:
+            ssa_new_block(f, SSA_B_CONT, 0)
+        else:
+            ssa_new_block(f, SSA_B_LABEL, 0)
+        f.order.append(k)
+        k += 1
+    f.undef = ssa_ins(f, 0, SSA_UNDEF, SSA_T_ANY, 0)
+    return f
+
+def t_jump(f: SsaFn, b: int, target: int) -> int:
+    return ssa_ins(f, b, SSA_JUMP, SSA_T_NONE, target)
+
+def t_jump1(f: SsaFn, b: int, target: int, x: int) -> int:
+    j: int = ssa_ins(f, b, SSA_JUMP, SSA_T_NONE, target)
+    ssa_add_arg(f, j, x)
+    return j
+
+def t_jump2(f: SsaFn, b: int, target: int, x: int, y: int) -> int:
+    j: int = ssa_ins(f, b, SSA_JUMP, SSA_T_NONE, target)
+    ssa_add_arg(f, j, x)
+    ssa_add_arg(f, j, y)
+    return j
+
+def t_br(f: SsaFn, b: int, yes: int, no: int) -> int:
+    c: int = ssa_ins(f, b, SSA_CONST, SSA_T_BOOL, 1)
+    i: int = ssa_ins1(f, b, SSA_BR, SSA_T_NONE, yes, c)
+    f.aux[i] = no
+    return i
+
+def t_brv(f: SsaFn, b: int, cond: int, yes: int, no: int) -> int:
+    i: int = ssa_ins1(f, b, SSA_BR, SSA_T_NONE, yes, cond)
+    f.aux[i] = no
+    return i
+
+def t_ret(f: SsaFn, b: int) -> int:
+    c: int = ssa_ins(f, b, SSA_CONST, SSA_T_I64, 0)
+    return ssa_ins1(f, b, SSA_RET, SSA_T_NONE, 0, c)
+
+def t_const(f: SsaFn, b: int, value: int) -> int:
+    return ssa_ins(f, b, SSA_CONST, SSA_T_I64, value)
+
+def t_params(f: SsaFn, b: int, n: int) -> None:
+    f.b_pat[b] = len(f.bparams)
+    f.b_np[b] = n
+    k: int = 0
+    while k < n:
+        f.bparams.append(ssa_raw(f, b, SSA_PARAM, SSA_T_ANY, k))
+        k += 1
+
+def t_param(f: SsaFn, b: int, k: int) -> int:
+    return f.bparams[f.b_pat[b] + k]
+
+# ------------------------------------------------------------ analyses and text
+
+class TAn:
+    c: SsaCfg
+    t: SsaDomTree
+    lp: SsaLoops
+
+    def __init__(self) -> None:
+        self.c = SsaCfg()
+        self.t = SsaDomTree()
+        self.lp = SsaLoops()
+
+def t_an(f: SsaFn) -> TAn:
+    a: TAn = TAn()
+    ssa_cfg_build(f, a.c)
+    ssa_dt_build(a.c, a.t)
+    ssa_lp_build(a.c, a.t, a.lp)
+    return a
+
+def t_idoms(f: SsaFn, a: TAn) -> str:
+    """`b1:0 b2:0 ...` for every block but the entry; `-` = unreachable."""
+    text: str = ""
+    b: int = 1
+    while b < len(f.b_head):
+        if b > 1:
+            text = text + " "
+        if a.c.rpo_ix[b] < 0:
+            text = text + "b" + str(b) + ":-"
+        else:
+            text = text + "b" + str(b) + ":" + str(a.c.idom[b])
+        b += 1
+    return text
+
+def t_sorted(xs: list[int]) -> list[int]:
+    out: list[int] = []
+    k: int = 0
+    while k < len(xs):
+        out.append(xs[k])
+        k += 1
+    i: int = 1
+    while i < len(out):
+        j: int = i
+        while j > 0 and out[j - 1] > out[j]:
+            tmp: int = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = tmp
+            j -= 1
+        i += 1
+    return out
+
+def t_loops(a: TAn) -> str:
+    """One `h<header>(up h<outer> depth <d> latches <l,..> pre <b> size <n> exits <n>)` per
+    loop, inner loops first; `none` when there is none."""
+    lp: SsaLoops = a.lp
+    if lp.n == 0:
+        return "none"
+    text: str = ""
+    i: int = 0
+    while i < lp.n:
+        if i > 0:
+            text = text + "; "
+        up: str = "-"
+        if lp.parent[i] >= 0:
+            up = "h" + str(lp.head[lp.parent[i]])
+        raw: list[int] = []
+        k: int = 0
+        while k < lp.latch_n[i]:
+            raw.append(lp.latches[lp.latch_at[i] + k])
+            k += 1
+        ls: list[int] = t_sorted(raw)
+        lt: str = ""
+        k = 0
+        while k < len(ls):
+            if k > 0:
+                lt = lt + ","
+            lt = lt + str(ls[k])
+            k += 1
+        pre: str = "-"
+        if lp.pre[i] >= 0:
+            pre = str(lp.pre[i])
+        text = text + "h" + str(lp.head[i]) + "(up " + up + " depth " + str(lp.depth[i]) + " latches " + lt + " pre " + pre + " size " + str(lp.size[i]) + " exits " + str(lp.exit_n[i]) + ")"
+        i += 1
+    return text
+
+def t_irr(a: TAn) -> str:
+    """`irreducible <edges> [blocks]` or `reducible`."""
+    if not a.lp.irreducible:
+        return "reducible"
+    text: str = "irreducible " + str(a.lp.n_irr_edges) + " ["
+    first: bool = True
+    b: int = 0
+    while b < len(a.lp.irr):
+        if a.lp.irr[b] != 0:
+            if not first:
+                text = text + ","
+            text = text + str(b)
+            first = False
+        b += 1
+    return text + "]"
+
+def t_verify(f: SsaFn, strict: int) -> SsaVerify:
+    vf: SsaVerify = SsaVerify()
+    vf.strict_edges = strict
+    ssa_vf_run(f, vf)
+    return vf
+
+def t_ok(st: TState, name: str, f: SsaFn, strict: int) -> None:
+    vf: SsaVerify = t_verify(f, strict)
+    detail: str = ""
+    if len(vf.errors) > 0:
+        detail = vf.errors[0]
+    t_check(st, name, len(vf.errors) == 0, detail)
+
+def t_reject(st: TState, name: str, f: SsaFn, strict: int, part: str) -> None:
+    """The verifier must reject `f` with a message containing `part`."""
+    vf: SsaVerify = t_verify(f, strict)
+    found: bool = False
+    k: int = 0
+    while k < len(vf.errors):
+        print("    " + vf.errors[k])
+        if t_contains(vf.errors[k], part):
+            found = True
+        k += 1
+    t_check(st, name, found, "no message containing [" + part + "] (" + str(len(vf.errors)) + " error(s))")
+
+# ------------------------------------------------------------ brute force
+
+class TBrute:
+    """Independent facts of the block graph of a function, computed the slow way."""
+
+    n: int
+    entry: int
+    succ0: list[int]
+    succ1: list[int]
+    reach: list[int]      # reachable from the entry
+    dom: list[int]        # dom[b * n + x] = 1 when x dominates b
+    inloop: list[int]     # inloop[h * n + x] = 1 when x is in the natural loop of header h
+    header: list[int]
+    path: list[int]       # path[a * n + b] = 1 when b is reachable from a by one edge or more
+    reducible: bool
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.entry = 0
+        self.succ0 = []
+        self.succ1 = []
+        self.reach = []
+        self.dom = []
+        self.inloop = []
+        self.header = []
+        self.path = []
+        self.reducible = True
+
+def t_succ(br: TBrute, b: int, k: int) -> int:
+    if k == 0:
+        return br.succ0[b]
+    return br.succ1[b]
+
+def t_brute(f: SsaFn) -> TBrute:
+    br: TBrute = TBrute()
+    n: int = len(f.b_head)
+    br.n = n
+    br.entry = f.order[0]
+    b: int = 0
+    while b < n:
+        s0: int = -1
+        s1: int = -1
+        tl: int = f.b_tail[b]
+        if tl >= 0 and f.op[tl] == SSA_JUMP:
+            s0 = f.imm[tl]
+        elif tl >= 0 and f.op[tl] == SSA_BR:
+            s0 = f.imm[tl]
+            s1 = f.aux[tl]
+        br.succ0.append(s0)
+        br.succ1.append(s1)
+        br.reach.append(0)
+        br.header.append(0)
+        b += 1
+    k: int = 0
+    while k < n * n:
+        br.dom.append(0)
+        br.inloop.append(0)
+        br.path.append(0)
+        k += 1
+    # paths (one edge or more) from every block
+    a: int = 0
+    while a < n:
+        work: list[int] = []
+        m: int = 0
+        while m < 2:
+            s: int = t_succ(br, a, m)
+            if s >= 0 and br.path[a * n + s] == 0:
+                br.path[a * n + s] = 1
+                work.append(s)
+            m += 1
+        while len(work) > 0:
+            y: int = work.pop()
+            m = 0
+            while m < 2:
+                z: int = t_succ(br, y, m)
+                if z >= 0 and br.path[a * n + z] == 0:
+                    br.path[a * n + z] = 1
+                    work.append(z)
+                m += 1
+        a += 1
+    br.reach[br.entry] = 1
+    b = 0
+    while b < n:
+        if br.path[br.entry * n + b] == 1:
+            br.reach[b] = 1
+        b += 1
+    # dominator sets: start from "everything" and intersect over the predecessors
+    b = 0
+    while b < n:
+        if br.reach[b] == 1:
+            x: int = 0
+            while x < n:
+                if b == br.entry:
+                    if x == b:
+                        br.dom[b * n + x] = 1
+                elif br.reach[x] == 1:
+                    br.dom[b * n + x] = 1
+                x += 1
+        b += 1
+    changed: bool = True
+    while changed:
+        changed = False
+        b = 0
+        while b < n:
+            if br.reach[b] == 1 and b != br.entry:
+                x2: int = 0
+                while x2 < n:
+                    if x2 != b and br.dom[b * n + x2] == 1:
+                        # x2 stays only if it dominates every reachable predecessor of b
+                        p: int = 0
+                        keep: bool = True
+                        while p < n and keep:
+                            if br.reach[p] == 1 and (br.succ0[p] == b or br.succ1[p] == b):
+                                if br.dom[p * n + x2] == 0:
+                                    keep = False
+                            p += 1
+                        if not keep:
+                            br.dom[b * n + x2] = 0
+                            changed = True
+                    x2 += 1
+            b += 1
+    # natural loops: back edge u -> h (h dominates u); body = h and what reaches u
+    # backwards without passing h
+    u: int = 0
+    while u < n:
+        if br.reach[u] == 1:
+            m2: int = 0
+            while m2 < 2:
+                h: int = t_succ(br, u, m2)
+                if h >= 0 and br.dom[u * n + h] == 1:
+                    br.header[h] = 1
+                    br.inloop[h * n + h] = 1
+                    back: list[int] = []
+                    if br.inloop[h * n + u] == 0:
+                        br.inloop[h * n + u] = 1
+                        back.append(u)
+                    while len(back) > 0:
+                        y2: int = back.pop()
+                        q: int = 0
+                        while q < n:
+                            if br.reach[q] == 1 and (br.succ0[q] == y2 or br.succ1[q] == y2) and br.inloop[h * n + q] == 0:
+                                br.inloop[h * n + q] = 1
+                                back.append(q)
+                            q += 1
+                m2 += 1
+        u += 1
+    # reducible: without the back edges, the reachable graph has no cycle (Kahn)
+    indeg: list[int] = []
+    b = 0
+    while b < n:
+        indeg.append(0)
+        b += 1
+    b = 0
+    while b < n:
+        if br.reach[b] == 1:
+            m3: int = 0
+            while m3 < 2:
+                s2: int = t_succ(br, b, m3)
+                if s2 >= 0 and br.dom[b * n + s2] == 0:
+                    indeg[s2] = indeg[s2] + 1
+                m3 += 1
+        b += 1
+    ready: list[int] = []
+    total: int = 0
+    b = 0
+    while b < n:
+        if br.reach[b] == 1:
+            total += 1
+            if indeg[b] == 0:
+                ready.append(b)
+        b += 1
+    done: int = 0
+    while len(ready) > 0:
+        y3: int = ready.pop()
+        done += 1
+        m4: int = 0
+        while m4 < 2:
+            s3: int = t_succ(br, y3, m4)
+            if s3 >= 0 and br.dom[y3 * n + s3] == 0:
+                indeg[s3] = indeg[s3] - 1
+                if indeg[s3] == 0:
+                    ready.append(s3)
+            m4 += 1
+    br.reducible = done == total
+    return br
+
+def t_cross(f: SsaFn, a: TAn) -> str:
+    """"" when the analyses agree with the brute force on `f`, else the first difference."""
+    br: TBrute = t_brute(f)
+    n: int = br.n
+    c: SsaCfg = a.c
+    b: int = 0
+    while b < n:
+        if (br.reach[b] == 1) != (c.rpo_ix[b] >= 0):
+            return "reachability of b" + str(b)
+        b += 1
+    # dominance query against the dominator sets, all pairs
+    b = 0
+    while b < n:
+        x: int = 0
+        while x < n:
+            want: bool = br.reach[b] == 1 and br.dom[b * n + x] == 1
+            if ssa_dt_dom(a.t, x, b) != want:
+                return "dominates(b" + str(x) + ", b" + str(b) + ") = " + str(ssa_dt_dom(a.t, x, b))
+            x += 1
+        b += 1
+    # immediate dominators: a strict dominator that every strict dominator dominates
+    b = 0
+    while b < n:
+        if br.reach[b] == 1 and b != br.entry:
+            d: int = c.idom[b]
+            if d < 0 or d == b or br.dom[b * n + d] == 0:
+                return "idom(b" + str(b) + ") = " + str(d) + " is no strict dominator"
+            x3: int = 0
+            while x3 < n:
+                if x3 != b and br.dom[b * n + x3] == 1 and br.dom[d * n + x3] == 0:
+                    return "idom(b" + str(b) + ") = " + str(d) + " but b" + str(x3) + " dominates b" + str(b) + " and not b" + str(d)
+                x3 += 1
+        b += 1
+    # natural loops: same headers, same bodies (ssa_cfg_in_loop), latches, preheader
+    lp: SsaLoops = a.lp
+    nh: int = 0
+    h: int = 0
+    while h < n:
+        if br.header[h] == 1:
+            nh += 1
+            li: int = -1
+            k: int = 0
+            while k < lp.n:
+                if lp.head[k] == h:
+                    li = k
+                k += 1
+            if li < 0:
+                return "b" + str(h) + " is a loop header, the analysis has no loop for it"
+            size: int = 0
+            y: int = 0
+            while y < n:
+                inside: bool = br.inloop[h * n + y] == 1
+                if inside:
+                    size += 1
+                if ssa_cfg_in_loop(c, y, h) != inside:
+                    return "b" + str(y) + " in the loop of b" + str(h) + ": " + str(ssa_cfg_in_loop(c, y, h))
+                y += 1
+            if size != lp.size[li]:
+                return "size of the loop of b" + str(h) + ": " + str(lp.size[li]) + ", brute force " + str(size)
+            nl: int = 0
+            outside: int = 0
+            enter: int = -1
+            p: int = 0
+            while p < n:
+                if br.reach[p] == 1:
+                    edges: int = 0
+                    if br.succ0[p] == h:
+                        edges += 1
+                    if br.succ1[p] == h:
+                        edges += 1
+                    if edges > 0:
+                        if br.dom[p * n + h] == 1:
+                            nl += edges
+                        else:
+                            outside += edges
+                            enter = p
+                p += 1
+            if nl != lp.latch_n[li]:
+                return "latches of b" + str(h) + ": " + str(lp.latch_n[li]) + ", brute force " + str(nl)
+            want_pre: int = -1
+            if outside == 1 and br.succ0[enter] == h and br.succ1[enter] < 0:
+                want_pre = enter
+            if want_pre != lp.pre[li]:
+                return "preheader of b" + str(h) + ": " + str(lp.pre[li]) + ", brute force " + str(want_pre)
+        h += 1
+    if nh != lp.n:
+        return str(lp.n) + " loops, brute force " + str(nh)
+    # irreducible cycles
+    if br.reducible == lp.irreducible:
+        return "irreducible = " + str(lp.irreducible) + ", brute force reducible = " + str(br.reducible)
+    b = 0
+    while b < n:
+        if lp.irr[b] != 0 and br.path[b * n + b] == 0:
+            return "b" + str(b) + " is marked irreducible but is on no cycle"
+        b += 1
+    return ""
+
+# ------------------------------------------------------------ the scenarios
+
+def t_diamond() -> SsaFn:
+    # b0: br b1, b2   b1: jump b3(10)   b2: jump b3(20)   b3(p): ret p
+    f: SsaFn = t_new(4)
+    t_params(f, 3, 1)
+    t_br(f, 0, 1, 2)
+    t_jump1(f, 1, 3, t_const(f, 1, 10))
+    t_jump1(f, 2, 3, t_const(f, 2, 20))
+    ssa_ins1(f, 3, SSA_RET, SSA_T_NONE, 0, t_param(f, 3, 0))
+    return f
+
+def t_nested() -> SsaFn:
+    # b0 -> b1; b1: br b2, b6; b2 -> b3; b3: br b4, b5; b4 -> b3; b5 -> b1; b6: ret
+    f: SsaFn = t_new(7)
+    t_jump(f, 0, 1)
+    t_br(f, 1, 2, 6)
+    t_jump(f, 2, 3)
+    t_br(f, 3, 4, 5)
+    t_jump(f, 4, 3)
+    t_jump(f, 5, 1)
+    t_ret(f, 6)
+    return f
+
+def t_latches() -> SsaFn:
+    # b0 -> b1; b1: br b2, b5; b2: br b3, b4; b3 -> b1; b4 -> b1; b5: ret
+    f: SsaFn = t_new(6)
+    t_jump(f, 0, 1)
+    t_br(f, 1, 2, 5)
+    t_br(f, 2, 3, 4)
+    t_jump(f, 3, 1)
+    t_jump(f, 4, 1)
+    t_ret(f, 5)
+    return f
+
+def t_unreachable() -> SsaFn:
+    # b0 -> b1; b1: ret; b2 -> b1 (nothing reaches b2); b3 -> b3 (nothing reaches b3)
+    f: SsaFn = t_new(4)
+    t_jump(f, 0, 1)
+    t_ret(f, 1)
+    t_jump(f, 2, 1)
+    t_jump(f, 3, 3)
+    return f
+
+def t_phicycle() -> SsaFn:
+    # b0: jump b1(1, 2); b1(p, q): br p < q, b2, b3; b2: jump b1(q, p); b3: ret p
+    f: SsaFn = t_new(4)
+    t_params(f, 1, 2)
+    p: int = t_param(f, 1, 0)
+    q: int = t_param(f, 1, 1)
+    t_jump2(f, 0, 1, t_const(f, 0, 1), t_const(f, 0, 2))
+    cond: int = ssa_ins2(f, 1, SSA_LT, SSA_T_BOOL, 0, p, q)
+    t_brv(f, 1, cond, 2, 3)
+    t_jump2(f, 2, 1, q, p)
+    ssa_ins1(f, 3, SSA_RET, SSA_T_NONE, 0, p)
+    return f
+
+def t_critical() -> SsaFn:
+    # b0: br b1, b2; b1: br b2, b3; b2: ret; b3: ret
+    f: SsaFn = t_new(4)
+    t_br(f, 0, 1, 2)
+    t_br(f, 1, 2, 3)
+    t_ret(f, 2)
+    t_ret(f, 3)
+    return f
+
+def t_irreducible() -> SsaFn:
+    # b0: br b1, b2; b1: br b2, b3; b2 -> b1; b3: ret  (the cycle b1 b2 has two entries)
+    f: SsaFn = t_new(4)
+    t_br(f, 0, 1, 2)
+    t_br(f, 1, 2, 3)
+    t_jump(f, 2, 1)
+    t_ret(f, 3)
+    return f
+
+def t_scenario(st: TState, name: str, f: SsaFn, idoms: str, loops: str, irr: str, crit: int, strict_ok: bool) -> None:
+    a: TAn = t_an(f)
+    t_same(st, name + " idom", t_idoms(f, a), idoms)
+    t_same(st, name + " loops", t_loops(a), loops)
+    t_same(st, name + " cycles", t_irr(a), irr)
+    t_same(st, name + " critical edges", str(ssa_an_critical_edges(a.c)), str(crit))
+    cross: str = t_cross(f, a)
+    t_check(st, name + " brute force", cross == "", cross)
+    t_ok(st, name + " verifies", f, 0)
+    if strict_ok:
+        t_ok(st, name + " verifies (strict edges)", f, 1)
+    else:
+        t_reject(st, name + " strict edges rejected", f, 1, "critical edge")
+
+def t_scenarios(st: TState) -> None:
+    t_scenario(st, "diamond", t_diamond(), "b1:0 b2:0 b3:0", "none", "reducible", 0, True)
+    t_scenario(st, "nested loops", t_nested(), "b1:0 b2:1 b3:2 b4:3 b5:3 b6:1",
+               "h3(up h1 depth 2 latches 4 pre 2 size 2 exits 1); h1(up - depth 1 latches 5 pre 0 size 5 exits 1)",
+               "reducible", 0, True)
+    t_scenario(st, "multiple latches", t_latches(), "b1:0 b2:1 b3:2 b4:2 b5:1",
+               "h1(up - depth 1 latches 3,4 pre 0 size 4 exits 1)", "reducible", 0, True)
+    t_scenario(st, "unreachable blocks", t_unreachable(), "b1:0 b2:- b3:-", "none", "reducible", 0, True)
+    t_scenario(st, "phi cycle", t_phicycle(), "b1:0 b2:1 b3:1",
+               "h1(up - depth 1 latches 2 pre 0 size 2 exits 1)", "reducible", 0, True)
+    t_scenario(st, "critical edges", t_critical(), "b1:0 b2:0 b3:1", "none", "reducible", 2, False)
+    t_scenario(st, "irreducible", t_irreducible(), "b1:0 b2:0 b3:1", "none", "irreducible 1 [1,2]", 3, False)
+    # unreachable blocks: the verifier counts them; dominance never holds for them
+    f: SsaFn = t_unreachable()
+    vf: SsaVerify = t_verify(f, 0)
+    t_same(st, "unreachable blocks counted", str(vf.n_blocks) + " blocks, " + str(vf.n_unreachable) + " unreachable", "4 blocks, 2 unreachable")
+    a: TAn = t_an(f)
+    t_check(st, "unreachable blocks not dominated", not ssa_dt_dom(a.t, 0, 2) and not ssa_dt_dom(a.t, 3, 3), "dominates(b0, b2) or dominates(b3, b3)")
+
+# ------------------------------------------------------------ random graphs
+
+class TRand:
+    seed: int
+
+    def __init__(self) -> None:
+        self.seed = 20261206
+
+def t_rand(r: TRand, n: int) -> int:
+    r.seed = (r.seed * 1103515245 + 12345) % 2147483648
+    return (r.seed // 65536) % n
+
+def t_random_fn(r: TRand) -> SsaFn:
+    """2..13 blocks, each ending in ret, a jump or a br to blocks other than the entry;
+    every block adds the entry's constant to itself (a use the entry dominates)."""
+    n: int = 2 + t_rand(r, 12)
+    f: SsaFn = t_new(n)
+    c0: int = t_const(f, 0, 7)
+    b: int = 0
+    while b < n:
+        ssa_ins2(f, b, SSA_ADD, SSA_T_I64, 0, c0, c0)
+        kind: int = t_rand(r, 10)
+        if kind < 2 and b > 0:
+            t_ret(f, b)
+        elif kind < 6:
+            t_jump(f, b, 1 + t_rand(r, n - 1))
+        else:
+            t_br(f, b, 1 + t_rand(r, n - 1), 1 + t_rand(r, n - 1))
+        b += 1
+    return f
+
+def t_random(st: TState) -> None:
+    r: TRand = TRand()
+    count: int = 300
+    bad: int = 0
+    first: str = ""
+    loops: int = 0
+    irr: int = 0
+    k: int = 0
+    while k < count:
+        f: SsaFn = t_random_fn(r)
+        a: TAn = t_an(f)
+        loops += a.lp.n
+        if a.lp.irreducible:
+            irr += 1
+        cross: str = t_cross(f, a)
+        vf: SsaVerify = t_verify(f, 0)
+        if cross == "" and len(vf.errors) > 0:
+            cross = vf.errors[0]
+        if cross != "":
+            bad += 1
+            if first == "":
+                first = "graph " + str(k) + ": " + cross
+        k += 1
+    t_check(st, "random graphs (" + str(count) + ")", bad == 0, str(bad) + " differ; " + first)
+    # the generator must produce both kinds of interesting graph, or the test is weak
+    t_check(st, "random graphs have loops and irreducible cycles", loops > 50 and irr > 5, "loops=" + str(loops) + " irreducible graphs=" + str(irr))
+
+# ------------------------------------------------------------ rejected functions
+
+def t_rejects(st: TState) -> None:
+    # A use its definition does not dominate: x defined in b1, used in b3.
+    f1: SsaFn = t_new(4)
+    t_br(f1, 0, 1, 2)
+    x1: int = t_const(f1, 1, 5)
+    t_jump(f1, 1, 3)
+    t_jump(f1, 2, 3)
+    ssa_ins1(f1, 3, SSA_RET, SSA_T_NONE, 0, x1)
+    t_reject(st, "reject use not dominated", f1, 0, "does not dominate b3")
+    # A use before the definition in the same block.
+    f2: SsaFn = t_new(1)
+    c2: int = t_const(f2, 0, 1)
+    y2: int = ssa_ins2(f2, 0, SSA_ADD, SSA_T_I64, 0, c2, c2)
+    z2: int = ssa_ins2(f2, 0, SSA_ADD, SSA_T_I64, 0, c2, c2)
+    f2.pool[f2.arg_at[y2]] = z2
+    ssa_ins1(f2, 0, SSA_RET, SSA_T_NONE, 0, y2)
+    t_reject(st, "reject use before definition", f2, 0, "before its definition")
+    # An incoming value that does not dominate its predecessor edge.
+    f3: SsaFn = t_new(4)
+    t_params(f3, 3, 1)
+    t_br(f3, 0, 1, 2)
+    v3: int = t_const(f3, 1, 1)
+    t_jump1(f3, 1, 3, v3)
+    t_jump1(f3, 2, 3, v3)
+    ssa_ins1(f3, 3, SSA_RET, SSA_T_NONE, 0, t_param(f3, 3, 0))
+    t_reject(st, "reject incoming value not dominating its edge", f3, 0, "of the edge b2 -> b3")
+    # A phi (parameter) cycle whose back edge passes the wrong number of values.
+    f4: SsaFn = t_phicycle()
+    f4.arg_n[f4.b_tail[2]] = 1
+    t_reject(st, "reject jump argument count", f4, 0, "passes 1 argument(s) for 2")
+    # A parameter whose slot number is wrong.
+    f5: SsaFn = t_phicycle()
+    q5: int = t_param(f5, 1, 1)
+    f5.imm[q5] = 0
+    t_reject(st, "reject parameter slot", f5, 0, "says it is slot 0")
+    # A br into a block with parameters.
+    f6: SsaFn = t_diamond()
+    t_params(f6, 1, 1)
+    t_reject(st, "reject br to a block with parameters", f6, 0, "br to a block with parameters")
+    # A block that does not end in its terminator.
+    f7: SsaFn = t_new(1)
+    t_ret(f7, 0)
+    t_const(f7, 0, 3)
+    t_reject(st, "reject missing terminator", f7, 0, "does not end in a terminator")
+    # An instruction linked into two blocks (defined twice).
+    f8: SsaFn = t_new(3)
+    t_br(f8, 0, 1, 2)
+    t_ret(f8, 1)
+    f8.b_head[2] = f8.b_head[1]
+    f8.b_tail[2] = f8.b_tail[1]
+    t_reject(st, "reject value defined twice", f8, 0, "is defined twice")
+    # A wrong operand count.
+    f9: SsaFn = t_new(1)
+    c9: int = t_const(f9, 0, 1)
+    ssa_ins1(f9, 0, SSA_ADD, SSA_T_I64, 0, c9)
+    t_ret(f9, 0)
+    t_reject(st, "reject operand count", f9, 0, "has 1 operand(s), not 2")
+    # An f64 where a word belongs, and an f64 instruction without the f64 type.
+    f10: SsaFn = t_new(1)
+    c10: int = t_const(f10, 0, 1)
+    d10: int = ssa_ins1(f10, 0, SSA_ITOF, SSA_T_F64, 0, c10)
+    ssa_ins2(f10, 0, SSA_ADD, SSA_T_I64, 0, d10, c10)
+    ssa_ins1(f10, 0, SSA_ITOF, SSA_T_ANY, 0, c10)
+    t_ret(f10, 0)
+    t_reject(st, "reject f64 operand of add", f10, 0, "which is an f64")
+    t_reject(st, "reject itof without type f64", f10, 0, "must have type f64")
+    # A use of a removed value.
+    f11: SsaFn = t_new(1)
+    c11: int = t_const(f11, 0, 1)
+    x11: int = ssa_ins2(f11, 0, SSA_ADD, SSA_T_I64, 0, c11, c11)
+    ssa_ins1(f11, 0, SSA_RET, SSA_T_NONE, 0, x11)
+    f11.op[x11] = SSA_NOP
+    t_reject(st, "reject use of a removed value", f11, 0, "which was removed")
+    # A use of an instruction that produces nothing.
+    f12: SsaFn = t_new(1)
+    c12: int = t_const(f12, 0, 1)
+    s12: int = ssa_ins2(f12, 0, SSA_STORE, SSA_T_NONE, 0, c12, c12)
+    ssa_ins1(f12, 0, SSA_RET, SSA_T_NONE, 0, s12)
+    t_reject(st, "reject use of a value-less instruction", f12, 0, "which produces nothing")
+    # A jump to a block that does not exist.
+    f13: SsaFn = t_new(1)
+    t_jump(f13, 0, 99)
+    t_reject(st, "reject jump target out of range", f13, 0, "which does not exist")
+    # A reachable block missing from the layout.
+    f14: SsaFn = t_unreachable()
+    f14.order.pop()
+    f14.order.pop()
+    f14.order.pop()
+    f14.order.append(2)
+    f14.order.append(3)
+    t_reject(st, "reject reachable block missing from the layout", f14, 0, "b1 is reachable from the entry but not in the layout")
+    # An edge back into the entry.
+    f15: SsaFn = t_new(2)
+    t_jump(f15, 0, 1)
+    t_jump(f15, 1, 0)
+    t_reject(st, "reject edge into the entry", f15, 0, "the entry b0 is the target of 1 edge(s)")
+    # A parameter linked into an instruction list.
+    f16: SsaFn = t_phicycle()
+    pr: int = t_param(f16, 1, 0)
+    f16.nxt[pr] = f16.b_head[1]
+    f16.b_head[1] = pr
+    t_reject(st, "reject parameter in an instruction list", f16, 0, "is linked into the instruction list")
+    # The removed slot of a parameter: its stale argument is not checked.
+    f17: SsaFn = t_phicycle()
+    gone: int = t_param(f17, 1, 1)
+    f17.bparams[f17.b_pat[1] + 1] = -1
+    f17.op[gone] = SSA_NOP
+    # its users now read p: the compare, and slot 0 of the back edge; slot 1 of the
+    # back edge still names the removed parameter
+    lt: int = f17.b_head[1]
+    p17: int = t_param(f17, 1, 0)
+    at17: int = f17.arg_at[lt] + 1
+    f17.pool[at17] = p17
+    at17 = f17.arg_at[f17.b_tail[2]]
+    f17.pool[at17] = p17
+    t_ok(st, "accept stale argument of a removed parameter", f17, 1)
+
+def t_effects(st: TState) -> None:
+    f: SsaFn = t_new(1)
+    c: int = t_const(f, 0, 1)
+    s: int = ssa_ins2(f, 0, SSA_STORE, SSA_T_NONE, 8, c, c)
+    call: int = ssa_ins1(f, 0, SSA_CALL, SSA_T_ANY, 0, c)
+    ssa_ins2(f, 0, SSA_ADD, SSA_T_I64, 0, call, c)
+    t_ret(f, 0)
+    t_ok(st, "effects function verifies", f, 1)
+    before: SsaEffects = SsaEffects()
+    ssa_vf_effects(f, before)
+    t_same(st, "effect counts", "calls " + str(before.calls) + " stores " + str(before.stores) + " traps " + str(before.traps) + " rets " + str(before.rets), "calls 1 stores 1 traps 1 rets 1")
+    f.op[s] = SSA_NOP
+    after: SsaEffects = SsaEffects()
+    ssa_vf_effects(f, after)
+    t_same(st, "lost store reported", ssa_vf_effects_lost(before, after), "stores 1 -> 0")
+    t_same(st, "nothing lost against itself", ssa_vf_effects_lost(after, after), "")
+
+def t_main() -> None:
+    st: TState = TState()
+    t_scenarios(st)
+    t_random(st)
+    t_rejects(st)
+    t_effects(st)
+    print("ssa-verify-test: passed=" + str(st.passed) + " failed=" + str(st.failed))
+
+t_main()

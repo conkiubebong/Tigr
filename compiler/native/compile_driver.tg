@@ -1,0 +1,215 @@
+import fs
+from pipeline_v2 import Compilation, compile_locate, int_to_str, mir_text_line, mod_display
+from win_pe import WinBuild, win_build_image
+from linux_codegen import LinuxBuild, linux_build_image, macos_x64_build_image
+from arm64_codegen import Arm64Build, arm64_build_image
+from armv7_codegen import Armv7Build, armv7_build_image
+from ssa_driver import ssa_backend_options, ssa_backend_report
+from ownership import OwnOptions, own_compile
+from build_reporting import BuildReporting
+from __rt_host_artifact import host_write_executable
+
+
+def tigrc_mir_text(instrs: list[str]) -> str:
+    """The MIR as text, one instruction per line. Built in blocks: appending
+    every line to one growing string copies the whole text each time."""
+    text: str = ""
+    block: str = ""
+    count: int = 0
+    i: int = 0
+    n: int = len(instrs)
+    while i < n:
+        block = block + mir_text_line(instrs[i]) + "\n"
+        count += 1
+        if count == 200:
+            text = text + block
+            block = ""
+            count = 0
+        i += 1
+    return text + block
+
+# --- ONO-0457: `--explain-shared` ---
+def tigrc_print_lines(lines: list[str]) -> None:
+    k: int = 0
+    while k < len(lines):
+        print(lines[k])
+        k += 1
+
+class BuildInvocation:
+    """Command settings shared by all products in one build."""
+
+    emit_mir: str
+    emit_drops: str
+    mem_stats: bool
+    mem_table: bool
+    mem_debug: bool
+    strict: bool
+    explain: bool
+    own_notes: bool
+    rt_report: bool
+    verbose: bool
+    quiet: bool
+    library: bool
+
+    def __init__(self) -> None:
+        self.emit_mir = ""
+        self.emit_drops = ""
+        self.mem_stats = False
+        self.mem_table = False
+        self.mem_debug = False
+        self.strict = False
+        self.explain = False
+        self.own_notes = False
+        self.rt_report = False
+        self.verbose = False
+        self.quiet = False
+        self.library = False
+
+
+def compile_native_product(source_path: str, output: str, paths: list[str], ssa_args: list[str], target: str,
+                    target_name: str, profile: str, invocation: BuildInvocation, reporting: BuildReporting,
+                    bootstrap_compiler: bool = False) -> int:
+    """Compile one resolved product with the shared build settings."""
+    verbose: bool = invocation.verbose
+    quiet: bool = invocation.quiet
+    structured: bool = reporting.format == "json"
+    emit_drops: str = invocation.emit_drops
+    emit_mir: str = invocation.emit_mir
+    if verbose:
+        reporting.started(target_name, profile, output)
+    result: WinBuild = WinBuild()
+    result.mem_stats = invocation.mem_stats  # ONO-0467
+    result.mem_table = invocation.mem_table  # ONO-0467
+    result.mem_debug = invocation.mem_debug  # ONO-0495
+    result.library = invocation.library
+    # --- ONO-0431: SSA back end ---
+    linux_result: LinuxBuild = LinuxBuild()
+    linux_result.library = invocation.library
+    linux_result.host_compiler = bootstrap_compiler
+    ssa_problem: str = ""
+    if target == "android" or target_name == "macos-arm64":
+        # The ARM emitters consume the profile switch but not the x64 SSA reports.
+        if invocation.library:
+            return reporting.fail("daomai build: shared libraries are not supported for " + target_name, 2)
+        for flag in ssa_args:
+            if flag != "--backend=ssa" and flag != "--ssa-no-opt" and flag != "--ssa-checked-int":
+                return reporting.fail("daomai build: " + target_name + " does not support " + flag, 2)
+        ssa_problem = ssa_backend_options(linux_result.ssa, ssa_args)
+    elif target == "linux" or target == "macos":
+        # POSIX x64 images have no legacy stack backend fallback.
+        for flag in ssa_args:
+            if flag == "--backend=stack" or flag.startswith("--ssa-range="):
+                os_name: str = "macOS" if target == "macos" else "Linux"
+                return reporting.fail("tigrc: " + os_name + " requires the SSA backend for every function", 2)
+        ssa_problem = ssa_backend_options(linux_result.ssa, ssa_args)
+    else:
+        ssa_problem = ssa_backend_options(result.ssa, ssa_args)
+    if ssa_problem != "":
+        return reporting.fail("tigrc: " + ssa_problem, 2)
+    # --- end ONO-0431 ---
+    # --- ONO-0442: the front end with the ownership check between type checking and lowering ---
+    opts: OwnOptions = OwnOptions()
+    opts.drops = emit_drops != ""
+    opts.notes = invocation.own_notes
+    opts.strict = invocation.strict  # ONO-0457
+    opts.explain = invocation.explain
+    opts.lower = output != "" or emit_mir != ""
+    opts.library = invocation.library
+    frontend_start: int = reporting.timestamp()
+    comp: Compilation = own_compile(source_path, paths, opts)
+    reporting.phase("frontend", frontend_start)
+    if invocation.own_notes:
+        tigrc_print_lines(opts.note_lines)
+    tigrc_print_lines(opts.explain_lines)  # ONO-0457
+    if invocation.rt_report and opts.rt_report != "":
+        print(opts.rt_report)  # ONO-0468
+    failed: int = len(comp.errors)
+    if failed > 0:
+        k: int = 0
+        while k < failed:
+            reporting.diagnostic(comp.errors[k])
+            k += 1
+        if reporting.format == "human":
+            print("tigrc: " + int_to_str(failed) + " error(s), nothing written")
+        reporting.finished(False)
+        return 1
+    if emit_drops != "":
+        fs.write_text(emit_drops, opts.dump)
+    if emit_mir != "":
+        fs.write_text(emit_mir, tigrc_mir_text(comp.mir.instrs))
+    if output == "":
+        reporting.finished(True)
+        return 0
+    codegen_start: int = reporting.timestamp()
+    if target_name == "macos-arm64" or target_name == "android-arm64" or target_name == "android-armv7":
+        arm_image: list[int] = []
+        arm_error: str = ""
+        if target_name == "android-armv7":
+            result_v7: Armv7Build = Armv7Build()
+            result_v7.host_compiler = bootstrap_compiler
+            result_v7.opt_off = linux_result.ssa.opt_off
+            arm_image = armv7_build_image(comp.mir.instrs, True, result_v7)
+            arm_error = result_v7.error
+        else:
+            arm_result: Arm64Build = Arm64Build()
+            arm_result.host_compiler = bootstrap_compiler
+            arm_result.opt_off = linux_result.ssa.opt_off
+            arm_image = arm64_build_image(comp.mir.instrs, target, arm_result)
+            arm_error = arm_result.error
+        reporting.phase("codegen", codegen_start)
+        if arm_error != "":
+            return reporting.fail("tigrc: " + source_path + ": " + mod_display(arm_error), 1)
+        arm_write_start: int = reporting.timestamp()
+        host_write_executable(output, arm_image)
+        reporting.phase("write", arm_write_start)
+        reporting.artifact(target_name, profile, output)
+        reporting.finished(True)
+        return 0
+    if target == "linux" or target == "macos":
+        posix_image: list[int] = []
+        if target == "macos":
+            posix_image = macos_x64_build_image(comp.mir.instrs, linux_result)
+        else:
+            posix_image = linux_build_image(comp.mir.instrs, linux_result)
+        reporting.phase("codegen", codegen_start)
+        if linux_result.error != "":
+            # ONO-0439: with the line of the place when it can be found
+            linux_located: str = compile_locate(comp, linux_result.error)
+            if linux_located != "":
+                return reporting.fail(linux_located, 1)
+            else:
+                return reporting.fail("tigrc: " + source_path + ": " + mod_display(linux_result.error), 1)
+        if not quiet:
+            if structured and linux_result.ssa.stats != 0:
+                reporting.backend_stats(linux_result.ssa.n_ssa, linux_result.ssa.n_fallback, linux_result.ssa.code_ssa)
+            elif not structured:
+                ssa_backend_report(linux_result.ssa)
+        linux_write_start: int = reporting.timestamp()
+        if invocation.library:
+            fs.write_bytes(output, posix_image)
+        else:
+            host_write_executable(output, posix_image)
+        reporting.phase("write", linux_write_start)
+        reporting.artifact(target_name, profile, output)
+        reporting.finished(True)
+        return 0
+    image: list[int] = win_build_image(comp.mir.instrs, result)
+    reporting.phase("codegen", codegen_start)
+    if result.error != "":
+        # ONO-0439: with the line of the place when it can be found
+        located: str = compile_locate(comp, result.error)
+        if located != "":
+            return reporting.fail(located, 1)
+        else:
+            return reporting.fail("tigrc: " + source_path + ": " + mod_display(result.error), 1)
+    if not quiet:
+        if structured and result.ssa.stats != 0:
+            reporting.backend_stats(result.ssa.n_ssa, result.ssa.n_fallback, result.ssa.code_ssa)
+        elif not structured:
+            ssa_backend_report(result.ssa)
+    win_write_start: int = reporting.timestamp()
+    fs.write_bytes(output, image)
+    reporting.phase("write", win_write_start)
+    reporting.artifact(target_name, profile, output)
+    reporting.finished(True)
+    return 0

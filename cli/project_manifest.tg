@@ -1,0 +1,730 @@
+import fs
+from pipeline_v2 import path_dir, path_join
+from rt.json import rt_json_dumps_str
+from sha256 import sha256_hex
+from win_pe import win_append_utf8
+from __rt_host_environment import host_current_directory
+
+
+class ProjectProduct:
+    """A named source entry from an array of product tables."""
+
+    kind: str
+    name: str
+    path: str
+
+    def __init__(self, kind: str, name: str, path: str) -> None:
+        self.kind = kind
+        self.name = name
+        self.path = path
+
+
+class ProjectFeature:
+    """A feature and the features or optional dependencies it activates."""
+
+    name: str
+    activates: list[str]
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.activates = []
+
+
+class FeatureOptions:
+    """Feature selection for the packages requested by the command."""
+
+    names: list[str]
+    all: bool
+    defaults: bool
+
+    def __init__(self) -> None:
+        self.names = []
+        self.all = False
+        self.defaults = True
+
+    def selected(self) -> bool:
+        """Return whether feature selection was overridden on the CLI."""
+        return len(self.names) > 0 or self.all or not self.defaults
+
+
+class ProjectManifest:
+    """The package metadata and product tables in a Tigr project manifest."""
+
+    package: str
+    version: str
+    root: str
+    path: str
+    lock_location: str
+    digest: str
+    products: list[ProjectProduct]
+    workspace: bool
+    members: list[str]
+    dependencies: list[str]
+    dependency_versions: list[str]
+    dependency_optional: list[bool]
+    features: list[ProjectFeature]
+    problem: str
+
+    def __init__(self, path: str) -> None:
+        self.package = ""
+        self.version = ""
+        self.path = path
+        self.lock_location = ""
+        self.digest = ""
+        self.root = path_dir(path)
+        if self.root == "" and len(path) > 0 and path[0] == "/":
+            self.root = "/"
+        self.products = []
+        self.workspace = False
+        self.members = []
+        self.dependencies = []
+        self.dependency_versions = []
+        self.dependency_optional = []
+        self.features = []
+        self.problem = ""
+
+    def add(self, kind: str, name: str, path: str) -> None:
+        """Retain complete product entries in manifest order, as in the G3 parser."""
+        if name != "" and path != "":
+            entry = ProjectProduct(kind, name, path)
+            self.products.append(entry)
+
+    def feature_index(self, name: str) -> int:
+        """Return the index of a declared feature, or -1."""
+        for i in range(len(self.features)):
+            if self.features[i].name == name:
+                return i
+        return -1
+
+    def optional_index(self, name: str) -> int:
+        """Return the index of an optional dependency, or -1."""
+        for i in range(len(self.dependencies)):
+            if self.dependency_optional[i] and self.dependencies[i] == name:
+                return i
+        return -1
+
+    def has_feature(self, name: str) -> bool:
+        """Check declared features and implicit optional-dependency features."""
+        return self.feature_index(name) >= 0 or self.optional_index(name) >= 0
+
+
+def read_project_array(value: str, items: list[str]) -> bool:
+    """Read a bracketed array of nonempty quoted strings with an optional trailing comma."""
+    size: int = len(value)
+    if size < 2 or value[0] != "[" or value[size - 1] != "]":
+        return False
+    i: int = 1
+    want_item: bool = True
+    while i < size - 1:
+        ch: str = value[i]
+        i += 1
+        if ch == " " or ch == "\t" or ch == "\n" or ch == "\r":
+            continue
+        if ch == "," and not want_item:
+            want_item = True
+            continue
+        if ch != '"' or not want_item:
+            return False
+        start: int = i
+        while i < size - 1 and value[i] != '"':
+            i += 1
+        if i >= size - 1 or i == start:
+            return False
+        item: str = value[start:i]
+        if "\\" in item or "\n" in item or "\r" in item:
+            return False
+        items.append(item)
+        want_item = False
+        i += 1
+    return True
+
+
+def read_workspace_members(project: ProjectManifest, value: str) -> None:
+    """Read and validate the member paths in a workspace array."""
+    members: list[str] = []
+    if not read_project_array(value, members):
+        project.problem = "workspace members must be an array of quoted directories"
+        return
+    for member in members:
+        if member[0] == "/" or ":" in member or "\\" in member or not workspace_member_relative(member):
+            project.problem = "workspace member must be a relative child directory: " + member
+            return
+        if member in project.members:
+            project.problem = "duplicate workspace member " + member
+            return
+        project.members.append(member)
+
+
+def read_project_feature(project: ProjectManifest, key: str, value: str) -> None:
+    """Read one named feature array."""
+    if not project_product_name_valid(key) or project.feature_index(key) >= 0:
+        project.problem = "invalid or duplicate feature " + key
+        return
+    feature = ProjectFeature(key)
+    if not read_project_array(value, feature.activates):
+        project.problem = "feature " + key + " requires an array of quoted names"
+        return
+    project.features.append(feature)
+
+
+def workspace_member_relative(member: str) -> bool:
+    """Reject empty, dot and parent components in a workspace member path."""
+    parts: list[str] = member.split("/")
+    for part in parts:
+        if part == "" or part == "." or part == "..":
+            return False
+    return True
+
+
+def read_project_manifest(path: str, text: str) -> ProjectManifest:
+    """Parse the G3 single-line quoted-string subset of a Tigr manifest."""
+    project = ProjectManifest(path)
+    section: str = ""
+    name: str = ""
+    source: str = ""
+    member_array: str = ""
+    reading_members: bool = False
+    seen_members: bool = False
+    reading_feature: str = ""
+    feature_array: str = ""
+    lines: list[str] = text.split("\n")
+    for raw in lines:
+        line: str = raw.strip()
+        if line == "" or line[0] == "#":
+            continue
+        if reading_members:
+            member_array = member_array + "\n" + line
+            if line[len(line) - 1] == "]":
+                read_workspace_members(project, member_array)
+                reading_members = False
+            continue
+        if reading_feature != "":
+            feature_array = feature_array + "\n" + line
+            if line[len(line) - 1] == "]":
+                read_project_feature(project, reading_feature, feature_array)
+                reading_feature = ""
+            continue
+        if line[0] == "[" and line[len(line) - 1] == "]":
+            project.add(section, name, source)
+            section = ""
+            name = ""
+            source = ""
+            if len(line) >= 4 and line[0:2] == "[[" and line[len(line) - 2:len(line)] == "]]":
+                section = line[2:len(line) - 2].strip()
+            elif line == "[package]":
+                section = "package"
+            elif line == "[workspace]":
+                project.workspace = True
+                section = "workspace"
+            elif line == "[dependencies]" or line == "[optional-dependencies]" or line == "[features]":
+                section = line[1:len(line) - 1]
+            continue
+        eq: int = line.find("=")
+        if eq < 0:
+            continue
+        key: str = line[0:eq].strip()
+        value: str = line[eq + 1:len(line)].strip()
+        size: int = len(value)
+        if section == "workspace" and key == "members":
+            if seen_members:
+                project.problem = "duplicate workspace members array"
+                return project
+            seen_members = True
+            member_array = value
+            if size > 0 and value[0] == "[" and value[size - 1] != "]":
+                reading_members = True
+            else:
+                read_workspace_members(project, member_array)
+            continue
+        if section == "features":
+            if key != "" and size > 0 and value[0] == "[" and value[size - 1] != "]":
+                reading_feature = key
+                feature_array = value
+            else:
+                read_project_feature(project, key, value)
+            continue
+        dependency_section: bool = section == "dependencies" or section == "optional-dependencies"
+        if size < 2 or value[0] != '"' or value[size - 1] != '"':
+            if dependency_section:
+                project.problem = "dependency " + key + " requires a quoted version"
+                return project
+            continue
+        value = value[1:size - 1]
+        if "\\" in value:
+            if dependency_section:
+                project.problem = "invalid dependency version for " + key
+                return project
+            continue
+        if section == "package":
+            if key == "name":
+                project.package = value
+            elif key == "version":
+                project.version = value
+        elif dependency_section:
+            if not project_product_name_valid(key) or value == "" or key in project.dependencies:
+                project.problem = "invalid or duplicate dependency " + key
+                return project
+            project.dependencies.append(key)
+            project.dependency_versions.append(value)
+            project.dependency_optional.append(section == "optional-dependencies")
+        elif section == "bin" or section == "lib" or section == "example" or section == "test" or section == "bench":
+            if key == "name":
+                name = value
+            elif key == "path":
+                source = value
+    project.add(section, name, source)
+    if reading_members:
+        project.problem = "unterminated workspace members array"
+    elif reading_feature != "":
+        project.problem = "unterminated feature array " + reading_feature
+    return project
+
+
+def project_product_name_valid(name: str) -> bool:
+    """Check that a product name can be used as a single portable filename stem."""
+    if name == "" or name == "." or name == "..":
+        return False
+    for i in range(len(name)):
+        if ord(name[i]) < 32 or name[i] in '/\\:<>"|?*':
+            return False
+    return True
+
+
+class ProjectEntry:
+    """Resolve one library or executable product from a package manifest."""
+
+    source: str
+    root: str
+    package: str
+    kind: str
+    name: str
+    problem: str
+    missing: bool
+    dependencies: list[str]
+    module_paths: list[str]
+
+    def __init__(self, project: ProjectManifest, kind: str, product_name: str) -> None:
+        self.source = ""
+        self.root = project.root
+        self.package = project.package
+        self.kind = kind
+        self.name = ""
+        self.problem = ""
+        self.missing = False
+        self.dependencies = []
+        self.module_paths = []
+        path: str = project.path
+        for product in project.products:
+            if product.kind != kind or (product_name != "" and product.name != product_name):
+                continue
+            if self.source != "":
+                self.problem = "duplicate " + kind + " " + product_name + " in " + path
+                return
+            if product.path[0] == "/" or ":" in product.path:
+                self.problem = kind + " path must be relative to " + path + ": " + product.path
+                return
+            if not project_product_name_valid(product.name):
+                self.problem = "invalid " + kind + " name in " + path + ": " + product.name
+                return
+            self.name = product.name
+            self.source = path_join(self.root, product.path)
+            if product_name == "":
+                break
+        if self.source == "":
+            self.missing = True
+            if product_name == "":
+                self.problem = "no [[" + kind + "]] entry in " + path
+            else:
+                self.problem = "unknown " + kind + " " + product_name + " in " + path
+
+
+def load_project_manifest(path: str) -> ProjectManifest:
+    """Read a manifest and retain its origin for selection diagnostics."""
+    if not fs.exists(path) or fs.exists(path + "/"):
+        absent = ProjectManifest(path)
+        absent.problem = "cannot read manifest " + path
+        return absent
+    contents: str = fs.read_text(path)
+    project: ProjectManifest = read_project_manifest(path, contents)
+    encoded: list[int] = []
+    win_append_utf8(encoded, contents)
+    project.digest = sha256_hex(encoded)
+    return project
+
+
+class ProjectPlan:
+    """Ordered products selected from a package or its workspace."""
+
+    entries: list[ProjectEntry]
+    problem: str
+    multiple_packages: bool
+    lock_path: str
+    lock_text: str
+
+    def __init__(self) -> None:
+        self.entries = []
+        self.problem = ""
+        self.multiple_packages = False
+        self.lock_path = ""
+        self.lock_text = ""
+
+    def lock(self, graph: ProjectGraph) -> None:
+        """Serialize the resolved manifests without binding the lock to an absolute location."""
+        items: list[str] = []
+        for project in graph.packages:
+            items.append('  {"path":' + rt_json_dumps_str(project.lock_location)
+                         + ',"name":' + rt_json_dumps_str(project.package)
+                         + ',"version":' + rt_json_dumps_str(project.version)
+                         + ',"sha256":' + rt_json_dumps_str(project.digest) + "}")
+        self.lock_path = path_join(graph.root, "tigr.lock")
+        project_lock: str = path_join(graph.root, "tigr.project.lock")
+        if fs.exists(project_lock):
+            self.lock_path = project_lock
+        elif fs.exists(self.lock_path) and not fs.exists(self.lock_path + "/"):
+            existing: str = fs.read_text(self.lock_path).strip()
+            if existing != "" and existing[0:1] != "{":
+                self.lock_path = project_lock
+        self.lock_text = '{"format":1,"manifests":[\n' + ",\n".join(items) + "\n]}\n"
+
+    def add(self, graph: ProjectGraph, index: int, kind: str, product_name: str, optional: bool) -> None:
+        """Resolve a product, skipping absent entries only in a workspace-wide build."""
+        if kind == "all":
+            project = graph.packages[index]
+            for product in project.products:
+                self.add_one(graph, index, product.kind, product.name, False)
+                if self.problem != "":
+                    return
+            if len(project.products) == 0 and not optional:
+                self.problem = "no products in " + project.path
+            return
+        self.add_one(graph, index, kind, product_name, optional)
+
+    def add_one(self, graph: ProjectGraph, index: int, kind: str, product_name: str, optional: bool) -> None:
+        """Resolve one product and attach the package's transitive compile inputs."""
+        entry = ProjectEntry(graph.packages[index], kind, product_name)
+        if entry.problem == "":
+            graph.attach_dependencies(index, entry)
+            self.entries.append(entry)
+        elif not (optional and entry.missing):
+            self.problem = entry.problem
+
+
+class ProjectGraph:
+    """Validated local workspace dependency edges in dependency-first order."""
+
+    packages: list[ProjectManifest]
+    edges: list[list[int]]
+    order: list[int]
+    problem: str
+    root: str
+
+    def __init__(self) -> None:
+        self.packages = []
+        self.edges = []
+        self.order = []
+        self.problem = ""
+        self.root = ""
+
+    def index_of(self, name: str) -> int:
+        """Return the index of a declared package, or -1."""
+        for i in range(len(self.packages)):
+            if self.packages[i].package == name:
+                return i
+        return -1
+
+    def connect(self, selected: list[int], options: FeatureOptions, offline: bool) -> None:
+        """Activate requested features, resolve local versions and sort packages."""
+        done: list[bool] = []
+        matched: list[str] = []
+        index: int = 0
+        while index < len(self.packages):
+            project = self.packages[index]
+            is_selected: bool = index in selected
+            active: list[str] = self.optional_dependencies(project, is_selected, options, matched)
+            if self.problem != "":
+                return
+            edges: list[int] = []
+            for j in range(len(project.dependencies)):
+                name: str = project.dependencies[j]
+                if project.dependency_optional[j] and name not in active:
+                    continue
+                found: int = self.index_of(name)
+                if found < 0:
+                    found = self.cached_package(name)
+                    if found < 0:
+                        if self.problem == "":
+                            if offline:
+                                self.problem = project.path + ": dependency " + name + " is not installed for offline resolution"
+                            else:
+                                self.problem = project.path + ": unknown workspace dependency " + name + " (not installed)"
+                        return
+                version: str = project.dependency_versions[j]
+                if version != "*" and version != self.packages[found].version:
+                    self.problem = project.path + ": dependency " + name + " requires " + version + ", found " + self.packages[found].version
+                    return
+                edges.append(found)
+            self.edges.append(edges)
+            done.append(False)
+            index += 1
+        for request in options.names:
+            if request not in matched:
+                self.problem = "unknown feature " + request + " for the selected packages"
+                return
+        while len(self.order) < len(self.packages):
+            count: int = len(self.order)
+            for i in range(len(self.packages)):
+                if done[i]:
+                    continue
+                ready: bool = True
+                for dependency in self.edges[i]:
+                    if not done[dependency]:
+                        ready = False
+                        break
+                if ready:
+                    done[i] = True
+                    self.order.append(i)
+            if count == len(self.order):
+                self.problem = "workspace dependency cycle: " + self.cycle(done)
+                return
+
+    def cached_package(self, name: str) -> int:
+        """Load an installed package from the project-local modules directory."""
+        location: str = "modules/" + name + "/tigr.toml"
+        path: str = path_join(self.root, location)
+        if not fs.exists(path):
+            return -1
+        project: ProjectManifest = load_project_manifest(path)
+        if project.problem != "" or project.package != name or project.workspace:
+            self.problem = "invalid installed dependency manifest " + path
+            return -1
+        project.lock_location = location
+        result: int = len(self.packages)
+        self.packages.append(project)
+        return result
+
+    def optional_dependencies(self, project: ProjectManifest, selected: bool, options: FeatureOptions,
+                              matched: list[str]) -> list[str]:
+        """Expand feature aliases, returning active optional dependencies without duplicates."""
+        active: list[str] = []
+        pending: list[str] = []
+        for feature in project.features:
+            for member in feature.activates:
+                if len(member) > 4 and member[0:4] == "dep:":
+                    if project.optional_index(member[4:len(member)]) < 0:
+                        self.problem = project.path + ": feature " + feature.name + " names unknown optional dependency " + member[4:len(member)]
+                        return active
+                elif not project.has_feature(member):
+                    self.problem = project.path + ": feature " + feature.name + " names unknown feature " + member
+                    return active
+        if (not selected or options.defaults) and project.feature_index("default") >= 0:
+            pending.append("default")
+        if selected and options.all:
+            for feature in project.features:
+                pending.append(feature.name)
+            for i in range(len(project.dependencies)):
+                if project.dependency_optional[i]:
+                    pending.append("dep:" + project.dependencies[i])
+        if selected:
+            for request in options.names:
+                name: str = request
+                slash: int = request.find("/")
+                if slash >= 0:
+                    if request[0:slash] != project.package:
+                        continue
+                    name = request[slash + 1:len(request)]
+                if project.has_feature(name):
+                    pending.append(name)
+                    if request not in matched:
+                        matched.append(request)
+        visited: list[str] = []
+        at: int = 0
+        while at < len(pending):
+            name: str = pending[at]
+            at += 1
+            if name in visited:
+                continue
+            visited.append(name)
+            if len(name) > 4 and name[0:4] == "dep:":
+                dependency: str = name[4:len(name)]
+                if dependency not in active:
+                    active.append(dependency)
+            else:
+                index: int = project.feature_index(name)
+                if index >= 0:
+                    for i in range(len(project.features[index].activates)):
+                        pending.append(project.features[index].activates[i])
+                elif name not in active:
+                    active.append(name)
+        return active
+
+    def cycle(self, done: list[bool]) -> str:
+        """Follow unresolved edges to display one actual dependency cycle."""
+        current: int = 0
+        while done[current]:
+            current += 1
+        walked: list[int] = []
+        while current not in walked:
+            walked.append(current)
+            for dependency in self.edges[current]:
+                if not done[dependency]:
+                    current = dependency
+                    break
+        start: int = 0
+        while walked[start] != current:
+            start += 1
+        names: list[str] = []
+        for i in range(start, len(walked)):
+            names.append(self.packages[walked[i]].package)
+        names.append(self.packages[current].package)
+        return " -> ".join(names)
+
+    def attach_dependencies(self, index: int, entry: ProjectEntry) -> None:
+        """Add the transitive workspace dependencies and their module-search roots."""
+        pending: list[int] = []
+        for dependency in self.edges[index]:
+            pending.append(dependency)
+        seen: list[int] = []
+        at: int = 0
+        while at < len(pending):
+            dependency: int = pending[at]
+            at += 1
+            if dependency in seen:
+                continue
+            seen.append(dependency)
+            project = self.packages[dependency]
+            entry.dependencies.append(project.package)
+            root: str = project.root if project.root != "" else "."
+            if root not in entry.module_paths:
+                entry.module_paths.append(root)
+            for product in project.products:
+                if product.kind == "lib":
+                    module_path: str = path_dir(path_join(root, product.path))
+                    if module_path not in entry.module_paths:
+                        entry.module_paths.append(module_path)
+            for child in self.edges[dependency]:
+                pending.append(child)
+
+
+def plan_project(manifest_path: str, package_name: str, kind: str, product_name: str,
+                 workspace: bool, excludes: list[str], build: bool, features: FeatureOptions,
+                 offline: bool) -> ProjectPlan:
+    """Resolve a package selection without writing any outputs."""
+    plan = ProjectPlan()
+    path: str = manifest_path if manifest_path != "" else discover_project_manifest()
+    if path == "":
+        plan.problem = "no tigr.toml found in the current directory or its parents"
+        return plan
+    root: ProjectManifest = load_project_manifest(path)
+    if root.problem != "":
+        plan.problem = root.problem
+        return plan
+    graph = ProjectGraph()
+    graph.root = root.root
+    path_parts: list[str] = path.replace("\\", "/").split("/")
+    root.lock_location = path_parts[len(path_parts) - 1]
+    if not root.workspace:
+        if workspace:
+            plan.problem = "--workspace requires a [workspace] manifest"
+        elif package_name != "" and root.package != package_name:
+            plan.problem = "unknown package " + package_name + " in " + path
+        else:
+            graph.packages.append(root)
+            standalone: list[int] = [0]
+            graph.connect(standalone, features, offline)
+            if graph.problem != "":
+                plan.problem = graph.problem
+            else:
+                plan.add(graph, 0, kind, product_name, False)
+                if plan.problem == "":
+                    plan.lock(graph)
+        return plan
+    plan.multiple_packages = True
+    all_packages: bool = workspace or (build and root.package == "" and package_name == "")
+    if not all_packages and package_name == "" and root.package == "":
+        plan.problem = "a virtual workspace needs --package to run a product"
+        return plan
+    root_package: str = root.package
+    if root_package != "" and not project_product_name_valid(root_package):
+        plan.problem = "invalid workspace root package name " + root_package
+        return plan
+    member_paths: list[str] = []
+    for member in root.members:
+        member_paths.append(member + "/tigr.toml")
+    graph.packages.append(root)
+    for location in member_paths:
+        member_path: str = path_join(graph.root, location)
+        project: ProjectManifest = load_project_manifest(member_path)
+        if project.problem != "":
+            plan.problem = project.problem
+            return plan
+        if project.workspace or not project_product_name_valid(project.package):
+            plan.problem = "workspace member must declare a package and no workspace: " + member_path
+            return plan
+        if graph.index_of(project.package) >= 0:
+            plan.problem = "duplicate workspace package " + project.package
+            return plan
+        project.lock_location = location
+        graph.packages.append(project)
+    for name in excludes:
+        if graph.index_of(name) < 0:
+            plan.problem = "unknown excluded package " + name
+            return plan
+    if package_name != "" and graph.index_of(package_name) < 0:
+        plan.problem = "unknown package " + package_name + " in " + path
+        return plan
+    selected: str = package_name if package_name != "" else root_package
+    targets: list[int] = []
+    for index in range(len(graph.packages)):
+        name: str = graph.packages[index].package
+        if name != "" and (all_packages or name == selected) and name not in excludes:
+            targets.append(index)
+    graph.connect(targets, features, offline)
+    if graph.problem != "":
+        plan.problem = graph.problem
+        return plan
+    for index in graph.order:
+        if index in targets:
+            plan.add(graph, index, kind, product_name, all_packages)
+            if plan.problem != "":
+                return plan
+    if len(plan.entries) == 0:
+        plan.problem = "workspace selection has no matching " + kind + " entries"
+    else:
+        plan.lock(graph)
+    return plan
+
+
+def discover_project_manifest() -> str:
+    """Find the nearest tigr.toml in the current directory or a parent."""
+    if fs.exists("tigr.toml") and not fs.exists("tigr.toml/"):
+        return "tigr.toml"
+    folder: str = host_current_directory()
+    if folder != "" and folder[0] != "/":
+        folder = folder.replace("\\", "/")
+    while folder != "":
+        tail: str = "tigr.toml" if folder[len(folder) - 1] == "/" else "/tigr.toml"
+        candidate: str = folder + tail
+        if fs.exists(candidate) and not fs.exists(candidate + "/"):
+            return candidate
+        folder = project_parent(folder)
+    return ""
+
+
+def project_parent(folder: str) -> str:
+    """Walk an absolute POSIX path, Windows drive, or UNC share to its root."""
+    size: int = len(folder)
+    if folder == "/" or (size == 3 and folder[1] == ":" and folder[2] == "/"):
+        return ""
+    if size > 2 and folder[0:2] == "//":
+        share: str = folder[2:size]
+        components: list[str] = share.split("/")
+        if len(components) <= 2 or (len(components) == 3 and components[2] == ""):
+            return ""
+    at: int = size - 1
+    while at >= 0 and folder[at] != "/":
+        at -= 1
+    if at == 0:
+        return "/"
+    if at == 2 and folder[1] == ":":
+        return folder[0:3]
+    return folder[0:at] if at > 0 else ""

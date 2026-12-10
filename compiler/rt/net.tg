@@ -1,0 +1,220 @@
+# compiler/rt/net.tg  (ONO-SOCKET-WIRE)
+#
+# The `net` module, wired into the self-hosted compiler's own module dispatch
+# (pipeline_v2.tg's `stdmod_module`/`stdmod_pick`, alongside json/random/time/fs/re) so that
+# ordinary self-hosted user programs can `import net` and call `net.tcp_connect`/
+# `tcp_listen`/`tcp_accept`/`send`/`recv`/`close`, exactly like the Rust-hosted compiler's own
+# `net` module (crates/tigr_sema/src/call.rs `call_net`, ONO-0305) names them: a socket is an
+# opaque `int` handle, never a new type. Only the TCP subset the Rust-hosted module also has is
+# implemented here (no `send_bytes`/`recv_bytes`/`udp_*` yet -- a follow-up can add those the
+# same way, reusing the raw `list[u8]` send/recv already underneath `rt_net_send`/`rt_net_recv`).
+#
+# This file is the self-hosted (zero-Rust) TCP wrapper over Winsock (ws2_32.dll) that started
+# as compiler/tests/win_test_ffi_tcp_loopback.tg (ONO-SELFHOST-SOCKETS); moved here and
+# renamed to the `net`-module vocabulary so it can be `require_rt`'d like fs.tg/random.tg/
+# time.tg. The sockaddr_in layout, dotted-decimal IPv4 parsing and buffering are plain Tigr;
+# the only `@extern` boundary is the raw socket syscalls themselves (WSAStartup/socket/connect/
+# bind/listen/accept/send/recv/closesocket/WSAGetLastError), matching rt/fs.tg's own convention
+# of a thin FFI layer plus ordinary Tigr logic on top. `tcp_listen` always binds a literal port
+# (no ephemeral-port lookup helper): the Rust-hosted `net` module has no such member either, and
+# adding a self-hosted-only one made `import net` programs reject outright under the Rust-hosted
+# `tigr run` oracle (check_native_win.ps1 FAIL, not a benign DIFF-REF) -- the whole program's
+# type check fails on the one unknown member, not just that call.
+#
+# Scope (deliberately minimal, same as the original test): dotted-decimal IPv4 addresses only,
+# no DNS/getaddrinfo. This is the first self-hosted (zero-Rust) networking primitive in the
+# project; the Rust-hosted `net` module (crates/tigr_eval, ureq/tokio-backed) remains
+# oracle-only and is untouched.
+#
+# Top-level names start with `rt_net_`. Never run by the Rust-hosted interpreter.
+
+@extern("C", dll="ws2_32.dll")
+def WSAStartup(version_requested: u16, data: list[u8]) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def WSAGetLastError() -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def socket(family: i32, kind: i32, protocol: i32) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def closesocket(sock: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def connect(sock: int, addr: list[u8], addrlen: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def bind(sock: int, addr: list[u8], addrlen: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def setsockopt(sock: int, level: i32, optname: i32, optval: list[u8], optlen: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def listen(sock: int, backlog: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def accept(sock: int, addr: int, addrlen: int) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def send(sock: int, buf: list[u8], length: i32, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def recv(sock: int, buf: list[u8], length: i32, flags: i32) -> i32:
+    pass
+
+rt_net_started: list[int] = [0]
+
+def rt_net_fail(call: str, code: int) -> None:
+    raise RuntimeError("net." + call + " failed: winsock error " + str(code))
+
+def rt_net_ensure_started() -> None:
+    """Start Winsock once per process. WSAStartup is reference-counted by the OS; this
+    process never balances it with WSACleanup, since sockets are needed for the whole
+    process lifetime and the OS tears everything down at exit regardless."""
+    if rt_net_started[0] == 0:
+        data: bytearray = bytearray(512)
+        code: int = int(WSAStartup(u16(0x0202), data))
+        if code != 0:
+            rt_net_fail("startup", code)
+        rt_net_started[0] = 1
+
+def rt_net_parse_ipv4(host: str) -> list[int]:
+    """[a, b, c, d] for a dotted-decimal IPv4 address, or an empty list when `host` is not
+    one. No DNS lookup is attempted -- only literal IPv4 addresses are supported."""
+    parts: list[str] = host.split(".")
+    if len(parts) != 4:
+        return []
+    out: list[int] = []
+    i: int = 0
+    while i < 4:
+        p: str = parts[i]
+        if len(p) == 0 or len(p) > 3:
+            return []
+        j: int = 0
+        v: int = 0
+        while j < len(p):
+            c: str = p[j]
+            if c < "0" or c > "9":
+                return []
+            v = v * 10 + (ord(c) - ord("0"))
+            j += 1
+        if v > 255:
+            return []
+        out.append(v)
+        i += 1
+    return out
+
+def rt_net_sockaddr(octets: list[int], port: int) -> bytearray:
+    """A sockaddr_in (16 bytes): address family in host byte order, port and IPv4 address in
+    network byte order, 8 bytes of zero padding."""
+    addr: bytearray = bytearray(16)
+    addr.write_u16_le(0, 2)  # AF_INET
+    addr.write_u16_be(2, port)
+    a: int = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+    addr.write_u32_be(4, a)
+    return addr
+
+def rt_net_tcp_connect(host: str, port: int) -> int:
+    """A new TCP socket connected to host:port (dotted-decimal IPv4 only)."""
+    rt_net_ensure_started()
+    octets: list[int] = rt_net_parse_ipv4(host)
+    if len(octets) != 4:
+        raise ValueError("net.tcp_connect: '" + host + "' is not a dotted-decimal IPv4 address")
+    sock: int = socket(i32(2), i32(1), i32(6))  # AF_INET, SOCK_STREAM, IPPROTO_TCP
+    if sock == -1:
+        rt_net_fail("tcp_connect", int(WSAGetLastError()))
+    addr: bytearray = rt_net_sockaddr(octets, port)
+    ok: int = int(connect(sock, addr, i32(len(addr))))
+    if ok == -1:
+        code: int = int(WSAGetLastError())
+        closesocket(sock)
+        rt_net_fail("tcp_connect", code)
+    return sock
+
+def rt_net_tcp_listen(host: str, port: int) -> int:
+    """A new listening TCP socket bound to host:port (port 0 picks an ephemeral port); the
+    backlog is fixed at 16, matching the Rust-hosted `net.tcp_listen`'s own default."""
+    rt_net_ensure_started()
+    octets: list[int] = rt_net_parse_ipv4(host)
+    if len(octets) != 4:
+        raise ValueError("net.tcp_listen: '" + host + "' is not a dotted-decimal IPv4 address")
+    sock: int = socket(i32(2), i32(1), i32(6))
+    if sock == -1:
+        rt_net_fail("tcp_listen", int(WSAGetLastError()))
+    # SO_REUSEADDR (Winsock: SOL_SOCKET = 0xffff, SO_REUSEADDR = 4): lets a fixed test port be
+    # bound again right after a previous run closed it, instead of failing on a lingering
+    # TIME_WAIT. Best-effort -- its own failure does not stop `tcp_listen`.
+    reuse: bytearray = bytearray(4)
+    reuse.write_u32_le(0, 1)
+    setsockopt(sock, i32(0xffff), i32(4), reuse, i32(4))
+    addr: bytearray = rt_net_sockaddr(octets, port)
+    bound: int = int(bind(sock, addr, i32(len(addr))))
+    if bound == -1:
+        code: int = int(WSAGetLastError())
+        closesocket(sock)
+        rt_net_fail("tcp_listen", code)
+    started: int = int(listen(sock, i32(16)))
+    if started == -1:
+        code2: int = int(WSAGetLastError())
+        closesocket(sock)
+        rt_net_fail("tcp_listen", code2)
+    return sock
+
+def rt_net_tcp_accept(sock: int) -> int:
+    """A new socket for the next inbound connection on a listening socket."""
+    client: int = accept(sock, 0, 0)
+    if client == -1:
+        rt_net_fail("tcp_accept", int(WSAGetLastError()))
+    return client
+
+def rt_net_send_bytes(sock: int, data: list[u8]) -> int:
+    """Send bytes. Returns the number actually sent, which may be less than len(data); a
+    caller that needs a full send must loop (this wrapper does not loop for you). Not yet
+    wired into `stdmod_pick` as `net.send_bytes` (the Rust-hosted module's `list[int]` byte
+    type doesn't line up with this bridge's `list[u8]` yet) -- used internally by
+    `rt_net_send` below."""
+    if len(data) == 0:
+        return 0
+    sent: int = int(send(sock, data, i32(len(data)), i32(0)))
+    if sent == -1:
+        rt_net_fail("send", int(WSAGetLastError()))
+    return sent
+
+def rt_net_recv_bytes(sock: int, maxlen: int) -> list[u8]:
+    """Up to `maxlen` bytes (fewer if less is available right now; empty on a clean peer
+    close). Used internally by `rt_net_recv` below; see `rt_net_send_bytes`'s note."""
+    buf: bytearray = bytearray(maxlen)
+    n: int = int(recv(sock, buf, i32(maxlen), i32(0)))
+    if n == -1:
+        rt_net_fail("recv", int(WSAGetLastError()))
+    return buf[0:n]
+
+def rt_net_close(sock: int) -> int:
+    """Closes `sock`. Returns 0, matching the Rust-hosted `net.close`'s `int` result type
+    (ONO-0305); the self-hosted bridge has no use for a nonzero result yet."""
+    ok: int = int(closesocket(sock))
+    if ok == -1:
+        rt_net_fail("close", int(WSAGetLastError()))
+    return 0
+
+def rt_net_send(sock: int, text: str) -> int:
+    """`net.send(sock, text)`: the UTF-8 bytes of `text` (the NUL `encode_utf8z()` appends is
+    not sent). Returns the number of bytes actually sent."""
+    data: list[u8] = text.encode_utf8z()
+    payload: list[u8] = data[0:len(data) - 1]
+    return rt_net_send_bytes(sock, payload)
+
+def rt_net_recv(sock: int, maxlen: int) -> str:
+    """`net.recv(sock, maxlen)`: up to `maxlen` bytes, decoded as UTF-8."""
+    data: list[u8] = rt_net_recv_bytes(sock, maxlen)
+    return data.decode_utf8()

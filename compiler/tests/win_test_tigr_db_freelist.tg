@@ -1,0 +1,146 @@
+# win_test_tigr_db_freelist.tg (TDB-5): exercises the free-list page-reuse layer added on top
+# of TDB-3's write path (compiler/rt/tigr_db_write.tg's "Free-list design" header section).
+# Two things this test is specifically trying to catch that win_test_tigr_db_write.tg (TDB-3's
+# own test, unmodified and still passing) does not exercise at all:
+#
+#   1. That repeated commits actually REUSE old page ids instead of only ever bumping
+#      `page_high_water` -- checked by committing the same single-row table over and over and
+#      confirming `page_high_water` growth per commit drops to a small, STABLE constant (the one
+#      page per commit the free tree's own storage never reuses, see the write-path header) once
+#      the free-list has "warmed up", instead of growing by the 3 pages/commit a from-scratch
+#      whole-table+catalog+free rebuild needs with no reuse available yet.
+#   2. That a crash (simulated) immediately after a commit that reused pages from the pool does
+#      NOT corrupt the still-valid previous commit's view -- the specific crash-safety property
+#      this task is about. The reused pages a commit draws from the pool are, by construction,
+#      never part of either currently-live meta slot (the one-commit-cycle delay), so writing new
+#      content to them and then "crashing" before the meta fsync must leave the prior commit's
+#      row data byte-for-byte intact.
+#
+# Same cross-directory dotted-import convention as win_test_tigr_db_write.tg (see that file's
+# header for why), same tuple/class conventions.
+
+from rt.tigr_db_write import (
+    rt_tigr_db_write_create, rt_tigr_db_open_write, rt_tigr_db_write_close, rt_tigr_db_insert,
+    rt_tigr_db_insert_simulate_crash_before_meta, rt_tigr_db_write_exists, rt_tigr_db_write_delete,
+    rt_tigr_db_write_encode_str, rt_tigr_db_write_decode_str,
+)
+from rt.tigr_db_btree import (
+    rt_tigr_db_open_readonly, rt_tigr_db_close, rt_tigr_db_table_get, rt_tigr_db_verify,
+)
+
+PATH: str = "win_test_tigr_db_freelist.out.tdb"
+PAGE_SIZE: int = 512
+TABLE: str = "t"
+KEY: list[u8] = rt_tigr_db_write_encode_str("k")
+
+def value_for(i: int) -> list[u8]:
+    return rt_tigr_db_write_encode_str("value-" + str(i))
+
+if rt_tigr_db_write_exists(PATH):
+    rt_tigr_db_write_delete(PATH)
+
+# --- Part A: page-id reuse bounds page_high_water growth. -------------------------------------
+# Every commit here overwrites the SAME single key in the SAME single table, so the whole-tree-
+# rebuild this engine does every commit always needs exactly 1 new table-leaf page + 1 new
+# catalog-leaf page + 1 new free-tree-leaf page (none of these ever split into a branch at this
+# tiny row count/page size) -- 3 pages/commit with no reuse available, dropping to exactly 1
+# (the free-tree's own page, which this design never reuses -- see the write-path header) once
+# the pool has warmed up, since the other 2 then come from the pool instead of high-water.
+
+w = rt_tigr_db_write_create(PATH, PAGE_SIZE)
+high_water_initial: int = w.page_high_water
+
+WARMUP: int = 5
+EXTRA: int = 10
+
+i: int = 0
+while i < WARMUP:
+    rt_tigr_db_insert(w, TABLE, KEY, value_for(i))
+    i += 1
+high_water_after_warmup: int = w.page_high_water
+free_count_after_warmup: int = w.free_page_count
+print("page_high_water after warmup: " + str(high_water_after_warmup))
+print("free_page_count after warmup: " + str(free_count_after_warmup))
+print("warmup pool is non-empty (some reuse candidates exist): " + str(free_count_after_warmup > 0))
+
+growth_per_commit_stable: bool = True
+j: int = 0
+while j < EXTRA:
+    before: int = w.page_high_water
+    rt_tigr_db_insert(w, TABLE, KEY, value_for(WARMUP + j))
+    delta: int = w.page_high_water - before
+    if delta != 1:
+        growth_per_commit_stable = False
+    j += 1
+high_water_final: int = w.page_high_water
+print("page_high_water after " + str(EXTRA) + " more commits: " + str(high_water_final))
+print("steady-state growth is exactly 1 page/commit (reuse, not high-water bump): " + str(growth_per_commit_stable))
+
+warmup_growth: int = high_water_after_warmup - high_water_initial  # WARMUP commits, no reuse available for most of them
+extra_growth: int = high_water_final - high_water_after_warmup     # EXTRA commits, reuse available throughout
+# Compare average per-commit growth without division (cross-multiply): warmup_growth/WARMUP > extra_growth/EXTRA
+avg_growth_dropped: bool = warmup_growth * EXTRA > extra_growth * WARMUP
+print("warmup total growth: " + str(warmup_growth) + " over " + str(WARMUP) + " commits")
+print("steady-state total growth: " + str(extra_growth) + " over " + str(EXTRA) + " commits")
+print("average per-commit growth dropped once reuse kicked in: " + str(avg_growth_dropped))
+
+rt_tigr_db_write_close(w)
+
+db_a = rt_tigr_db_open_readonly(PATH)
+got_a = rt_tigr_db_table_get(db_a, TABLE, KEY)
+expected_final_value: str = "value-" + str(WARMUP + EXTRA - 1)
+final_value_ok: bool = got_a.found and rt_tigr_db_write_decode_str(got_a.value) == expected_final_value
+print("final value correct after reuse-heavy run: " + str(final_value_ok))
+rt_tigr_db_close(db_a)
+print("verify after part A: " + str(rt_tigr_db_verify(PATH)))
+
+rt_tigr_db_write_delete(PATH)
+
+# --- Part B: crash immediately after a commit that reused pages must not corrupt the still-
+# valid PREVIOUS commit's view. ------------------------------------------------------------------
+
+w2 = rt_tigr_db_write_create(PATH, PAGE_SIZE)
+k: int = 0
+while k < WARMUP:
+    rt_tigr_db_insert(w2, TABLE, KEY, value_for(100 + k))
+    k += 1
+# Pool is warmed up now (mirrors part A). One more REAL commit: its table/catalog pages are
+# reused page ids popped from the pool (not fresh high-water ids) -- this is the exact page-id
+# category this test needs to put right next to a simulated crash.
+rt_tigr_db_insert(w2, TABLE, KEY, rt_tigr_db_write_encode_str("LAST-GOOD"))
+txn_last_good: int = w2.txn_id
+high_water_last_good: int = w2.page_high_water
+print("last-good commit's txn_id: " + str(txn_last_good))
+
+# Now simulate a crash on the NEXT commit: it also draws from the (further-updated) pool,
+# physically overwriting whatever reused page ids it picks, then "crashes" before its meta
+# write/fsync -- the hook already proven not to touch the previous commit's meta slot
+# (win_test_tigr_db_write.tg's phase 4), now specifically exercised with pool reuse active.
+rt_tigr_db_insert_simulate_crash_before_meta(w2, TABLE, KEY, rt_tigr_db_write_encode_str("SHOULD-NOT-PERSIST"))
+print("writer's in-memory txn_id unchanged by simulated crash: " + str(w2.txn_id == txn_last_good))
+print("writer's in-memory page_high_water unchanged by simulated crash: " + str(w2.page_high_water == high_water_last_good))
+rt_tigr_db_write_close(w2)
+
+db_b = rt_tigr_db_open_readonly(PATH)
+print("recovered txn_id equals last-good txn_id: " + str(db_b.txn_id == txn_last_good))
+got_b = rt_tigr_db_table_get(db_b, TABLE, KEY)
+last_good_value_ok: bool = got_b.found and rt_tigr_db_write_decode_str(got_b.value) == "LAST-GOOD"
+print("recovered row is exactly the last-good value, not corrupted by the reused-page crash: " + str(last_good_value_ok))
+rt_tigr_db_close(db_b)
+print("verify after part B crash sim: " + str(rt_tigr_db_verify(PATH)))
+
+# A real commit after the aborted, reuse-drawing attempt must still work normally.
+w3 = rt_tigr_db_open_write(PATH)
+rt_tigr_db_insert(w3, TABLE, KEY, rt_tigr_db_write_encode_str("AFTER-CRASH"))
+print("post-crash commit advanced txn_id by exactly 1: " + str(w3.txn_id == txn_last_good + 1))
+rt_tigr_db_write_close(w3)
+
+db_c = rt_tigr_db_open_readonly(PATH)
+got_c = rt_tigr_db_table_get(db_c, TABLE, KEY)
+after_crash_value_ok: bool = got_c.found and rt_tigr_db_write_decode_str(got_c.value) == "AFTER-CRASH"
+print("post-crash commit's row visible: " + str(after_crash_value_ok))
+rt_tigr_db_close(db_c)
+print("verify after part B post-crash commit: " + str(rt_tigr_db_verify(PATH)))
+
+rt_tigr_db_write_delete(PATH)
+print("done")

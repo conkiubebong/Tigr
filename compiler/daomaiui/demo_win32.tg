@@ -1,0 +1,1571 @@
+# DaomaiUI demo: the first real window. The headless core (dui_ui), the
+# software rasterizer (dui_raster) and a system TrueType font, shown in a
+# native Win32 window by the back end `dui_win32`, with live mouse and
+# keyboard input.
+#
+#   tigr build demo_win32.tg -o out\demo_win32.exe      # native only: the back end is FFI
+#   out\demo_win32.exe                                   # interactive
+#   out\demo_win32.exe --selftest                        # no clicking needed; exit code 0 / 1
+#   out\demo_win32.exe --selftest --clipboard            # also round-trips the clipboard (overwrites it)
+#   out\demo_win32.exe --selftest --update-golden         # (re)write golden\win32_demo_golden.ppm
+#
+# Golden-image check (DUI-AUDIT-03): the live-window-vs-framebuffer compare
+# in `st_compare`/`st_check` (DUI-AUDIT-02) cannot catch a systemic rendering
+# bug that shifts the rasterizer's and the window's pixels identically (both
+# wrong the same way). The self-test's last step additionally compares the
+# deterministic final-picture framebuffer (the same bytes written to
+# `win32_demo.ppm`) byte-for-byte against a reference image committed at
+# `golden\win32_demo_golden.ppm`. Exact match is used, not a fuzzy
+# tolerance: the rasterizer and TrueType parser are pure integer math
+# (DESIGN.md T1), so a run on the same machine with the same system font
+# reproduces the same pixels exactly; run with `--update-golden` once (or
+# after a deliberate, reviewed rendering change) to (re)capture the
+# reference. The path can be overridden with `--golden <path>` or the
+# environment variable DUI_GOLDEN, the same way `--out`/DUI_OUT override
+# where the two per-run PPMs land.
+#
+# Known limitation: the committed golden image was captured on one
+# developer machine with one system TrueType font (segoeui.ttf) and one
+# display scale. A machine with a different font file or DPI scale will
+# legitimately produce different pixels (different glyph metrics, or a
+# different physical window size) and the check will FAIL loudly with a
+# clear size/pixel-count mismatch message rather than silently passing or
+# silently skipping -- that is the intended "fails loudly" behaviour for
+# an environment the golden was never captured on, not a bug in the demo.
+# Regenerate the golden on that machine with --update-golden if so.
+#
+# Ported back from the pre-merge DaomaiUI working copy
+# (.scratch/new-repos/DaomaiUI/demo_win32.tg) as DUI-AUDIT-02: this is the
+# only program in the control repo that opens a real Win32 window, drives
+# it through posted (synthetic) window messages, and reads pixels back via
+# GDI -- the FFI/window/pixel coverage the 29 in-tree test_dui_*.tg files
+# do not exercise at all (see planning/design/daomaiui-native-parity-audit-
+# 2026-12-06.md). No API changes were needed against the current
+# compiler/daomaiui/dui_win32.tg: its UiWindow class already carries
+# every method/field this file uses (open, poll, post/post_mouse/post_wheel/
+# post_after, capture, clipboard_get/set, frames/skipped/waits/raster_us/
+# convert_us/blit_us/used_direct/cursor_kind, etc.), same-directory module
+# resolution (no TIGR_PATH needed), so this is a straight port, not a
+# rewrite.
+#
+# `--selftest` (or the environment variable DUI_SELFTEST=1) opens the window,
+# posts synthetic WM_* messages to it, which then travel the path real input
+# takes (message queue -> TranslateMessage -> window procedure -> poll ->
+# UiInput -> Ui), asserts on the application state, reads the client area
+# back from the window and compares it with the framebuffer, measures frame
+# times, writes two pictures (binary PPM) and prints a PASS/FAIL summary.
+#
+# The application part is `DemoApp` + `demo_frame`; it imports nothing from
+# the back end and would run unchanged under another one.
+#
+# [ONO-0401] The right column is the interaction layer (DESIGN.md 3.10):
+# `demo_tiles` (custom-painted tiles: animated hover, click, Ctrl+click,
+# Shift+click, double click, a rubber band, a context menu per tile),
+# `demo_switch` (a custom animated widget), a check box that disables a
+# group, `demo_pan_pad` (drag deltas, grab / grabbing cursors) and a modal.
+
+from dui_types import UiInput, UiDrawList, DUI_REPAINT_NEVER, DUI_CMD_CLIP, DUI_CMD_TEXT, DUI_CURSOR_ARROW, DUI_CURSOR_HAND, DUI_CURSOR_TEXT, DUI_CURSOR_GRAB, DUI_CURSOR_GRABBING, DUI_CURSOR_NOT_ALLOWED
+from dui_text import dui_text_width, dui_text_height
+from dui_textlayout import DUI_ALIGN_LEFT
+from dui_anim import dui_lerp, dui_lerp_color, dui_clamp, DUI_ANIM_DEFAULT_MS
+from dui_ui import Ui, dui_rects_overlap, DUI_SENSE_ONLY_CLICK, DUI_SENSE_ONLY_DRAG, DUI_SENSE_FOCUS
+from dui_raster import UiFramebuffer, dui_render
+from dui_win32 import UiWindow, dui_win32_load_font, dui_win32_command_line, dui_win32_getenv, dui_win32_save_ppm, dui_win32_load_ppm, dui_win32_pack_xy, dui_win32_cpu_ms, DUI_W32_SYNTHETIC, DUI_W32_MK_SHIFT, DUI_W32_MK_CONTROL, DUI_W32_PRESENT_AUTO, DUI_W32_PRESENT_CONVERT, DUI_W32_PRESENT_DIRECT, DUI_WM_MOUSEMOVE, DUI_WM_LBUTTONDOWN, DUI_WM_LBUTTONUP, DUI_WM_RBUTTONDOWN, DUI_WM_RBUTTONUP, DUI_WM_MOUSELEAVE, DUI_WM_KEYDOWN, DUI_WM_KEYUP, DUI_WM_CHAR, DUI_WM_CLOSE
+
+DEMO_W_PT = 860
+DEMO_H_PT = 600
+DEMO_ROWS = 40
+DEMO_TILES = 10
+DEMO_TILE_COLS = 5
+
+
+# ------------------------------------------------------------ application ---
+
+class DemoApp:
+    ttf: bool                # a TrueType face is loaded (Vietnamese labels)
+    name: str
+    clicks: int
+    dark: bool
+    volume: int
+    city: int
+    cities: list[str]
+    picked: int              # last row clicked in the list, -1 = none
+    notify: bool
+    show_b: bool
+    tip_shown: bool
+
+    # Frame-time readout, refreshed at most twice a second so that frames in
+    # between can be recognised as unchanged and skipped.
+    stats_t: int             # time of the last refresh, ms
+    ui_us: int               # last frame: begin_frame .. end_frame
+    raster_us: int           # last presented frame
+    convert_us: int
+    blit_us: int
+    shown_ui: int            # the values on screen
+    shown_raster: int
+    shown_convert: int
+    shown_blit: int
+    shown_frames: int
+    shown_skipped: int
+    shown_direct: bool
+    stats_frozen: bool       # DUI-AUDIT-03: pin shown_* while capturing the golden snapshot
+    direct: bool             # how the last presented frame reached the window
+    surf_w: int
+    surf_h: int
+    scale: int
+
+    # Where things are (physical pixels), for the self-test to aim at.
+    edit_x: int
+    edit_y: int
+    btn_x: int
+    btn_y: int
+    reset_x: int
+    reset_y: int
+    check_x: int
+    check_y: int
+    sl_x: int
+    sl_y: int
+    sl_w: int
+    sl_h: int
+    combo_x: int
+    combo_y: int
+    combo_w: int
+    combo_h: int
+    tip_x: int
+    tip_y: int
+    list_x: int
+    list_y: int
+    wa_x: int
+    wa_y: int
+    wa_w: int
+    wb_x: int
+    wb_y: int
+
+    # The interaction section (right column).
+    tile_sel: list[int]      # one per tile: 1 = selected
+    tile_anchor: int         # where a Shift+click range starts
+    tile_opened: int         # number of the tile opened last (double click or menu), 0 = none
+    tile_live: int           # tiles under the rubber band right now
+    deletes: int             # tiles "deleted" through the context menu
+    menu_open: bool          # a tile's context menu is open
+    info_tile: int           # the tile the modal is about
+    auto_on: bool            # the animated switch
+    sw_t: int                # ... how far it is towards "on", permille
+    locked: bool             # the group below the check box is disabled
+    sends: int
+    level: int
+    pan_x: int               # offset dragged on the pad so far
+    pan_y: int
+    pan_starts: int          # drags started / ended on the pad
+    pan_ends: int
+    pan_sum_x: int           # per-frame deltas of the last drag, added up
+    pan_sum_y: int
+    pan_tot_x: int           # the total the core reported for it
+    pan_tot_y: int
+    grid_x: int
+    grid_y: int
+    grid_w: int
+    grid_pad: int
+    tile_w: int
+    tile_h: int
+    tile_gap: int
+    menu_x: int              # the open context menu's corner
+    menu_y: int
+    mi_x: int                # a point on each of its items
+    mi_y0: int
+    mi_y1: int
+    mi_y2: int
+    sw_x: int
+    sw_y: int
+    lock_x: int
+    lock_y: int
+    send_x: int
+    send_y: int
+    pad_x: int
+    pad_y: int
+
+    def __init__(self):
+        self.tile_sel = []
+        self.tile_anchor = 0
+        self.tile_opened = 0
+        self.tile_live = 0
+        self.deletes = 0
+        self.menu_open = False
+        self.info_tile = 0
+        self.auto_on = False
+        self.sw_t = 0
+        self.locked = False
+        self.sends = 0
+        self.level = 4
+        self.pan_x = 0
+        self.pan_y = 0
+        self.pan_starts = 0
+        self.pan_ends = 0
+        self.pan_sum_x = 0
+        self.pan_sum_y = 0
+        self.pan_tot_x = 0
+        self.pan_tot_y = 0
+        self.grid_x = 0
+        self.grid_y = 0
+        self.grid_w = 0
+        self.grid_pad = 0
+        self.tile_w = 0
+        self.tile_h = 0
+        self.tile_gap = 0
+        self.menu_x = 0
+        self.menu_y = 0
+        self.mi_x = 0
+        self.mi_y0 = 0
+        self.mi_y1 = 0
+        self.mi_y2 = 0
+        self.sw_x = 0
+        self.sw_y = 0
+        self.lock_x = 0
+        self.lock_y = 0
+        self.send_x = 0
+        self.send_y = 0
+        self.pad_x = 0
+        self.pad_y = 0
+        self.ttf = False
+        self.name = ""
+        self.clicks = 0
+        self.dark = True
+        self.volume = 40
+        self.city = 0
+        self.cities = []
+        self.picked = -1
+        self.notify = False
+        self.show_b = True
+        self.tip_shown = False
+        self.stats_t = 0
+        self.ui_us = 0
+        self.raster_us = 0
+        self.convert_us = 0
+        self.blit_us = 0
+        self.shown_ui = 0
+        self.shown_raster = 0
+        self.shown_convert = 0
+        self.shown_blit = 0
+        self.shown_frames = 0
+        self.shown_skipped = 0
+        self.shown_direct = False
+        self.stats_frozen = False
+        self.direct = False
+        self.surf_w = 0
+        self.surf_h = 0
+        self.scale = 1000
+        self.edit_x = 0
+        self.edit_y = 0
+        self.btn_x = 0
+        self.btn_y = 0
+        self.reset_x = 0
+        self.reset_y = 0
+        self.check_x = 0
+        self.check_y = 0
+        self.sl_x = 0
+        self.sl_y = 0
+        self.sl_w = 0
+        self.sl_h = 0
+        self.combo_x = 0
+        self.combo_y = 0
+        self.combo_w = 0
+        self.combo_h = 0
+        self.tip_x = 0
+        self.tip_y = 0
+        self.list_x = 0
+        self.list_y = 0
+        self.wa_x = 0
+        self.wa_y = 0
+        self.wa_w = 0
+        self.wb_x = 0
+        self.wb_y = 0
+
+    def sel_set(self, i: int, v: int):
+        self.tile_sel[i] = v
+
+    def sel_clear(self):
+        i = 0
+        while i < len(self.tile_sel):
+            self.tile_sel[i] = 0
+            i += 1
+
+    def sel_only(self, i: int):
+        self.sel_clear()
+        self.tile_sel[i] = 1
+
+    def sel_toggle(self, i: int):
+        self.tile_sel[i] = 1 - self.tile_sel[i]
+
+    def sel_range(self, a: int, b: int):
+        """Select exactly the tiles from `a` to `b`, in either order."""
+        lo = a
+        hi = b
+        if b < a:
+            lo = b
+            hi = a
+        i = 0
+        while i < len(self.tile_sel):
+            v = 0
+            if i >= lo and i <= hi:
+                v = 1
+            self.tile_sel[i] = v
+            i += 1
+
+    def sel_count(self) -> int:
+        c = 0
+        for v in self.tile_sel:
+            c += v
+        return c
+
+
+def demo_t(app: DemoApp, vi: str, en: str) -> str:
+    """Vietnamese with a TrueType face, ASCII with the built-in font."""
+    if app.ttf:
+        return vi
+    return en
+
+
+def demo_ms(us: int) -> str:
+    """Microseconds as milliseconds with two decimals: 1234 -> "1.23"."""
+    if us < 0:
+        us = 0
+    frac = (us % 1000) // 10
+    s = str(us // 1000) + "."
+    if frac < 10:
+        s = s + "0"
+    return s + str(frac)
+
+
+def demo_tiles(ui: Ui, app: DemoApp):
+    """A grid of custom-painted tiles: hover (animated), click to select,
+    Ctrl+click to toggle, Shift+click for a range, double click to open,
+    drag on the grid for a rubber band (Ctrl adds), right click for a
+    context menu. Everything a tile needs comes from `ui.interact`."""
+    tw = ui.px(64)
+    th = ui.px(44)
+    gap = ui.px(8)
+    pad = ui.px(8)
+    r = ui.px(4)
+    rows = (DEMO_TILES + DEMO_TILE_COLS - 1) // DEMO_TILE_COLS
+    gw = 2 * pad + DEMO_TILE_COLS * tw + (DEMO_TILE_COLS - 1) * gap
+    gh = 2 * pad + rows * th + (rows - 1) * gap
+    ui.allocate(gw, gh)
+    gx = ui.ax
+    gy = ui.ay
+    app.grid_x = gx
+    app.grid_y = gy
+    app.grid_w = gw
+    app.grid_pad = pad
+    app.tile_w = tw
+    app.tile_h = th
+    app.tile_gap = gap
+    col_field = ui.style.col_field
+    col_idle = ui.style.col_widget
+    col_hover = ui.style.col_widget_hover
+    col_sel = ui.style.col_widget_active
+    col_accent = ui.style.col_accent
+    col_text = ui.style.col_text
+    font = ui.font
+    text_h = dui_text_height(font)
+    ui.draw.rect(gx, gy, gw, gh, col_field, r)
+
+    # The rubber band goes first, so the tiles lie on it and win their own
+    # presses; a drag that starts on a tile still becomes the band.
+    band = ui.drag_select("tiles", gx, gy, gw, gh)
+    released = ui.last.drag_released
+    bare_click = ui.last.clicked
+    bx = ui.sel_x
+    by = ui.sel_y
+    bw = ui.sel_w
+    bh = ui.sel_h
+    additive = ui.mod_ctrl()
+    if (bare_click or released) and not additive:
+        app.sel_clear()
+
+    live = 0
+    menu = False
+    i = 0
+    while i < DEMO_TILES:
+        col = i % DEMO_TILE_COLS
+        row = i // DEMO_TILE_COLS
+        tx = gx + pad + col * (tw + gap)
+        ty = gy + pad + row * (th + gap)
+        ui.push_id_int(i)
+        wid = ui.make_id("tile")
+        ui.interact(wid, tx, ty, tw, th, DUI_SENSE_ONLY_CLICK)
+        if ui.last.double_clicked:
+            app.tile_opened = i + 1
+        if ui.last.clicked:
+            if ui.mod_ctrl():
+                app.sel_toggle(i)
+                app.tile_anchor = i
+            elif ui.mod_shift():
+                app.sel_range(app.tile_anchor, i)
+            else:
+                app.sel_only(i)
+                app.tile_anchor = i
+        if ui.last.secondary_clicked and app.tile_sel[i] == 0:
+            # Like a file manager: a right click on an unselected item selects it.
+            app.sel_only(i)
+            app.tile_anchor = i
+        hot = ui.animate_bool(wid, ui.last.hovered, 120)
+        in_band = False
+        if band:
+            in_band = dui_rects_overlap(bx, by, bw, bh, tx, ty, tw, th)
+            if in_band:
+                if released:
+                    app.sel_set(i, 1)
+                else:
+                    live += 1
+        fill = dui_lerp_color(col_idle, col_hover, hot)
+        if app.tile_sel[i] != 0:
+            fill = col_sel
+        ui.draw.rect(tx, ty, tw, th, fill, r)
+        if in_band and not released:
+            edge = ui.px(2)
+            ui.draw.rect_stroke(tx, ty, tw, th, col_accent, r, edge)
+        s = str(i + 1)
+        sw = dui_text_width(s, font)
+        ui.draw.text(tx + (tw - sw) // 2, ty + (th - text_h) // 2, sw, text_h, col_text, s, font)
+
+        # `ui.last` is still the tile: a right click on it opens this menu.
+        if ui.begin_context_menu("tile_menu"):
+            menu = True
+            if ui.menu_item(demo_t(app, "Mở", "Open")):
+                app.tile_opened = i + 1
+            app.mi_x = ui.last.x + ui.last.w // 2
+            app.mi_y0 = ui.last.y + ui.last.h // 2
+            if ui.menu_item(demo_t(app, "Thông tin…", "Details...")):
+                app.info_tile = i + 1
+                ui.open_modal("tile_info")
+            app.mi_y1 = ui.last.y + ui.last.h // 2
+            ui.menu_separator()
+            if ui.menu_item_enabled(demo_t(app, "Xoá các ô đã chọn", "Delete selected"), not app.locked):
+                app.deletes += app.sel_count()
+                app.sel_clear()
+            app.mi_y2 = ui.last.y + ui.last.h // 2
+            ui.end_context_menu()
+            app.menu_x = ui.last.x
+            app.menu_y = ui.last.y
+        ui.pop_id()
+        i += 1
+    app.tile_live = live
+    app.menu_open = menu
+
+
+def demo_switch(ui: Ui, app: DemoApp, label: str, on: bool) -> bool:
+    """A custom widget in a dozen lines: an on/off switch whose knob slides
+    and whose track changes color over `style.anim_ms`. Tab reaches it and
+    Enter / Space toggle it, like the built-in widgets."""
+    w = ui.px(40)
+    h = ui.px(22)
+    inset = ui.px(3)
+    if ui.area(label, w, h, DUI_SENSE_ONLY_CLICK | DUI_SENSE_FOCUS):
+        on = not on
+    x = ui.last.x
+    y = ui.last.y
+    t = ui.animate_bool(ui.last.id, on, DUI_ANIM_DEFAULT_MS)
+    app.sw_t = t
+    track = dui_lerp_color(ui.style.col_widget, ui.style.col_accent, t)
+    knob = h - 2 * inset
+    kx = dui_lerp(x + inset, x + w - inset - knob, t)
+    ui.draw.rect(x, y, w, h, track, h // 2)
+    ui.draw.rect(kx, y + inset, knob, knob, 0xFFFFFFFF, knob // 2)
+    ui.focus_ring()
+    return on
+
+
+def demo_pan_pad(ui: Ui, app: DemoApp):
+    """A drag-only area: per-frame deltas move a knob; the cursor is the
+    open hand over it and the closed hand while it is dragged."""
+    pw = ui.px(170)
+    ph = ui.px(40)
+    ui.area("pan", pw, ph, DUI_SENSE_ONLY_DRAG)
+    x = ui.last.x
+    y = ui.last.y
+    hovered = ui.last.hovered
+    pressed = ui.last.pressed
+    if hovered:
+        ui.set_cursor(DUI_CURSOR_GRAB)
+    if pressed:
+        ui.set_cursor(DUI_CURSOR_GRABBING)
+    if ui.last.drag_started:
+        app.pan_starts += 1
+        app.pan_sum_x = 0
+        app.pan_sum_y = 0
+    if ui.last.dragged or ui.last.drag_released:
+        app.pan_x += ui.last.drag_dx
+        app.pan_y += ui.last.drag_dy
+        app.pan_sum_x += ui.last.drag_dx
+        app.pan_sum_y += ui.last.drag_dy
+        app.pan_tot_x = ui.last.drag_total_x
+        app.pan_tot_y = ui.last.drag_total_y
+    if ui.last.drag_released:
+        app.pan_ends += 1
+    app.pad_x = x + pw // 2
+    app.pad_y = y + ph // 2
+    r = ui.px(4)
+    k = ui.px(12)
+    col_field = ui.style.col_field
+    col_border = ui.style.col_border
+    col_knob = ui.style.col_accent
+    if pressed:
+        col_knob = ui.style.col_focus
+    reach_x = pw // 2 - k
+    reach_y = ph // 2 - k
+    kx = x + pw // 2 + dui_clamp(app.pan_x, 0 - reach_x, reach_x) - k // 2
+    ky = y + ph // 2 + dui_clamp(app.pan_y, 0 - reach_y, reach_y) - k // 2
+    ui.draw.rect(x, y, pw, ph, col_field, r)
+    if hovered or pressed:
+        ui.draw.rect_stroke(x, y, pw, ph, col_border, r, 1)
+    ui.draw.rect(kx, ky, k, k, col_knob, k // 2)
+
+
+def demo_interaction(ui: Ui, app: DemoApp):
+    """The right column: the interaction layer."""
+    ui.label(demo_t(app, "Lưới ô: bấm, Ctrl/Shift+bấm, bấm đúp, kéo chọn, chuột phải", "Tiles: click, Ctrl/Shift+click, double click, drag, right click"))
+    demo_tiles(ui, app)
+    st = demo_t(app, "Đã chọn: ", "Selected: ") + str(app.sel_count())
+    if app.tile_live > 0:
+        st = st + demo_t(app, " · trong khung: ", " | in the band: ") + str(app.tile_live)
+    if app.tile_opened > 0:
+        st = st + demo_t(app, " · mở gần nhất: ô ", " | last opened: ") + str(app.tile_opened)
+    if app.deletes > 0:
+        st = st + demo_t(app, " · đã xoá: ", " | deleted: ") + str(app.deletes)
+    ui.label(st)
+
+    ui.begin_row()
+    app.auto_on = demo_switch(ui, app, "auto", app.auto_on)
+    app.sw_x = ui.last.x + ui.last.w // 2
+    app.sw_y = ui.last.y + ui.last.h // 2
+    ui.label(demo_t(app, "Tự động", "Auto"))
+    app.locked = ui.checkbox(demo_t(app, "Khoá nhóm dưới", "Lock the group below"), app.locked)
+    app.lock_x = ui.last.x + 8
+    app.lock_y = ui.last.y + ui.last.h // 2
+    ui.end_row()
+
+    # A disabled scope: nothing inside reacts and everything is drawn faded.
+    ui.begin_disabled(app.locked)
+    ui.begin_row()
+    if ui.button(demo_t(app, "Gửi", "Send")):
+        app.sends += 1
+    app.send_x = ui.last.x + ui.last.w // 2
+    app.send_y = ui.last.y + ui.last.h // 2
+    if ui.last.contains_pointer and not ui.last.enabled:
+        ui.set_cursor(DUI_CURSOR_NOT_ALLOWED)
+    if app.locked:
+        ui.tooltip(demo_t(app, "Bỏ khoá để gửi", "Unlock to send"))
+    ui.set_next_width(110)
+    app.level = ui.slider(demo_t(app, "Mức ", "Level ") + str(app.level) + "###level", app.level, 0, 10)
+    ui.label(demo_t(app, "Đã gửi: ", "Sent: ") + str(app.sends))
+    ui.end_row()
+    ui.end_disabled()
+
+    ui.begin_row()
+    demo_pan_pad(ui, app)
+    ui.label(demo_t(app, "Kéo ô này: ", "Drag the pad: ") + str(app.pan_x) + ", " + str(app.pan_y))
+    ui.end_row()
+
+
+def demo_frame(ui: Ui, app: DemoApp):
+    """The whole interface, described again every frame."""
+    ui.label(demo_t(app, "DaomaiUI trên Win32: cửa sổ thật, vẽ bằng phần mềm", "DaomaiUI on Win32: a real window, software rendered"))
+    # Two columns side by side: the stock widgets, the interaction layer.
+    ui.begin_row()
+    ui.begin_column()
+    ui.set_next_width(230)
+    app.name = ui.text_edit(demo_t(app, "Họ và tên (gõ tiếng Việt)", "Name"), app.name)
+    app.edit_x = ui.last.x + ui.last.w // 2
+    app.edit_y = ui.last.y + ui.last.h // 2
+
+    ui.begin_row()
+    if ui.button(demo_t(app, "Bấm tôi", "Click me")):
+        app.clicks += 1
+    app.btn_x = ui.last.x + ui.last.w // 2
+    app.btn_y = ui.last.y + ui.last.h // 2
+    ui.label(demo_t(app, "Đã bấm: " + str(app.clicks) + " lần", "Clicks: " + str(app.clicks)))
+    if ui.small_button(demo_t(app, "Đặt lại", "Reset")):
+        app.clicks = 0
+    app.reset_x = ui.last.x + ui.last.w // 2
+    app.reset_y = ui.last.y + ui.last.h // 2
+    ui.end_row()
+
+    app.dark = ui.checkbox(demo_t(app, "Giao diện tối", "Dark theme"), app.dark)
+    app.check_x = ui.last.x + 8
+    app.check_y = ui.last.y + ui.last.h // 2
+    if ui.last.changed:
+        if app.dark:
+            ui.style.set_dark()
+        else:
+            ui.style.set_light()
+
+    ui.set_next_width(200)
+    app.volume = ui.slider(demo_t(app, "Âm lượng ", "Volume ") + str(app.volume) + "###volume", app.volume, 0, 100)
+    app.sl_x = ui.last.x
+    app.sl_y = ui.last.y
+    app.sl_w = ui.last.w
+    app.sl_h = ui.last.h
+
+    ui.set_next_width(200)
+    app.city = ui.combo(demo_t(app, "Thành phố", "City"), app.city, app.cities)
+    app.combo_x = ui.last.x
+    app.combo_y = ui.last.y
+    app.combo_w = ui.last.w
+    app.combo_h = ui.last.h
+
+    ui.button(demo_t(app, "Di chuột vào đây", "Rest the pointer here"))
+    app.tip_x = ui.last.x + ui.last.w // 2
+    app.tip_y = ui.last.y + ui.last.h // 2
+    app.tip_shown = ui.tooltip(demo_t(app, "Chú thích hiện sau nửa giây", "Tooltips appear after half a second"))
+
+    row_word = demo_t(app, "Dòng ", "Row ")
+    if app.picked >= 0:
+        ui.label(demo_t(app, "Danh sách (bánh xe chuột để cuộn), đã chọn dòng ", "List (wheel scrolls), picked row ") + str(app.picked))
+    else:
+        ui.label(demo_t(app, "Danh sách (bánh xe chuột để cuộn)", "List (wheel scrolls)"))
+    ui.begin_scroll("rows", 330, 150)
+    i = 0
+    while i < DEMO_ROWS:
+        if ui.button(row_word + str(i + 1) + demo_t(app, ": một hàng trong vùng cuộn", ": a row in the scroll area")):
+            app.picked = i + 1
+        i += 1
+    ui.end_scroll()
+    app.list_x = ui.last.x + 120
+    app.list_y = ui.last.y + 60
+    ui.end_column()
+    ui.begin_column()
+    demo_interaction(ui, app)
+    ui.end_column()
+    ui.end_row()
+
+    ui.separator()
+    mode = "CONVERT (list[u32] + SetDIBitsToDevice)"
+    if app.shown_direct:
+        mode = "DIRECT (StretchDIBits from list[int])"
+    ui.label(str(app.surf_w) + " x " + str(app.surf_h) + " px, " + str(app.scale // 10) + " %, " + mode)
+    ui.label("UI " + demo_ms(app.shown_ui) + " ms   raster " + demo_ms(app.shown_raster) + " ms   convert " + demo_ms(app.shown_convert) + " ms   blit " + demo_ms(app.shown_blit) + " ms")
+    ui.label(demo_t(app, "Khung hình đã vẽ: ", "Frames presented: ") + str(app.shown_frames) + demo_t(app, ", bỏ qua vì không đổi: ", ", skipped as unchanged: ") + str(app.shown_skipped))
+
+    # Two overlapping floating windows; drag them by their title bars, click
+    # one to bring it to the front.
+    if ui.begin_window(demo_t(app, "Cài đặt", "Settings"), 440, 330, 250, 0):
+        app.notify = ui.checkbox(demo_t(app, "Bật thông báo", "Notifications"), app.notify)
+        ui.set_next_width(130)
+        app.volume = ui.slider(demo_t(app, "Âm lượng##w", "Volume##w"), app.volume, 0, 100)
+        ui.set_next_width(130)
+        ui.progress(app.volume, 100)
+        ui.label_wrap(demo_t(app, "Cửa sổ nổi nằm trên nội dung; kéo thanh tiêu đề để di chuyển.", "Floating windows lie above the content; drag the title bar to move one."), DUI_ALIGN_LEFT)
+    ui.end_window()
+    app.wa_x = ui.last.x
+    app.wa_y = ui.last.y
+    app.wa_w = ui.last.w
+    app.show_b = ui.begin_window_closable(demo_t(app, "Thông báo", "Message"), app.show_b, 570, 452, 270, 0)
+    if app.show_b:
+        ui.label_wrap(demo_t(app, "Xin chào! Cửa sổ thứ hai che một phần cửa sổ thứ nhất và có nút đóng.", "Hello! The second window covers part of the first and has a close button."), DUI_ALIGN_LEFT)
+        if ui.button(demo_t(app, "Đồng ý", "OK")):
+            app.show_b = False
+    ui.end_window()
+    app.wb_x = ui.last.x
+    app.wb_y = ui.last.y
+
+    # A modal, opened from a tile's context menu: nothing under it reacts
+    # until it is closed (the button, or Escape).
+    if ui.begin_modal("tile_info", 300):
+        ui.label(demo_t(app, "Ô số ", "Tile ") + str(app.info_tile))
+        ui.label_wrap(demo_t(app, "Hộp thoại này chặn mọi thứ bên dưới. Bấm Đóng hoặc nhấn Esc.", "This modal blocks everything under it. Press Close or Escape."), DUI_ALIGN_LEFT)
+        if ui.button(demo_t(app, "Đóng", "Close")):
+            ui.close_modal()
+        ui.end_modal()
+
+
+def demo_step(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp) -> bool:
+    """One frame: build the interface, give the outputs to the back end,
+    rasterize and present. Returns True when pixels were presented."""
+    app.surf_w = inp.screen_w
+    app.surf_h = inp.screen_h
+    app.scale = inp.scale_permille
+    if not app.stats_frozen and (inp.time_ms - app.stats_t >= 500 or app.stats_t == 0):
+        app.stats_t = inp.time_ms
+        app.shown_ui = app.ui_us
+        app.shown_raster = app.raster_us
+        app.shown_convert = app.convert_us
+        app.shown_blit = app.blit_us
+        app.shown_frames = win.frames
+        app.shown_skipped = win.skipped
+        app.shown_direct = app.direct
+    t0 = win.time_us()
+    ui.begin_frame(inp)
+    demo_frame(ui, app)
+    ui.end_frame()
+    inp.frame_done()
+    t1 = win.time_us()
+    app.ui_us = t1 - t0
+    win.apply(ui.out)
+    shown = win.render_and_present(fb, ui.draw, False)
+    if shown:
+        app.raster_us = win.raster_us
+        app.convert_us = win.convert_us
+        app.blit_us = win.blit_us
+        app.direct = win.used_direct
+    return shown
+
+
+def demo_setup(ui: Ui, app: DemoApp) -> str:
+    """Load a system font and fill the application data. Returns the font
+    path used, or "" when the built-in bitmap font is used."""
+    app.cities.append("Hà Nội")
+    app.cities.append("Huế")
+    app.cities.append("Đà Nẵng")
+    app.cities.append("Thành phố Hồ Chí Minh")
+    app.cities.append("Cần Thơ")
+    i = 0
+    while i < DEMO_TILES:
+        app.tile_sel.append(0)
+        i += 1
+    path ="C:\\Windows\\Fonts\\segoeui.ttf"
+    fid = dui_win32_load_font(path)
+    if fid == 0:
+        path = "C:\\Windows\\Fonts\\arial.ttf"
+        fid = dui_win32_load_font(path)
+    if fid == 0:
+        return ""
+    ui.style.set_font(fid, 11)
+    app.ttf = True
+    return path
+
+
+# -------------------------------------------------------------- self-test ---
+
+class DemoSelfTest:
+    passed: int
+    failed: int
+
+    def __init__(self):
+        self.passed = 0
+        self.failed = 0
+
+
+_DEMO_ST = DemoSelfTest()
+
+
+def st_check(name: str, ok: bool):
+    if ok:
+        _DEMO_ST.passed += 1
+        print("  ok    " + name)
+    else:
+        _DEMO_ST.failed += 1
+        print("  FAIL  " + name)
+
+
+def st_settle(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp):
+    """Take whatever is in the message queue, run a frame, then keep running
+    frames while the core asks for an immediate repaint (at most 8)."""
+    win.poll(inp, 0)
+    demo_step(win, ui, inp, fb, app)
+    n = 0
+    while ui.out.repaint_after_ms == 0 and n < 8:
+        win.poll(inp, 0)
+        demo_step(win, ui, inp, fb, app)
+        n += 1
+
+
+def st_move(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp, x: int, y: int):
+    win.post_mouse(DUI_WM_MOUSEMOVE, x, y, 0)
+    st_settle(win, ui, inp, fb, app)
+
+
+def st_down(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp, x: int, y: int):
+    win.post_mouse(DUI_WM_LBUTTONDOWN, x, y, 1)
+    st_settle(win, ui, inp, fb, app)
+
+
+def st_up(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp, x: int, y: int):
+    win.post_mouse(DUI_WM_LBUTTONUP, x, y, 0)
+    st_settle(win, ui, inp, fb, app)
+
+
+def st_click(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp, x: int, y: int):
+    st_move(win, ui, inp, fb, app, x, y)
+    st_down(win, ui, inp, fb, app, x, y)
+    st_up(win, ui, inp, fb, app, x, y)
+
+
+def st_click_mk(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp, x: int, y: int, mk: int):
+    """A left click with Shift / Ctrl held: the MK_SHIFT / MK_CONTROL flags
+    travel in the messages' wParam, as they do for a real click."""
+    win.post_mouse(DUI_WM_MOUSEMOVE, x, y, mk)
+    st_settle(win, ui, inp, fb, app)
+    win.post_mouse(DUI_WM_LBUTTONDOWN, x, y, 1 | mk)
+    st_settle(win, ui, inp, fb, app)
+    win.post_mouse(DUI_WM_LBUTTONUP, x, y, mk)
+    st_settle(win, ui, inp, fb, app)
+
+
+def st_rclick(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp, x: int, y: int):
+    """WM_MOUSEMOVE + WM_RBUTTONDOWN + WM_RBUTTONUP, a frame after each."""
+    st_move(win, ui, inp, fb, app, x, y)
+    win.post_mouse(DUI_WM_RBUTTONDOWN, x, y, 2)
+    st_settle(win, ui, inp, fb, app)
+    win.post_mouse(DUI_WM_RBUTTONUP, x, y, 0)
+    st_settle(win, ui, inp, fb, app)
+
+
+def st_tile_x(app: DemoApp, i: int) -> int:
+    """Centre of tile `i` (0-based), from the layout the last frame used."""
+    col = i % DEMO_TILE_COLS
+    return app.grid_x + app.grid_pad + col * (app.tile_w + app.tile_gap) + app.tile_w // 2
+
+
+def st_tile_y(app: DemoApp, i: int) -> int:
+    row = i // DEMO_TILE_COLS
+    return app.grid_y + app.grid_pad + row * (app.tile_h + app.tile_gap) + app.tile_h // 2
+
+
+def st_sel(app: DemoApp) -> str:
+    """The selection as text, for messages: "0100100000"."""
+    s = ""
+    for v in app.tile_sel:
+        s = s + str(v)
+    return s
+
+
+def st_cursor_is(win: UiWindow, ui: Ui, kind: int) -> bool:
+    """The core asked for `kind` this frame, the back end took it, and the
+    cursor the window shows is the system's cursor for it."""
+    return ui.out.cursor == kind and win.cursor_kind == kind and win.cursor_handle() == win.stock_cursor(kind) and win.cursor_handle() != 0
+
+
+def st_interaction(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp):
+    """The interaction layer, through posted window messages."""
+    print(" interaction layer (posted window messages)")
+    t1x = st_tile_x(app, 1)
+    t1y = st_tile_y(app, 1)
+
+    # Cursor requests: core -> UiOutput -> UiWindow.apply -> the window's cursor.
+    st_move(win, ui, inp, fb, app, 4, inp.screen_h - 4)
+    st_check("cursor over nothing: arrow", st_cursor_is(win, ui, DUI_CURSOR_ARROW))
+    arrow = win.cursor_handle()
+    st_move(win, ui, inp, fb, app, t1x, t1y)
+    st_check("cursor over a tile: hand", st_cursor_is(win, ui, DUI_CURSOR_HAND) and win.cursor_handle() != arrow)
+    st_move(win, ui, inp, fb, app, app.edit_x, app.edit_y)
+    st_check("cursor over the text field: I-beam", st_cursor_is(win, ui, DUI_CURSOR_TEXT) and win.cursor_handle() != arrow)
+    st_move(win, ui, inp, fb, app, app.pad_x, app.pad_y)
+    st_check("cursor over the drag pad: grab", st_cursor_is(win, ui, DUI_CURSOR_GRAB) and win.cursor_handle() != arrow)
+
+    # Drag deltas on the pad: press, 3 px (not yet a drag), two more moves, release.
+    px = app.pad_x
+    py = app.pad_y
+    st_down(win, ui, inp, fb, app, px, py)
+    st_check("pressed on the pad: grabbing cursor", st_cursor_is(win, ui, DUI_CURSOR_GRABBING) and win.cursor_handle() != arrow)
+    st_move(win, ui, inp, fb, app, px + 3, py)
+    st_check("3 px of travel is not a drag yet", app.pan_starts == 0 and app.pan_x == 0)
+    st_move(win, ui, inp, fb, app, px + 15, py + 6)
+    st_check("past the threshold: drag started, first delta covers the travel since the press (" + str(app.pan_x) + ", " + str(app.pan_y) + ")", app.pan_starts == 1 and app.pan_x == 15 and app.pan_y == 6)
+    st_move(win, ui, inp, fb, app, px + 40, py - 10)
+    st_check("next move adds its own delta (" + str(app.pan_x) + ", " + str(app.pan_y) + ")", app.pan_x == 40 and app.pan_y == -10 and app.pan_ends == 0)
+    # Frames with no movement in between add nothing.
+    st_settle(win, ui, inp, fb, app)
+    st_up(win, ui, inp, fb, app, px + 40, py - 10)
+    st_check("release ends the drag once (started " + str(app.pan_starts) + ", ended " + str(app.pan_ends) + ")", app.pan_starts == 1 and app.pan_ends == 1)
+    st_check("per-frame deltas add up to the total (" + str(app.pan_sum_x) + ", " + str(app.pan_sum_y) + " = " + str(app.pan_tot_x) + ", " + str(app.pan_tot_y) + ")", app.pan_sum_x == 40 and app.pan_sum_y == -10 and app.pan_tot_x == 40 and app.pan_tot_y == -10)
+
+    # Selection: click, Ctrl+click (MK_CONTROL in wParam), Shift+click.
+    st_click(win, ui, inp, fb, app, t1x, t1y)
+    st_check("click selects one tile (" + st_sel(app) + ")", st_sel(app) == "0100000000")
+    st_click_mk(win, ui, inp, fb, app, st_tile_x(app, 3), st_tile_y(app, 3), DUI_W32_MK_CONTROL)
+    st_check("Ctrl+click adds another (" + st_sel(app) + ")", st_sel(app) == "0101000000")
+    st_click_mk(win, ui, inp, fb, app, t1x, t1y, DUI_W32_MK_CONTROL)
+    st_check("Ctrl+click on a selected tile takes it out (" + st_sel(app) + ")", st_sel(app) == "0001000000")
+    st_click_mk(win, ui, inp, fb, app, st_tile_x(app, 6), st_tile_y(app, 6), DUI_W32_MK_SHIFT)
+    st_check("Shift+click selects the range from the last one (" + st_sel(app) + ")", st_sel(app) == "0111111000")
+    st_check("none of that was a double click", app.tile_opened == 0)
+
+    # Double click: two presses on one tile close together; a third press
+    # half a second later is a new first click.
+    t2x = st_tile_x(app, 2)
+    t2y = st_tile_y(app, 2)
+    st_click(win, ui, inp, fb, app, t2x, t2y)
+    st_down(win, ui, inp, fb, app, t2x, t2y)
+    st_check("second press on the same tile is a double click (opened tile " + str(app.tile_opened) + ")", app.tile_opened == 3)
+    st_up(win, ui, inp, fb, app, t2x, t2y)
+    t4x = st_tile_x(app, 4)
+    t4y = st_tile_y(app, 4)
+    st_click(win, ui, inp, fb, app, t4x, t4y)
+    win.poll(inp, 450)
+    demo_step(win, ui, inp, fb, app)
+    st_click(win, ui, inp, fb, app, t4x, t4y)
+    st_check("a second click 450 ms later is not a double click", app.tile_opened == 3 and st_sel(app) == "0000100000")
+
+    # Right click: WM_RBUTTONDOWN / WM_RBUTTONUP open the tile's context menu.
+    t7x = st_tile_x(app, 7)
+    t7y = st_tile_y(app, 7)
+    st_rclick(win, ui, inp, fb, app, t7x, t7y)
+    st_check("right click opens the context menu at the pointer (" + str(app.menu_x) + ", " + str(app.menu_y) + ")", ui.popup_id != 0 and app.menu_open and app.menu_x == t7x and app.menu_y == t7y)
+    st_check("... and selects the tile under it (" + st_sel(app) + ")", st_sel(app) == "0000000100")
+    st_click(win, ui, inp, fb, app, app.mi_x, app.mi_y0)
+    st_check("click on the first menu item acts and closes the menu (opened tile " + str(app.tile_opened) + ")", app.tile_opened == 8 and ui.popup_id == 0)
+    st_rclick(win, ui, inp, fb, app, t7x, t7y)
+    was_open = ui.popup_id != 0
+    st_key(win, ui, inp, fb, app, 27)
+    st_check("Escape closes the context menu", was_open and ui.popup_id == 0 and app.tile_opened == 8)
+
+    # Disabled scope: the check box locks the group and the menu's last item.
+    st_click(win, ui, inp, fb, app, app.lock_x, app.lock_y)
+    st_check("check box locks the group", app.locked)
+    st_move(win, ui, inp, fb, app, app.send_x, app.send_y)
+    st_check("cursor over the disabled button: not-allowed", st_cursor_is(win, ui, DUI_CURSOR_NOT_ALLOWED) and win.cursor_handle() != arrow)
+    st_click(win, ui, inp, fb, app, app.send_x, app.send_y)
+    st_check("click on a disabled button does nothing", app.sends == 0)
+    st_rclick(win, ui, inp, fb, app, t7x, t7y)
+    st_click(win, ui, inp, fb, app, app.mi_x, app.mi_y2)
+    st_check("click on a disabled menu item does nothing and leaves the menu open", app.deletes == 0 and ui.popup_id != 0)
+    st_key(win, ui, inp, fb, app, 27)
+    st_click(win, ui, inp, fb, app, app.lock_x, app.lock_y)
+    st_click(win, ui, inp, fb, app, app.send_x, app.send_y)
+    st_check("unlocked: the button works again", not app.locked and app.sends == 1)
+    st_rclick(win, ui, inp, fb, app, t7x, t7y)
+    st_click(win, ui, inp, fb, app, app.mi_x, app.mi_y2)
+    st_check("... and so does the menu item (deleted " + str(app.deletes) + ", selection " + st_sel(app) + ")", app.deletes == 1 and app.sel_count() == 0 and ui.popup_id == 0)
+
+    # Modal, opened from the menu: nothing under it reacts.
+    st_rclick(win, ui, inp, fb, app, st_tile_x(app, 0), st_tile_y(app, 0))
+    st_click(win, ui, inp, fb, app, app.mi_x, app.mi_y1)
+    st_settle(win, ui, inp, fb, app)
+    st_check("menu item opens the modal", ui.modal_is_open("tile_info") and app.info_tile == 1)
+    c0 = app.clicks
+    st_click(win, ui, inp, fb, app, app.btn_x, app.btn_y)
+    st_check("a click on a button under the modal does nothing", app.clicks == c0 and ui.modal_is_open("tile_info"))
+    st_key(win, ui, inp, fb, app, 27)
+    st_settle(win, ui, inp, fb, app)
+    st_check("Escape closes the modal", not ui.modal_is_open("tile_info"))
+    st_click(win, ui, inp, fb, app, app.btn_x, app.btn_y)
+    st_check("the button reacts again", app.clicks == c0 + 1)
+
+    # Rubber band: from the grid's bare corner over tiles 1, 2, 6, 7.
+    gx = app.grid_x + 3
+    gy = app.grid_y + 3
+    st_move(win, ui, inp, fb, app, gx, gy)
+    st_down(win, ui, inp, fb, app, gx, gy)
+    st_move(win, ui, inp, fb, app, t1x, t1y)
+    st_move(win, ui, inp, fb, app, st_tile_x(app, 6), st_tile_y(app, 6))
+    st_check("dragging on the grid pulls out a band over 4 tiles (" + str(app.tile_live) + ")", app.tile_live == 4)
+    st_up(win, ui, inp, fb, app, st_tile_x(app, 6), st_tile_y(app, 6))
+    st_check("release selects them (" + st_sel(app) + ")", st_sel(app) == "1100011000")
+    # Ctrl + drag from the opposite corner adds tile 5.
+    hx = app.grid_x + app.grid_w - 3
+    win.post_mouse(DUI_WM_MOUSEMOVE, hx, gy, DUI_W32_MK_CONTROL)
+    st_settle(win, ui, inp, fb, app)
+    win.post_mouse(DUI_WM_LBUTTONDOWN, hx, gy, 1 | DUI_W32_MK_CONTROL)
+    st_settle(win, ui, inp, fb, app)
+    win.post_mouse(DUI_WM_MOUSEMOVE, t4x, t4y, 1 | DUI_W32_MK_CONTROL)
+    st_settle(win, ui, inp, fb, app)
+    win.post_mouse(DUI_WM_LBUTTONUP, t4x, t4y, DUI_W32_MK_CONTROL)
+    st_settle(win, ui, inp, fb, app)
+    st_check("Ctrl+drag adds to the selection (" + st_sel(app) + ")", st_sel(app) == "1100111000")
+    # A drag that begins on a tile becomes the band too; the tile is not clicked.
+    st_move(win, ui, inp, fb, app, st_tile_x(app, 8), st_tile_y(app, 8))
+    st_down(win, ui, inp, fb, app, st_tile_x(app, 8), st_tile_y(app, 8))
+    st_move(win, ui, inp, fb, app, st_tile_x(app, 9), st_tile_y(app, 9))
+    st_up(win, ui, inp, fb, app, st_tile_x(app, 9), st_tile_y(app, 9))
+    st_check("a drag begun on a tile selects with the band (" + st_sel(app) + ")", st_sel(app) == "0000000011" and app.tile_live == 0)
+
+    # Animation: click the switch, then wait exactly as long as the core
+    # asks, until it asks for nothing.
+    st_move(win, ui, inp, fb, app, app.sw_x, app.sw_y)
+    st_settle(win, ui, inp, fb, app)
+    st_down(win, ui, inp, fb, app, app.sw_x, app.sw_y)
+    t0 = win.time_ms()
+    st_up(win, ui, inp, fb, app, app.sw_x, app.sw_y)
+    first = app.sw_t
+    asked = ui.out.repaint_after_ms
+    st_check("click turns the switch on; it starts moving and asks for a frame soon (" + str(asked) + " ms)", app.auto_on and first < 1000 and asked > 0 and asked <= 20)
+    loops = 0
+    mids = 0
+    forward = True
+    prev = first
+    while ui.out.repaint_after_ms != DUI_REPAINT_NEVER and loops < 200:
+        win.poll(inp, ui.out.repaint_after_ms)
+        demo_step(win, ui, inp, fb, app)
+        if app.sw_t < prev:
+            forward = False
+        if app.sw_t > 0 and app.sw_t < 1000:
+            mids += 1
+        prev = app.sw_t
+        loops += 1
+    dt = win.time_ms() - t0
+    st_check("the switch slides to 'on' through " + str(mids) + " in-between frames, never backwards", app.sw_t == 1000 and forward and mids >= 2)
+    st_check("the animation settled after about style.anim_ms (" + str(dt) + " ms, " + str(loops) + " frames)", dt >= ui.style.anim_ms and dt <= 900 and loops <= 80)
+    st_check("settled: no repaint requested, nothing is moving", ui.out.repaint_after_ms == DUI_REPAINT_NEVER and not ui.anim_moving(ui.make_id("auto")))
+
+
+def st_key(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp, vk: int):
+    """Key down and up, as two posted messages. `TranslateMessage` in the
+    pump turns the key-down into a WM_CHAR where the key has a character."""
+    win.post(DUI_WM_KEYDOWN, vk, 1)
+    win.post(DUI_WM_KEYUP, vk, 3221225473)       # repeat 1, previous state down, transition up
+    st_settle(win, ui, inp, fb, app)
+
+
+def st_type(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp, s: str):
+    """Post `s` as WM_CHAR messages, one per UTF-16 code unit (so a code
+    point above U+FFFF arrives as a surrogate pair, as from the OS)."""
+    units: list[u16] = s.encode_utf16z()
+    n = len(units) - 1
+    i = 0
+    while i < n:
+        win.post(DUI_WM_CHAR, int(units[i]), 1)
+        i += 1
+    st_settle(win, ui, inp, fb, app)
+
+
+def st_compare(fb: UiFramebuffer, cap: list[int]) -> int:
+    """Pixels of the window read-back that differ from the framebuffer
+    (RGB only); -1 when the sizes do not match."""
+    n = fb.w * fb.h
+    if len(cap) != n:
+        return -1
+    bad = 0
+    i = 0
+    while i < n:
+        if (cap[i] & 16777215) != (fb.pix[i] & 16777215):
+            bad += 1
+        i += 1
+    return bad
+
+
+def st_compare_golden(golden: list[int], fb: UiFramebuffer) -> int:
+    """Pixels of `fb` that differ from a golden image loaded with
+    `dui_win32_load_ppm` (`[w, h, p0, p1, ...]`); -1 when the sizes do not
+    match (RGB only, like `st_compare`)."""
+    if len(golden) < 2:
+        return -1
+    gw = golden[0]
+    gh = golden[1]
+    if gw != fb.w or gh != fb.h:
+        return -1
+    n = fb.w * fb.h
+    if len(golden) - 2 != n:
+        return -1
+    bad = 0
+    i = 0
+    while i < n:
+        if (golden[2 + i] & 16777215) != (fb.pix[i] & 16777215):
+            bad += 1
+        i += 1
+    return bad
+
+
+def demo_arg(cmd: str, flag: str) -> str:
+    """The value after `flag` (e.g. "--golden ") in the command line, or ""
+    when it is not present. Mirrors `demo_out_dir`'s own `--out` parsing."""
+    k = cmd.find(flag)
+    if k < 0:
+        return ""
+    rest = cmd[k + len(flag):len(cmd)]
+    if len(rest) > 0 and rest[0] == "\"":
+        quoted = rest[1:len(rest)]
+        e = quoted.find("\"")
+        if e >= 0:
+            return quoted[0:e]
+        return quoted
+    e2 = rest.find(" ")
+    if e2 < 0:
+        return rest
+    return rest[0:e2]
+
+
+def demo_golden_path(cmd: str) -> str:
+    """The golden-image path: `--golden <path>`, else DUI_GOLDEN, else the
+    default fixture committed next to this file."""
+    v = demo_arg(cmd, "--golden ")
+    if v != "":
+        return v
+    env = dui_win32_getenv("DUI_GOLDEN")
+    if env != "":
+        return env
+    return "golden\\win32_demo_golden.ppm"
+
+
+def st_measure(win: UiWindow, ui: Ui, inp: UiInput, fb: UiFramebuffer, app: DemoApp, mode: int, label: str, frames: int):
+    """Run `frames` full frames (nothing skipped) and print the average and
+    the best time of each stage."""
+    win.set_present_mode(mode)
+    win.set_skip_same(False)
+    sum_ui = 0
+    sum_ra = 0
+    sum_co = 0
+    sum_bl = 0
+    min_ui = 1000000000
+    min_ra = 1000000000
+    min_co = 1000000000
+    min_bl = 1000000000
+    direct = False
+    # Two warm-up frames (glyph cache, buffers).
+    win.poll(inp, 0)
+    demo_step(win, ui, inp, fb, app)
+    win.poll(inp, 0)
+    demo_step(win, ui, inp, fb, app)
+    i = 0
+    while i < frames:
+        win.poll(inp, 0)
+        demo_step(win, ui, inp, fb, app)
+        sum_ui += app.ui_us
+        sum_ra += win.raster_us
+        sum_co += win.convert_us
+        sum_bl += win.blit_us
+        if app.ui_us < min_ui:
+            min_ui = app.ui_us
+        if win.raster_us < min_ra:
+            min_ra = win.raster_us
+        if win.convert_us < min_co:
+            min_co = win.convert_us
+        if win.blit_us < min_bl:
+            min_bl = win.blit_us
+        direct = win.used_direct
+        i += 1
+    used = "CONVERT"
+    if direct:
+        used = "DIRECT"
+    total = (sum_ui + sum_ra + sum_co + sum_bl) // frames
+    print("  timing [" + label + " -> " + used + "] " + str(fb.w) + "x" + str(fb.h) + " px, " + str(ui.draw.count()) + " draw commands, " + str(frames) + " frames")
+    print("    avg ms: ui " + demo_ms(sum_ui // frames) + "  raster " + demo_ms(sum_ra // frames) + "  convert " + demo_ms(sum_co // frames) + "  blit " + demo_ms(sum_bl // frames) + "  total " + demo_ms(total))
+    print("    min ms: ui " + demo_ms(min_ui) + "  raster " + demo_ms(min_ra) + "  convert " + demo_ms(min_co) + "  blit " + demo_ms(min_bl))
+    win.set_skip_same(True)
+    win.set_present_mode(DUI_W32_PRESENT_AUTO)
+
+
+def st_render_ms(win: UiWindow, fb: UiFramebuffer, draw: UiDrawList, rounds: int) -> int:
+    """Average microseconds of `dui_render(fb, draw)` over `rounds` runs."""
+    t0 = win.time_us()
+    k = 0
+    while k < rounds:
+        dui_render(fb, draw)
+        k += 1
+    return (win.time_us() - t0) // rounds
+
+
+def st_breakdown(win: UiWindow, ui: Ui, fb: UiFramebuffer):
+    """Where the rasterizer's time goes for the frame in `ui.draw`: the
+    background fill alone, the text runs alone, everything else alone."""
+    w = fb.w
+    h = fb.h
+    col = ui.style.col_window
+    bg = UiDrawList()
+    bg.clip(0, 0, w, h)
+    bg.rect(0, 0, w, h, col, 0)
+    texts = UiDrawList()
+    shapes = UiDrawList()
+    n_text = 0
+    n_shape = 0
+    n = ui.draw.count()
+    i = 2                                # 0 and 1 are the surface clip and the background
+    while i < n:
+        kind = ui.draw.kind(i)
+        x = ui.draw.x(i)
+        y = ui.draw.y(i)
+        cw = ui.draw.w(i)
+        ch = ui.draw.h(i)
+        color = ui.draw.color(i)
+        p1 = ui.draw.p1(i)
+        p2 = ui.draw.p2(i)
+        if kind == DUI_CMD_CLIP:
+            texts.clip(x, y, cw, ch)
+            shapes.clip(x, y, cw, ch)
+        elif kind == DUI_CMD_TEXT:
+            s = ui.draw.text_of(i)
+            texts.text(x, y, cw, ch, color, s, p2)
+            n_text += 1
+        else:
+            shapes.push(kind, x, y, cw, ch, color, p1, p2)
+            n_shape += 1
+        i += 1
+    us_bg = st_render_ms(win, fb, bg, 10)
+    us_text = st_render_ms(win, fb, texts, 10)
+    us_shape = st_render_ms(win, fb, shapes, 10)
+    print("  rasterizer breakdown at " + str(w) + "x" + str(h) + " (avg of 10): background fill " + demo_ms(us_bg) + " ms, " + str(n_text) + " text runs " + demo_ms(us_text) + " ms, " + str(n_shape) + " other shapes " + demo_ms(us_shape) + " ms")
+
+
+def demo_selftest(out_dir: str, with_clipboard: bool, golden_path: str, update_golden: bool) -> int:
+    """Returns the number of failed checks."""
+    print("DaomaiUI Win32 self-test")
+    win = UiWindow()
+    win.set_no_activate(True)
+    win.set_track_leave(False)
+    win.set_synthetic_only(True)
+    ui = Ui()
+    inp = UiInput()
+    fb = UiFramebuffer()
+    app = DemoApp()
+    font = demo_setup(ui, app)
+    if font == "":
+        print("  font: built-in bitmap font (no system TrueType font could be loaded)")
+    else:
+        print("  font: " + font)
+    opened = win.open("DaomaiUI Win32 self-test", DEMO_W_PT, DEMO_H_PT)
+    st_check("window opens", opened)
+    if not opened:
+        return 1
+    scale = win.scale_permille()
+    want_w = (DEMO_W_PT * scale + 500) // 1000
+    want_h = (DEMO_H_PT * scale + 500) // 1000
+    print("  client " + str(win.client_w()) + " x " + str(win.client_h()) + " px, scale " + str(scale) + " permille")
+    st_settle(win, ui, inp, fb, app)
+    st_settle(win, ui, inp, fb, app)
+    st_check("client area is the requested size", inp.screen_w == want_w and inp.screen_h == want_h)
+    st_check("UiInput carries the window's DPI scale", inp.scale_permille == scale)
+    st_check("framebuffer follows the client size", fb.w == want_w and fb.h == want_h)
+    st_check("the system painted the window at least once (WM_PAINT)", win.paint_count() >= 1)
+    st_check("DIRECT present path proven for this width", win.direct_ok(fb.w))
+
+    print(" input through posted window messages")
+    # WM_MOUSEMOVE + WM_LBUTTONDOWN + WM_LBUTTONUP on the button, three times.
+    st_click(win, ui, inp, fb, app, app.btn_x, app.btn_y)
+    st_click(win, ui, inp, fb, app, app.btn_x, app.btn_y)
+    st_click(win, ui, inp, fb, app, app.btn_x, app.btn_y)
+    st_check("three clicks on the button count 3 (got " + str(app.clicks) + ")", app.clicks == 3)
+    # A right click must not count.
+    win.post_mouse(DUI_WM_RBUTTONDOWN, app.btn_x, app.btn_y, 2)
+    win.post_mouse(DUI_WM_RBUTTONUP, app.btn_x, app.btn_y, 0)
+    st_settle(win, ui, inp, fb, app)
+    st_check("a right click does not press the button", app.clicks == 3)
+
+    # Focus the text field, then WM_CHAR for "chào" and for an emoji
+    # (a surrogate pair), then Backspace as a key message.
+    st_click(win, ui, inp, fb, app, app.edit_x, app.edit_y)
+    st_check("click focuses the text field (IME wanted)", ui.out.ime_wanted)
+    st_type(win, ui, inp, fb, app, "chào")
+    st_check("WM_CHAR x4 types \"chào\" (got \"" + app.name + "\")", app.name == "chào")
+    st_type(win, ui, inp, fb, app, "😀")
+    st_check("surrogate pair arrives as one code point", app.name == "chào😀" and len(app.name) == 5)
+    st_key(win, ui, inp, fb, app, 8)
+    st_check("WM_KEYDOWN VK_BACK deletes it (got \"" + app.name + "\")", app.name == "chào")
+    st_type(win, ui, inp, fb, app, " Việt Nam")
+    st_check("more text with Vietnamese letters", app.name == "chào Việt Nam")
+    # VK_SPACE as a key message: TranslateMessage must add the WM_CHAR.
+    st_key(win, ui, inp, fb, app, 32)
+    st_check("TranslateMessage turns VK_SPACE into a typed space", app.name == "chào Việt Nam ")
+    st_key(win, ui, inp, fb, app, 8)
+
+    st_click(win, ui, inp, fb, app, app.check_x, app.check_y)
+    st_check("click toggles the check box (light theme)", not app.dark)
+    st_click(win, ui, inp, fb, app, app.check_x, app.check_y)
+    st_check("second click toggles it back", app.dark)
+
+    # Slider: press at three quarters of the track, drag to the end, release.
+    sy = app.sl_y + app.sl_h // 2
+    st_move(win, ui, inp, fb, app, app.sl_x + (app.sl_w * 3) // 4, sy)
+    st_down(win, ui, inp, fb, app, app.sl_x + (app.sl_w * 3) // 4, sy)
+    v_press = app.volume
+    st_move(win, ui, inp, fb, app, app.sl_x + app.sl_w + 40, sy)
+    v_drag = app.volume
+    st_up(win, ui, inp, fb, app, app.sl_x + app.sl_w + 40, sy)
+    st_check("press on the slider track sets about 75 (got " + str(v_press) + ")", v_press >= 70 and v_press <= 80)
+    st_check("dragging past the end gives 100 (got " + str(v_drag) + ")", v_drag == 100)
+
+    # Wheel over the list: two notches towards the user.
+    st_move(win, ui, inp, fb, app, app.list_x, app.list_y)
+    win.post_wheel(app.list_x, app.list_y, -120)
+    win.post_wheel(app.list_x, app.list_y, -120)
+    st_settle(win, ui, inp, fb, app)
+    off = ui.scroll_offset_y("rows")
+    want_off = 2 * ((48 * scale + 500) // 1000)
+    st_check("WM_MOUSEWHEEL x2 scrolls the list by " + str(want_off) + " px (got " + str(off) + ")", off == want_off)
+    st_click(win, ui, inp, fb, app, app.list_x, app.list_y)
+    st_check("click picks a row of the scrolled list (row " + str(app.picked) + ")", app.picked >= 2)
+
+    # Combo: open, click the third item.
+    st_click(win, ui, inp, fb, app, app.combo_x + 30, app.combo_y + app.combo_h // 2)
+    st_check("click opens the combo popup", ui.popup_id != 0)
+    item_y = app.combo_y + app.combo_h + ui.px(4) + 2 * app.combo_h + app.combo_h // 2
+    st_click(win, ui, inp, fb, app, app.combo_x + 40, item_y)
+    st_check("click on the third item selects it (got " + str(app.city) + ")", app.city == 2 and ui.popup_id == 0)
+
+    # Drag the first floating window by its title bar.
+    ax0 = app.wa_x
+    ay0 = app.wa_y
+    gx = app.wa_x + 40
+    gy = app.wa_y + ui.px(10)
+    st_move(win, ui, inp, fb, app, gx, gy)
+    st_down(win, ui, inp, fb, app, gx, gy)
+    st_move(win, ui, inp, fb, app, gx - 20, gy + 10)
+    st_move(win, ui, inp, fb, app, gx - 36, gy + 22)
+    st_up(win, ui, inp, fb, app, gx - 36, gy + 22)
+    st_settle(win, ui, inp, fb, app)
+    st_check("dragging the title bar moves the window by (-36, +22) (got " + str(app.wa_x - ax0) + ", " + str(app.wa_y - ay0) + ")", app.wa_x - ax0 == -36 and app.wa_y - ay0 == 22)
+
+    # WM_MOUSELEAVE.
+    st_move(win, ui, inp, fb, app, app.btn_x, app.btn_y)
+    was_present = inp.pointer_present
+    win.post(DUI_WM_MOUSELEAVE, 0, 0)
+    st_settle(win, ui, inp, fb, app)
+    st_check("WM_MOUSELEAVE takes the pointer away", was_present and not inp.pointer_present)
+
+    st_interaction(win, ui, inp, fb, app)
+
+    print(" repaint scheduling")
+    # Tooltip: rest on the button and wait exactly as long as the core asks.
+    st_move(win, ui, inp, fb, app, app.tip_x, app.tip_y)
+    t_start = win.time_ms()
+    loops = 0
+    asked_ok = True
+    while not app.tip_shown and loops < 60:
+        wait = ui.out.repaint_after_ms
+        if wait < 0 or wait > 1000:
+            # Nothing should be shorter-lived than the tooltip here except
+            # the caret blink; never let a wrong answer hang the test.
+            asked_ok = wait >= 0
+            wait = 1000
+        win.poll(inp, wait)
+        demo_step(win, ui, inp, fb, app)
+        loops += 1
+    t_tip = win.time_ms() - t_start
+    st_check("tooltip appears after the delay (" + str(t_tip) + " ms, " + str(loops) + " frames)", app.tip_shown and t_tip >= 400 and t_tip <= 1500)
+    st_check("that wait needed few frames (timed blocking, no spinning)", loops <= 12 and asked_ok)
+
+    # Leave the text field (Escape), let everything settle, and the core
+    # must ask for nothing: DUI_REPAINT_NEVER.
+    st_click(win, ui, inp, fb, app, app.edit_x, app.edit_y)
+    st_key(win, ui, inp, fb, app, 27)
+    st_move(win, ui, inp, fb, app, 4, inp.screen_h - 4)
+    st_settle(win, ui, inp, fb, app)
+    st_settle(win, ui, inp, fb, app)
+    st_check("idle interface asks for no repaint (repaint_after_ms = " + str(ui.out.repaint_after_ms) + ")", ui.out.repaint_after_ms == DUI_REPAINT_NEVER)
+
+    # A timed wait with no input: returns after the time, having used no CPU.
+    cpu0 = dui_win32_cpu_ms()
+    w0 = win.waits
+    t0 = win.time_ms()
+    win.poll(inp, 300)
+    dt = win.time_ms() - t0
+    st_check("poll(300 ms) with no input returns after about 300 ms (" + str(dt) + " ms)", dt >= 250 and dt <= 700)
+    # An unbounded wait: a message posted 400 ms later (from a one-shot
+    # system timer) is what ends it.
+    win.post_after(400, DUI_WM_MOUSEMOVE, DUI_W32_SYNTHETIC, dui_win32_pack_xy(6, inp.screen_h - 6))
+    t0 = win.time_ms()
+    win.poll(inp, DUI_REPAINT_NEVER)
+    dt = win.time_ms() - t0
+    cpu = dui_win32_cpu_ms() - cpu0
+    st_check("poll(DUI_REPAINT_NEVER) blocks until input arrives (" + str(dt) + " ms)", dt >= 300 and dt <= 1500 and inp.pointer_x == 6)
+    st_check("about 0.7 s of waiting used almost no CPU (" + str(cpu) + " ms CPU, " + str(win.waits - w0) + " system waits)", cpu <= 60)
+    demo_step(win, ui, inp, fb, app)
+
+    # Unchanged frames are not repainted.
+    st_settle(win, ui, inp, fb, app)
+    f0 = win.frames
+    s0 = win.skipped
+    win.post_mouse(DUI_WM_MOUSEMOVE, 8, inp.screen_h - 8, 0)
+    win.poll(inp, 0)
+    shown = demo_step(win, ui, inp, fb, app)
+    st_check("a frame with an unchanged draw list is not rasterized again", not shown and win.frames == f0 and win.skipped == s0 + 1)
+
+    print(" window size")
+    win.set_client_size(want_w - 160, want_h - 100)
+    st_settle(win, ui, inp, fb, app)
+    st_settle(win, ui, inp, fb, app)
+    st_check("WM_SIZE reaches UiInput (" + str(inp.screen_w) + " x " + str(inp.screen_h) + ")", inp.screen_w == want_w - 160 and inp.screen_h == want_h - 100)
+    st_check("framebuffer resized with it", fb.w == want_w - 160 and fb.h == want_h - 100)
+    cap_small = win.capture()
+    st_check("read-back of the resized window equals the framebuffer", st_compare(fb, cap_small) == 0)
+    win.set_client_size(want_w, want_h)
+    st_settle(win, ui, inp, fb, app)
+    st_settle(win, ui, inp, fb, app)
+    st_check("size restored", inp.screen_w == want_w and inp.screen_h == want_h)
+
+    print(" pixels")
+    # Read the client area back from the window in both present modes.
+    win.set_present_mode(DUI_W32_PRESENT_CONVERT)
+    win.invalidate()
+    st_settle(win, ui, inp, fb, app)
+    cap_c = win.capture()
+    bad_c = st_compare(fb, cap_c)
+    st_check("CONVERT: window read-back equals the framebuffer (" + str(bad_c) + " of " + str(fb.w * fb.h) + " pixels differ)", bad_c == 0 and not win.used_direct)
+    win.set_present_mode(DUI_W32_PRESENT_DIRECT)
+    win.invalidate()
+    st_settle(win, ui, inp, fb, app)
+    cap_d = win.capture()
+    bad_d = st_compare(fb, cap_d)
+    st_check("DIRECT: window read-back equals the framebuffer (" + str(bad_d) + " of " + str(fb.w * fb.h) + " pixels differ)", bad_d == 0 and win.used_direct)
+    win.set_present_mode(DUI_W32_PRESENT_AUTO)
+
+    print(" final picture")
+    # The state for the picture: the second window brought to the front by
+    # a click on its title bar; the group locked (drawn disabled); four
+    # tiles selected with the rubber band and a fifth with Ctrl+click; a
+    # name in the focused text field; a tile's context menu open (its last
+    # item disabled by the lock) with the pointer resting on an item; the
+    # switch on; a fresh frame-time readout.
+    st_click(win, ui, inp, fb, app, app.wb_x + ui.px(170), app.wb_y + ui.px(10))
+    if not app.locked:
+        st_click(win, ui, inp, fb, app, app.lock_x, app.lock_y)
+    st_move(win, ui, inp, fb, app, app.grid_x + 3, app.grid_y + 3)
+    st_down(win, ui, inp, fb, app, app.grid_x + 3, app.grid_y + 3)
+    st_move(win, ui, inp, fb, app, st_tile_x(app, 6), st_tile_y(app, 6))
+    st_up(win, ui, inp, fb, app, st_tile_x(app, 6), st_tile_y(app, 6))
+    st_click_mk(win, ui, inp, fb, app, st_tile_x(app, 3), st_tile_y(app, 3), DUI_W32_MK_CONTROL)
+    st_click(win, ui, inp, fb, app, app.edit_x, app.edit_y)
+    st_rclick(win, ui, inp, fb, app, st_tile_x(app, 3), st_tile_y(app, 3))
+    st_move(win, ui, inp, fb, app, app.mi_x, app.mi_y1)
+    st_check("picture state: 5 tiles selected, context menu open, group locked, switch on", app.sel_count() == 5 and ui.popup_id != 0 and app.locked and app.auto_on)
+    # Three real sources of run-to-run pixel non-determinism were found
+    # here while adding the golden-image check (DUI-AUDIT-03), none of
+    # them a rendering bug -- each is UI state that legitimately depends
+    # on real wall-clock time rather than on any synthetic input, so two
+    # runs with an identical input script can still land the final
+    # snapshot at different points in that state:
+    #   1. The focused text field's caret blinks on real time (dui_ui.tg
+    #      UiEditState / edit_t0). Frozen to "always on" below.
+    #   2. The frame-time / frame-count readout (`app.shown_*`) is a live
+    #      performance measurement, refreshed from real elapsed time and
+    #      drawn as text -- so its digits (and therefore its pixels)
+    #      differ on every run by construction. Frozen to fixed values
+    #      below (`app.stats_frozen`), the same way a benchmark pins its
+    #      inputs rather than asserting on wall-clock-dependent output.
+    #   3. A widget's hover highlight (`ui.animate_bool`, e.g. the menu
+    #      item under the pointer) tweens over `style.anim_ms`; a
+    #      snapshot taken mid-tween renders whatever fraction real time
+    #      had reached. Settled to completion below by waiting out every
+    #      repaint the core still asks for, the same technique already
+    #      used for the switch animation in `st_interaction`.
+    # None of this touches the live-window-vs-framebuffer compare
+    # (`st_compare`) above, which is unaffected: both sides are rendered
+    # from the same `ui.draw` list in the same frame either way.
+    ui.style.caret_blink_ms = 0
+    app.shown_ui = 0
+    app.shown_raster = 0
+    app.shown_convert = 0
+    app.shown_blit = 0
+    app.shown_frames = 0
+    app.shown_skipped = 0
+    app.shown_direct = False
+    app.stats_frozen = True
+    st_settle(win, ui, inp, fb, app)
+    settle_loops = 0
+    while ui.out.repaint_after_ms != DUI_REPAINT_NEVER and ui.out.repaint_after_ms >= 0 and settle_loops < 120:
+        win.poll(inp, ui.out.repaint_after_ms)
+        demo_step(win, ui, inp, fb, app)
+        settle_loops += 1
+    st_check("all hover/transition animation settled before the snapshot (" + str(settle_loops) + " frames, repaint_after_ms = " + str(ui.out.repaint_after_ms) + ")", ui.out.repaint_after_ms == DUI_REPAINT_NEVER)
+    win.invalidate()
+    st_settle(win, ui, inp, fb, app)
+    st_check("rasterizer drew every command (skipped " + str(fb.skipped) + ")", fb.skipped == 0)
+    st_check("no widget id clashes", ui.id_clashes == 0)
+    st_check("background pixel is the window color", (fb.pixel(2, 2) & 16777215) == (ui.style.col_window & 16777215))
+    st_check("the button's face is not the background", (fb.pixel(app.btn_x, app.btn_y - app.combo_h // 3) & 16777215) != (ui.style.col_window & 16777215))
+    cap_f = win.capture()
+    st_check("final frame: window read-back equals the framebuffer", st_compare(fb, cap_f) == 0)
+    p1 = out_dir + "\\win32_demo.ppm"
+    ok1 = dui_win32_save_ppm(p1, fb.pix, fb.w, fb.h)
+    st_check("framebuffer written to " + p1, ok1)
+    if len(cap_f) == fb.w * fb.h:
+        p2 = out_dir + "\\win32_demo_window.ppm"
+        ok2 = dui_win32_save_ppm(p2, cap_f, fb.w, fb.h)
+        st_check("window read-back written to " + p2, ok2)
+
+    print(" golden image (DUI-AUDIT-03)")
+    if update_golden:
+        ok_g = dui_win32_save_ppm(golden_path, fb.pix, fb.w, fb.h)
+        st_check("golden image (re)written to " + golden_path, ok_g)
+    else:
+        golden = dui_win32_load_ppm(golden_path)
+        if len(golden) == 0:
+            print("  SKIPPED: no golden image at " + golden_path + " (run with --update-golden once to create it)")
+        else:
+            gbad = st_compare_golden(golden, fb)
+            if gbad < 0:
+                st_check("golden image size matches this run's framebuffer (" + str(golden[0]) + "x" + str(golden[1]) + " vs " + str(fb.w) + "x" + str(fb.h) + "; different system font or display scale than when the golden was captured? re-run with --update-golden on this machine if that is expected)", False)
+            else:
+                st_check("final picture matches the committed golden image " + golden_path + " (" + str(gbad) + " of " + str(fb.w * fb.h) + " pixels differ)", gbad == 0)
+    if with_clipboard:
+        print(" clipboard (overwrites the clipboard's text)")
+        old = win.clipboard_get()
+        win.clipboard_set("DaomaiUI: chào 😀")
+        got = win.clipboard_get()
+        st_check("clipboard round trip (got \"" + got + "\")", got == "DaomaiUI: chào 😀")
+        win.clipboard_set(old)
+        st_check("previous clipboard text put back", win.clipboard_get() == old)
+    else:
+        print(" clipboard: SKIPPED (pass --clipboard to run it; it overwrites the clipboard)")
+
+    print(" frame times (every frame fully built, rasterized and presented)")
+    st_measure(win, ui, inp, fb, app, DUI_W32_PRESENT_CONVERT, "convert", 30)
+    st_measure(win, ui, inp, fb, app, DUI_W32_PRESENT_DIRECT, "direct", 30)
+    st_breakdown(win, ui, fb)
+    # The same at a larger window, if the screen has room for it.
+    win.set_client_size((1280 * scale) // 1000, (720 * scale) // 1000)
+    st_settle(win, ui, inp, fb, app)
+    st_settle(win, ui, inp, fb, app)
+    st_measure(win, ui, inp, fb, app, DUI_W32_PRESENT_CONVERT, "convert", 20)
+    st_measure(win, ui, inp, fb, app, DUI_W32_PRESENT_DIRECT, "direct", 20)
+    st_breakdown(win, ui, fb)
+    win.invalidate()
+
+    print(" closing")
+    win.post(DUI_WM_CLOSE, 0, 0)
+    alive = win.poll(inp, 200)
+    st_check("WM_CLOSE makes poll return False", not alive)
+    win.close()
+    st_check("window destroyed", win.hwnd() == 0)
+    print("  frames presented " + str(win.frames) + ", skipped as unchanged " + str(win.skipped) + ", system waits " + str(win.waits))
+    return _DEMO_ST.failed
+
+
+# ------------------------------------------------------------------- main ---
+
+def demo_interactive():
+    win = UiWindow()
+    ui = Ui()
+    inp = UiInput()
+    fb = UiFramebuffer()
+    app = DemoApp()
+    font = demo_setup(ui, app)
+    if not win.open("DaomaiUI - Win32", DEMO_W_PT, DEMO_H_PT):
+        print("could not open a window")
+        return
+    if font == "":
+        print("no system TrueType font could be loaded; using the built-in bitmap font")
+    wait = 0
+    while win.poll(inp, wait):
+        demo_step(win, ui, inp, fb, app)
+        wait = ui.out.repaint_after_ms
+    win.close()
+    print("frames presented", win.frames, "skipped as unchanged", win.skipped, "system waits", win.waits)
+
+
+def demo_out_dir(cmd: str) -> str:
+    """Directory for the pictures: the value after `--out`, else the
+    environment variable DUI_OUT, else the current directory."""
+    k = cmd.find("--out ")
+    if k >= 0:
+        rest = cmd[k + 6:len(cmd)]
+        if len(rest) > 0 and rest[0] == "\"":
+            quoted = rest[1:len(rest)]
+            e = quoted.find("\"")
+            if e >= 0:
+                return quoted[0:e]
+            return quoted
+        e2 = rest.find(" ")
+        if e2 < 0:
+            return rest
+        return rest[0:e2]
+    env = dui_win32_getenv("DUI_OUT")
+    if env != "":
+        return env
+    return "."
+
+
+def main():
+    cmd = dui_win32_command_line()
+    selftest = cmd.find("--selftest") >= 0 or dui_win32_getenv("DUI_SELFTEST") == "1"
+    if not selftest:
+        demo_interactive()
+        return
+    failed = demo_selftest(demo_out_dir(cmd), cmd.find("--clipboard") >= 0, demo_golden_path(cmd), cmd.find("--update-golden") >= 0)
+    print("SELFTEST " + str(_DEMO_ST.passed) + " passed, " + str(failed) + " failed")
+    if failed == 0:
+        print("RESULT: PASS")
+    else:
+        print("RESULT: FAIL")
+        raise ValueError("DaomaiUI Win32 self-test failed")
+
+
+main()

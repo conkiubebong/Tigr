@@ -1,0 +1,669 @@
+"""Internal AArch64 executable pipeline for the supported scalar SSA subset."""
+
+from arm64_asm import Arm64Asm, ARM64_EQ, ARM64_XZR
+from arm64_output import Arm64Output, arm64_emit_output
+from arm64_argv import arm64_capture_argv, arm64_emit_argv
+from arm64_string import arm64_emit_string_cmp, arm64_emit_string_concat, arm64_emit_string_eq, arm64_emit_string_len
+from arm64_string import arm64_emit_string_contains
+from arm64_string import arm64_emit_string_build, arm64_emit_string_copy, arm64_emit_string_join
+from arm64_string_index import Arm64TextIndex, arm64_emit_text_index
+from arm64_heap import Arm64Heap, arm64_emit_heap, arm64_save_frame, arm64_restore_frame
+from arm64_host import arm64_emit_monotonic_ms, arm64_emit_host_cwd, arm64_emit_host_pid, arm64_emit_host_stdout_ansi
+from arm64_host import arm64_emit_host_replace
+from arm64_worker import Arm64Worker, arm64_emit_worker, arm64_worker_spawn_imports
+from arm64_files import Arm64Files, arm64_emit_files
+from arm64_list import arm64_emit_list_contains, arm64_emit_list_slice, arm64_emit_lists
+from arm64_ssa import Arm64Call, Arm64Traps, arm64_lower_ssa
+from linux_elf import elf_put_uint, elf_append
+from linux_elf2 import ElfImage, elf_new, elf_add_rdata, elf_add_bss, elf_layout, elf_emit
+from linux_dyn import ElfImports, elf_dyn_import, elf_dyn_prepare, elf_dyn_finish, elf_dyn_slot
+from macos_macho import MachoLayout, MACHO_ARM64, macho_emit
+from ssa_driver import ssa_backend_classes, ssa_backend_data, ssa_backend_functions, ssa_backend_mro
+from ssa_front import ssa_front
+from ssa_ir import SsaBackend, SsaFn
+from ssa_opt import ssa_optimise
+from host_platform import HOST_MACOS_ARM64, HOST_ANDROID_ARM64, HOST_LINUX_ARM64
+from win_codegen import WinProgram, win_scan, win_op, win_arg
+from win_ffi import win_ffi_find, win_ffi_split
+from win_sized import win_sx_type_names
+from win_pe import win_append_utf8
+from win_runtime import TargetEnv, WIN_OBJ_HEADER, win_obj_append_immortal, win_str_chars_table, win_str_tag_of
+
+
+class Arm64Build:
+    """Result of an internal AArch64 build attempt."""
+
+    error: str
+    host_compiler: bool
+    opt_off: int
+
+    def __init__(self) -> None:
+        """Start with an empty diagnostic."""
+        self.error = ""
+        self.host_compiler = False
+        self.opt_off = 0
+
+
+def arm64_build_image(lines: list[str], target: str, result: Arm64Build) -> list[int]:
+    """Compile scalar Tigr MIR through shared SSA into a private Mach-O or ELF."""
+    macos: bool = target == "macos"
+    bionic: bool = target == "android"
+    android: bool = bionic or target == "android-static"
+    if not macos and target != "linux" and not android:
+        result.error = "unknown internal ARM64 target"
+        return []
+    p: WinProgram = win_scan(lines)
+    if p.error != "":
+        result.error = p.error
+        return []
+    capacity: int = 16384 + len(lines) * 256
+    a: Arm64Asm = Arm64Asm()
+    a.new_label()  # zero is the unsupported runtime sentinel in TargetEnv
+    top: int = a.new_label()
+    exit: int = a.new_label()
+    traps: Arm64Traps = Arm64Traps(a)
+    heap_fail: int = a.new_label()
+    heap: Arm64Heap = Arm64Heap(a, heap_fail)
+    file_fail: int = a.new_label()
+    ord_fail: int = a.new_label()
+    chr_fail: int = a.new_label()
+    windows_loader: int = a.new_label() if result.host_compiler else 0
+    labels: list[int] = []
+    allowed: list[int] = [exit]
+    for name in p.fn_names:
+        if name.endswith(".__del__"):
+            result.error = "ARM64 class finalizers are not supported: " + name
+            return []
+        label: int = a.new_label()
+        labels.append(label)
+        allowed.append(label)
+
+    argv_runtime: bool = False
+    list_runtime: bool = False
+    list_slice: bool = False
+    list_contains: bool = False
+    list_contains_str: bool = False
+    string_compare: bool = False
+    string_order: bool = False
+    string_length: bool = False
+    string_concat: bool = False
+    string_join: bool = False
+    string_index: bool = False
+    string_slice: bool = False
+    string_cp: bool = False
+    string_ord: bool = False
+    string_chr: bool = False
+    string_contains: bool = False
+    int_to_str: bool = False
+    host_clock: bool = False
+    host_cwd: bool = False
+    host_pid: bool = False
+    host_ansi: bool = False
+    host_replace: bool = False
+    worker_spawn: bool = False
+    worker_wait: bool = False
+    managed_runtime: bool = False
+    checked_casts: bool = False
+    file_runtime: bool = False
+    write_executable: bool = "call __rt_host_write_executable 2" in lines
+    for line in lines:
+        op: str = win_op(line)
+        if op == "sys_argv":
+            argv_runtime = True
+        elif op == "list_new" or op == "list_index" or op == "list_append" or op == "list_set" or op == "list_swap" or op == "list_pop":
+            list_runtime = True
+        elif op == "list_contains":
+            list_contains = True
+        elif op == "list_slice" or op == "list_slice_from":
+            list_slice = True
+            list_runtime = True
+        elif op == "list_contains_str":
+            list_contains_str = True
+        elif op == "str_eq" or op == "str_ne":
+            string_compare = True
+        elif op == "str_lt" or op == "str_le" or op == "str_gt" or op == "str_ge":
+            string_order = True
+        elif op == "str_len":
+            string_length = True
+        elif op == "str_concat":
+            string_concat = True
+        elif op == "str_concat_list":
+            string_join = True
+        elif op == "str_index":
+            string_index = True
+        elif op == "str_slice" or op == "str_slice_from":
+            string_slice = True
+        elif op == "str_byte":
+            string_cp = True
+        elif op == "str_ord":
+            string_ord = True
+        elif op == "str_chr":
+            string_chr = True
+        elif op == "str_contains":
+            string_contains = True
+        elif op == "retain" or op == "release" or op == "destroy" or op == "tuple_new":
+            managed_runtime = True
+        elif op == "fx_from":
+            checked_casts = True
+        if op == "call":
+            call: str = win_arg(line)
+            if call == "str 1":
+                int_to_str = True
+            if call == "__rt_host_monotonic_ms 0" or call == "__rt_linux_monotonic_ms 0":
+                host_clock = True
+            elif call == "__rt_host_cwd 0":
+                host_cwd = True
+            elif call == "__rt_host_pid 0":
+                host_pid = True
+            elif call == "__rt_host_stdout_ansi 0":
+                host_ansi = True
+            elif call == "__rt_host_replace 3":
+                host_replace = True
+            elif call == "__rt_worker_spawn 3":
+                worker_spawn = True
+            elif call == "__rt_worker_wait 1":
+                worker_wait = True
+            if call == "fs.exists 1" or call == "fs.read_text 1" or call == "fs.write_text 2" or call == "fs.read_bytes 1" or call == "fs.write_bytes 2" or call == "__rt_host_write_executable 2":
+                file_runtime = True
+    heap.class_count = len(p.class_names)
+    text_runtime: bool = string_index or string_slice or string_cp or string_ord or string_chr
+    string_builder: bool = int_to_str or string_index or string_slice or string_chr or host_cwd
+    heap_runtime: bool = argv_runtime or list_runtime or file_runtime or managed_runtime or string_concat or string_join or string_builder or heap.class_count > 0
+    fault_labels: list[int] = [traps.overflow, traps.bounds, heap_fail, file_fail, traps.div_zero, traps.mod_zero,
+                               traps.null_object, ord_fail, traps.negative_shift, traps.u32_range, traps.u64_range, traps.int_range, chr_fail]
+    fault_statuses: list[int] = [70, 70, 70, 70, 1, 1, 70, 1, 1, 70, 70, 70, 1]
+    fault_messages: list[str] = [
+        "trap: integer overflow\n", "trap: index out of range\n",
+        "trap: allocation or ownership failure\n", "trap: file I/O failed\n",
+        "ZeroDivisionError: integer division or modulo by zero\n",
+        "ZeroDivisionError: integer modulo by zero\n",
+        "trap: field or method of None\n",
+        "TypeError: ord() expected a character\n",
+        "ValueError: negative shift count\n",
+        "trap: integer out of range in u32()\n",
+        "trap: integer out of range in u64()\n",
+        "trap: integer out of range in int()\n",
+        "ValueError: chr() arg not in range(0x110000)\n",
+    ]
+    if result.host_compiler:
+        fault_labels.append(windows_loader)
+        fault_statuses.append(2)
+        fault_messages.append("run --native: the Windows in-memory loader is unavailable on this host\n")
+    if checked_casts:
+        sized_types: list[str] = win_sx_type_names()
+        for i in range(len(sized_types)):
+            fault_labels.append(traps.conversion[i])
+            fault_statuses.append(70)
+            fault_messages.append("trap: integer out of range in " + sized_types[i] + "()\n")
+    rodata: list[int] = []
+    fault_offsets: list[int] = []
+    for message in fault_messages:
+        fault_offsets.append(len(rodata))
+        for char in message:
+            rodata.append(ord(char))
+    newline: int = len(rodata)
+    rodata.append(10)
+    true_offset: int = _add_string(rodata, "True")
+    false_offset: int = _add_string(rodata, "False")
+    offsets: list[int] = []
+    for value in p.strings:
+        offsets.append(_add_string(rodata, value))
+    while len(rodata) % 8 != 0:
+        rodata.append(0)
+    mask_offset: int = len(rodata)
+    masks: list[int] = [0] * heap.class_count
+    for i in range(heap.class_count):
+        masks[p.class_id[i]] = p.class_refmask[i]
+    for mask in masks:
+        elf_put_uint(rodata, mask, 8)
+    chars_offset: int = len(rodata) + WIN_OBJ_HEADER
+    if string_index or string_slice or string_chr:
+        elf_append(rodata, win_str_chars_table())
+    worker_name: int = len(rodata)
+    worker_executable: int = 0
+    if worker_spawn:
+        win_append_utf8(rodata, "__build-worker")
+        rodata.append(0)
+        if not macos:
+            worker_executable = len(rodata)
+            win_append_utf8(rodata, "/proc/self/exe")
+            rodata.append(0)
+    elf: ElfImage = elf_new()
+    imports: ElfImports = ElfImports()
+    ffi_names: list[str] = []
+    ffi_slots: list[int] = []
+    ffi_signatures: list[str] = []
+    exit_slot: int = 0
+    write_slot: int = 0
+    errno_slot: int = 0
+    host_symbols: list[str] = ["clock_gettime", "getcwd", "getpid", "isatty", "rename", "unlink"]
+    host_uses: list[bool] = [host_clock, host_cwd, host_pid, host_ansi, host_replace, host_replace]
+    host_slots: list[int] = [0] * len(host_symbols)
+    macho_imports: list[str] = ["__exit", "_write", "___error"]
+    if heap_runtime:
+        macho_imports.append("_malloc")
+        macho_imports.append("_free")
+    file_slots: list[int] = []
+    if file_runtime:
+        for name in ["_open", "_close", "_lseek", "_read"]:
+            macho_imports.append(name)
+    if macos and write_executable:
+        macho_imports.append("_fchmod")
+    for i in range(len(host_symbols)):
+        if macos and host_uses[i]:
+            host_slots[i] = len(macho_imports)
+            macho_imports.append("_" + host_symbols[i])
+    worker: Arm64Worker = Arm64Worker()
+    spawn_index: int = len(macho_imports)
+    spawn_count: int = 0
+    if macos and worker_spawn:
+        spawn_symbols: list[str] = arm64_worker_spawn_imports()
+        spawn_count = len(spawn_symbols)
+        for symbol in spawn_symbols:
+            macho_imports.append(symbol)
+    wait_index: int = len(macho_imports)
+    if macos and worker_wait:
+        macho_imports.append("_waitpid")
+    if macos:
+        for line in lines:
+            if win_op(line) != "extern_c":
+                continue
+            words: list[str] = []
+            win_ffi_split(win_arg(line), " ", words)
+            if _windows_memrun(result, words[0]):
+                continue
+            library: str = words[1]
+            if library != "libSystem.B.dylib" and library != "/usr/lib/libSystem.B.dylib":
+                result.error = "ARM64 macOS direct imports currently require libSystem.B.dylib: " + line
+                return []
+            symbol: str = "_" + (words[2] if len(words) > 2 else words[0])
+            index: int = win_ffi_find(macho_imports, symbol)
+            if index < 0:
+                index = len(macho_imports)
+                macho_imports.append(symbol)
+            ffi_names.append(words[0])
+            ffi_signatures.append(words[3] if len(words) == 4 else "")
+            ffi_slots.append(index)
+    macho: MachoLayout = MachoLayout(MACHO_ARM64, capacity, macho_imports)
+    base: int = 0
+    globals: int = 0
+    error_message: int = 0
+    argv_offset: int = len(p.globals) * 8
+    save_argv: bool = argv_runtime or (worker_spawn and not macos)
+    globals_size: int = argv_offset + (16 if save_argv else 0)
+    if macos:
+        macho.set_rodata(rodata)
+        if macho.error != "":
+            result.error = macho.error
+            return []
+        base = macho.text_address()
+        globals = macho.data_address()
+        error_message = macho.rodata_address()
+        exit_slot = macho.import_address(0)
+        write_slot = macho.import_address(1)
+        errno_slot = macho.import_address(2)
+        for i in range(spawn_count):
+            worker.spawn_slots.append(macho.import_address(spawn_index + i))
+        if worker_wait:
+            worker.wait = macho.import_address(wait_index)
+            worker.errno_slot = errno_slot
+        for i in range(len(host_symbols)):
+            if host_uses[i]:
+                host_slots[i] = macho.import_address(host_slots[i])
+        if heap_runtime:
+            heap.malloc_slot = macho.import_address(3)
+            heap.free_slot = macho.import_address(4)
+        if file_runtime:
+            file_slots = [macho.import_address(5), macho.import_address(6), macho.import_address(7),
+                          macho.import_address(8), write_slot]
+            if write_executable:
+                file_slots.append(macho.import_address(9))
+    else:
+        elf.machine = 183  # EM_AARCH64
+        if android:
+            elf.image_base = 0
+            elf.pie = True
+            elf.page_size = 16384
+        elf_add_rdata(elf, rodata, 8)
+        elf_add_bss(elf, globals_size, 8)
+        if bionic:
+            exit_slot = elf_dyn_import(elf, imports, "libc.so", "_exit")
+            write_slot = elf_dyn_import(elf, imports, "libc.so", "write")
+            errno_slot = elf_dyn_import(elf, imports, "libc.so", "__errno")
+            for i in range(len(host_symbols)):
+                if host_uses[i]:
+                    host_slots[i] = elf_dyn_import(elf, imports, "libc.so", host_symbols[i])
+            if heap_runtime:
+                heap.malloc_slot = elf_dyn_import(elf, imports, "libc.so", "malloc")
+                heap.free_slot = elf_dyn_import(elf, imports, "libc.so", "free")
+            if file_runtime:
+                for name in ["open", "close", "lseek", "read"]:
+                    file_slots.append(elf_dyn_import(elf, imports, "libc.so", name))
+                file_slots.append(write_slot)
+                if write_executable:
+                    file_slots.append(elf_dyn_import(elf, imports, "libc.so", "fchmod"))
+            for line in lines:
+                if win_op(line) == "extern_c":
+                    words: list[str] = []
+                    win_ffi_split(win_arg(line), " ", words)
+                    if _windows_memrun(result, words[0]):
+                        continue
+                    if words[1] != "libc.so":
+                        result.error = "ARM64 Android direct imports currently require libc.so: " + line
+                        return []
+                    symbol: str = words[2] if len(words) > 2 else words[0]
+                    ffi_names.append(words[0])
+                    ffi_signatures.append(words[3] if len(words) == 4 else "")
+                    ffi_slots.append(elf_dyn_import(elf, imports, "libc.so", symbol))
+            elf_dyn_prepare(elf, imports, "/system/bin/linker64")
+        elf_layout(elf, capacity)
+        if bionic:
+            elf_dyn_finish(elf, imports)
+            exit_slot = elf_dyn_slot(elf, imports, exit_slot)
+            write_slot = elf_dyn_slot(elf, imports, write_slot)
+            errno_slot = elf_dyn_slot(elf, imports, errno_slot)
+            for i in range(len(host_symbols)):
+                if host_uses[i]:
+                    host_slots[i] = elf_dyn_slot(elf, imports, host_slots[i])
+            if heap_runtime:
+                heap.malloc_slot = elf_dyn_slot(elf, imports, heap.malloc_slot)
+                heap.free_slot = elf_dyn_slot(elf, imports, heap.free_slot)
+            for i in range(len(file_slots)):
+                file_slots[i] = elf_dyn_slot(elf, imports, file_slots[i])
+        if elf.error != "":
+            result.error = elf.error
+            return []
+        base = elf.text_rva
+        globals = elf.data_rva
+        error_message = elf.rdata_rva
+    heap.code = base
+    heap.class_table = error_message + mask_offset
+    worker.base = base
+    worker.command = error_message + worker_name
+    worker.executable = error_message + worker_executable
+    worker.saved_argv = globals + argv_offset
+
+    if save_argv:
+        arm64_capture_argv(a, base, globals + argv_offset, macos)
+    if macos:
+        arm64_save_frame(a, 16)
+        a.branch(top, True)
+        a.mov_u64(0, u64(0))
+        arm64_restore_frame(a, 16)
+        a.ret()
+    else:
+        a.branch(top, True)
+        a.mov_u64(0, u64(0))
+        a.branch(exit)
+
+    ctx: SsaBackend = SsaBackend()
+    ctx.opt_off = result.opt_off
+    ctx.inline_lists = 0  # Use the ARM64 checked list runtime.
+    ctx.ffi_ext_names = ffi_names
+    foreign: list[Arm64Call] = []
+    for i in range(len(ffi_slots)):
+        ctx.ffi_ext_iat.append(i)
+        index: int = ffi_slots[i]
+        slot: int = macho.import_address(index) if macos else elf_dyn_slot(elf, imports, index)
+        descriptor: Arm64Call = Arm64Call(slot, ffi_signatures[i])
+        if macos and descriptor.stack_bytes > 0:
+            result.error = "ARM64 macOS C stack arguments are unsupported in " + ffi_names[i]
+            return []
+        foreign.append(descriptor)
+    env: TargetEnv = TargetEnv()
+    env.host_platform = HOST_MACOS_ARM64 if macos else (HOST_ANDROID_ARM64 if android else HOST_LINUX_ARM64)
+    env.l_sys_exit = exit
+    env.l_write = a.new_label()
+    env.l_print_int = a.new_label()
+    env.l_print_str = a.new_label()
+    env.l_print_bool = a.new_label()
+    env.l_eprint_str = a.new_label()
+    env.l_print_raw = a.new_label()
+    elf_append(allowed, [env.l_print_int, env.l_print_str, env.l_print_bool, env.l_eprint_str, env.l_print_raw])
+    if argv_runtime:
+        env.l_argv = a.new_label()
+        allowed.append(env.l_argv)
+    if host_clock:
+        env.l_linux_monotonic_ms = a.new_label()
+        allowed.append(env.l_linux_monotonic_ms)
+    if host_cwd:
+        env.l_host_cwd = a.new_label()
+        allowed.append(env.l_host_cwd)
+    if host_pid:
+        env.l_host_pid = a.new_label()
+        allowed.append(env.l_host_pid)
+    if host_ansi:
+        env.l_host_stdout_ansi = a.new_label()
+        allowed.append(env.l_host_stdout_ansi)
+    if host_replace:
+        env.l_host_replace = a.new_label()
+        allowed.append(env.l_host_replace)
+    if worker_spawn:
+        env.l_worker_spawn = a.new_label()
+        allowed.append(env.l_worker_spawn)
+    if worker_wait:
+        env.l_worker_wait = a.new_label()
+        allowed.append(env.l_worker_wait)
+    if string_compare or list_contains_str:
+        env.l_str_eq = a.new_label()
+        allowed.append(env.l_str_eq)
+    if string_order:
+        env.l_str_cmp = a.new_label()
+        allowed.append(env.l_str_cmp)
+    if string_length or text_runtime:
+        env.rf.l_str_len = a.new_label()
+        allowed.append(env.rf.l_str_len)
+    if string_index:
+        env.l_str_index = a.new_label()
+        allowed.append(env.l_str_index)
+    if string_slice:
+        env.l_str_slice = a.new_label()
+        allowed.append(env.l_str_slice)
+    if string_cp:
+        env.rf.l_str_cp_at = a.new_label()
+        allowed.append(env.rf.l_str_cp_at)
+    if string_ord:
+        env.l_str_ord = a.new_label()
+        allowed.append(env.l_str_ord)
+    if string_chr:
+        env.l_str_chr = a.new_label()
+        allowed.append(env.l_str_chr)
+    if string_contains:
+        env.l_str_contains = a.new_label()
+        allowed.append(env.l_str_contains)
+    if string_concat:
+        env.l_str_concat = a.new_label()
+        allowed.append(env.l_str_concat)
+    if string_join:
+        env.l_str_concat_list = a.new_label()
+        allowed.append(env.l_str_concat_list)
+    if int_to_str:
+        env.l_int_to_str = a.new_label()
+        allowed.append(env.l_int_to_str)
+    if list_contains:
+        env.l_list_contains = a.new_label()
+        allowed.append(env.l_list_contains)
+    if list_contains_str:
+        env.l_list_contains_str = a.new_label()
+        allowed.append(env.l_list_contains_str)
+    if list_slice:
+        env.l_list_slice = a.new_label()
+        allowed.append(env.l_list_slice)
+    if list_runtime:
+        env.l_list_new = a.new_label()
+        env.l_list_get = a.new_label()
+        env.l_list_set = a.new_label()
+        env.l_list_append = a.new_label()
+        env.l_list_pop = a.new_label()
+        env.l_list_pop_string = a.new_label()
+        env.gc.l_list_swap = a.new_label()
+        elf_append(allowed, [env.l_list_new, env.l_list_get, env.l_list_set, env.l_list_append,
+                             env.l_list_pop, env.l_list_pop_string, env.gc.l_list_swap])
+    if heap_runtime:
+        env.l_alloc_obj = a.new_label()
+        env.gc.l_retain = a.new_label()
+        env.gc.l_release = a.new_label()
+        env.gc.l_destroy = a.new_label()
+        elf_append(allowed, [env.l_alloc_obj, env.gc.l_retain, env.gc.l_release, env.gc.l_destroy])
+    if file_runtime:
+        env.l_fs_exists = a.new_label()
+        env.l_fs_read_text = a.new_label()
+        env.l_fs_write_text = a.new_label()
+        env.l_fs_read_bytes = a.new_label()
+        env.l_fs_write_bytes = a.new_label()
+        elf_append(allowed, [env.l_fs_exists, env.l_fs_read_text, env.l_fs_write_text,
+                             env.l_fs_read_bytes, env.l_fs_write_bytes])
+        if write_executable:
+            env.l_fs_write_executable = a.new_label()
+            allowed.append(env.l_fs_write_executable)
+    strings: list[int] = []
+    for offset in offsets:
+        strings.append(error_message + offset)
+    ssa_backend_functions(ctx, p.fn_names, p.fn_arity, labels, traps.null_object)
+    ssa_backend_data(ctx, p.globals, globals, p.strings, strings)
+    ssa_backend_classes(ctx, p.class_names, p.class_pidx, p.class_size, p.class_id, p.class_end,
+                        p.field_names, p.field_slots, p.instance_methods)
+    if p.has_mi:
+        ssa_backend_mro(ctx, p.mro_at, p.mro_n, p.mro_flat, p.rng_at, p.rng_n, p.rng_lo, p.rng_len)
+    top_lines: list[str] = []
+    for i in p.top:
+        top_lines.append(lines[i])
+    a.bind(top)
+    f: SsaFn = ssa_front(ctx, env, top_lines, 0, len(top_lines), "@top", "", True)
+    result.error = _emit_function(a, f, base, globals, strings, traps, allowed, ctx, foreign)
+    if result.error != "":
+        return []
+    for i in range(len(labels)):
+        a.bind(labels[i])
+        name: str = p.fn_names[i]
+        if _windows_memrun(result, name):
+            a.branch(windows_loader)
+            continue
+        fn: SsaFn = ssa_front(ctx, env, lines, p.fn_first[i], p.fn_last[i], name, p.fn_params[i], False)
+        result.error = _emit_function(a, fn, base, globals, strings, traps, allowed, ctx, foreign)
+        if result.error != "":
+            return []
+
+    output: Arm64Output = Arm64Output()
+    output.code = base
+    output.newline = error_message + newline
+    output.true_value = error_message + true_offset
+    output.false_value = error_message + false_offset
+    output.write_import = write_slot
+    output.errno_import = errno_slot
+    build_string: int = a.new_label() if string_builder else 0
+    arm64_emit_output(a, env, output, build_string)
+    if argv_runtime:
+        arm64_emit_argv(a, env, base, globals + argv_offset, heap_fail)
+    if host_clock:
+        arm64_emit_monotonic_ms(a, env.l_linux_monotonic_ms, base, host_slots[0], macos)
+    if host_cwd:
+        arm64_emit_host_cwd(a, env.l_host_cwd, base, host_slots[1], build_string)
+    if host_pid:
+        arm64_emit_host_pid(a, env.l_host_pid, base, host_slots[2])
+    if host_ansi:
+        arm64_emit_host_stdout_ansi(a, env.l_host_stdout_ansi, base, host_slots[3])
+    if host_replace:
+        arm64_emit_host_replace(a, env.l_host_replace, base, host_slots[4], host_slots[5])
+    if worker_spawn or worker_wait:
+        arm64_emit_worker(a, env, worker, macos)
+    if string_compare or list_contains_str:
+        arm64_emit_string_eq(a, env.l_str_eq)
+    if string_order:
+        arm64_emit_string_cmp(a, env.l_str_cmp, traps.null_object)
+    if string_length or text_runtime:
+        arm64_emit_string_len(a, env.rf.l_str_len, traps.null_object)
+    if text_runtime:
+        text: Arm64TextIndex = Arm64TextIndex(a, error_message + chars_offset, traps.bounds, traps.null_object, ord_fail, chr_fail, build_string)
+        arm64_emit_text_index(a, env, heap, text)
+    if string_concat or string_join or string_builder:
+        copy: int = a.new_label()
+        if string_builder:
+            arm64_emit_string_build(a, heap, build_string, copy)
+        if string_concat:
+            arm64_emit_string_concat(a, env.l_str_concat, heap, traps.null_object, copy)
+        if string_join:
+            arm64_emit_string_join(a, env.l_str_concat_list, heap, traps.null_object, copy)
+        arm64_emit_string_copy(a, copy)
+    if string_contains:
+        arm64_emit_string_contains(a, env.l_str_contains, traps.null_object)
+    if list_runtime:
+        arm64_emit_lists(a, env, heap.free, traps.bounds, heap_fail)
+    if list_contains:
+        arm64_emit_list_contains(a, env.l_list_contains, 0, traps.null_object)
+    if list_contains_str:
+        arm64_emit_list_contains(a, env.l_list_contains_str, env.l_str_eq, traps.null_object)
+    if list_slice:
+        arm64_emit_list_slice(a, env, traps.null_object)
+    if heap_runtime:
+        arm64_emit_heap(a, env, heap)
+    if file_runtime:
+        files: Arm64Files = Arm64Files(a, base, macos, errno_slot, file_slots, write_executable)
+        arm64_emit_files(a, env, files, heap.try_alloc, file_fail)
+
+    for i in range(len(fault_labels)):
+        a.bind(fault_labels[i])
+        _emit_trap(a, env, base, error_message + fault_offsets[i], len(fault_messages[i]), fault_statuses[i])
+        a.branch(exit)
+    a.bind(traps.fail)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(traps.null_object, ARM64_EQ)
+    a.mem64(2, 0, 8, False)
+    a.alu_imm(1, 0, 16, False, False)
+    a.mov_u64(0, u64(2))
+    a.branch(env.l_write, True)
+    a.mov_u64(0, u64(70))
+    a.branch(exit)
+    a.bind(exit)
+    if exit_slot != 0:
+        a.address(16, base, exit_slot)
+        a.mem64(16, 16, 0, False)
+        a.branch_register(16)
+    else:
+        a.mov_u64(8, u64(93))
+        a.svc(0)
+
+    code: list[int] = a.finish()
+    if a.error != "":
+        result.error = a.error
+        return []
+    if macos:
+        image: list[int] = macho_emit(macho, code, 0, [0] * globals_size)
+        result.error = macho.error
+        return image
+    elf_image: list[int] = elf_emit(elf, code, 0)
+    result.error = elf.error
+    return elf_image
+
+
+def _windows_memrun(result: Arm64Build, name: str) -> bool:
+    return result.host_compiler and name.startswith("win_memrun::")
+
+
+def _emit_trap(a: Arm64Asm, env: TargetEnv, base: int, message: int, size: int, status: int) -> None:
+    a.mov_u64(0, u64(2))
+    a.address(1, base, message)
+    a.mov_u64(2, u64(size))
+    a.branch(env.l_write, True)
+    a.mov_u64(0, u64(status))
+
+
+def _add_string(rodata: list[int], value: str) -> int:
+    payload: list[int] = []
+    win_append_utf8(payload, value)
+    while len(rodata) % 8 != 0:
+        rodata.append(0)
+    offset: int = len(rodata) + WIN_OBJ_HEADER
+    win_obj_append_immortal(rodata)
+    elf_put_uint(rodata, win_str_tag_of(payload), 8)
+    elf_put_uint(rodata, len(payload), 8)
+    elf_append(rodata, payload)
+    return offset
+
+
+def _emit_function(a: Arm64Asm, f: SsaFn, base: int, globals: int, strings: list[int],
+                   traps: Arm64Traps, allowed: list[int], ctx: SsaBackend, foreign: list[Arm64Call]) -> str:
+    if f.error != "":
+        return f.name + ": " + f.error
+    ssa_optimise(f, ctx.opt_off == 0)
+    return arm64_lower_ssa(a, f, base, globals, strings, traps, allowed, ctx, foreign)

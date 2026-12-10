@@ -1,0 +1,422 @@
+# compiler/native/win_memrun.tg  (ONO-0433)
+#
+# `tigrc run --native [--path <dir>]... <input.tg> [arguments]`: compile the
+# program to the same PE32+ image that `tigrc <input.tg> -o x.exe` writes, then
+# load that image into this process's memory and jump to its entry point. No
+# file is written. The loader does what the Windows loader does for the images
+# of win_pe.tg / pe_writer.tg, and refuses anything else:
+#
+#   1. VirtualAlloc(SizeOfImage), read/write; headers and every section copied
+#      to their RVAs (the zero-filled tails are already zero);
+#   2. base relocations (IMAGE_REL_BASED_DIR64) applied for the difference
+#      between the address obtained and ImageBase. The generated code addresses
+#      everything RIP-relative, so today the table is empty: the step is there
+#      for absolute slots a later back end may declare with pe_add_reloc64;
+#   3. imports: LoadLibraryA per DLL, GetProcAddress per function, the address
+#      stored in the import address table slot. KERNEL32's GetCommandLineW is
+#      bound to a small stub that returns the program's own command line
+#      (`"<input.tg>" arguments...`), so `sys.argv` is what `tigrc run` gives;
+#   4. VirtualProtect per section from its characteristics (code: execute+read,
+#      .rdata/.reloc/headers: read, .data/.bss: read/write). A page is never
+#      writable and executable at once; a section that asks for both is refused;
+#   5. FlushInstructionCache, then a call of the entry point. The entry ends
+#      with ExitProcess(status) (status 70 for a trap, the argument of
+#      sys.exit), which ends this process with the program's status.
+#
+# Nothing runs at import time. Top-level names start with `memrun_` / `Memrun`
+# except the @extern declarations, which must carry the symbol's own name.
+
+import mem
+from byteints import u16le_at, u32le_at
+from pipeline_v2 import Compilation, int_to_str
+from pipeline_v2 import compile_locate  # ONO-0439
+from win_pe import WinBuild, win_build_image
+# --- ONO-0504 (M5): `tigrc run --native` runs the ownership analysis too, so unique,
+# non-observable lists and objects are freed the same way they are under `tigrc build`
+# (`tigrc run`, the interpreted path, stays on compile_program until the interpreter
+# itself understands retain/release/destroy: step M3 of MEMORY.md) ---
+from ownership import OwnOptions, own_compile
+
+@extern("C", dll="kernel32.dll")
+def VirtualAlloc(address: int, size: int, kind: int, protect: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def VirtualProtect(address: int, size: int, protect: int, old: int) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def LoadLibraryA(name: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetProcAddress(module: int, name: int) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def FlushInstructionCache(process: int, address: int, size: int) -> u32:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def MultiByteToWideChar(code_page: int, flags: int, text: str, out: int, capacity: int) -> u32:
+    pass
+
+@extern("C", indirect=True)
+def memrun_enter(code: int) -> int:
+    pass
+
+MEMRUN_PAGE_READONLY: int = 2
+MEMRUN_PAGE_READWRITE: int = 4
+MEMRUN_PAGE_EXECUTE_READ: int = 32
+MEMRUN_SCN_EXECUTE: int = 0x20000000
+MEMRUN_SCN_WRITE: int = 0x80000000
+
+class MemrunLoad:
+    """Outcome of memrun_load: `error` is "" on success, then `entry` is the
+    address to call."""
+
+    error: str
+    base: int
+    size: int
+    entry: int
+    old_protect: int
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.base = 0
+        self.size = 0
+        self.entry = 0
+        self.old_protect = 0
+
+def memrun_usage() -> None:
+    print("usage: tigrc run --native [--path <dir>]... [--mem-stats] [--mem-stats-table] <input.tg> [arguments]")
+
+def memrun_page_align(v: int) -> int:
+    return ((v + 4095) // 4096) * 4096
+
+def memrun_copy(dst: int, image: list[int], start: int, count: int) -> None:
+    """Copy image[start : start + count] to the address dst, four bytes at a time."""
+    i: int = 0
+    while i + 4 <= count:
+        k: int = start + i
+        mem.write_u32(dst + i, image[k] + 256 * image[k + 1] + 65536 * image[k + 2] + 16777216 * image[k + 3])
+        i += 4
+    while i < count:
+        mem.write_u8(dst + i, image[start + i])
+        i += 1
+
+# --- ONO-0465: str.lower() loads the Unicode case tables (rt/str_case.tg); the compiler
+# compares a DLL name without them ---
+def memrun_ascii_eq_nocase(a: str, b: str) -> bool:
+    """a == b with the ASCII letters of either side in any case."""
+    if len(a) != len(b):
+        return False
+    i: int = 0
+    while i < len(a):
+        x: int = ord(a[i])
+        y: int = ord(b[i])
+        if x >= 65 and x <= 90:
+            x = x + 32
+        if y >= 65 and y <= 90:
+            y = y + 32
+        if x != y:
+            return False
+        i += 1
+    return True
+# --- end ONO-0465 ---
+
+def memrun_cstr(address: int) -> str:
+    """The NUL-terminated ASCII text at `address` (names in the import table)."""
+    text: str = ""
+    k: int = 0
+    b: int = mem.read_u8(address)
+    while b != 0 and k < 512:
+        text = text + chr(b)
+        k += 1
+        b = mem.read_u8(address + k)
+    return text
+
+def memrun_protect(r: MemrunLoad, address: int, size: int, protect: int) -> bool:
+    if int(VirtualProtect(address, size, protect, r.old_protect)) == 0:
+        r.error = "VirtualProtect failed"
+        return False
+    return True
+
+def memrun_cmdline_stub(r: MemrunLoad, cmdline: str) -> int:
+    """An execute+read block holding `lea rax, [rip + 9] ; ret` and, at offset
+    16, `cmdline` as NUL-terminated UTF-16: the replacement of GetCommandLineW."""
+    nchars: int = 0
+    if len(cmdline) > 0:
+        nchars = int(MultiByteToWideChar(65001, 0, cmdline, 0, 0))
+        if nchars == 0:
+            r.error = "the command line is not valid UTF-8"
+            return 0
+    size: int = 16 + 2 * nchars + 2
+    stub: int = VirtualAlloc(0, size, 0x3000, MEMRUN_PAGE_READWRITE)
+    if stub == 0:
+        r.error = "VirtualAlloc failed for the command line"
+        return 0
+    code: list[int] = [0x48, 0x8D, 0x05, 9, 0, 0, 0, 0xC3]
+    memrun_copy(stub, code, 0, len(code))
+    if nchars > 0:
+        if int(MultiByteToWideChar(65001, 0, cmdline, stub + 16, nchars)) != nchars:
+            r.error = "the command line could not be converted to UTF-16"
+            return 0
+    if not memrun_protect(r, stub, size, MEMRUN_PAGE_EXECUTE_READ):
+        return 0
+    FlushInstructionCache(0 - 1, stub, size)
+    return stub
+
+def memrun_relocate(r: MemrunLoad, base: int, rva: int, size: int, delta: int) -> bool:
+    """Apply the IMAGE_REL_BASED_DIR64 entries of the base relocation table."""
+    at: int = 0
+    while at + 8 <= size:
+        page: int = mem.read_u32(base + rva + at)
+        block: int = mem.read_u32(base + rva + at + 4)
+        if block < 8 or at + block > size:
+            r.error = "malformed base relocation block"
+            return False
+        e: int = 8
+        while e + 2 <= block:
+            entry: int = mem.read_u16(base + rva + at + e)
+            kind: int = entry // 4096
+            if kind == 10:
+                slot: int = base + page + entry % 4096
+                mem.write_u64(slot, mem.read_u64(slot) + delta)
+            elif kind != 0:
+                r.error = "base relocation of type " + int_to_str(kind) + " is not supported"
+                return False
+            e += 2
+        at += block
+    return True
+
+def memrun_imports(r: MemrunLoad, base: int, rva: int, stub: int) -> bool:
+    """Resolve every import into its address table slot."""
+    d: int = base + rva
+    while True:
+        lookup: int = mem.read_u32(d)
+        name_rva: int = mem.read_u32(d + 12)
+        slots: int = mem.read_u32(d + 16)
+        if name_rva == 0 and slots == 0:
+            return True
+        dll: str = memrun_cstr(base + name_rva)
+        module: int = LoadLibraryA(base + name_rva)
+        if module == 0:
+            r.error = "cannot load " + dll
+            return False
+        is_kernel32: bool = memrun_ascii_eq_nocase(dll, "kernel32.dll")  # ONO-0465
+        if lookup == 0:
+            lookup = slots
+        k: int = 0
+        thunk: int = mem.read_u64(base + lookup)
+        while thunk != 0:
+            target: int = 0
+            fname: str = ""
+            if thunk < 0:
+                ordinal: int = (thunk % 65536 + 65536) % 65536
+                fname = "#" + int_to_str(ordinal)
+                target = GetProcAddress(module, ordinal)
+            else:
+                fname = memrun_cstr(base + thunk + 2)
+                if is_kernel32 and fname == "GetCommandLineW":
+                    target = stub
+                else:
+                    target = GetProcAddress(module, base + thunk + 2)
+            if target == 0:
+                r.error = "cannot find " + fname + " in " + dll
+                return False
+            mem.write_u64(base + slots + 8 * k, target)
+            k += 1
+            thunk = mem.read_u64(base + lookup + 8 * k)
+        d += 20
+    return True
+
+def memrun_load(image: list[int], cmdline: str, r: MemrunLoad) -> None:
+    """Load a PE32+ image of win_pe.tg into memory, ready to run; on success
+    r.entry is the address of its entry point, else r.error says why."""
+    n: int = len(image)
+    if n < 512 or image[0] != 77 or image[1] != 90:
+        r.error = "not a PE image"
+        return
+    pe: int = u32le_at(image, 60)
+    if pe + 24 + 240 > n or u32le_at(image, pe) != 17744 or u16le_at(image, pe + 4) != 0x8664:
+        r.error = "not a PE32+ x86-64 image"
+        return
+    nsec: int = u16le_at(image, pe + 6)
+    opt: int = pe + 24
+    if u16le_at(image, opt) != 0x20B:
+        r.error = "not a PE32+ image"
+        return
+    entry_rva: int = u32le_at(image, opt + 16)
+    image_base: int = u32le_at(image, opt + 24) + 4294967296 * u32le_at(image, opt + 28)
+    size_image: int = u32le_at(image, opt + 56)
+    size_headers: int = u32le_at(image, opt + 60)
+    ndirs: int = u32le_at(image, opt + 108)
+    import_rva: int = 0
+    reloc_rva: int = 0
+    reloc_size: int = 0
+    dd: int = 0
+    while dd < ndirs and dd < 16:
+        drva: int = u32le_at(image, opt + 112 + 8 * dd)
+        dsize: int = u32le_at(image, opt + 116 + 8 * dd)
+        if dd == 1:
+            import_rva = drva
+        elif dd == 5:
+            reloc_rva = drva
+            reloc_size = dsize
+        elif dd != 12 and (drva != 0 or dsize != 0):
+            r.error = "data directory " + int_to_str(dd) + " is not supported by the in-memory loader"
+            return
+        dd += 1
+    table: int = opt + u16le_at(image, pe + 20)
+    if size_headers > n or table + 40 * nsec > n:
+        r.error = "truncated PE headers"
+        return
+
+    base: int = VirtualAlloc(0, size_image, 0x3000, MEMRUN_PAGE_READWRITE)
+    if base == 0:
+        r.error = "VirtualAlloc failed for " + int_to_str(size_image) + " bytes"
+        return
+    r.base = base
+    r.size = size_image
+    r.old_protect = mem.alloc(8)
+    memrun_copy(base, image, 0, size_headers)
+    s: int = 0
+    while s < nsec:
+        h: int = table + 40 * s
+        vsize: int = u32le_at(image, h + 8)
+        rva: int = u32le_at(image, h + 12)
+        raw_size: int = u32le_at(image, h + 16)
+        raw_ptr: int = u32le_at(image, h + 20)
+        count: int = raw_size
+        if count > vsize:
+            count = vsize
+        if rva + memrun_page_align(vsize) > size_image or raw_ptr + count > n:
+            r.error = "a section lies outside the image"
+            return
+        memrun_copy(base + rva, image, raw_ptr, count)
+        s += 1
+
+    delta: int = base - image_base
+    if reloc_rva != 0 and delta != 0:
+        if not memrun_relocate(r, base, reloc_rva, reloc_size, delta):
+            return
+    stub: int = memrun_cmdline_stub(r, cmdline)
+    if stub == 0:
+        return
+    if import_rva != 0:
+        if not memrun_imports(r, base, import_rva, stub):
+            return
+
+    if not memrun_protect(r, base, memrun_page_align(size_headers), MEMRUN_PAGE_READONLY):
+        return
+    s = 0
+    while s < nsec:
+        h2: int = table + 40 * s
+        flags: int = u32le_at(image, h2 + 36)
+        protect: int = MEMRUN_PAGE_READONLY
+        executable: bool = (flags // MEMRUN_SCN_EXECUTE) % 2 == 1
+        writable: bool = (flags // MEMRUN_SCN_WRITE) % 2 == 1
+        if executable and writable:
+            r.error = "a section is both writable and executable"
+            return
+        if executable:
+            protect = MEMRUN_PAGE_EXECUTE_READ
+        elif writable:
+            protect = MEMRUN_PAGE_READWRITE
+        if not memrun_protect(r, base + u32le_at(image, h2 + 12), memrun_page_align(u32le_at(image, h2 + 8)), protect):
+            return
+        s += 1
+    FlushInstructionCache(0 - 1, base, size_image)
+    r.entry = base + entry_rva
+
+def memrun_quote_arg(text: str) -> str:
+    """`text` as one argument of a Windows command line (the rules the native
+    runtime's sys.argv parser, win_rt_emit_argv, undoes)."""
+    n: int = len(text)
+    plain: bool = n > 0
+    i: int = 0
+    while i < n:
+        c: int = ord(text[i])
+        if c == 32 or c == 9 or c == 34:
+            plain = False
+        i += 1
+    if plain:
+        return text
+    out: str = "\""
+    slashes: int = 0
+    i = 0
+    while i < n:
+        c2: int = ord(text[i])
+        if c2 == 92:
+            slashes += 1
+        else:
+            if c2 == 34:
+                slashes = 2 * slashes + 1
+            while slashes > 0:
+                out = out + "\\"
+                slashes -= 1
+            out = out + text[i]
+        i += 1
+    slashes = 2 * slashes
+    while slashes > 0:
+        out = out + "\\"
+        slashes -= 1
+    return out + "\""
+
+def memrun_main(args: list[str]) -> int:
+    """`tigrc run --native [--path <dir>]... <input.tg> [arguments]`: args[0] is
+    tigrc, args[1] `run`, args[2] `--native`. Returns only on an error: the
+    program ends the process with its own exit status."""
+    paths: list[str] = []
+    n: int = len(args)
+    i: int = 3
+    built: WinBuild = WinBuild()
+    while i < n and (args[i] == "--path" or args[i] == "--mem-stats" or args[i] == "--mem-stats-table"):
+        if args[i] != "--path":  # ONO-0467: --mem-stats / --mem-stats-table (win_memstats.tg)
+            built.mem_stats = True
+            if args[i] == "--mem-stats-table":
+                built.mem_table = True
+            i += 1
+        else:
+            if i + 1 >= n:
+                print("tigrc run: --path needs a value")
+                return 2
+            paths.append(args[i + 1])
+            i += 2
+    if i >= n:
+        memrun_usage()
+        return 2
+    source: str = args[i]
+    # The program's argv[0] is its source file, as under `tigrc run` (the
+    # program-name rule of the parser: quotes switch quoting, no escapes).
+    cmdline: str = "\"" + source + "\""
+    j: int = i + 1
+    while j < n:
+        cmdline = cmdline + " " + memrun_quote_arg(args[j])
+        j += 1
+    opts: OwnOptions = OwnOptions()  # ONO-0504 (M5): defaults are permissive (strict=False)
+    comp: Compilation = own_compile(source, paths, opts)
+    failed: int = len(comp.errors)
+    if failed > 0:
+        k: int = 0
+        while k < failed:
+            print(comp.errors[k])
+            k += 1
+        print("tigrc: " + int_to_str(failed) + " error(s), nothing run")
+        return 1
+    image: list[int] = win_build_image(comp.mir.instrs, built)
+    if built.error != "":
+        # ONO-0439: with the line of the place when it can be found
+        located: str = compile_locate(comp, built.error)
+        if located != "":
+            print(located)
+        else:
+            print("tigrc: " + source + ": " + built.error)
+        return 1
+    loaded: MemrunLoad = MemrunLoad()
+    memrun_load(image, cmdline, loaded)
+    if loaded.error != "":
+        print("tigrc run --native: " + loaded.error)
+        return 1
+    return memrun_enter(loaded.entry)

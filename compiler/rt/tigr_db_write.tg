@@ -1,0 +1,779 @@
+# compiler/rt/tigr_db_write.tg  (TDB-3)
+#
+# tigr-db write path: open-for-write, insert a key/value, commit. Implements ADR-0024
+# (planning/adr/0024-tigr-db-write-path-copy-on-write.md, control-repo root) literally: no WAL,
+# no journal, no redo/undo log anywhere in this file; every modifying transaction allocates
+# new page ids monotonically from `page_high_water` and never overwrites a live page's bytes
+# in place; commit is "write the new pages, fsync, write the ALTERNATE meta-page slot with an
+# incremented txn_id, fsync again"; recovery (already specified by TDB-1/TDB-2, not touched
+# here) picks the highest valid txn_id between meta slot 0 and 1.
+#
+# --- Scope decision (read this before extending): whole-tree-rebuild COW, not path-only COW ---
+# The ADR's model (and LMDB's) rewrites only the root-to-leaf path touched by an insert: a few
+# pages per commit. This file instead rebuilds the WHOLE affected table's tree (and the whole
+# catalog tree) from its complete, decoded key set on every single insert, by reusing TDB-2's
+# existing `rt_tigr_db_bulk_build_tree` (compiler/rt/tigr_db_btree.tg) unchanged. This is
+# the deliberate "simplest viable write path" this task's packet asked for instead of a full
+# split-aware root-to-leaf B+tree insert (which needs branch/leaf split logic that does not
+# exist anywhere yet): it still satisfies every ADR invariant --
+#   - never overwrites a live page (every page bulk_build_tree emits is a brand-new page id,
+#     starting at the pre-transaction `page_high_water`)
+#   - allocates monotonically (the `next_page_ref` counter only ever increases)
+#   - commits with exactly the ADR's two-fsync, alternate-meta-slot discipline
+#   - adds no WAL/journal/log of any kind
+# and it gives correct multi-level trees for free (bulk_build_tree already splits across many
+# leaf/branch pages), not just a single-leaf-page cap -- strictly more than the packet's
+# fallback-minimum ask. The cost is write amplification: one insert rewrites every page of the
+# table it touches (and of the catalog), not just its root-to-leaf path. That is the one
+# documented simplification/deferral of this task (see "Deferred" below); a future TDB-4/5
+# (real page cache + free-list tree) should replace the rebuild with a true path-only COW
+# insert that reuses untouched sibling pages instead of recopying them, once a page cache
+# exists to make that correct and worth the complexity.
+#
+# --- Other decisions this file had to make that no earlier task ratified (documented since
+# nothing else has) ---
+#   - Catalog-entry on-disk layout: reused verbatim from tigr_db_btree.tg's existing
+#     `CatalogEntry`/`catalog_entry_encode`/`catalog_entry_decode` (TDB-2's own unratified
+#     choice) rather than inventing a second layout. This file adds no new catalog fields.
+#   - Fresh-file bootstrap convention: a brand new database file created by
+#     `rt_tigr_db_open_write` on a path that does not exist yet follows TDB-2's own bulk-builder
+#     convention (tigr_db_btree.tg's `rt_tigr_db_bulk_build_file` comment): meta slot 0 is left
+#     all-zero/invalid, the first real commit (txn_id=1) is written to slot 1, and `page_high_water`
+#     starts at 2 (pages 0 and 1 are always the two meta pages, never node pages -- same
+#     convention `rt_tigr_db_read_page`'s `page_id < 2` bounds check already relies on).
+#   - No `tigr_db.Corrupt` exception type exists yet (TDB-2 flagged this as unresolved). This
+#     file does not add one either: it reuses the existing convention from tigr_db_os.tg and
+#     tigr_db_btree.tg of a plain `raise Exception("tigr_db: ...")` with a descriptive message
+#     (`rt_tigr_db_write_fail` below, mirroring `rt_tigr_db_fail`). A dedicated exception
+#     hierarchy remains TDB-6's job (the public `tigr_db` module), consistent with TDB-2's
+#     header comment on the same point.
+#
+# --- Free-list design (TDB-5, added on top of the original TDB-3 write path above) ---
+# Every commit allocates new page ids for the whole rebuilt table tree + catalog tree (the scope
+# decision above); before this, every one of those ids came from the monotonic `page_high_water`
+# counter and old, superseded pages were simply abandoned forever. This section adds page reuse
+# via a free-list B+tree (the format's own `free_root`/`free_height`/`free_page_count` meta
+# fields, present since TDB-1 but unused until now), rebuilt every commit the exact same
+# whole-tree-rebuild way the catalog and table trees already are -- no new persistence mechanism,
+# no third fsync phase.
+#
+# The crash-safety-critical rule (ADR-0024 item 1, "never overwrite a live page"): this engine
+# keeps exactly two meta slots alive at any moment, the current committed state (txn T-1, just
+# before a new commit for txn T starts) and the OTHER slot, which -- by the alternating-slot
+# invariant every commit maintains -- always holds the PREVIOUS commit, txn T-2, unchanged. A page
+# that a commit retires (drops from the table/catalog/free tree it is rebuilding) is NOT eligible
+# for reuse as part of that SAME commit: it must first sit in the free-list tree, unused, across
+# one full additional commit cycle, becoming eligible only once IT, in turn, is the "current
+# committed" free tree that a later commit reads at its own start. Concretely:
+#   - `rt_tigr_db_commit_table` first collects every page retired by the commit about to run (old
+#     catalog-tree nodes, old table-tree nodes for the table being touched, old free-tree nodes --
+#     all of which this commit is about to replace) into `retired`. These go into the NEW free
+#     tree tagged `ready_at_txn = new_txn_id + 1` and are NEVER added to the pool this same commit
+#     draws allocations from.
+#   - Separately, it decodes the OLD (currently committed) free tree into `pool`. Every entry in
+#     `pool` was added by some STRICTLY EARLIER commit M (`ready_at_txn = M + 1 <= new_txn_id`),
+#     so by construction it cannot be part of the tree this commit is reading from (a page, once
+#     dropped from the live tree, is never re-added to it except by the allocator consuming it --
+#     and if it's still sitting in `pool`, that has not happened yet). `pool` entries are
+#     therefore immediately safe to physically overwrite as part of THIS commit's own table/
+#     catalog page allocation (`rt_tigr_db_bulk_build_tree`'s new `free_pool` parameter), even
+#     before this commit's own meta fsync: they are absent from both live meta slots already, so
+#     a crash before this commit's meta write leaves the still-valid T-1 slot (which never
+#     referenced them) exactly as it was, and the now-stale T-2 slot (which also never referenced
+#     them, by the same argument one generation back) is harmless to disturb since recovery always
+#     prefers the higher, intact T-1 txn_id over it anyway.
+#   - The free tree's OWN new node pages are always allocated from the monotonic high-water
+#     counter, never from `pool` -- this sidesteps a fixed-point problem (reusing a page for the
+#     free tree's own storage while also trying to list that same page as free DATA in that same
+#     tree) at the cost of one tiny, bounded, non-reused page per commit. Those pages are not lost
+#     forever, though: once the free tree is rebuilt again next commit, ITS old node pages are
+#     collected into `retired` exactly like any other superseded page and recycled from there on,
+#     just never for the free tree's own storage a second time running.
+#   - Multi-page overflow runs (contiguous page ids) are never drawn from the pool either
+#     (`rt_tigr_db_bulk_pack_leaves`'s one overflow allocation site, unchanged) -- the pool has no
+#     concept of contiguous runs. Only single leaf/branch pages reuse; this is the one documented
+#     efficiency gap left for a future TDB task, not a correctness concern (overflow pages, like
+#     everything else, are still collected into `retired` and never leaked).
+#
+# --- Deferred (explicitly out of scope here, per ADR-0024 and the task packet) ---
+#   - Free-list reuse of multi-page overflow runs, and of the free tree's own node pages: see
+#     "Free-list design" above -- both still only ever grow monotonically, by design, not by
+#     oversight.
+#   - Path-only (minimal) COW insert / real B+tree split-on-overflow logic: deferred, see the
+#     scope decision above. `rt_tigr_db_insert` works for a table of any size (bounded only by
+#     available page ids and memory to hold the decoded table in RAM during a commit), not just
+#     a single leaf page -- it is not capped, just more expensive per-commit than the eventual
+#     minimal design.
+#   - Delete/update-only-shrink and concurrent-reader MVCC page-reuse gating: none of these exist
+#     here. (Multi-statement/batched transactions -- several inserts across possibly several
+#     tables applied as ONE commit -- is TDB-BATCH-TXN below, no longer deferred.)
+#   - A real page cache (MEM-M10-gated per the design doc): not needed here either, for the same
+#     "cache-less by design" reason TDB-2's header comment gives -- every page buffer this file
+#     touches is freshly read/decoded and uniquely owned by the call that produced it.
+
+from tigr_db_os import (
+    rt_tigr_db_os_open, rt_tigr_db_os_open_readonly, rt_tigr_db_os_close, rt_tigr_db_os_pread,
+    rt_tigr_db_os_pwrite, rt_tigr_db_os_set_size, rt_tigr_db_os_sync, rt_tigr_db_os_lock,
+    rt_tigr_db_os_unlock, rt_tigr_db_os_exists, rt_tigr_db_os_delete,
+)
+from tigr_db_format import (
+    crc32c_table, meta_valid, meta_decode, meta_encode, MetaPage, bytes_equal, bytes_lt,
+    codec_str_encode, codec_str_decode, varint_write, varint_read,
+    node_header_read, leaf_page_decode, branch_page_decode, LeafCell, BranchCell,
+    NODE_LEAF, NODE_BRANCH,
+    PAGE_SIZE_DEFAULT, FORMAT_VERSION, PAGE_ID_WIDTH, ENDIAN_LE,
+)
+from tigr_db_btree import (
+    TigrDb, TigrDbKV, TigrDbPage, CatalogEntry, CATALOG_CODEC_BYTES,
+    catalog_entry_encode, catalog_entry_decode, rt_tigr_db_range_items,
+    rt_tigr_db_catalog_lookup, rt_tigr_db_bulk_build_tree, rt_tigr_db_read_checked_page,
+    RT_TIGR_DB_PAGE_SIZE_CANDIDATES, RT_TIGR_DB_MAX_DEPTH,
+)
+
+def rt_tigr_db_write_fail(msg: str) -> None:
+    raise Exception("tigr_db(write): " + msg)
+
+# =========================================================================================
+# TigrDbWriter: the open-for-write handle. Mirrors TDB-2's `TigrDb` reader fields exactly
+# (same meaning: current committed state), plus `meta_slot` (which physical slot, 0 or 1,
+# holds the currently-valid meta page -- the next commit writes the OTHER slot).
+# =========================================================================================
+
+class TigrDbWriter:
+    handle: int
+    page_size: int
+    txn_id: int
+    catalog_root: int
+    catalog_height: int
+    page_high_water: int
+    crc_table: list[u32]
+    meta_slot: int
+    free_root: int
+    free_height: int
+    free_page_count: int
+
+    def __init__(self, handle: int, page_size: int, txn_id: int, catalog_root: int,
+                 catalog_height: int, page_high_water: int, crc_table: list[u32], meta_slot: int,
+                 free_root: int, free_height: int, free_page_count: int) -> None:
+        self.handle = handle
+        self.page_size = page_size
+        self.txn_id = txn_id
+        self.catalog_root = catalog_root
+        self.catalog_height = catalog_height
+        self.page_high_water = page_high_water
+        self.crc_table = crc_table
+        self.meta_slot = meta_slot
+        self.free_root = free_root
+        self.free_height = free_height
+        self.free_page_count = free_page_count
+
+def rt_tigr_db_writer_as_reader(w: TigrDbWriter) -> TigrDb:
+    """A read-only `TigrDb` view of the writer's current (pre-transaction) committed state, so
+    this file can reuse every one of TDB-2's existing read-path functions (point get, range
+    scan, catalog lookup) unchanged instead of duplicating tree-descent logic. Safe exactly
+    because COW never mutates a page below the current `page_high_water` -- every page this
+    reader can reach is immutable for as long as `w`'s fields describe the pre-transaction state.
+    (`TigrDb` itself carries no free-tree fields -- it never needed them for reading; callers that
+    need the writer's free-tree state read `w.free_root`/`w.free_height` directly.)"""
+    return TigrDb(w.handle, w.page_size, w.txn_id, w.catalog_root, w.catalog_height, w.page_high_water, w.crc_table)
+
+# =========================================================================================
+# Open for write (reuses TDB-0's rt_tigr_db_os_open + rt_tigr_db_os_lock for the single-writer
+# guarantee) / create a brand-new file / close.
+# =========================================================================================
+
+def rt_tigr_db_write_create(path: str, page_size: int) -> TigrDbWriter:
+    """Creates a brand-new, empty tigr-db file at `path` (must not already exist) and opens it
+    for writing. Follows TDB-2's bulk-builder convention: meta slot 0 left all-zero/invalid,
+    meta slot 1 carries the first real commit (txn_id=1, empty catalog, page_high_water=2)."""
+    if rt_tigr_db_os_exists(path):
+        rt_tigr_db_write_fail("create '" + path + "': file already exists")
+    table: list[u32] = crc32c_table()
+    handle: int = rt_tigr_db_os_open(path)
+    rt_tigr_db_os_lock(handle, True, True)
+    rt_tigr_db_os_set_size(handle, 2 * page_size)
+    zero_page: list[u8] = bytearray(page_size)
+    rt_tigr_db_os_pwrite(handle, 0, zero_page)
+    meta: MetaPage = MetaPage(FORMAT_VERSION, page_size, PAGE_ID_WIDTH, ENDIAN_LE, 1, 0, 0, 0, 0, 2, 0)
+    meta_bytes: list[u8] = meta_encode(table, meta)
+    rt_tigr_db_os_pwrite(handle, page_size, meta_bytes)
+    rt_tigr_db_os_sync(handle)
+    return TigrDbWriter(handle, page_size, 1, 0, 0, 2, table, 1, 0, 0, 0)
+
+def rt_tigr_db_write_recover(handle: int) -> TigrDbWriter:
+    """Same meta-page-size-probing recovery rule as TDB-2's `rt_tigr_db_open_readonly`
+    (ADR-0024 item 3: "pick the highest valid txn_id"), but over a read-write handle and also
+    remembering which physical slot (0 or 1) won, so the next commit writes the other one."""
+    table: list[u32] = crc32c_table()
+    page_size: int = -1
+    page0: list[u8] = []
+    page1: list[u8] = []
+    valid0: bool = False
+    valid1: bool = False
+    ci: int = 0
+    while ci < len(RT_TIGR_DB_PAGE_SIZE_CANDIDATES) and page_size < 0:
+        ps: int = RT_TIGR_DB_PAGE_SIZE_CANDIDATES[ci]
+        cand0: list[u8] = rt_tigr_db_os_pread(handle, 0, ps)
+        cand1: list[u8] = rt_tigr_db_os_pread(handle, ps, ps)
+        cand0_valid: bool = len(cand0) == ps and meta_valid(table, cand0)
+        cand1_valid: bool = len(cand1) == ps and meta_valid(table, cand1)
+        if cand0_valid or cand1_valid:
+            page_size = ps
+            page0 = cand0
+            page1 = cand1
+            valid0 = cand0_valid
+            valid1 = cand1_valid
+        ci += 1
+    if page_size < 0:
+        rt_tigr_db_write_fail("both meta pages are invalid (bad magic or checksum) -- not a tigr-db file or corrupt")
+    winner: MetaPage
+    slot: int
+    if valid0 and valid1:
+        m0: MetaPage = meta_decode(page0)
+        m1: MetaPage = meta_decode(page1)
+        if m0.txn_id >= m1.txn_id:
+            winner = m0
+            slot = 0
+        else:
+            winner = m1
+            slot = 1
+    elif valid0:
+        winner = meta_decode(page0)
+        slot = 0
+    else:
+        winner = meta_decode(page1)
+        slot = 1
+    return TigrDbWriter(handle, winner.page_size, winner.txn_id, winner.catalog_root,
+                         winner.catalog_height, winner.page_high_water, table, slot,
+                         winner.free_root, winner.free_height, winner.free_page_count)
+
+def rt_tigr_db_open_write(path: str) -> TigrDbWriter:
+    """Opens `path` for writing: creates a fresh empty database (default page size) if it does
+    not exist yet, otherwise opens the existing file read-write and recovers the current
+    committed state. Takes the whole-file exclusive advisory lock (ADR-0024's single-writer
+    guarantee, TDB-0's `rt_tigr_db_os_lock`)."""
+    if not rt_tigr_db_os_exists(path):
+        return rt_tigr_db_write_create(path, PAGE_SIZE_DEFAULT)
+    handle: int = rt_tigr_db_os_open(path)
+    rt_tigr_db_os_lock(handle, True, True)
+    return rt_tigr_db_write_recover(handle)
+
+def rt_tigr_db_write_close(w: TigrDbWriter) -> None:
+    rt_tigr_db_os_unlock(w.handle)
+    rt_tigr_db_os_close(w.handle)
+
+# =========================================================================================
+# Catalog helpers: decode the whole catalog into a sorted list of (name, entry) pairs, and
+# re-encode an updated list back into catalog `TigrDbKV` pairs ready for `bulk_build_tree`.
+# =========================================================================================
+
+class TigrDbCatalogRow:
+    name: str
+    entry: CatalogEntry
+
+    def __init__(self, name: str, entry: CatalogEntry) -> None:
+        self.name = name
+        self.entry = entry
+
+def rt_tigr_db_catalog_rows(reader: TigrDb) -> list[TigrDbCatalogRow]:
+    out: list[TigrDbCatalogRow] = []
+    if reader.catalog_root == 0:
+        return out
+    empty: list[u8] = []
+    items: list[TigrDbKV] = rt_tigr_db_range_items(reader, reader.catalog_root, empty, False, empty, False, -1)
+    i: int = 0
+    while i < len(items):
+        name: str = codec_str_decode(items[i].key)
+        entry: CatalogEntry = catalog_entry_decode(items[i].value)
+        out.append(TigrDbCatalogRow(name, entry))
+        i += 1
+    return out
+
+def rt_tigr_db_catalog_rows_to_pairs(rows: list[TigrDbCatalogRow]) -> list[TigrDbKV]:
+    out: list[TigrDbKV] = []
+    i: int = 0
+    while i < len(rows):
+        out.append(TigrDbKV(codec_str_encode(rows[i].name), catalog_entry_encode(rows[i].entry)))
+        i += 1
+    return out
+
+def rt_tigr_db_catalog_rows_put(rows: list[TigrDbCatalogRow], name: str, entry: CatalogEntry) -> list[TigrDbCatalogRow]:
+    """Returns a NEW sorted row list with `name`'s entry replaced (or inserted) -- never
+    mutates `rows` in place, matching the COW discipline of everything else in this file."""
+    out: list[TigrDbCatalogRow] = []
+    inserted: bool = False
+    i: int = 0
+    while i < len(rows):
+        if rows[i].name == name:
+            out.append(TigrDbCatalogRow(name, entry))
+            inserted = True
+        elif (not inserted) and rows[i].name > name:
+            out.append(TigrDbCatalogRow(name, entry))
+            inserted = True
+            out.append(rows[i])
+        else:
+            out.append(rows[i])
+        i += 1
+    if not inserted:
+        out.append(TigrDbCatalogRow(name, entry))
+    return out
+
+# =========================================================================================
+# Table-row helpers: decode a whole table into sorted `TigrDbKV` pairs, and insert/replace one
+# key in that in-memory list (linear scan + rebuild -- the whole-tree-rebuild COW model this
+# file uses means there is no benefit to anything fancier than a plain sorted merge here).
+# =========================================================================================
+
+def rt_tigr_db_table_rows(reader: TigrDb, entry: CatalogEntry) -> list[TigrDbKV]:
+    if entry.root == 0:
+        empty_out: list[TigrDbKV] = []
+        return empty_out
+    empty: list[u8] = []
+    return rt_tigr_db_range_items(reader, entry.root, empty, False, empty, False, -1)
+
+def rt_tigr_db_rows_put(rows: list[TigrDbKV], key: list[u8], value: list[u8]) -> list[TigrDbKV]:
+    """Returns a NEW sorted, unique-keyed pair list with `key` -> `value` inserted or replaced."""
+    out: list[TigrDbKV] = []
+    inserted: bool = False
+    i: int = 0
+    while i < len(rows):
+        if bytes_equal(rows[i].key, key):
+            out.append(TigrDbKV(key, value))
+            inserted = True
+        elif (not inserted) and bytes_lt(key, rows[i].key):
+            out.append(TigrDbKV(key, value))
+            inserted = True
+            out.append(rows[i])
+        else:
+            out.append(rows[i])
+        i += 1
+    if not inserted:
+        out.append(TigrDbKV(key, value))
+    return out
+
+# =========================================================================================
+# Free-list (TDB-5): a page-id -> ready_at_txn B+tree, rebuilt every commit the same
+# whole-tree-rebuild way as the catalog/table trees. See this file's header "Free-list design"
+# section for the crash-safety reasoning; this section is just the mechanics.
+# =========================================================================================
+
+def rt_tigr_db_collect_pages_node(reader: TigrDb, page_id: int, depth: int, out: list[int]) -> None:
+    if depth > RT_TIGR_DB_MAX_DEPTH:
+        rt_tigr_db_write_fail("collect_pages: exceeded max depth " + str(RT_TIGR_DB_MAX_DEPTH) + " -- corrupt/cyclic tree")
+    out.append(page_id)
+    buf: list[u8] = rt_tigr_db_read_checked_page(reader, page_id)
+    h = node_header_read(buf)
+    if h.ptype == NODE_LEAF:
+        cells: list[LeafCell] = leaf_page_decode(buf)
+        i: int = 0
+        while i < len(cells):
+            if cells[i].is_overflow:
+                j: int = 0
+                while j < cells[i].overflow_page_count:
+                    out.append(cells[i].first_overflow_page + j)
+                    j += 1
+            i += 1
+        return
+    if h.ptype != NODE_BRANCH:
+        rt_tigr_db_write_fail("collect_pages: page " + str(page_id) + ": unexpected page type " + str(h.ptype))
+    bcells: list[BranchCell] = branch_page_decode(buf)
+    i2: int = 0
+    while i2 < len(bcells):
+        rt_tigr_db_collect_pages_node(reader, bcells[i2].child, depth + 1, out)
+        i2 += 1
+
+def rt_tigr_db_collect_pages(reader: TigrDb, root: int, out: list[int]) -> None:
+    """Appends every page id (branch/leaf/overflow) reachable from the tree at `root` to `out`.
+    Used to compute exactly which OLD pages a commit is about to supersede, before any new page
+    is written -- not to decide when they become reusable (that is the separate one-commit-cycle
+    rule, see the header). A catalog leaf cell's VALUE bytes (a `CatalogEntry`, pointing at some
+    OTHER table's root) are plain KV bytes to this walk, never interpreted as a child pointer --
+    so collecting the catalog tree's own nodes can never wander into another table's pages, which
+    is exactly the isolation this needs (only the catalog tree's own nodes, and the one table
+    actually being rewritten, may ever be retired by a given commit)."""
+    if root == 0:
+        return
+    rt_tigr_db_collect_pages_node(reader, root, 0, out)
+
+class TigrDbFreeRow:
+    page_id: int
+    ready_at_txn: int
+
+    def __init__(self, page_id: int, ready_at_txn: int) -> None:
+        self.page_id = page_id
+        self.ready_at_txn = ready_at_txn
+
+def rt_tigr_db_free_key_encode(page_id: int) -> list[u8]:
+    """Big-endian 4 bytes, so byte-lexicographic order (`bytes_lt`, the order `bulk_build_tree`'s
+    sorted-pairs contract relies on) matches numeric page-id order -- same reason
+    `codec_int_encode` (tigr_db_format.tg) uses big-endian instead of the format's own
+    little-endian field layout."""
+    out: list[u8] = []
+    out.append(u8((page_id >> 24) & 0xFF))
+    out.append(u8((page_id >> 16) & 0xFF))
+    out.append(u8((page_id >> 8) & 0xFF))
+    out.append(u8(page_id & 0xFF))
+    return out
+
+def rt_tigr_db_free_key_decode(buf: list[u8]) -> int:
+    return (int(buf[0]) << 24) | (int(buf[1]) << 16) | (int(buf[2]) << 8) | int(buf[3])
+
+def rt_tigr_db_free_value_encode(ready_at_txn: int) -> list[u8]:
+    out: list[u8] = []
+    varint_write(out, ready_at_txn)
+    return out
+
+def rt_tigr_db_free_value_decode(buf: list[u8]) -> int:
+    r: tuple[int, int] = varint_read(buf, 0)
+    return r[0]
+
+def rt_tigr_db_free_rows(reader: TigrDb, free_root: int) -> list[TigrDbFreeRow]:
+    """Every row of the free tree committed as of `reader`'s state. Every one of these was added
+    by a strictly earlier commit than whatever is about to run next, so (see the header) every
+    one is unconditionally eligible for reuse right now -- there is no per-row `ready_at_txn`
+    check needed at read time; the field exists for on-disk clarity/debugging and so a future
+    reader-snapshot/MVCC extension (ADR-0024's own eventual plan) has somewhere to hang a real
+    check without a format change."""
+    out: list[TigrDbFreeRow] = []
+    if free_root == 0:
+        return out
+    empty: list[u8] = []
+    items: list[TigrDbKV] = rt_tigr_db_range_items(reader, free_root, empty, False, empty, False, -1)
+    i: int = 0
+    while i < len(items):
+        out.append(TigrDbFreeRow(rt_tigr_db_free_key_decode(items[i].key), rt_tigr_db_free_value_decode(items[i].value)))
+        i += 1
+    return out
+
+def rt_tigr_db_free_rows_put(rows: list[TigrDbFreeRow], page_id: int, ready_at_txn: int) -> list[TigrDbFreeRow]:
+    """Inserts `(page_id, ready_at_txn)` in ascending-`page_id` order (sorted/unique, matching
+    `bulk_build_tree`'s contract). The caller guarantees `page_id` is not already present: `pool`
+    (still-unconsumed old free entries) and `retired` (pages this very commit is superseding) are
+    disjoint sets by construction -- a page only ever enters `retired` once, the commit that
+    drops it from the live table/catalog/free tree, and from that point on it is either sitting
+    unconsumed in the free tree (in `pool`, for some future commit) or has been popped and is now
+    live storage again; never both."""
+    out: list[TigrDbFreeRow] = []
+    inserted: bool = False
+    i: int = 0
+    while i < len(rows):
+        if (not inserted) and page_id < rows[i].page_id:
+            out.append(TigrDbFreeRow(page_id, ready_at_txn))
+            inserted = True
+        out.append(rows[i])
+        i += 1
+    if not inserted:
+        out.append(TigrDbFreeRow(page_id, ready_at_txn))
+    return out
+
+# =========================================================================================
+# Commit: build the new table tree + new catalog tree at freshly allocated (or reused) page
+# ids, write them, fsync, write the alternate meta slot, fsync again (ADR-0024 item 2, literally).
+# Returns False (and leaves `w` and the file's *committed* state untouched) when
+# `simulate_crash_before_meta` stops the transaction right after the first fsync, before any
+# meta-page write -- a deliberate hook for the crash-safety test, not a normal code path.
+# =========================================================================================
+
+class TigrDbTableUpdate:
+    """One touched table's complete new (decoded, sorted, unique-keyed) row set for a commit.
+    Used both by the single-table `rt_tigr_db_commit_table` (a one-element list) and by the
+    batched-transaction commit below (one element per table touched by the whole batch)."""
+    name: str
+    rows: list[TigrDbKV]
+
+    def __init__(self, name: str, rows: list[TigrDbKV]) -> None:
+        self.name = name
+        self.rows = rows
+
+def rt_tigr_db_commit_tables(w: TigrDbWriter, updates: list[TigrDbTableUpdate],
+                              simulate_crash_before_meta: bool) -> bool:
+    """The one and only commit path (ADR-0024 item 2, literally): build a brand-new tree (at
+    freshly allocated page ids) for every table in `updates`, then ONE new catalog tree folding
+    in all of those tables' new roots, write every new page, fsync once, write the alternate
+    meta slot with a single incremented `txn_id` covering the WHOLE list, fsync again. Whether
+    `updates` has one element (a single `rt_tigr_db_insert`) or many (a batched
+    `rt_tigr_db_txn_commit`), this is the exact same whole-batch-as-one-commit code path -- a
+    batch is never multiple commits glued together, it is literally one call to this function
+    with more than one `TigrDbTableUpdate`. Returns False (and leaves `w` and the file's
+    *committed* state untouched) when `simulate_crash_before_meta` stops the transaction right
+    after the first fsync, before any meta-page write."""
+    reader: TigrDb = rt_tigr_db_writer_as_reader(w)
+    rows: list[TigrDbCatalogRow] = rt_tigr_db_catalog_rows(reader)
+    new_txn_id: int = w.txn_id + 1
+
+    # --- Free-list step 1: figure out exactly which OLD pages this commit is about to supersede
+    # (the catalog tree's own nodes, the one table's tree nodes, and the free tree's own nodes --
+    # see the header "Free-list design"), BEFORE allocating a single new page. These go to
+    # `retired`, tagged one full commit cycle in the future; they are never added to the pool
+    # this same commit draws from.
+    retired: list[int] = []
+    rt_tigr_db_collect_pages(reader, reader.catalog_root, retired)
+    ui0: int = 0
+    while ui0 < len(updates):
+        lookup = rt_tigr_db_catalog_lookup(reader, updates[ui0].name)
+        if lookup.found and lookup.entry.root != 0:
+            rt_tigr_db_collect_pages(reader, lookup.entry.root, retired)
+        ui0 += 1
+    rt_tigr_db_collect_pages(reader, w.free_root, retired)
+
+    # --- Free-list step 2: the OLD free tree's rows are *all* immediately reusable (every one
+    # was added by a strictly earlier commit -- see `rt_tigr_db_free_rows`'s docstring). `pool`
+    # is consumed (popped) by `rt_tigr_db_bulk_build_tree`'s new `free_pool` parameter as this
+    # commit allocates its own table/catalog pages.
+    old_free_rows: list[TigrDbFreeRow] = rt_tigr_db_free_rows(reader, w.free_root)
+    pool: list[int] = []
+    fi: int = 0
+    while fi < len(old_free_rows):
+        pool.append(old_free_rows[fi].page_id)
+        fi += 1
+
+    next_page_ref: list[int] = [w.page_high_water]
+    pages_out: list[TigrDbPage] = []
+    # Each table's new tree, and the one new catalog tree folding all of them in, draw their
+    # single-page allocations from the SAME shared `pool` (LIFO-popped by `rt_tigr_db_alloc_page_id`,
+    # tigr_db_btree.tg) -- a batch of N tables is still exactly one pool, consumed sequentially
+    # across N+1 `rt_tigr_db_bulk_build_tree` calls, never N separate free-list epochs.
+    i: int = 0
+    while i < len(updates):
+        upd: TigrDbTableUpdate = updates[i]
+        built: tuple[int, int] = rt_tigr_db_bulk_build_tree(w.crc_table, w.page_size, upd.rows, new_txn_id, next_page_ref, pool, pages_out)
+        table_root: int = built[0]
+        table_height: int = built[1]
+        new_entry: CatalogEntry = CatalogEntry(table_root, table_height, len(upd.rows), CATALOG_CODEC_BYTES, CATALOG_CODEC_BYTES)
+        rows = rt_tigr_db_catalog_rows_put(rows, upd.name, new_entry)
+        i += 1
+    catalog_pairs: list[TigrDbKV] = rt_tigr_db_catalog_rows_to_pairs(rows)
+    built2: tuple[int, int] = rt_tigr_db_bulk_build_tree(w.crc_table, w.page_size, catalog_pairs, new_txn_id, next_page_ref, pool, pages_out)
+    catalog_root: int = built2[0]
+    catalog_height: int = built2[1]
+
+    # --- Free-list step 3: build the new free tree itself. Its own node pages always come from
+    # the monotonic counter (an empty pool, never `pool` above -- see the header for why), but its
+    # DATA is: whatever is left over in `pool` after the table/catalog allocation above (still
+    # eligible henceforth) plus every page in `retired` (eligible only from `new_txn_id + 1` on).
+    new_free_rows: list[TigrDbFreeRow] = []
+    li: int = 0
+    while li < len(pool):
+        new_free_rows = rt_tigr_db_free_rows_put(new_free_rows, pool[li], new_txn_id)
+        li += 1
+    ri: int = 0
+    while ri < len(retired):
+        new_free_rows = rt_tigr_db_free_rows_put(new_free_rows, retired[ri], new_txn_id + 1)
+        ri += 1
+    free_pairs: list[TigrDbKV] = []
+    pi: int = 0
+    while pi < len(new_free_rows):
+        free_pairs.append(TigrDbKV(rt_tigr_db_free_key_encode(new_free_rows[pi].page_id),
+                                    rt_tigr_db_free_value_encode(new_free_rows[pi].ready_at_txn)))
+        pi += 1
+    no_reuse_for_free_tree: list[int] = []
+    built3: tuple[int, int] = rt_tigr_db_bulk_build_tree(w.crc_table, w.page_size, free_pairs, new_txn_id, next_page_ref, no_reuse_for_free_tree, pages_out)
+    free_root: int = built3[0]
+    free_height: int = built3[1]
+    new_high_water: int = next_page_ref[0]
+
+    # 1) Write every page in `pages_out`: some are fresh ids past the old high-water mark, some
+    #    are reused ids below it (from `pool`) -- both are written identically here. Reused ids
+    #    are, by the "Free-list design" argument above, never reachable from either currently
+    #    live meta slot, so this never overwrites a live page (ADR-0024 item 1). This holds
+    #    identically whether `updates` had one table or many: the ENTIRE batch is still just one
+    #    set of (fresh-or-reused) pages plus one meta-slot write -- nothing about a batch of N
+    #    tables changes the free-list argument, which only ever reasons about the OLD/NEW meta
+    #    slot pair, not about how many tables moved within a single commit.
+    j: int = 0
+    while j < len(pages_out):
+        page_item: TigrDbPage = pages_out[j]
+        rt_tigr_db_os_pwrite(w.handle, page_item.page_id * w.page_size, page_item.data)
+        j += 1
+    # 2) First fsync (ADR-0024 item 2): every new/reused data/branch/leaf/overflow page durable
+    #    before anything makes them reachable.
+    rt_tigr_db_os_sync(w.handle)
+
+    if simulate_crash_before_meta:
+        # Test-only hook: a "crash" here leaves the alternate meta slot untouched, so recovery
+        # on reopen still finds the previous (still-valid) meta page -- the new/reused pages
+        # above are simply orphaned, never referenced by any committed meta page (including any
+        # reused page id: it was never reachable from the still-valid slot in the first place).
+        # `w`'s in-memory fields are left exactly as they were (not advanced), matching the
+        # on-disk reality. This holds identically whether `updates` had one table or many: the
+        # ENTIRE batch is still just one set of orphaned (fresh-or-reused) pages plus one
+        # never-written meta slot -- nothing about a batch of N tables is special-cased here,
+        # which is exactly the crash-safety property a batch needs (all-or-nothing over the
+        # whole batch, not per table).
+        return False
+
+    alternate_slot: int = 1 - w.meta_slot
+    new_meta: MetaPage = MetaPage(FORMAT_VERSION, w.page_size, PAGE_ID_WIDTH, ENDIAN_LE, new_txn_id,
+                                   catalog_root, catalog_height, free_root, free_height, new_high_water,
+                                   len(new_free_rows))
+    meta_bytes: list[u8] = meta_encode(w.crc_table, new_meta)
+    # 3) Write the ALTERNATE meta slot (never the one the previous commit wrote).
+    rt_tigr_db_os_pwrite(w.handle, alternate_slot * w.page_size, meta_bytes)
+    # 4) Second fsync: the meta-page write itself durable. Not committed until this returns.
+    rt_tigr_db_os_sync(w.handle)
+
+    w.txn_id = new_txn_id
+    w.catalog_root = catalog_root
+    w.catalog_height = catalog_height
+    w.free_root = free_root
+    w.free_height = free_height
+    w.free_page_count = len(new_free_rows)
+    w.page_high_water = new_high_water
+    w.meta_slot = alternate_slot
+    return True
+
+def rt_tigr_db_commit_table(w: TigrDbWriter, table_name: str, new_rows: list[TigrDbKV],
+                             simulate_crash_before_meta: bool) -> bool:
+    """Single-table commit: a thin one-element wrapper over `rt_tigr_db_commit_tables` (kept so
+    existing callers/tests of this exact name keep working unchanged)."""
+    updates: list[TigrDbTableUpdate] = [TigrDbTableUpdate(table_name, new_rows)]
+    return rt_tigr_db_commit_tables(w, updates, simulate_crash_before_meta)
+
+def rt_tigr_db_insert(w: TigrDbWriter, table_name: str, key: list[u8], value: list[u8]) -> None:
+    """Inserts (or overwrites) one key/value in `table_name` (creating the table if it does not
+    exist yet) as its own, immediately-committed transaction. See this file's header for the
+    whole-tree-rebuild COW scope decision."""
+    reader: TigrDb = rt_tigr_db_writer_as_reader(w)
+    lookup = rt_tigr_db_catalog_lookup(reader, table_name)
+    rows: list[TigrDbKV]
+    if lookup.found:
+        rows = rt_tigr_db_table_rows(reader, lookup.entry)
+    else:
+        rows = []
+    new_rows: list[TigrDbKV] = rt_tigr_db_rows_put(rows, key, value)
+    rt_tigr_db_commit_table(w, table_name, new_rows, False)
+
+def rt_tigr_db_insert_simulate_crash_before_meta(w: TigrDbWriter, table_name: str, key: list[u8], value: list[u8]) -> None:
+    """Test-only: performs every step of an insert up through writing and fsyncing the new data
+    pages, then stops -- never writes or fsyncs a meta page. Simulates a crash between ADR-0024
+    item 2's two fsyncs, to exercise the "the other meta slot is still valid" recovery rule."""
+    reader: TigrDb = rt_tigr_db_writer_as_reader(w)
+    lookup = rt_tigr_db_catalog_lookup(reader, table_name)
+    rows: list[TigrDbKV]
+    if lookup.found:
+        rows = rt_tigr_db_table_rows(reader, lookup.entry)
+    else:
+        rows = []
+    new_rows: list[TigrDbKV] = rt_tigr_db_rows_put(rows, key, value)
+    rt_tigr_db_commit_table(w, table_name, new_rows, True)
+
+# =========================================================================================
+# Batched/multi-statement transactions (previously deferred by this file's header comment and
+# by ADR-0024's own TDB-3 scope note). `rt_tigr_db_txn_begin` opens an in-memory accumulator;
+# `rt_tigr_db_txn_insert` folds one more key/value into whichever table it targets (reading the
+# table's CURRENT COMMITTED rows the first time that table is touched by this txn, and the
+# txn's own already-accumulated rows on every touch after that -- so repeated inserts within one
+# batch, including to the same key, see each other, matching normal single-insert semantics
+# applied in order); `rt_tigr_db_txn_commit` applies every accumulated table's final row set as
+# ONE call to `rt_tigr_db_commit_tables` -- one whole-table-rebuild pass per touched table, one
+# catalog rebuild, and ADR-0024's two-fsync/alternate-meta-slot protocol exactly ONCE for the
+# entire batch, never once per insert. `rt_tigr_db_txn_abort` simply discards the in-memory
+# accumulator: since nothing is written to disk until `txn_commit` calls `rt_tigr_db_commit_tables`
+# (no page, no byte of the file, is ever touched before that point), an abort needs no on-disk
+# undo of any kind -- there is nothing to undo.
+#
+# Crash safety: identical to a single insert's, because `rt_tigr_db_commit_tables` IS the single
+# code path both go through (see its own docstring above). A crash at any point before its
+# second fsync returns leaves the meta page that was already valid before `txn_commit` was
+# called as the highest-txn_id valid meta page (the new pages this batch wrote are simply
+# orphaned, unreferenced bytes); recovery is untouched TDB-1/TDB-2 "pick the highest valid
+# txn_id" logic, exactly as for a single insert. None of the batch's inserts -- to any table --
+# can be partially visible, because a reader can only ever reach rows through a committed
+# catalog root, and the only catalog root this batch could install is the one written in that
+# single meta-page write; if that write (or either fsync around it) never completed, the old
+# catalog root (and therefore none of this batch's rows, in any table) is still what recovery
+# picks.
+# =========================================================================================
+
+class TigrDbTxn:
+    """An open batched transaction: the writer it will eventually commit against, plus the
+    accumulated per-table pending row sets (in first-touched order -- order does not affect
+    correctness, `rt_tigr_db_commit_tables` folds every entry into the one new catalog
+    regardless of order, but a stable order keeps output deterministic for tests)."""
+    w: TigrDbWriter
+    tables: list[TigrDbTableUpdate]
+
+    def __init__(self, w: TigrDbWriter, tables: list[TigrDbTableUpdate]) -> None:
+        self.w = w
+        self.tables = tables
+
+def rt_tigr_db_txn_begin(w: TigrDbWriter) -> TigrDbTxn:
+    """Opens a new batched transaction against `w`. Nothing is read or written yet -- the first
+    byte of I/O this transaction causes is `rt_tigr_db_txn_commit`'s page writes."""
+    empty: list[TigrDbTableUpdate] = []
+    # A transaction owns its writer field. Its descriptor releases this
+    # reference when the transaction is destroyed.
+    __rt_retain(w)
+    return TigrDbTxn(w, empty)
+
+def rt_tigr_db_txn_find(txn: TigrDbTxn, table_name: str) -> int:
+    i: int = 0
+    while i < len(txn.tables):
+        if txn.tables[i].name == table_name:
+            return i
+        i += 1
+    return -1
+
+def rt_tigr_db_txn_insert(txn: TigrDbTxn, table_name: str, key: list[u8], value: list[u8]) -> None:
+    """Accumulates one key/value insert (or overwrite) into `table_name` within `txn`, without
+    writing or committing anything. Reads the table's current committed rows (via `txn.w`'s
+    pre-batch state) the first time this txn touches that table; every later call for the same
+    table within this txn builds on this txn's own already-accumulated rows, so later inserts in
+    the same batch see earlier ones (including overwriting the same key)."""
+    idx: int = rt_tigr_db_txn_find(txn, table_name)
+    rows: list[TigrDbKV]
+    if idx >= 0:
+        rows = txn.tables[idx].rows
+    else:
+        reader: TigrDb = rt_tigr_db_writer_as_reader(txn.w)
+        lookup = rt_tigr_db_catalog_lookup(reader, table_name)
+        if lookup.found:
+            rows = rt_tigr_db_table_rows(reader, lookup.entry)
+        else:
+            rows = []
+    new_rows: list[TigrDbKV] = rt_tigr_db_rows_put(rows, key, value)
+    if idx >= 0:
+        txn.tables[idx] = TigrDbTableUpdate(table_name, new_rows)
+    else:
+        txn.tables.append(TigrDbTableUpdate(table_name, new_rows))
+
+def rt_tigr_db_txn_abort(txn: TigrDbTxn) -> None:
+    """Discards every accumulated insert in `txn`. No page of the file was ever touched by
+    `txn_insert`, so there is nothing on disk to undo -- this only clears the in-memory
+    accumulator. `txn.w` itself (its committed-state fields) was never modified either."""
+    empty: list[TigrDbTableUpdate] = []
+    txn.tables = empty
+
+def rt_tigr_db_txn_commit(txn: TigrDbTxn) -> None:
+    """Applies every table `txn` accumulated inserts for as ONE commit: one whole-table-rebuild
+    pass per touched table, one catalog rebuild, ADR-0024's two-fsync/alternate-meta-slot
+    protocol exactly once for the whole batch. After this returns, `txn` is spent (its
+    accumulator is cleared) and `txn.w`'s committed-state fields reflect the new state."""
+    rt_tigr_db_commit_tables(txn.w, txn.tables, False)
+    empty: list[TigrDbTableUpdate] = []
+    txn.tables = empty
+
+def rt_tigr_db_txn_commit_simulate_crash_before_meta(txn: TigrDbTxn) -> None:
+    """Test-only: like `rt_tigr_db_txn_commit`, but stops right after the single fsync that
+    makes this batch's new data pages durable -- never writes or fsyncs the meta page. Exercises
+    the "a crash mid-batch leaves NONE of the batch visible" property: recovery on reopen must
+    land exactly on the state from before this whole batch, for every table the batch touched,
+    not just some of them."""
+    rt_tigr_db_commit_tables(txn.w, txn.tables, True)
+    empty: list[TigrDbTableUpdate] = []
+    txn.tables = empty
+
+# --- small convenience wrappers for callers outside rt/ (same "next to the importing file"
+# cross-directory reason tigr_db_btree.tg's own wrappers exist for; see that file's header). ---
+
+def rt_tigr_db_write_encode_str(s: str) -> list[u8]:
+    return codec_str_encode(s)
+
+def rt_tigr_db_write_decode_str(b: list[u8]) -> str:
+    return codec_str_decode(b)
+
+def rt_tigr_db_write_exists(path: str) -> bool:
+    return rt_tigr_db_os_exists(path)
+
+def rt_tigr_db_write_delete(path: str) -> None:
+    rt_tigr_db_os_delete(path)

@@ -1,0 +1,1055 @@
+# compiler/native/win_sized.tg
+#
+# --- ONO-0424: fixed-width integers, byte buffers, bytes, integer overflow ---
+#
+# Code for the MIR instructions added by ONO-0424 (compiler/MIR.md, last
+# section) and the run-time routines and messages they need, for the Windows x64
+# back end. win_codegen.tg calls `win_sx_arity` / `win_sx_emit` for an
+# instruction it does not know, `win_sx_trap_if` / `win_sx_divmod` for the
+# overflow checks of the `int` instructions, and `win_sx_declare` /
+# `win_sx_emit_runtime` around the runtime; win_pe.tg calls `win_sx_add_rdata`
+# and `win_sx_set_rvas`.
+#
+# Value model: a fixed-width value is one 64-bit word holding its value in
+# canonical form, sign-extended for the signed types and zero-extended for the
+# unsigned ones (a `u64` / `usize` above 2**63 - 1 has bit 63 set). The
+# arithmetic below keeps every result canonical or stops the program. A `bytes`
+# value is represented like a `str` ([1][byte length][bytes]); a `list[u8]` is
+# an ordinary list whose 8-byte slots hold 0..255.
+#
+# Nothing runs at import time. Top-level names start with `win_sx_` / `WIN_SX_`.
+
+from win_x64 import X64Asm
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RBX, X64_RSP, X64_RBP, X64_RSI, X64_RDI
+from win_x64 import X64_R8, X64_R9, X64_R10, X64_R11, X64_R12, X64_R13
+from win_x64 import X64_ADD, X64_OR, X64_AND, X64_SUB, X64_XOR, X64_CMP, X64_TEST
+from win_x64 import X64_I_ADD, X64_I_AND, X64_I_SUB, X64_I_CMP
+from win_x64 import X64_U_NEG, X64_U_DIV, X64_U_IDIV
+from win_x64 import X64_S_SHL, X64_S_SHR, X64_S_SAR
+from win_x64 import X64_S_ROL, X64_S_ROR, X64_BSF, X64_BSR  # ONO-0482
+from win_x64 import X64_CC_B, X64_CC_AE, X64_CC_E, X64_CC_NE, X64_CC_BE, X64_CC_A, X64_CC_S, X64_CC_NS
+from win_x64 import X64_CC_L, X64_CC_GE, X64_CC_LE, X64_CC_G
+from win_runtime import TargetEnv, win_rt_enter, win_rt_leave
+from win_runtime import WIN_TAG_STR, WIN_STR_ASCII  # ONO-0439
+from win_runtime import win_obj_append_immortal, WIN_OBJ_HEADER  # ONO-0494
+from win_memstats import win_mem_kind, WIN_MK_LIST_GROW  # ONO-0467
+from pe_writer import PeImage, pe_add_rdata, pe_rdata_rva
+
+WIN_SX_CC_O: int = 0
+WIN_SX_CC_NO: int = 1
+WIN_SX_U_MUL: int = 4
+
+# Message indices (e.sx_msgs / e.sx_stubs).
+WIN_SX_M_ADD: int = 0
+WIN_SX_M_SUB: int = 1
+WIN_SX_M_MUL: int = 2
+WIN_SX_M_DIV: int = 3
+WIN_SX_M_SHL: int = 4
+WIN_SX_M_SHIFT_RANGE: int = 5
+WIN_SX_M_SHIFT_NEG: int = 6
+WIN_SX_M_DIV_ZERO: int = 7
+WIN_SX_M_CONV: int = 8
+WIN_SX_M_BYTEARRAY: int = 18
+WIN_SX_M_READ: int = 19
+WIN_SX_M_WRITE: int = 20
+WIN_SX_M_WRITE_VALUE: int = 21
+WIN_SX_M_FILL: int = 22
+WIN_SX_M_COPY: int = 23
+WIN_SX_M_RESIZE: int = 24
+# ONO-0437: `%` by zero on a fixed-width type (message 7 is `//` by zero).
+WIN_SX_M_MOD_ZERO: int = 25
+WIN_SX_M_NEXT_POW2: int = 26  # ONO-0482
+
+# Run-time routine indices (e.sx_labels).
+WIN_SX_L_READ: int = 0
+WIN_SX_L_WRITE: int = 1
+WIN_SX_L_FILL: int = 2
+WIN_SX_L_FILL_ALL: int = 3
+WIN_SX_L_COPY: int = 4
+WIN_SX_L_COPY_ALL: int = 5
+WIN_SX_L_RESIZE: int = 6
+
+def win_sx_messages() -> list[str]:
+    """The run-time messages, in the order of the WIN_SX_M_* indices."""
+    m: list[str] = []
+    m.append("trap: integer overflow in '+'\n")
+    m.append("trap: integer overflow in '-'\n")
+    m.append("trap: integer overflow in '*'\n")
+    m.append("trap: integer overflow in '//'\n")
+    m.append("trap: integer overflow in '<<'\n")
+    m.append("trap: shift amount out of range\n")
+    # ONO-0437: messages 6, 7 and 25 are exceptions nobody catches (status 1), with the
+    # texts of the `int` instructions: the Rust-hosted compiler raises ValueError /
+    # ZeroDivisionError for the fixed-width types too (win_sx_is_exception).
+    m.append("ValueError: negative shift count\n")
+    m.append("ZeroDivisionError: integer division or modulo by zero\n")
+    names: list[str] = win_sx_type_names()
+    k: int = 0
+    while k < len(names):
+        m.append("trap: integer out of range in " + names[k] + "()\n")
+        k += 1
+    m.append("trap: bytearray: negative length\n")
+    m.append("trap: list.read: the bytes at this offset are out of range for the list\n")
+    m.append("trap: list.write: the bytes at this offset are out of range for the list\n")
+    m.append("trap: list.write: the value does not fit in the width\n")
+    m.append("trap: list.fill: start and count are out of range for the list\n")
+    m.append("trap: list.copy_from: offsets and count are out of range for a list\n")
+    m.append("trap: list.resize: negative length\n")
+    m.append("ZeroDivisionError: integer modulo by zero\n")
+    m.append("trap: integer overflow in next_power_of_two()\n")  # ONO-0482 (index 26)
+    return m
+
+def win_sx_is_exception(msg: int) -> bool:
+    """True for the messages of run-time errors that are exceptions (ONO-0419): where
+    one can be caught the front end tests the operand before the instruction
+    (exc_expand of pipeline_v2.tg), so the instruction's own test is reached only
+    where nobody can catch, and ends the program with status 1."""
+    return msg == WIN_SX_M_SHIFT_NEG or msg == WIN_SX_M_DIV_ZERO or msg == WIN_SX_M_MOD_ZERO
+
+def win_sx_type_names() -> list[str]:
+    names: list[str] = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "usize", "isize"]
+    return names
+
+def win_sx_type_index(name: str) -> int:
+    names: list[str] = win_sx_type_names()
+    k: int = 0
+    while k < len(names):
+        if names[k] == name:
+            return k
+        k += 1
+    return -1
+
+def win_sx_bits(name: str) -> int:
+    if name == "u8" or name == "i8":
+        return 8
+    if name == "u16" or name == "i16":
+        return 16
+    if name == "u32" or name == "i32":
+        return 32
+    return 64
+
+def win_sx_signed(name: str) -> bool:
+    return name == "i8" or name == "i16" or name == "i32" or name == "i64" or name == "isize" or name == "int"
+
+# ------------------------------------------------------------ declarations
+
+def win_sx_declare(a: X64Asm, e: TargetEnv) -> None:
+    """Labels of the routines and of one trap stub per message."""
+    k: int = 0
+    while k < 7:
+        e.sx_labels.append(a.new_label())
+        k += 1
+    k = 0
+    while k < len(e.sx_msgs):
+        e.sx_stubs.append(a.new_label())
+        k += 1
+
+def win_sx_add_box(pe: PeImage, payload: list[int]) -> int:
+    """A str-shaped object ([1][byte length][bytes]) in .rdata; returns its offset."""
+    box: list[int] = []
+    win_obj_append_immortal(box)  # ONO-0494: a static object's count word
+    # ONO-0439: flagged ASCII = indexed by byte: a bytes value keeps byte semantics
+    # (len, b[i], slices) while a str counts code points.
+    win_sx_append_u64(box, WIN_TAG_STR + WIN_STR_ASCII)
+    win_sx_append_u64(box, len(payload))
+    for b in payload:
+        box.append(b)
+    return pe_add_rdata(pe, box, 8) + WIN_OBJ_HEADER  # ONO-0494: the offset of the object
+
+def win_sx_append_u64(out: list[int], v: int) -> None:
+    k: int = 0
+    rest: int = v
+    while k < 8:
+        out.append(rest % 256)
+        rest = rest // 256
+        k += 1
+
+def win_sx_hex_digit(c: str) -> int:
+    d: int = ord(c)
+    if d >= 97:
+        return d - 87
+    if d >= 65:
+        return d - 55
+    return d - 48
+
+def win_sx_add_rdata(pe: PeImage, lines: list[str], keys: list[str], offs: list[int]) -> list[int]:
+    """Puts the messages into .rdata (returns their offsets) and every distinct
+    `bytes_const` operand of `lines` as a str-shaped object (`keys` gets the hex
+    text, `offs` its offset)."""
+    msg_offs: list[int] = []
+    msgs: list[str] = win_sx_messages()
+    k: int = 0
+    while k < len(msgs):
+        text: str = msgs[k]
+        payload: list[int] = []
+        j: int = 0
+        while j < len(text):
+            payload.append(ord(text[j]))
+            j += 1
+        msg_offs.append(win_sx_add_box(pe, payload))
+        k += 1
+    i: int = 0
+    while i < len(lines):
+        line: str = lines[i]
+        if len(line) > 11 and line[0:11] == "bytes_const":
+            hex_text: str = ""
+            if len(line) > 12:
+                hex_text = line[12:len(line)]
+            found: bool = False
+            q: int = 0
+            while q < len(keys):
+                if keys[q] == hex_text:
+                    found = True
+                q += 1
+            if not found:
+                bytes_out: list[int] = []
+                h: int = 0
+                while h + 1 < len(hex_text):
+                    bytes_out.append(win_sx_hex_digit(hex_text[h]) * 16 + win_sx_hex_digit(hex_text[h + 1]))
+                    h += 2
+                keys.append(hex_text)
+                offs.append(win_sx_add_box(pe, bytes_out))
+        elif line == "bytes_const":
+            found_empty: bool = False
+            q2: int = 0
+            while q2 < len(keys):
+                if keys[q2] == "":
+                    found_empty = True
+                q2 += 1
+            if not found_empty:
+                no_bytes: list[int] = []
+                keys.append("")
+                offs.append(win_sx_add_box(pe, no_bytes))
+        i += 1
+    return msg_offs
+
+def win_sx_set_rvas(pe: PeImage, e: TargetEnv, msg_offs: list[int], keys: list[str], offs: list[int]) -> None:
+    """After the layout: the RVAs of the messages and of the bytes constants."""
+    k: int = 0
+    while k < len(msg_offs):
+        e.sx_msgs.append(pe_rdata_rva(pe, msg_offs[k]))
+        k += 1
+    k = 0
+    while k < len(keys):
+        e.sx_blob_keys.append(keys[k])
+        e.sx_blob_rvas.append(pe_rdata_rva(pe, offs[k]))
+        k += 1
+
+# ------------------------------------------------------------ inline helpers
+
+def win_sx_trap_if(a: X64Asm, e: TargetEnv, cc: int, msg: int) -> None:
+    """Jump to the trap stub of message `msg` when condition `cc` holds."""
+    a.jcc(cc, e.sx_stubs[msg])
+
+def win_sx_canon(a: X64Asm, r: int, bits: int, signed: bool) -> None:
+    """Make register `r` the canonical form of its low `bits` bits."""
+    if bits >= 64:
+        return
+    a.shift_ri(X64_S_SHL, r, 64 - bits)
+    if signed:
+        a.shift_ri(X64_S_SAR, r, 64 - bits)
+    else:
+        a.shift_ri(X64_S_SHR, r, 64 - bits)
+
+def win_sx_fits(a: X64Asm, e: TargetEnv, r: int, bits: int, signed: bool, msg: int) -> None:
+    """Trap with `msg` unless register `r` (an exact result) is a value of the type."""
+    if bits >= 64:
+        return
+    a.mov_rr(X64_R11, r)
+    win_sx_canon(a, X64_R11, bits, signed)
+    a.alu_rr(X64_CMP, X64_R11, r)
+    win_sx_trap_if(a, e, X64_CC_NE, msg)
+
+def win_sx_divmod(a: X64Asm, e: TargetEnv, is_div: bool, signed: bool) -> None:
+    """rax = rax // rcx (`is_div`) or rax % rcx, Python floor rules, 64-bit. A zero
+    divisor is the ZeroDivisionError nobody catches (ONO-0437); MIN // -1 traps on
+    the 64-bit signed width (narrower widths check the result afterwards);
+    MIN % -1 is 0."""
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    if is_div:
+        win_sx_trap_if(a, e, X64_CC_E, WIN_SX_M_DIV_ZERO)
+    else:
+        win_sx_trap_if(a, e, X64_CC_E, WIN_SX_M_MOD_ZERO)
+    if not signed:
+        a.alu_rr(X64_XOR, X64_RDX, X64_RDX)
+        a.unary(X64_U_DIV, X64_RCX)
+        if not is_div:
+            a.mov_rr(X64_RAX, X64_RDX)
+        return
+    normal: int = a.new_label()
+    adjusted: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_ri(X64_I_CMP, X64_RCX, -1)
+    a.jcc(X64_CC_NE, normal)
+    if is_div:
+        a.unary(X64_U_NEG, X64_RAX)
+        win_sx_trap_if(a, e, WIN_SX_CC_O, WIN_SX_M_DIV)
+    else:
+        a.mov_ri(X64_RAX, 0)
+    a.jmp(done)
+    a.bind(normal)
+    a.cqo()
+    a.unary(X64_U_IDIV, X64_RCX)
+    # Adjust when the remainder is non-zero and its sign differs from the divisor's.
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, adjusted)
+    a.mov_rr(X64_R8, X64_RDX)
+    a.alu_rr(X64_XOR, X64_R8, X64_RCX)
+    a.jcc(X64_CC_NS, adjusted)
+    if is_div:
+        a.alu_ri(X64_I_SUB, X64_RAX, 1)
+    else:
+        a.alu_rr(X64_ADD, X64_RDX, X64_RCX)
+    a.bind(adjusted)
+    if not is_div:
+        a.mov_rr(X64_RAX, X64_RDX)
+    a.bind(done)
+
+def win_sx_call(a: X64Asm, depth: int, target: int, fifth: int) -> None:
+    """Call `target` whose first arguments are in rcx, rdx, r8, r9; `depth` is the
+    operand-stack depth (rsp = 8 * depth below an aligned frame). `fifth` >= 0 names
+    a register holding a fifth argument."""
+    area: int = 32
+    if fifth >= 0:
+        area = 48
+    if depth % 2 == 1:
+        area += 8
+    a.alu_ri(X64_I_SUB, X64_RSP, area)
+    if fifth >= 0:
+        a.store(X64_RSP, 32, fifth)
+    a.call(target)
+    a.alu_ri(X64_I_ADD, X64_RSP, area)
+
+# ------------------------------------------------------------ instructions
+
+def win_sx_arity(op: str) -> int:
+    """Operands consumed by an ONO-0424 instruction (each pushes one value), or -1."""
+    if op == "bytes_const":
+        return 0
+    if op == "fx_neg" or op == "fx_wneg" or op == "fx_from" or op == "fx_wrap" or op == "buf_new":
+        return 1
+    # --- ONO-0482: rotates and bit counts ---
+    if op == "fx_rotl" or op == "fx_rotr":
+        return 2
+    if op == "fx_popcnt" or op == "fx_clz" or op == "fx_ctz" or op == "fx_bswap" or op == "fx_nextpow2":
+        return 1
+    # --- end ONO-0482 ---
+    if op == "fx_add" or op == "fx_sub" or op == "fx_mul" or op == "fx_floordiv" or op == "fx_mod":
+        return 2
+    if op == "fx_shl" or op == "fx_shr" or op == "fx_wshl" or op == "fx_wshr":
+        return 2
+    if op == "fx_wadd" or op == "fx_wsub" or op == "fx_wmul":
+        return 2
+    if op == "fx_sadd" or op == "fx_ssub" or op == "fx_smul":
+        return 2
+    if op == "cmp_ult" or op == "cmp_ule" or op == "cmp_ugt" or op == "cmp_uge":
+        return 2
+    if op == "buf_read" or op == "buf_fill" or op == "buf_copy" or op == "buf_resize":
+        return 2
+    if op == "buf_write":
+        return 3
+    if op == "buf_fill_range":
+        return 4
+    if op == "buf_copy_range":
+        return 5
+    return -1
+
+def win_sx_accessor_flags(name: str) -> int:
+    """`u32_le` .. `i64_be` -> byte count + 256 * big-endian + 512 * signed; -1 if bad."""
+    n: int = len(name)
+    if n < 6:
+        return -1
+    order: str = name[n - 3:n]
+    width: str = name[0:n - 3]
+    flags: int = 0
+    if order == "_be":
+        flags = 256
+    elif order != "_le":
+        return -1
+    if width == "u16" or width == "i16":
+        flags += 2
+    elif width == "u32" or width == "i32":
+        flags += 4
+    elif width == "u64" or width == "i64":
+        flags += 8
+    else:
+        return -1
+    if width[0] == "i":
+        flags += 512
+    return flags
+
+def win_sx_emit(a: X64Asm, e: TargetEnv, op: str, arg: str, depth: int) -> str:
+    """Code for one ONO-0424 instruction; `depth` is the operand-stack depth before
+    it. Returns "" or an error."""
+    if op == "bytes_const":
+        k: int = 0
+        while k < len(e.sx_blob_keys):
+            if e.sx_blob_keys[k] == arg:
+                a.lea_rip(X64_RAX, e.sx_blob_rvas[k])
+                a.push(X64_RAX)
+                return ""
+            k += 1
+        return "bytes constant not laid out: " + arg
+    if op == "cmp_ult" or op == "cmp_ule" or op == "cmp_ugt" or op == "cmp_uge":
+        cc: int = X64_CC_B
+        if op == "cmp_ule":
+            cc = X64_CC_BE
+        elif op == "cmp_ugt":
+            cc = X64_CC_A
+        elif op == "cmp_uge":
+            cc = X64_CC_AE
+        a.pop(X64_RCX)
+        a.pop(X64_RAX)
+        a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
+        a.setcc(cc, X64_RAX)
+        a.push(X64_RAX)
+        return ""
+    if len(op) > 4 and op[0:4] == "buf_":
+        return win_sx_emit_buf(a, e, op, arg, depth)
+    # fx_*: the operand names the type.
+    if op == "fx_from":
+        return win_sx_emit_from(a, e, arg)
+    if win_sx_type_index(arg) < 0:
+        return "unknown fixed-width type in `" + op + " " + arg + "`"
+    bits: int = win_sx_bits(arg)
+    signed: bool = win_sx_signed(arg)
+    if op == "fx_wrap":
+        a.pop(X64_RAX)
+        win_sx_canon(a, X64_RAX, bits, signed)
+        a.push(X64_RAX)
+        return ""
+    if op == "fx_neg" or op == "fx_wneg":
+        a.pop(X64_RAX)
+        a.unary(X64_U_NEG, X64_RAX)
+        if op == "fx_wneg":
+            win_sx_canon(a, X64_RAX, bits, signed)
+        elif bits >= 64:
+            win_sx_trap_if(a, e, WIN_SX_CC_O, WIN_SX_M_SUB)
+        else:
+            win_sx_fits(a, e, X64_RAX, bits, signed, WIN_SX_M_SUB)
+        a.push(X64_RAX)
+        return ""
+    if op == "fx_rotl" or op == "fx_rotr" or op == "fx_popcnt" or op == "fx_clz" or op == "fx_ctz" or op == "fx_bswap" or op == "fx_nextpow2":
+        return win_sx_emit_bits(a, e, op, bits, signed)  # ONO-0482
+    a.pop(X64_RCX)
+    a.pop(X64_RAX)
+    if op == "fx_add" or op == "fx_sub":
+        msg: int = WIN_SX_M_ADD
+        if op == "fx_add":
+            a.alu_rr(X64_ADD, X64_RAX, X64_RCX)
+        else:
+            a.alu_rr(X64_SUB, X64_RAX, X64_RCX)
+            msg = WIN_SX_M_SUB
+        if bits < 64:
+            win_sx_fits(a, e, X64_RAX, bits, signed, msg)
+        elif signed:
+            win_sx_trap_if(a, e, WIN_SX_CC_O, msg)
+        else:
+            win_sx_trap_if(a, e, X64_CC_B, msg)
+    elif op == "fx_mul":
+        if bits < 64:
+            a.imul_rr(X64_RAX, X64_RCX)
+            win_sx_fits(a, e, X64_RAX, bits, signed, WIN_SX_M_MUL)
+        elif signed:
+            a.imul_rr(X64_RAX, X64_RCX)
+            win_sx_trap_if(a, e, WIN_SX_CC_O, WIN_SX_M_MUL)
+        else:
+            a.unary(WIN_SX_U_MUL, X64_RCX)
+            win_sx_trap_if(a, e, X64_CC_B, WIN_SX_M_MUL)
+    elif op == "fx_floordiv" or op == "fx_mod":
+        win_sx_divmod(a, e, op == "fx_floordiv", signed)
+        if op == "fx_floordiv" and signed and bits < 64:
+            win_sx_fits(a, e, X64_RAX, bits, signed, WIN_SX_M_DIV)
+    elif op == "fx_shl" or op == "fx_shr":
+        a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+        win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_SHIFT_NEG)
+        a.alu_ri(X64_I_CMP, X64_RCX, bits)
+        win_sx_trap_if(a, e, X64_CC_GE, WIN_SX_M_SHIFT_RANGE)
+        if op == "fx_shl":
+            a.mov_rr(X64_R8, X64_RAX)
+            a.shift_cl(X64_S_SHL, X64_RAX)
+            win_sx_fits(a, e, X64_RAX, bits, signed, WIN_SX_M_SHL)
+            a.mov_rr(X64_R9, X64_RAX)
+            if signed:
+                a.shift_cl(X64_S_SAR, X64_R9)
+            else:
+                a.shift_cl(X64_S_SHR, X64_R9)
+            a.alu_rr(X64_CMP, X64_R9, X64_R8)
+            win_sx_trap_if(a, e, X64_CC_NE, WIN_SX_M_SHL)
+        elif signed:
+            a.shift_cl(X64_S_SAR, X64_RAX)
+        else:
+            a.shift_cl(X64_S_SHR, X64_RAX)
+    elif op == "fx_wshl" or op == "fx_wshr":
+        a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+        win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_SHIFT_NEG)
+        a.alu_ri(X64_I_AND, X64_RCX, bits - 1)
+        if op == "fx_wshl":
+            a.shift_cl(X64_S_SHL, X64_RAX)
+            win_sx_canon(a, X64_RAX, bits, signed)
+        elif signed:
+            a.shift_cl(X64_S_SAR, X64_RAX)
+        else:
+            a.shift_cl(X64_S_SHR, X64_RAX)
+    elif op == "fx_wadd" or op == "fx_wsub" or op == "fx_wmul":
+        if op == "fx_wadd":
+            a.alu_rr(X64_ADD, X64_RAX, X64_RCX)
+        elif op == "fx_wsub":
+            a.alu_rr(X64_SUB, X64_RAX, X64_RCX)
+        else:
+            a.imul_rr(X64_RAX, X64_RCX)
+        win_sx_canon(a, X64_RAX, bits, signed)
+    elif op == "fx_sadd" or op == "fx_ssub" or op == "fx_smul":
+        win_sx_emit_saturating(a, op, bits, signed)
+    else:
+        return "unsupported MIR instruction: " + op + " " + arg
+    a.push(X64_RAX)
+    return ""
+
+# --- ONO-0482: rotate_left / rotate_right, count_ones, leading_zeros, trailing_zeros,
+# swap_bytes, next_power_of_two ---
+
+def win_sx_zext(a: X64Asm, r: int, bits: int) -> None:
+    """Make register `r` the zero-extended low `bits` bits (the bit pattern)."""
+    if bits < 64:
+        a.shift_ri(X64_S_SHL, r, 64 - bits)
+        a.shift_ri(X64_S_SHR, r, 64 - bits)
+
+def win_sx_rep_const(bits: int) -> int:
+    """The constant with a 1 in the lowest bit of every `bits`-wide field of a word."""
+    if bits == 8:
+        return 0x0101010101010101
+    if bits == 16:
+        return 0x0001000100010001
+    return 0x0000000100000001
+
+def win_sx_emit_bits(a: X64Asm, e: TargetEnv, op: str, bits: int, signed: bool) -> str:
+    """The bit-twiddling instructions of ONO-0482. The operand (the value, and for the
+    rotates the count above it) is on the operand stack; the result is pushed."""
+    if op == "fx_rotl" or op == "fx_rotr":
+        # The count is taken modulo the width (a negative count too: `n & (bits - 1)` is
+        # the Euclidean remainder). A narrow value is copied across the word (the pattern
+        # times 0x0101.. / 0x00010001.. / 0x100000001), so that the machine rotate of the
+        # whole word leaves the rotated value in the low `bits` bits.
+        a.pop(X64_RCX)
+        a.pop(X64_RAX)
+        if bits < 64:
+            a.alu_ri(X64_I_AND, X64_RCX, bits - 1)
+            win_sx_zext(a, X64_RAX, bits)
+            a.mov_ri(X64_R8, win_sx_rep_const(bits))
+            a.imul_rr(X64_RAX, X64_R8)
+        if op == "fx_rotl":
+            a.shift_cl(X64_S_ROL, X64_RAX)
+        else:
+            a.shift_cl(X64_S_ROR, X64_RAX)
+        win_sx_canon(a, X64_RAX, bits, signed)
+        a.push(X64_RAX)
+        return ""
+    a.pop(X64_RAX)
+    if op == "fx_popcnt":
+        # SWAR population count of the bit pattern (no POPCNT: it is not in every x64 CPU).
+        if signed:
+            win_sx_zext(a, X64_RAX, bits)
+        a.mov_rr(X64_R8, X64_RAX)
+        a.shift_ri(X64_S_SHR, X64_R8, 1)
+        a.mov_ri(X64_R9, 0x5555555555555555)
+        a.alu_rr(X64_AND, X64_R8, X64_R9)
+        a.alu_rr(X64_SUB, X64_RAX, X64_R8)
+        a.mov_ri(X64_R9, 0x3333333333333333)
+        a.mov_rr(X64_R8, X64_RAX)
+        a.alu_rr(X64_AND, X64_R8, X64_R9)
+        a.shift_ri(X64_S_SHR, X64_RAX, 2)
+        a.alu_rr(X64_AND, X64_RAX, X64_R9)
+        a.alu_rr(X64_ADD, X64_RAX, X64_R8)
+        a.mov_rr(X64_R8, X64_RAX)
+        a.shift_ri(X64_S_SHR, X64_R8, 4)
+        a.alu_rr(X64_ADD, X64_RAX, X64_R8)
+        a.mov_ri(X64_R9, 0x0F0F0F0F0F0F0F0F)
+        a.alu_rr(X64_AND, X64_RAX, X64_R9)
+        a.mov_ri(X64_R9, 0x0101010101010101)
+        a.imul_rr(X64_RAX, X64_R9)
+        a.shift_ri(X64_S_SHR, X64_RAX, 56)
+    elif op == "fx_ctz" or op == "fx_clz":
+        # bsf / bsr leave the destination undefined for 0: that case is handled first.
+        nonzero: int = a.new_label()
+        done: int = a.new_label()
+        if op == "fx_clz" and signed:
+            win_sx_zext(a, X64_RAX, bits)
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        a.jcc(X64_CC_NE, nonzero)
+        a.mov_ri(X64_RAX, bits)
+        a.jmp(done)
+        a.bind(nonzero)
+        if op == "fx_ctz":
+            a.bitscan(X64_BSF, X64_RAX, X64_RAX)
+        else:
+            a.bitscan(X64_BSR, X64_RAX, X64_RAX)
+            a.mov_ri(X64_RCX, bits - 1)
+            a.alu_rr(X64_SUB, X64_RCX, X64_RAX)
+            a.mov_rr(X64_RAX, X64_RCX)
+        a.bind(done)
+    elif op == "fx_bswap":
+        if bits > 8:
+            if signed:
+                win_sx_zext(a, X64_RAX, bits)
+            a.bswap(X64_RAX)
+            if bits < 64:
+                a.shift_ri(X64_S_SHR, X64_RAX, 64 - bits)
+                win_sx_canon(a, X64_RAX, bits, signed)
+    elif op == "fx_nextpow2":
+        # 0 and 1 give 1; otherwise 2 ** (bit length of v - 1), a trap when that is 2 ** bits.
+        big: int = a.new_label()
+        done2: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RAX, 1)
+        a.jcc(X64_CC_A, big)
+        a.mov_ri(X64_RAX, 1)
+        a.jmp(done2)
+        a.bind(big)
+        a.mov_rr(X64_RCX, X64_RAX)
+        a.alu_ri(X64_I_SUB, X64_RCX, 1)
+        a.bitscan(X64_BSR, X64_RCX, X64_RCX)
+        a.alu_ri(X64_I_ADD, X64_RCX, 1)
+        a.alu_ri(X64_I_CMP, X64_RCX, bits)
+        win_sx_trap_if(a, e, X64_CC_AE, WIN_SX_M_NEXT_POW2)
+        a.mov_ri(X64_RAX, 1)
+        a.shift_cl(X64_S_SHL, X64_RAX)
+        a.bind(done2)
+    else:
+        return "unsupported MIR instruction: " + op
+    a.push(X64_RAX)
+    return ""
+
+# --- end ONO-0482 ---
+
+def win_sx_emit_from(a: X64Asm, e: TargetEnv, arg: str) -> str:
+    """`fx_from T S`: the checked conversion of a canonical value of type S (an int,
+    a bool or a fixed-width type) to T."""
+    target: str = arg
+    source: str = "int"
+    k: int = 0
+    while k < len(arg):
+        if arg[k] == " ":
+            target = arg[0:k]
+            source = arg[k + 1:len(arg)]
+        k += 1
+    ti: int = win_sx_type_index(target)
+    if ti < 0:
+        return "unknown fixed-width type in `fx_from " + arg + "`"
+    msg: int = WIN_SX_M_CONV + ti
+    bits: int = win_sx_bits(target)
+    a.pop(X64_RAX)
+    if source == "u64" or source == "usize":
+        # 2**63 and above cannot be a value of any other type.
+        if target != "u64" and target != "usize":
+            a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+            win_sx_trap_if(a, e, X64_CC_S, msg)
+    if win_sx_signed(target):
+        win_sx_fits(a, e, X64_RAX, bits, True, msg)
+    elif bits >= 64:
+        if win_sx_signed(source):
+            a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+            win_sx_trap_if(a, e, X64_CC_S, msg)
+    else:
+        a.mov_rr(X64_R11, X64_RAX)
+        a.shift_ri(X64_S_SHR, X64_R11, bits)
+        a.alu_rr(X64_TEST, X64_R11, X64_R11)
+        win_sx_trap_if(a, e, X64_CC_NE, msg)
+    a.push(X64_RAX)
+    return ""
+
+def win_sx_emit_saturating(a: X64Asm, op: str, bits: int, signed: bool) -> None:
+    """rax = rax (+|-|*) rcx clamped to the range of the type."""
+    done: int = a.new_label()
+    if bits < 64:
+        if op == "fx_sadd":
+            a.alu_rr(X64_ADD, X64_RAX, X64_RCX)
+        elif op == "fx_ssub":
+            a.alu_rr(X64_SUB, X64_RAX, X64_RCX)
+        else:
+            a.imul_rr(X64_RAX, X64_RCX)
+        if signed:
+            low_ok: int = a.new_label()
+            a.mov_ri(X64_R8, 0 - (1 << (bits - 1)))
+            a.alu_rr(X64_CMP, X64_RAX, X64_R8)
+            a.jcc(X64_CC_GE, low_ok)
+            a.mov_rr(X64_RAX, X64_R8)
+            a.bind(low_ok)
+            a.mov_ri(X64_R8, (1 << (bits - 1)) - 1)
+            a.alu_rr(X64_CMP, X64_RAX, X64_R8)
+            a.jcc(X64_CC_LE, done)
+            a.mov_rr(X64_RAX, X64_R8)
+        else:
+            if op == "fx_ssub":
+                nonneg: int = a.new_label()
+                a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+                a.jcc(X64_CC_NS, nonneg)
+                a.mov_ri(X64_RAX, 0)
+                a.bind(nonneg)
+            # (a u32 product may use all 64 bits: compare unsigned)
+            a.mov_ri(X64_R8, (1 << bits) - 1)
+            a.alu_rr(X64_CMP, X64_RAX, X64_R8)
+            a.jcc(X64_CC_BE, done)
+            a.mov_rr(X64_RAX, X64_R8)
+        a.bind(done)
+        return
+    if signed:
+        # On overflow the true result has the sign opposite to the wrapped one
+        # (add, sub), or the sign of a xor b (mul).
+        a.mov_rr(X64_R8, X64_RAX)
+        a.alu_rr(X64_XOR, X64_R8, X64_RCX)
+        if op == "fx_sadd":
+            a.alu_rr(X64_ADD, X64_RAX, X64_RCX)
+        elif op == "fx_ssub":
+            a.alu_rr(X64_SUB, X64_RAX, X64_RCX)
+        else:
+            a.imul_rr(X64_RAX, X64_RCX)
+        a.jcc(WIN_SX_CC_NO, done)
+        if op == "fx_smul":
+            a.mov_rr(X64_RAX, X64_R8)
+            a.shift_ri(X64_S_SAR, X64_RAX, 63)
+            a.mov_ri(X64_R8, 9223372036854775807)
+        else:
+            a.shift_ri(X64_S_SAR, X64_RAX, 63)
+            a.mov_ri(X64_R8, -9223372036854775807 - 1)
+        a.alu_rr(X64_XOR, X64_RAX, X64_R8)
+        a.bind(done)
+        return
+    if op == "fx_sadd":
+        a.alu_rr(X64_ADD, X64_RAX, X64_RCX)
+        a.jcc(X64_CC_AE, done)
+        a.mov_ri(X64_RAX, -1)
+    elif op == "fx_ssub":
+        a.alu_rr(X64_SUB, X64_RAX, X64_RCX)
+        a.jcc(X64_CC_AE, done)
+        a.mov_ri(X64_RAX, 0)
+    else:
+        a.unary(WIN_SX_U_MUL, X64_RCX)
+        a.jcc(X64_CC_AE, done)
+        a.mov_ri(X64_RAX, -1)
+    a.bind(done)
+
+def win_sx_emit_buf(a: X64Asm, e: TargetEnv, op: str, arg: str, depth: int) -> str:
+    """The byte-buffer instructions: calls of the routines below."""
+    if op == "buf_new":
+        a.pop(X64_RCX)
+        a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+        win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_BYTEARRAY)
+        win_sx_call(a, depth - 1, e.l_list_new, -1)
+    elif op == "buf_read":
+        flags: int = win_sx_accessor_flags(arg)
+        if flags < 0:
+            return "unknown accessor `read_" + arg + "`"
+        a.pop(X64_RDX)
+        a.pop(X64_RCX)
+        a.mov_ri(X64_R8, flags)
+        win_sx_call(a, depth - 2, e.sx_labels[WIN_SX_L_READ], -1)
+    elif op == "buf_write":
+        wflags: int = win_sx_accessor_flags(arg)
+        if wflags < 0:
+            return "unknown accessor `write_" + arg + "`"
+        a.pop(X64_R8)
+        a.pop(X64_RDX)
+        a.pop(X64_RCX)
+        a.mov_ri(X64_R9, wflags)
+        win_sx_call(a, depth - 3, e.sx_labels[WIN_SX_L_WRITE], -1)
+    elif op == "buf_fill":
+        a.pop(X64_RDX)
+        a.pop(X64_RCX)
+        win_sx_call(a, depth - 2, e.sx_labels[WIN_SX_L_FILL_ALL], -1)
+    elif op == "buf_fill_range":
+        a.pop(X64_R9)
+        a.pop(X64_R8)
+        a.pop(X64_RDX)
+        a.pop(X64_RCX)
+        win_sx_call(a, depth - 4, e.sx_labels[WIN_SX_L_FILL], -1)
+    elif op == "buf_copy":
+        a.pop(X64_RDX)
+        a.pop(X64_RCX)
+        win_sx_call(a, depth - 2, e.sx_labels[WIN_SX_L_COPY_ALL], -1)
+    elif op == "buf_copy_range":
+        a.pop(X64_RAX)
+        a.pop(X64_R9)
+        a.pop(X64_R8)
+        a.pop(X64_RDX)
+        a.pop(X64_RCX)
+        win_sx_call(a, depth - 5, e.sx_labels[WIN_SX_L_COPY], X64_RAX)
+    elif op == "buf_resize":
+        a.pop(X64_RDX)
+        a.pop(X64_RCX)
+        win_sx_call(a, depth - 2, e.sx_labels[WIN_SX_L_RESIZE], -1)
+    else:
+        return "unsupported MIR instruction: " + op
+    a.push(X64_RAX)
+    return ""
+
+# ------------------------------------------------------------ run time
+
+def win_sx_emit_runtime(a: X64Asm, e: TargetEnv) -> None:
+    """The trap stubs and the byte-buffer routines."""
+    k: int = 0
+    while k < len(e.sx_stubs):
+        a.bind(e.sx_stubs[k])
+        a.lea_rip(X64_RCX, e.sx_msgs[k])
+        if win_sx_is_exception(k):
+            a.jmp(e.l_fail1)
+        else:
+            a.jmp(e.l_fail)
+        k += 1
+    win_sx_emit_read_write(a, e)
+    win_sx_emit_fill_copy(a, e)
+    win_sx_emit_resize(a, e)
+
+def win_sx_emit_read_write(a: X64Asm, e: TargetEnv) -> None:
+    # read(rcx = list, rdx = offset, r8 = flags) -> int. Leaf.
+    be: int = a.new_label()
+    le_loop: int = a.new_label()
+    be_loop: int = a.new_label()
+    got: int = a.new_label()
+    unsigned: int = a.new_label()
+    a.bind(e.sx_labels[WIN_SX_L_READ])
+    a.mov_rr(X64_R9, X64_R8)
+    a.alu_ri(X64_I_AND, X64_R9, 255)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_READ)
+    a.load(X64_R10, X64_RCX, 8)
+    a.alu_rr(X64_SUB, X64_R10, X64_R9)
+    a.alu_rr(X64_CMP, X64_RDX, X64_R10)
+    win_sx_trap_if(a, e, X64_CC_G, WIN_SX_M_READ)
+    a.load(X64_R11, X64_RCX, 24)
+    a.leax(X64_R11, X64_R11, X64_RDX, 3, 0)
+    a.mov_ri(X64_RAX, 0)
+    a.mov_rr(X64_R10, X64_R8)
+    a.alu_ri(X64_I_AND, X64_R10, 256)
+    a.jcc(X64_CC_NE, be)
+    # little-endian: the last byte is the most significant
+    a.mov_rr(X64_RCX, X64_R9)
+    a.bind(le_loop)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, got)
+    a.alu_ri(X64_I_SUB, X64_RCX, 1)
+    a.shift_ri(X64_S_SHL, X64_RAX, 8)
+    a.loadx(X64_R10, X64_R11, X64_RCX, 3, 0)
+    a.alu_rr(X64_OR, X64_RAX, X64_R10)
+    a.jmp(le_loop)
+    a.bind(be)
+    a.mov_ri(X64_RCX, 0)
+    a.bind(be_loop)
+    a.alu_rr(X64_CMP, X64_RCX, X64_R9)
+    a.jcc(X64_CC_GE, got)
+    a.shift_ri(X64_S_SHL, X64_RAX, 8)
+    a.loadx(X64_R10, X64_R11, X64_RCX, 3, 0)
+    a.alu_rr(X64_OR, X64_RAX, X64_R10)
+    a.alu_ri(X64_I_ADD, X64_RCX, 1)
+    a.jmp(be_loop)
+    a.bind(got)
+    a.alu_ri(X64_I_AND, X64_R8, 512)
+    a.jcc(X64_CC_E, unsigned)
+    # sign-extend from 8 * n bits
+    a.mov_rr(X64_RCX, X64_R9)
+    a.shift_ri(X64_S_SHL, X64_RCX, 3)
+    a.unary(X64_U_NEG, X64_RCX)
+    a.alu_ri(X64_I_ADD, X64_RCX, 64)
+    a.shift_cl(X64_S_SHL, X64_RAX)
+    a.shift_cl(X64_S_SAR, X64_RAX)
+    a.bind(unsigned)
+    a.ret()
+
+    # write(rcx = list, rdx = offset, r8 = value, r9 = flags) -> None. Leaf.
+    w_be: int = a.new_label()
+    w_le_loop: int = a.new_label()
+    w_be_loop: int = a.new_label()
+    w_done: int = a.new_label()
+    w_wide: int = a.new_label()
+    a.bind(e.sx_labels[WIN_SX_L_WRITE])
+    a.mov_rr(X64_R10, X64_R9)
+    a.alu_ri(X64_I_AND, X64_R10, 255)
+    a.alu_ri(X64_I_CMP, X64_R10, 8)
+    a.jcc(X64_CC_GE, w_wide)
+    # The value must fit the signed or the unsigned range of 8 * n bits:
+    # value >> (8 * n - 1), arithmetic, is -1, 0 or 1.
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.mov_rr(X64_RCX, X64_R10)
+    a.shift_ri(X64_S_SHL, X64_RCX, 3)
+    a.alu_ri(X64_I_SUB, X64_RCX, 1)
+    a.mov_rr(X64_R11, X64_R8)
+    a.shift_cl(X64_S_SAR, X64_R11)
+    a.alu_ri(X64_I_ADD, X64_R11, 1)
+    a.alu_ri(X64_I_CMP, X64_R11, 2)
+    win_sx_trap_if(a, e, X64_CC_A, WIN_SX_M_WRITE_VALUE)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.bind(w_wide)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_WRITE)
+    a.load(X64_R11, X64_RCX, 8)
+    a.alu_rr(X64_SUB, X64_R11, X64_R10)
+    a.alu_rr(X64_CMP, X64_RDX, X64_R11)
+    win_sx_trap_if(a, e, X64_CC_G, WIN_SX_M_WRITE)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.leax(X64_RAX, X64_RAX, X64_RDX, 3, 0)
+    a.alu_ri(X64_I_AND, X64_R9, 256)
+    a.jcc(X64_CC_NE, w_be)
+    a.mov_ri(X64_RDX, 0)
+    a.bind(w_le_loop)
+    a.alu_rr(X64_CMP, X64_RDX, X64_R10)
+    a.jcc(X64_CC_GE, w_done)
+    a.mov_rr(X64_R11, X64_R8)
+    a.alu_ri(X64_I_AND, X64_R11, 255)
+    a.storex(X64_RAX, X64_RDX, 3, 0, X64_R11)
+    a.shift_ri(X64_S_SHR, X64_R8, 8)
+    a.alu_ri(X64_I_ADD, X64_RDX, 1)
+    a.jmp(w_le_loop)
+    a.bind(w_be)
+    a.mov_rr(X64_RDX, X64_R10)
+    a.bind(w_be_loop)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, w_done)
+    a.alu_ri(X64_I_SUB, X64_RDX, 1)
+    a.mov_rr(X64_R11, X64_R8)
+    a.alu_ri(X64_I_AND, X64_R11, 255)
+    a.storex(X64_RAX, X64_RDX, 3, 0, X64_R11)
+    a.shift_ri(X64_S_SHR, X64_R8, 8)
+    a.jmp(w_be_loop)
+    a.bind(w_done)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+def win_sx_emit_fill_copy(a: X64Asm, e: TargetEnv) -> None:
+    # fill_all(rcx = list, rdx = value); fill(rcx = list, rdx = value, r8 = start,
+    # r9 = count) -> None. Leaf.
+    f_body: int = a.new_label()
+    f_loop: int = a.new_label()
+    f_done: int = a.new_label()
+    a.bind(e.sx_labels[WIN_SX_L_FILL_ALL])
+    a.mov_ri(X64_R8, 0)
+    a.load(X64_R9, X64_RCX, 8)
+    a.jmp(f_body)
+    a.bind(e.sx_labels[WIN_SX_L_FILL])
+    a.bind(f_body)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_FILL)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_FILL)
+    a.mov_rr(X64_R10, X64_R8)
+    a.alu_rr(X64_ADD, X64_R10, X64_R9)
+    a.load(X64_R11, X64_RCX, 8)
+    a.alu_rr(X64_CMP, X64_R10, X64_R11)
+    win_sx_trap_if(a, e, X64_CC_A, WIN_SX_M_FILL)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.leax(X64_RAX, X64_RAX, X64_R8, 3, 0)
+    a.bind(f_loop)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, f_done)
+    a.store(X64_RAX, 0, X64_RDX)
+    a.alu_ri(X64_I_ADD, X64_RAX, 8)
+    a.alu_ri(X64_I_SUB, X64_R9, 1)
+    a.jmp(f_loop)
+    a.bind(f_done)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # copy_all(rcx = dst, rdx = src); copy(rcx = dst, rdx = src, r8 = src offset,
+    # r9 = dst offset, [rsp + 40] = count) -> None. The ranges may overlap. Leaf.
+    c_body: int = a.new_label()
+    c_back: int = a.new_label()
+    c_fwd: int = a.new_label()
+    c_back_loop: int = a.new_label()
+    c_done: int = a.new_label()
+    a.bind(e.sx_labels[WIN_SX_L_COPY_ALL])
+    a.mov_ri(X64_R8, 0)
+    a.mov_ri(X64_R9, 0)
+    a.load(X64_R10, X64_RDX, 8)
+    a.jmp(c_body)
+    a.bind(e.sx_labels[WIN_SX_L_COPY])
+    a.load(X64_R10, X64_RSP, 40)
+    a.bind(c_body)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_COPY)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_COPY)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_COPY)
+    a.mov_rr(X64_R11, X64_R8)
+    a.alu_rr(X64_ADD, X64_R11, X64_R10)
+    a.load(X64_RAX, X64_RDX, 8)
+    a.alu_rr(X64_CMP, X64_R11, X64_RAX)
+    win_sx_trap_if(a, e, X64_CC_A, WIN_SX_M_COPY)
+    a.mov_rr(X64_R11, X64_R9)
+    a.alu_rr(X64_ADD, X64_R11, X64_R10)
+    a.load(X64_RAX, X64_RCX, 8)
+    a.alu_rr(X64_CMP, X64_R11, X64_RAX)
+    win_sx_trap_if(a, e, X64_CC_A, WIN_SX_M_COPY)
+    a.load(X64_RAX, X64_RDX, 24)
+    a.leax(X64_RAX, X64_RAX, X64_R8, 3, 0)
+    a.load(X64_R11, X64_RCX, 24)
+    a.leax(X64_R11, X64_R11, X64_R9, 3, 0)
+    a.alu_rr(X64_CMP, X64_R11, X64_RAX)
+    a.jcc(X64_CC_A, c_back)
+    a.mov_ri(X64_RDX, 0)
+    a.bind(c_fwd)
+    a.alu_rr(X64_CMP, X64_RDX, X64_R10)
+    a.jcc(X64_CC_GE, c_done)
+    a.loadx(X64_RCX, X64_RAX, X64_RDX, 3, 0)
+    a.storex(X64_R11, X64_RDX, 3, 0, X64_RCX)
+    a.alu_ri(X64_I_ADD, X64_RDX, 1)
+    a.jmp(c_fwd)
+    a.bind(c_back)
+    a.mov_rr(X64_RDX, X64_R10)
+    a.bind(c_back_loop)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, c_done)
+    a.alu_ri(X64_I_SUB, X64_RDX, 1)
+    a.loadx(X64_RCX, X64_RAX, X64_RDX, 3, 0)
+    a.storex(X64_R11, X64_RDX, 3, 0, X64_RCX)
+    a.jmp(c_back_loop)
+    a.bind(c_done)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+def win_sx_emit_resize(a: X64Asm, e: TargetEnv) -> None:
+    # resize(rcx = list, rdx = length) -> None. New elements are zero.
+    in_place: int = a.new_label()
+    z_loop: int = a.new_label()
+    z_done: int = a.new_label()
+    out: int = a.new_label()
+    a.bind(e.sx_labels[WIN_SX_L_RESIZE])
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    win_sx_trap_if(a, e, X64_CC_S, WIN_SX_M_RESIZE)
+    a.load(X64_RAX, X64_RBX, 16)
+    a.alu_rr(X64_CMP, X64_R12, X64_RAX)
+    a.jcc(X64_CC_LE, in_place)
+    # Grow: a new zero-filled block of exactly `length` slots.
+    a.mov_rr(X64_RCX, X64_R12)
+    a.shift_ri(X64_S_SHL, X64_RCX, 3)
+    win_mem_kind(a, e.ms, WIN_MK_LIST_GROW)  # ONO-0467
+    a.call(e.l_alloc)
+    a.mov_rr(X64_R13, X64_RAX)
+    a.mov_rr(X64_RDI, X64_RAX)
+    a.load(X64_RSI, X64_RBX, 24)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.shift_ri(X64_S_SHL, X64_RCX, 3)
+    a.rep_movsb()
+    a.load(X64_RCX, X64_RBX, 24)
+    win_mem_kind(a, e.ms, WIN_MK_LIST_GROW)  # ONO-0467
+    a.call(e.l_free)
+    a.store(X64_RBX, 24, X64_R13)
+    a.store(X64_RBX, 16, X64_R12)
+    a.store(X64_RBX, 8, X64_R12)
+    a.jmp(out)
+    a.bind(in_place)
+    a.load(X64_RAX, X64_RBX, 8)
+    a.load(X64_R8, X64_RBX, 24)
+    a.mov_ri(X64_R9, 0)
+    a.bind(z_loop)
+    a.alu_rr(X64_CMP, X64_RAX, X64_R12)
+    a.jcc(X64_CC_GE, z_done)
+    a.storex(X64_R8, X64_RAX, 3, 0, X64_R9)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.jmp(z_loop)
+    a.bind(z_done)
+    a.store(X64_RBX, 8, X64_R12)
+    a.bind(out)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)

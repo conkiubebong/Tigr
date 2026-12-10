@@ -1,0 +1,2397 @@
+# DaomaiUI painter: anti-aliased shapes, gradients and box shadows drawn into
+# a pixel list. Pure Tigr, integers only, no platform calls. Importing this
+# module runs nothing. See PAINT_NOTES.md.
+#
+# Target: `pix: list[int]`, one int per pixel, 0xAARRGGBB, row-major, top row
+# first: the layout of `UiFramebuffer.pix` (dui_raster) and the buffer the
+# text routines draw into (dui_fonts / dui_glyph). The painter does not own
+# the pixels: every drawing function takes `(pt, pix, ...)`, where `pt` is a
+# `DuiPainter` holding the target size, the clip rectangle, the paint source
+# and all scratch memory.
+#
+# Units: every coordinate, size, radius, width, offset and blur is 24.8 fixed
+# point (1/256 pixel, `DUI_PX` = one pixel), origin top-left, y down. A pixel
+# covers [x, x+1) x [y, y+1), so a rectangle whose edges are multiples of 256
+# is pixel-aligned and comes out with hard edges. Angles are degrees in 24.8
+# (`DUI_DEG` = one degree). Shape angles (arcs) are measured clockwise on
+# screen from the +x axis; gradient angles are CSS angles (0 = to top,
+# 90 = to right).
+#
+# Anti-aliasing: exact area coverage. A shape is a set of closed outlines made
+# of straight segments (arcs are flattened to within 1/64 px). Every segment
+# is cut at pixel boundaries and adds a signed `cover` and `area` to the cells
+# it crosses, the scheme of dui_glyph.tg (FreeType's "smooth" rasterizer).
+# Unlike dui_glyph the cells are SPARSE: one sorted linked list of touched
+# cells per pixel row, so the cost is proportional to the outline length, and
+# the inside of a shape is emitted as whole spans. A full-screen rectangle
+# costs two cells and one span per row. Fill rule: |accumulated winding area|
+# clamped to one pixel. That is non-zero winding for outlines that overlap in
+# the same direction, and an outline drawn in the opposite direction cuts a
+# hole (how strokes and rings are made).
+#
+# Blending: straight-alpha source-over on the stored sRGB values, the formula
+# of `UiFramebuffer.span`: c = (s*a + d*(255-a) + 127) // 255. No gamma
+# correction: browsers and egui composite and interpolate gradients on the
+# encoded values too, and that is the look this painter has to reproduce.
+# By default the destination is treated as opaque and written with alpha 255
+# (what dui_raster does); `dst_alpha = True` keeps a real destination alpha
+# for transparent surfaces.
+#
+# Everything is integer arithmetic, so `tigr run` and `tigr build` produce
+# the same pixels.
+
+DUI_PX = 256                 # one pixel in 24.8
+DUI_DEG = 256                # one degree in 24.8
+
+DUI_STROKE_INSIDE = 0        # the stroke lies inside the given rectangle (CSS border)
+DUI_STROKE_CENTER = 1        # centred on the rectangle's edge
+DUI_STROKE_OUTSIDE = 2       # outside the rectangle (CSS outline, a ring)
+
+DUI_CAP_BUTT = 0
+DUI_CAP_ROUND = 1
+
+DUI_PAINT_BLUR_MAX = 51200   # largest shadow blur radius: 200 px
+
+# --- ONO-0444: transform command and radial gradients ---
+# Draw-list command kind 13 (it lives here, not in dui_types, because the
+# painter is what executes it): the affine transform in force for the
+# commands that follow, until the next XFORM. Record: x, y, w, h = the
+# device-space clip that was in force where the outermost transform began
+# (clips set under a transform are mapped through it and intersected with
+# this), color = 0, p1 = offset in `ext` of 12 ints - the matrix a, b, c, d
+# (16.16), e, f (24.8 pixels): x' = a x + c y + e, y' = b x + d y + f, then
+# its inverse in the same layout - or 0 for the identity. DESIGN.md 3.13.
+DUI_CMD_XFORM = 13
+# A gradient block whose angle is this value is a radial gradient: an ellipse
+# centred on the gradient box that reaches its corners (CSS farthest-corner).
+DUI_GRAD_RADIAL = 1073741824
+# --- end ONO-0444 ---
+
+_DP_D90 = 23040
+_DP_D180 = 46080
+_DP_D270 = 69120
+_DP_D360 = 92160
+# 32 * (180 * 256 / pi)^2: an arc of `span` (24.8 degrees) and radius `r`
+# (24.8 px) needs n segments with n^2 >= span^2 * r / _DP_ARC_K to stay within
+# 1/64 px of the true curve (the chord error of a step t is r t^2 / 8).
+_DP_ARC_K = 6884545120
+_DP_SHADOW_POOL_MAX = 4000000
+_DP_SHADOW_KEY = 16          # ints per shadow cache entry
+
+
+class DuiPainter:
+    # Target size and clip rectangle (whole pixels, half-open).
+    w: int
+    h: int
+    cx0: int
+    cy0: int
+    cx1: int
+    cy1: int
+    dst_alpha: bool          # False: destination is opaque, result alpha is 255
+    # Paint source.
+    pmode: int               # 0 = solid colour, 1 = linear gradient (armed for one shape)
+    prgb: int                # solid colour, 0x00RRGGBB
+    pa: int                  # opacity 0..255
+    g_lut: list[int]         # gradient colours, g_n + 1 entries
+    g_n: int
+    g_sx: int                # LUT index step per pixel in x, 12.20
+    g_sy: int
+    g_t0: int                # LUT index of pixel (0, 0), 12.20, rounding included
+    g_opaque: bool           # every stop has alpha 255
+    # Sparse coverage cells of the shape being drawn.
+    row_head: list[int]      # first cell of each row ry0..ry1-1, or -1
+    c_x: list[int]
+    c_cover: list[int]
+    c_area: list[int]
+    c_next: list[int]
+    ncell: int
+    last_row: int
+    last_cell: int
+    ry0: int
+    ry1: int
+    # Outline being built.
+    p_sx: int
+    p_sy: int
+    p_x: int
+    p_y: int
+    # Where coverage goes: 0 = blended into the pixels, 1 = max() into `mask`.
+    emode: int
+    mask: list[int]          # m_w * m_h coverage values 0..255
+    m_x0: int
+    m_y0: int
+    m_w: int
+    m_h: int
+    sin_tab: list[int]       # sin(0..90 degrees) * 65536
+    # Results of helpers that return several values.
+    q_tl: int
+    q_tr: int
+    q_br: int
+    q_bl: int
+    k_d1: int                # shadow kernel: three odd box widths ...
+    k_d2: int
+    k_d3: int
+    k_w: int                 # ... and the side weight of a final 3-tap pass, 0.16
+    # Shadow work buffers and cache.
+    ba: list[int]
+    bb: list[int]
+    sh_keys: list[int]
+    sh_pool: list[int]
+    sh_hits: int
+    sh_misses: int
+    sh_reduce: bool          # nine-slice reduction of shadow masks (on; tests switch it off)
+    oc_ax0: int              # region a shadow may skip because an opaque box covers it
+    oc_ax1: int
+    oc_ay0: int
+    oc_ay1: int
+    oc_bx0: int
+    oc_bx1: int
+    oc_by0: int
+    oc_by1: int
+    # Scratch points.
+    t_x: list[int]
+    t_y: list[int]
+    t_n: int
+    # --- ONO-0444: transform ---
+    xf_on: bool              # outlines, their boxes and gradients are mapped through the matrix
+    xf_a: int                # local 24.8 -> device 24.8: x' = (a x + c y) / 65536 + e
+    xf_b: int
+    xf_c: int
+    xf_d: int
+    xf_e: int
+    xf_f: int
+    xf_ia: int               # the inverse, same layout
+    xf_ib: int
+    xf_ic: int
+    xf_id: int
+    xf_ie: int
+    xf_if: int
+    xf_scale: int            # sqrt(|det|), 16.16: how much lengths grow on average
+    xb_x0: int               # result of _dp_xf_box
+    xb_y0: int
+    xb_x1: int
+    xb_y1: int
+    g_rad: bool              # the armed gradient is radial
+    g_cx: int                # radial: centre, device 16.16 px; inverse radii 2^32 / r (r in 16.16 px)
+    g_cy: int
+    g_irx: int
+    g_iry: int
+    # --- end ONO-0444 ---
+
+    def __init__(self):
+        # --- ONO-0444 ---
+        self.xf_on = False
+        self.xf_a = 65536
+        self.xf_b = 0
+        self.xf_c = 0
+        self.xf_d = 65536
+        self.xf_e = 0
+        self.xf_f = 0
+        self.xf_ia = 65536
+        self.xf_ib = 0
+        self.xf_ic = 0
+        self.xf_id = 65536
+        self.xf_ie = 0
+        self.xf_if = 0
+        self.xf_scale = 65536
+        self.xb_x0 = 0
+        self.xb_y0 = 0
+        self.xb_x1 = 0
+        self.xb_y1 = 0
+        self.g_rad = False
+        self.g_cx = 0
+        self.g_cy = 0
+        self.g_irx = 0
+        self.g_iry = 0
+        # --- end ONO-0444 ---
+        self.w = 0
+        self.h = 0
+        self.cx0 = 0
+        self.cy0 = 0
+        self.cx1 = 0
+        self.cy1 = 0
+        self.dst_alpha = False
+        self.pmode = 0
+        self.prgb = 0
+        self.pa = 255
+        self.g_lut = []
+        self.g_n = 0
+        self.g_sx = 0
+        self.g_sy = 0
+        self.g_t0 = 0
+        self.g_opaque = True
+        self.row_head = []
+        self.c_x = []
+        self.c_cover = []
+        self.c_area = []
+        self.c_next = []
+        self.ncell = 0
+        self.last_row = -1
+        self.last_cell = 0
+        self.ry0 = 0
+        self.ry1 = 0
+        self.p_sx = 0
+        self.p_sy = 0
+        self.p_x = 0
+        self.p_y = 0
+        self.emode = 0
+        self.mask = []
+        self.m_x0 = 0
+        self.m_y0 = 0
+        self.m_w = 0
+        self.m_h = 0
+        self.sin_tab = []
+        self.q_tl = 0
+        self.q_tr = 0
+        self.q_br = 0
+        self.q_bl = 0
+        self.k_d1 = 1
+        self.k_d2 = 1
+        self.k_d3 = 1
+        self.k_w = 0
+        self.ba = []
+        self.bb = []
+        self.sh_keys = []
+        self.sh_pool = []
+        self.sh_hits = 0
+        self.sh_misses = 0
+        self.sh_reduce = True
+        self.oc_ax0 = 0
+        self.oc_ax1 = 0
+        self.oc_ay0 = 0
+        self.oc_ay1 = 0
+        self.oc_bx0 = 0
+        self.oc_bx1 = 0
+        self.oc_by0 = 0
+        self.oc_by1 = 0
+        self.t_x = []
+        self.t_y = []
+        self.t_n = 0
+
+
+# ------------------------------------------------------------------ colours ---
+
+def dui_rgb(r: int, g: int, b: int) -> int:
+    """Opaque colour from 0..255 channels."""
+    return 0xFF000000 | (r << 16) | (g << 8) | b
+
+
+def dui_rgba(r: int, g: int, b: int, a: int) -> int:
+    """Colour from 0..255 channels and a 0..255 alpha (straight alpha)."""
+    return (a << 24) | (r << 16) | (g << 8) | b
+
+
+def dui_color_with_alpha(color: int, a: int) -> int:
+    """`color` with its alpha replaced by `a` (0..255)."""
+    return (a << 24) | (color & 0xFFFFFF)
+
+
+def dui_color_tint(color: int, permille: int) -> int:
+    """`color` at alpha `permille` / 1000, rounded: the app's `alpha(c, a)` and
+    `tint(a)`. 80 -> 0x14, 100 -> 0x1A, 140 -> 0x24, 160 -> 0x29, 240 -> 0x3D,
+    280 -> 0x47, 320 -> 0x52. The alpha `color` already has is ignored."""
+    a = (255 * permille + 500) // 1000
+    if a < 0:
+        a = 0
+    if a > 255:
+        a = 255
+    return (a << 24) | (color & 0xFFFFFF)
+
+
+def dui_color_fade(color: int, permille: int) -> int:
+    """`color` with its alpha multiplied by `permille` / 1000 (a disabled
+    control is its normal colour faded to 500, a disabled menu row to 400)."""
+    a = (((color >> 24) & 255) * permille + 500) // 1000
+    if a < 0:
+        a = 0
+    if a > 255:
+        a = 255
+    return (a << 24) | (color & 0xFFFFFF)
+
+
+def dui_color_mix(c0: int, c1: int, t: int) -> int:
+    """Per-channel interpolation from `c0` (t = 0) to `c1` (t = 256), alpha
+    included, on the stored values (animated colour changes)."""
+    u = 256 - t
+    a = (((c0 >> 24) & 255) * u + ((c1 >> 24) & 255) * t + 128) >> 8
+    r = (((c0 >> 16) & 255) * u + ((c1 >> 16) & 255) * t + 128) >> 8
+    g = (((c0 >> 8) & 255) * u + ((c1 >> 8) & 255) * t + 128) >> 8
+    b = ((c0 & 255) * u + (c1 & 255) * t + 128) >> 8
+    return (a << 24) | (r << 16) | (g << 8) | b
+
+
+def dui_color_over(dst: int, src: int) -> int:
+    """Straight-alpha source-over of `src` on `dst`, both 0xAARRGGBB."""
+    sa = (src >> 24) & 255
+    if sa == 0:
+        return dst
+    if sa == 255:
+        return src
+    da = (dst >> 24) & 255
+    na = 255 - sa
+    if da == 255:
+        r = (((src >> 16) & 255) * sa + ((dst >> 16) & 255) * na + 127) // 255
+        g = (((src >> 8) & 255) * sa + ((dst >> 8) & 255) * na + 127) // 255
+        b = ((src & 255) * sa + (dst & 255) * na + 127) // 255
+        return 0xFF000000 | (r << 16) | (g << 8) | b
+    t = da * na                          # destination weight, scaled by 255
+    oa = sa * 255 + t                    # result alpha, scaled by 255
+    if oa == 0:
+        return 0
+    half = oa // 2
+    r = (((src >> 16) & 255) * sa * 255 + ((dst >> 16) & 255) * t + half) // oa
+    g = (((src >> 8) & 255) * sa * 255 + ((dst >> 8) & 255) * t + half) // oa
+    b = ((src & 255) * sa * 255 + (dst & 255) * t + half) // oa
+    a = (oa + 127) // 255
+    return (a << 24) | (r << 16) | (g << 8) | b
+
+
+# --------------------------------------------------------------------- math ---
+
+def dui_paint_isqrt(n: int) -> int:
+    """floor(sqrt(n)) for n >= 0."""
+    if n <= 0:
+        return 0
+    x = 1
+    while x * x < n:
+        x = x * 2
+    y = (x + n // x) // 2
+    while y < x:
+        x = y
+        y = (x + n // x) // 2
+    return x
+
+
+def _dp_init_trig(pt: DuiPainter):
+    t: list[int] = [0, 1144, 2287, 3430, 4572, 5712, 6850, 7987, 9121, 10252, 11380, 12505, 13626, 14742, 15855, 16962, 18064, 19161, 20252, 21336, 22415, 23486, 24550, 25607, 26656, 27697, 28729, 29753, 30767, 31772, 32768, 33754, 34729, 35693, 36647, 37590, 38521, 39441, 40348, 41243, 42126, 42995, 43852, 44695, 45525, 46341, 47143, 47930, 48703, 49461, 50203, 50931, 51643, 52339, 53020, 53684, 54332, 54963, 55578, 56175, 56756, 57319, 57865, 58393, 58903, 59396, 59870, 60326, 60764, 61183, 61584, 61966, 62328, 62672, 62997, 63303, 63589, 63856, 64104, 64332, 64540, 64729, 64898, 65048, 65177, 65287, 65376, 65446, 65496, 65526, 65536, 65536]
+    pt.sin_tab = t
+
+
+def dui_paint_sin(pt: DuiPainter, a: int) -> int:
+    """sin(a) * 65536 for `a` in 24.8 degrees (any range). Exact at multiples
+    of 90 degrees; elsewhere a whole-degree table with linear interpolation
+    (error below 3 / 65536)."""
+    if len(pt.sin_tab) == 0:
+        _dp_init_trig(pt)
+    a = a % _DP_D360
+    if a < 0:
+        a += _DP_D360
+    neg = False
+    if a >= _DP_D180:
+        a -= _DP_D180
+        neg = True
+    if a > _DP_D90:
+        a = _DP_D180 - a
+    i = a >> 8
+    f = a & 255
+    v = pt.sin_tab[i]
+    if f != 0:
+        v += ((pt.sin_tab[i + 1] - v) * f + 128) >> 8
+    if neg:
+        return 0 - v
+    return v
+
+
+def dui_paint_cos(pt: DuiPainter, a: int) -> int:
+    """cos(a) * 65536 for `a` in 24.8 degrees."""
+    return dui_paint_sin(pt, a + _DP_D90)
+
+
+def _dp_r16(v: int) -> int:
+    """v / 65536 rounded to nearest, halves away from zero (so that mirrored
+    shapes get mirrored coordinates)."""
+    if v >= 0:
+        return (v + 32768) >> 16
+    return 0 - ((32768 - v) >> 16)
+
+
+def _dp_rdiv(a: int, b: int) -> int:
+    """a / b rounded to nearest, halves away from zero; b > 0."""
+    if a >= 0:
+        return (2 * a + b) // (2 * b)
+    return 0 - ((b - 2 * a) // (2 * b))
+
+
+# ------------------------------------------------------------------- target ---
+
+def dui_paint_pixels(w: int, h: int, color: int) -> list[int]:
+    """A new w x h pixel list filled with `color`."""
+    p: list[int] = []
+    n = w * h
+    i = 0
+    while i < n:
+        p.append(color)
+        i += 1
+    return p
+
+
+def dui_paint_target(pt: DuiPainter, w: int, h: int):
+    """Describe the pixel list the next calls draw into (w x h pixels) and
+    reset the clip rectangle to all of it."""
+    if len(pt.sin_tab) == 0:
+        _dp_init_trig(pt)
+    pt.w = w
+    pt.h = h
+    pt.cx0 = 0
+    pt.cy0 = 0
+    pt.cx1 = w
+    pt.cy1 = h
+    pt.pmode = 0
+    pt.emode = 0
+
+
+def dui_paint_clip(pt: DuiPainter, x: int, y: int, w: int, h: int):
+    """Set the clip rectangle (whole pixels), intersected with the target."""
+    x0 = x
+    y0 = y
+    x1 = x + w
+    y1 = y + h
+    if x0 < 0:
+        x0 = 0
+    if y0 < 0:
+        y0 = 0
+    if x1 > pt.w:
+        x1 = pt.w
+    if y1 > pt.h:
+        y1 = pt.h
+    if x1 < x0:
+        x1 = x0
+    if y1 < y0:
+        y1 = y0
+    pt.cx0 = x0
+    pt.cy0 = y0
+    pt.cx1 = x1
+    pt.cy1 = y1
+
+
+def dui_paint_clip_reset(pt: DuiPainter):
+    pt.cx0 = 0
+    pt.cy0 = 0
+    pt.cx1 = pt.w
+    pt.cy1 = pt.h
+
+
+def dui_paint_clear(pt: DuiPainter, pix: list[int], color: int):
+    """Store `color` in every pixel of the clip rectangle (no blending)."""
+    y = pt.cy0
+    while y < pt.cy1:
+        i = y * pt.w + pt.cx0
+        end = y * pt.w + pt.cx1
+        while i < end:
+            pix[i] = color
+            i += 1
+        y += 1
+
+
+# -------------------------------------------------------------- paint source ---
+
+def _dp_set_color(pt: DuiPainter, color: int):
+    pt.prgb = color & 0xFFFFFF
+    pt.pa = (color >> 24) & 255
+
+
+def _dp_lerp_color(c0: int, c1: int, f: int) -> int:
+    """Colour between two stops at f / 65536, interpolated on premultiplied
+    values as CSS gradients are."""
+    u = 65536 - f
+    a0 = (c0 >> 24) & 255
+    a1 = (c1 >> 24) & 255
+    aa = a0 * u + a1 * f
+    if aa <= 0:
+        return 0
+    half = aa // 2
+    r = (((c0 >> 16) & 255) * a0 * u + ((c1 >> 16) & 255) * a1 * f + half) // aa
+    g = (((c0 >> 8) & 255) * a0 * u + ((c1 >> 8) & 255) * a1 * f + half) // aa
+    b = ((c0 & 255) * a0 * u + (c1 & 255) * a1 * f + half) // aa
+    a = (aa + 32768) >> 16
+    return (a << 24) | (r << 16) | (g << 8) | b
+
+
+def dui_paint_gradient(pt: DuiPainter, bx: int, by: int, bw: int, bh: int, deg: int, pos: list[int], cols: list[int]):
+    """Arm a CSS `linear-gradient(deg, stops)` for the NEXT shape drawn; after
+    that shape the painter is back to solid colours.
+
+    (bx, by, bw, bh) is the gradient box in 24.8, normally the rectangle of
+    the element; the shape itself may be anything and may extend beyond the
+    box (the end colours continue). `deg` is the CSS angle in 24.8 degrees:
+    0 points up, 90 right, 180 down. As in CSS the gradient line passes
+    through the centre of the box and is long enough for the first and last
+    colours to reach the corners. `pos` are the stop positions, 0..65536 along
+    that line, in non-decreasing order; `cols` the stop colours. Colours are
+    interpolated premultiplied, on the stored sRGB values. The `color`
+    argument of the shape supplies only an opacity (its alpha) while a
+    gradient is armed; pass 0xFFFFFFFF for none.
+
+    The colours come from a table of 256 entries along the line (1024 when
+    the line is longer than 384 px), so a hard stop is placed to within one
+    table step."""
+    m = len(pos)
+    if m == 0 or len(cols) < m:
+        return
+    s = dui_paint_sin(pt, deg)
+    c = dui_paint_cos(pt, deg)
+    asn = s
+    if asn < 0:
+        asn = 0 - asn
+    acs = c
+    if acs < 0:
+        acs = 0 - acs
+    ll = bw * asn + bh * acs             # line length, px * 2^24
+    n = 256
+    if (ll >> 24) > 384:
+        n = 1024
+    k = (n - 1) << 20
+    if ll <= 0:
+        pt.g_sx = 0
+        pt.g_sy = 0
+        pt.g_t0 = k
+    else:
+        sx = (s * 256 * k) // ll
+        sy = ((0 - c) * 256 * k) // ll
+        mx = bx + bw // 2
+        my = by + bh // 2
+        pt.g_sx = sx
+        pt.g_sy = sy
+        pt.g_t0 = ((128 - mx) * sx + (128 - my) * sy) // 256 + k // 2 + 524288
+    # Colour table: entry i is the colour at i / (n - 1) of the line.
+    opaque = True
+    j = 0
+    while j < m:
+        if ((cols[j] >> 24) & 255) != 255:
+            opaque = False
+        j += 1
+    have = len(pt.g_lut)
+    seg = 0
+    i = 0
+    while i <= n:
+        t = 65536
+        if i < n - 1:
+            t = (i * 65536) // (n - 1)
+        while seg + 1 < m and t >= pos[seg + 1]:
+            seg += 1
+        col = cols[seg]
+        if t < pos[0]:
+            col = cols[0]
+        elif seg + 1 < m:
+            span = pos[seg + 1] - pos[seg]
+            if span > 0:
+                col = _dp_lerp_color(cols[seg], cols[seg + 1], ((t - pos[seg]) * 65536) // span)
+        if i < have:
+            pt.g_lut[i] = col
+        else:
+            pt.g_lut.append(col)
+        i += 1
+    pt.g_n = n
+    pt.g_opaque = opaque
+    pt.pmode = 1
+    # --- ONO-0444: a gradient under a transform ---
+    # The table index is an affine function of the LOCAL pixel position; with
+    # a transform in force the pixels being filled are device pixels, so the
+    # function is rewritten in device terms through the inverse matrix. The
+    # result is exact: a rotated box carries its gradient with it.
+    pt.g_rad = False
+    if pt.xf_on:
+        lsx = pt.g_sx
+        lsy = pt.g_sy
+        kx = (pt.xf_ia + pt.xf_ic) // 2 + pt.xf_ie * 256 - 32768
+        ky = (pt.xf_ib + pt.xf_id) // 2 + pt.xf_if * 256 - 32768
+        pt.g_t0 = pt.g_t0 + ((lsx * kx + lsy * ky) >> 16)
+        pt.g_sx = (lsx * pt.xf_ia + lsy * pt.xf_ib) >> 16
+        pt.g_sy = (lsx * pt.xf_ic + lsy * pt.xf_id) >> 16
+    # --- end ONO-0444 ---
+
+
+# --- ONO-0444: transform and radial gradient ---
+
+def dui_paint_xform(pt: DuiPainter, a: int, b: int, c: int, d: int, e: int, f: int, ia: int, ib: int, ic: int, jd: int, ie: int, jf: int):
+    """Map every outline drawn from now on through the affine matrix
+    x' = (a x + c y) / 65536 + e, y' = (b x + d y) / 65536 + f (a..d 16.16,
+    e, f and the coordinates 24.8), until `dui_paint_xform_reset`. The second
+    six values are the inverse matrix in the same layout (the caller has it;
+    gradients need it). What follows the matrix: every shape that is built as
+    an outline (rectangles, rounded rectangles, strokes, ellipses, arcs,
+    sweeps, lines, polylines, polygons) and linear / radial gradients.
+    Shadows are blurred masks and are NOT mapped here: the rasterizer
+    (dui_raster) re-derives or resamples them."""
+    pt.xf_a = a
+    pt.xf_b = b
+    pt.xf_c = c
+    pt.xf_d = d
+    pt.xf_e = e
+    pt.xf_f = f
+    pt.xf_ia = ia
+    pt.xf_ib = ib
+    pt.xf_ic = ic
+    pt.xf_id = jd
+    pt.xf_ie = ie
+    pt.xf_if = jf
+    det = a * d - b * c
+    if det < 0:
+        det = 0 - det
+    pt.xf_scale = dui_paint_isqrt(det)
+    pt.xf_on = True
+
+
+def dui_paint_xform_reset(pt: DuiPainter):
+    """Back to drawing in device coordinates."""
+    pt.xf_on = False
+    pt.xf_scale = 65536
+
+
+def dui_paint_xform_enable(pt: DuiPainter, on: bool):
+    """Suspend (False) or resume (True) the matrix set by `dui_paint_xform`
+    without forgetting it."""
+    pt.xf_on = on
+
+
+def _dp_xf_box(pt: DuiPainter, bx0: int, by0: int, bx1: int, by1: int):
+    """Bounding box (24.8) of the transformed box, into xb_*."""
+    a = pt.xf_a
+    b = pt.xf_b
+    c = pt.xf_c
+    d = pt.xf_d
+    x0 = (a * bx0 + c * by0) >> 16
+    y0 = (b * bx0 + d * by0) >> 16
+    x1 = x0
+    y1 = y0
+    k = 1
+    while k < 4:
+        px = bx1
+        py = by0
+        if k == 2:
+            py = by1
+        elif k == 3:
+            px = bx0
+            py = by1
+        tx = (a * px + c * py) >> 16
+        ty = (b * px + d * py) >> 16
+        if tx < x0:
+            x0 = tx
+        if tx > x1:
+            x1 = tx
+        if ty < y0:
+            y0 = ty
+        if ty > y1:
+            y1 = ty
+        k += 1
+    pt.xb_x0 = x0 + pt.xf_e - 2
+    pt.xb_y0 = y0 + pt.xf_f - 2
+    pt.xb_x1 = x1 + pt.xf_e + 2
+    pt.xb_y1 = y1 + pt.xf_f + 2
+
+
+def dui_paint_gradient_radial(pt: DuiPainter, bx: int, by: int, bw: int, bh: int, pos: list[int], cols: list[int]):
+    """Arm a radial gradient for the NEXT shape: the first stop at the centre
+    of the box (bx, by, bw, bh), the last on the ellipse through its corners
+    (CSS `radial-gradient(ellipse farthest-corner, ...)`; a square box gives
+    a circle). Stops and opacity as for `dui_paint_gradient`. One integer
+    square root per pixel (seeded from the previous pixel), so it costs
+    several times a linear gradient."""
+    dui_paint_gradient(pt, bx, by, bw, bh, 0, pos, cols)
+    if pt.pmode != 1:
+        return
+    rx = (bw * 46341) >> 8               # (bw / 2) * sqrt(2), 16.16 px
+    ry = (bh * 46341) >> 8
+    if rx < 65536:
+        rx = 65536
+    if ry < 65536:
+        ry = 65536
+    pt.g_cx = (bx + bw // 2) * 256
+    pt.g_cy = (by + bh // 2) * 256
+    pt.g_irx = 4294967296 // rx
+    pt.g_iry = 4294967296 // ry
+    pt.g_rad = True
+
+
+def _dp_span_radial(pt: DuiPainter, pix: list[int], y: int, x0: int, x1: int, cov: int):
+    a = pt.pa
+    if cov < 255:
+        a = (a * cov + 127) // 255
+    if a == 0:
+        return
+    # Local position of the first pixel's centre, 16.16 px, and its step.
+    lx = x0 * 65536 + 32768
+    ly = y * 65536 + 32768
+    sx = 65536
+    sy = 0
+    if pt.xf_on:
+        cx = x0 * 256 + 128
+        cy = y * 256 + 128
+        lx = pt.xf_ia * cx + pt.xf_ic * cy
+        ly = pt.xf_ib * cx + pt.xf_id * cy
+        lx = (lx >> 8) + pt.xf_ie * 256
+        ly = (ly >> 8) + pt.xf_if * 256
+        sx = pt.xf_ia
+        sy = pt.xf_ib
+    nmax = pt.g_n - 1
+    i = y * pt.w + x0
+    end = i + (x1 - x0)
+    dprev = -1
+    while i < end:
+        nx = ((lx - pt.g_cx) * pt.g_irx) >> 16
+        ny = ((ly - pt.g_cy) * pt.g_iry) >> 16
+        v = nx * nx + ny * ny
+        dd = dprev
+        if dd < 0:
+            dd = dui_paint_isqrt(v)      # the span's first pixel: a full root
+        else:
+            if dd < 256:
+                dd = 256
+            dd = (dd + v // dd) // 2     # then Newton from the neighbour's
+            dd = (dd + v // dd) // 2
+        dprev = dd
+        k = (dd * nmax + 32768) >> 16
+        if k > nmax:
+            k = nmax
+        c = pt.g_lut[k]
+        ca = (c >> 24) & 255
+        if a != 255:
+            ca = (ca * a + 127) // 255
+        if ca == 255:
+            pix[i] = 0xFF000000 | (c & 0xFFFFFF)
+        elif ca != 0:
+            d = pix[i]
+            na = 255 - ca
+            r = (((c >> 16) & 255) * ca + ((d >> 16) & 255) * na + 127) // 255
+            g = (((c >> 8) & 255) * ca + ((d >> 8) & 255) * na + 127) // 255
+            bl = ((c & 255) * ca + (d & 255) * na + 127) // 255
+            pix[i] = 0xFF000000 | (r << 16) | (g << 8) | bl
+        lx += sx
+        ly += sy
+        i += 1
+
+# --- end ONO-0444 ---
+
+
+def dui_paint_gradient2(pt: DuiPainter, bx: int, by: int, bw: int, bh: int, deg: int, c0: int, c1: int):
+    """`dui_paint_gradient` with two stops: `c0` at the start of the line,
+    `c1` at its end."""
+    p: list[int] = [0, 65536]
+    q: list[int] = [c0, c1]
+    dui_paint_gradient(pt, bx, by, bw, bh, deg, p, q)
+
+
+def dui_paint_solid(pt: DuiPainter):
+    """Disarm a gradient that was armed and not used."""
+    pt.pmode = 0
+
+
+# ------------------------------------------------------------ span blending ---
+
+def _dp_span_solid(pt: DuiPainter, pix: list[int], y: int, x0: int, x1: int, cov: int):
+    """Blend the solid paint with coverage `cov` (1..255) over the pixels
+    [x0, x1) of row y. The caller has clipped."""
+    a = pt.pa
+    if cov < 255:
+        a = (a * cov + 127) // 255
+    if a == 0:
+        return
+    i = y * pt.w + x0
+    end = i + (x1 - x0)
+    rgb = pt.prgb
+    if pt.dst_alpha:
+        src = (a << 24) | rgb
+        while i < end:
+            d = pix[i]
+            v = dui_color_over(d, src)
+            pix[i] = v
+            i += 1
+        return
+    if a == 255:
+        c = 0xFF000000 | rgb
+        while i < end:
+            pix[i] = c
+            i += 1
+        return
+    na = 255 - a
+    pr = ((rgb >> 16) & 255) * a + 127
+    pg = ((rgb >> 8) & 255) * a + 127
+    pb = (rgb & 255) * a + 127
+    while i < end:
+        d = pix[i]
+        r = (pr + ((d >> 16) & 255) * na) // 255
+        g = (pg + ((d >> 8) & 255) * na) // 255
+        b = (pb + (d & 255) * na) // 255
+        pix[i] = 0xFF000000 | (r << 16) | (g << 8) | b
+        i += 1
+
+
+def _dp_grad_fill(pix: list[int], lut: list[int], i: int, end: int, t: int, sx: int):
+    while i < end:
+        pix[i] = lut[t >> 20]
+        t += sx
+        i += 1
+
+
+def _dp_grad_blend(pix: list[int], lut: list[int], i: int, end: int, t: int, sx: int, nmax: int, a: int, dst_alpha: bool):
+    while i < end:
+        k = t >> 20
+        if k < 0:
+            k = 0
+        elif k > nmax:
+            k = nmax
+        c = lut[k]
+        ca = (c >> 24) & 255
+        if a != 255:
+            ca = (ca * a + 127) // 255
+        if ca != 0:
+            if dst_alpha:
+                d = pix[i]
+                v = dui_color_over(d, (ca << 24) | (c & 0xFFFFFF))
+                pix[i] = v
+            elif ca == 255:
+                pix[i] = 0xFF000000 | (c & 0xFFFFFF)
+            else:
+                d = pix[i]
+                na = 255 - ca
+                r = (((c >> 16) & 255) * ca + ((d >> 16) & 255) * na + 127) // 255
+                g = (((c >> 8) & 255) * ca + ((d >> 8) & 255) * na + 127) // 255
+                b = ((c & 255) * ca + (d & 255) * na + 127) // 255
+                pix[i] = 0xFF000000 | (r << 16) | (g << 8) | b
+        t += sx
+        i += 1
+
+
+def _dp_span_grad(pt: DuiPainter, pix: list[int], y: int, x0: int, x1: int, cov: int):
+    a = pt.pa
+    if cov < 255:
+        a = (a * cov + 127) // 255
+    if a == 0:
+        return
+    i = y * pt.w + x0
+    end = i + (x1 - x0)
+    sx = pt.g_sx
+    t = pt.g_t0 + x0 * sx + y * pt.g_sy
+    nmax = pt.g_n - 1
+    if a == 255 and pt.g_opaque and not pt.dst_alpha:
+        tl = t + (x1 - 1 - x0) * sx
+        lim = (nmax << 20) + 1048575
+        if t >= 0 and t <= lim and tl >= 0 and tl <= lim:
+            _dp_grad_fill(pix, pt.g_lut, i, end, t, sx)
+            return
+    _dp_grad_blend(pix, pt.g_lut, i, end, t, sx, nmax, a, pt.dst_alpha)
+
+
+def _dp_emit(pt: DuiPainter, pix: list[int], y: int, x0: int, x1: int, cov: int):
+    """Coverage `cov` for the pixels [x0, x1) of row y, inside the clip."""
+    if pt.emode == 1:
+        i = (y - pt.m_y0) * pt.m_w + (x0 - pt.m_x0)
+        end = i + (x1 - x0)
+        while i < end:
+            if pt.mask[i] < cov:
+                pt.mask[i] = cov
+            i += 1
+        return
+    if pt.pmode == 0:
+        _dp_span_solid(pt, pix, y, x0, x1, cov)
+    elif pt.g_rad:                       # --- ONO-0444: radial gradient ---
+        _dp_span_radial(pt, pix, y, x0, x1, cov)
+    else:
+        _dp_span_grad(pt, pix, y, x0, x1, cov)
+
+
+# -------------------------------------------------------------- rasterizer ---
+
+def _dp_begin(pt: DuiPainter, bx0: int, by0: int, bx1: int, by1: int) -> bool:
+    """Start a shape whose outlines lie inside the 24.8 box given. False when
+    the box misses the clip rectangle (nothing to draw)."""
+    # --- ONO-0444: the box of a transformed shape ---
+    if pt.xf_on:
+        _dp_xf_box(pt, bx0, by0, bx1, by1)
+        bx0 = pt.xb_x0
+        by0 = pt.xb_y0
+        bx1 = pt.xb_x1
+        by1 = pt.xb_y1
+    # --- end ONO-0444 ---
+    r0 = by0 >> 8
+    r1 = (by1 + 255) >> 8
+    if r0 < pt.cy0:
+        r0 = pt.cy0
+    if r1 > pt.cy1:
+        r1 = pt.cy1
+    if r1 <= r0:
+        return False
+    if ((bx1 + 255) >> 8) <= pt.cx0:
+        return False
+    if (bx0 >> 8) >= pt.cx1:
+        return False
+    pt.ry0 = r0
+    pt.ry1 = r1
+    n = r1 - r0
+    have = len(pt.row_head)
+    i = 0
+    while i < n:
+        if i < have:
+            pt.row_head[i] = -1
+        else:
+            pt.row_head.append(-1)
+        i += 1
+    pt.ncell = 0
+    pt.last_row = -1
+    return True
+
+
+def _dp_cell(pt: DuiPainter, row: int, ex: int, fx2: int, d: int):
+    """Add a piece to cell `ex` of row `row` (relative to ry0): `d` is its
+    signed height (1/256), `fx2` the sum of its two x offsets in the cell.
+    Cells left of the clip keep only their cover (it carries to the right);
+    cells right of the clip cover nothing that is drawn."""
+    if ex >= pt.cx1:
+        return
+    area = fx2 * d
+    if ex < pt.cx0:
+        ex = pt.cx0 - 1
+        area = 0
+    prev = -1
+    cur = pt.row_head[row]
+    if pt.last_row == row:
+        lc = pt.last_cell
+        lx = pt.c_x[lc]
+        if lx == ex:
+            pt.c_cover[lc] += d
+            pt.c_area[lc] += area
+            return
+        if lx < ex:
+            prev = lc
+            cur = pt.c_next[lc]
+    going = True
+    while going:
+        if cur < 0:
+            going = False
+        elif pt.c_x[cur] < ex:
+            prev = cur
+            cur = pt.c_next[cur]
+        else:
+            going = False
+    pt.last_row = row
+    if cur >= 0:
+        if pt.c_x[cur] == ex:
+            pt.c_cover[cur] += d
+            pt.c_area[cur] += area
+            pt.last_cell = cur
+            return
+    n = pt.ncell
+    if n < len(pt.c_x):
+        pt.c_x[n] = ex
+        pt.c_cover[n] = d
+        pt.c_area[n] = area
+        pt.c_next[n] = cur
+    else:
+        pt.c_x.append(ex)
+        pt.c_cover.append(d)
+        pt.c_area.append(area)
+        pt.c_next.append(cur)
+    if prev < 0:
+        pt.row_head[row] = n
+    else:
+        pt.c_next[prev] = n
+    pt.ncell = n + 1
+    pt.last_cell = n
+
+
+def _dp_row(pt: DuiPainter, row: int, xa: int, fya: int, xb: int, fyb: int, sign: int):
+    """A segment piece inside one pixel row, from (xa, fya) to (xb, fyb);
+    x in 24.8, fy in 0..256 within the row."""
+    if xa > xb:
+        t = xa
+        xa = xb
+        xb = t
+        t = fya
+        fya = fyb
+        fyb = t
+        sign = 0 - sign
+    ex = xa >> 8
+    ex_last = ex
+    if xb > xa:
+        ex_last = (xb - 1) >> 8
+    if ex == ex_last:
+        b = ex << 8
+        _dp_cell(pt, row, ex, (xa - b) + (xb - b), (fyb - fya) * sign)
+        return
+    dxx = xb - xa
+    dyy = fyb - fya
+    cxa = xa
+    cya = fya
+    # Columns left of the clip only pass their cover on: take them in one step.
+    lo = pt.cx0 - 1
+    if ex < lo:
+        cxb = lo << 8
+        if cxb > xb:
+            cxb = xb
+        cyb = fya + ((cxb - xa) * dyy) // dxx
+        d = (cyb - cya) * sign
+        if d != 0:
+            _dp_cell(pt, row, lo, 0, d)
+        cxa = cxb
+        cya = cyb
+        ex = lo
+        if cxa >= xb:
+            return
+    if ex_last >= pt.cx1:
+        ex_last = pt.cx1 - 1             # the rest is right of the clip
+    while ex <= ex_last:
+        b = ex << 8
+        cxb = b + 256
+        cyb = fyb
+        if cxb >= xb:
+            cxb = xb
+        else:
+            cyb = fya + ((cxb - xa) * dyy) // dxx
+        d = (cyb - cya) * sign
+        if d != 0:
+            _dp_cell(pt, row, ex, (cxa - b) + (cxb - b), d)
+        cxa = cxb
+        cya = cyb
+        ex += 1
+
+
+def _dp_line(pt: DuiPainter, x0: int, y0: int, x1: int, y1: int):
+    """Accumulate one straight edge, 24.8 coordinates, y down. Rows outside
+    the shape's row range are skipped without walking them."""
+    # --- ONO-0444: every edge goes through the transform (a shared vertex is
+    # rounded the same way in both of its edges, so outlines stay closed) ---
+    if pt.xf_on:
+        tx = ((pt.xf_a * x0 + pt.xf_c * y0 + 32768) >> 16) + pt.xf_e
+        ty = ((pt.xf_b * x0 + pt.xf_d * y0 + 32768) >> 16) + pt.xf_f
+        x0 = tx
+        y0 = ty
+        tx = ((pt.xf_a * x1 + pt.xf_c * y1 + 32768) >> 16) + pt.xf_e
+        ty = ((pt.xf_b * x1 + pt.xf_d * y1 + 32768) >> 16) + pt.xf_f
+        x1 = tx
+        y1 = ty
+    # --- end ONO-0444 ---
+    if y0 == y1:
+        return
+    sign = 1
+    if y0 > y1:
+        t = x0
+        x0 = x1
+        x1 = t
+        t = y0
+        y0 = y1
+        y1 = t
+        sign = -1
+    ey = y0 >> 8
+    ey_last = (y1 - 1) >> 8
+    if ey_last < pt.ry0 or ey >= pt.ry1:
+        return
+    dx = x1 - x0
+    dy = y1 - y0
+    xa = x0
+    ya = y0
+    if ey < pt.ry0:
+        ey = pt.ry0
+        ya = ey << 8
+        xa = x0 + ((ya - y0) * dx) // dy
+    if ey_last >= pt.ry1:
+        ey_last = pt.ry1 - 1
+    while ey <= ey_last:
+        top = ey << 8
+        yb = top + 256
+        xb = x1
+        if yb >= y1:
+            yb = y1
+        else:
+            xb = x0 + ((yb - y0) * dx) // dy
+        _dp_row(pt, ey - pt.ry0, xa, ya - top, xb, yb - top, sign)
+        xa = xb
+        ya = yb
+        ey += 1
+
+
+def _dp_move(pt: DuiPainter, x: int, y: int):
+    pt.p_sx = x
+    pt.p_sy = y
+    pt.p_x = x
+    pt.p_y = y
+
+
+def _dp_to(pt: DuiPainter, x: int, y: int):
+    _dp_line(pt, pt.p_x, pt.p_y, x, y)
+    pt.p_x = x
+    pt.p_y = y
+
+
+def _dp_close(pt: DuiPainter):
+    _dp_line(pt, pt.p_x, pt.p_y, pt.p_sx, pt.p_sy)
+    pt.p_x = pt.p_sx
+    pt.p_y = pt.p_sy
+
+
+def _dp_arc(pt: DuiPainter, cx: int, cy: int, ux: int, uy: int, vx: int, vy: int, a0: int, a1: int, r: int):
+    """Lines along c + cos(a) * u + sin(a) * v for a from a0 to a1 (24.8
+    degrees), preceded by a line from the current point to the first point.
+    `r` is the radius used to choose the number of segments."""
+    span = a1 - a0
+    if span < 0:
+        span = 0 - span
+    n = 1
+    if pt.xf_on:                         # --- ONO-0444: the radius as drawn ---
+        r = (r * pt.xf_scale) >> 16
+    if r > 0 and span > 0:
+        n = dui_paint_isqrt((span * span * r) // _DP_ARC_K) + 1
+    if n > 1000:
+        n = 1000
+    i = 0
+    while i <= n:
+        a = a0 + _dp_rdiv((a1 - a0) * i, n)
+        c = dui_paint_cos(pt, a)
+        s = dui_paint_sin(pt, a)
+        x = cx + _dp_r16(ux * c) + _dp_r16(vx * s)
+        y = cy + _dp_r16(uy * c) + _dp_r16(vy * s)
+        _dp_to(pt, x, y)
+        i += 1
+
+
+def _dp_sweep(pt: DuiPainter, pix: list[int]):
+    """Turn the accumulated cells into coverage spans, row by row."""
+    nrows = pt.ry1 - pt.ry0
+    cx0 = pt.cx0
+    cx1 = pt.cx1
+    row = 0
+    while row < nrows:
+        c = pt.row_head[row]
+        if c >= 0:
+            y = pt.ry0 + row
+            acc = 0
+            px = cx0
+            while c >= 0:
+                x = pt.c_x[c]
+                if acc != 0 and x > px:
+                    a = acc * 512
+                    if a < 0:
+                        a = 0 - a
+                    v = (a * 255 + 65536) >> 17
+                    if v > 255:
+                        v = 255
+                    if v > 0:
+                        _dp_emit(pt, pix, y, px, x, v)
+                acc += pt.c_cover[c]
+                if x >= cx0:
+                    a = acc * 512 - pt.c_area[c]
+                    if a < 0:
+                        a = 0 - a
+                    v = (a * 255 + 65536) >> 17
+                    if v > 255:
+                        v = 255
+                    if v > 0:
+                        _dp_emit(pt, pix, y, x, x + 1, v)
+                    px = x + 1
+                c = pt.c_next[c]
+            if acc != 0 and px < cx1:
+                a = acc * 512
+                if a < 0:
+                    a = 0 - a
+                v = (a * 255 + 65536) >> 17
+                if v > 255:
+                    v = 255
+                if v > 0:
+                    _dp_emit(pt, pix, y, px, cx1, v)
+        row += 1
+
+
+# ------------------------------------------------------- rounded rectangles ---
+
+def _dp_fit_radii(pt: DuiPainter, w: int, h: int, tl: int, tr: int, br: int, bl: int):
+    """CSS corner overlap rule: when two radii on one side add up to more
+    than the side, all four are scaled by the same factor. Result in q_*."""
+    if tl < 0:
+        tl = 0
+    if tr < 0:
+        tr = 0
+    if br < 0:
+        br = 0
+    if bl < 0:
+        bl = 0
+    fn = 1
+    fd = 1
+    s = tl + tr
+    if s > w and w * fd < fn * s:
+        fn = w
+        fd = s
+    s = bl + br
+    if s > w and w * fd < fn * s:
+        fn = w
+        fd = s
+    s = tl + bl
+    if s > h and h * fd < fn * s:
+        fn = h
+        fd = s
+    s = tr + br
+    if s > h and h * fd < fn * s:
+        fn = h
+        fd = s
+    if fd != 1:
+        tl = (tl * fn) // fd
+        tr = (tr * fn) // fd
+        br = (br * fn) // fd
+        bl = (bl * fn) // fd
+    pt.q_tl = tl
+    pt.q_tr = tr
+    pt.q_br = br
+    pt.q_bl = bl
+
+
+def _dp_rrect_path(pt: DuiPainter, x0: int, y0: int, x1: int, y1: int, tl: int, tr: int, br: int, bl: int, rev: bool):
+    """Outline of a rounded rectangle, clockwise on screen, or the other way
+    round when `rev` (the inner edge of a stroke)."""
+    if not rev:
+        _dp_move(pt, x0 + tl, y0)
+        _dp_to(pt, x1 - tr, y0)
+        if tr > 0:
+            _dp_arc(pt, x1 - tr, y0 + tr, tr, 0, 0, tr, _DP_D270, _DP_D360, tr)
+        _dp_to(pt, x1, y1 - br)
+        if br > 0:
+            _dp_arc(pt, x1 - br, y1 - br, br, 0, 0, br, 0, _DP_D90, br)
+        _dp_to(pt, x0 + bl, y1)
+        if bl > 0:
+            _dp_arc(pt, x0 + bl, y1 - bl, bl, 0, 0, bl, _DP_D90, _DP_D180, bl)
+        _dp_to(pt, x0, y0 + tl)
+        if tl > 0:
+            _dp_arc(pt, x0 + tl, y0 + tl, tl, 0, 0, tl, _DP_D180, _DP_D270, tl)
+        _dp_close(pt)
+    else:
+        _dp_move(pt, x0 + tl, y0)
+        if tl > 0:
+            _dp_arc(pt, x0 + tl, y0 + tl, tl, 0, 0, tl, _DP_D270, _DP_D180, tl)
+        _dp_to(pt, x0, y1 - bl)
+        if bl > 0:
+            _dp_arc(pt, x0 + bl, y1 - bl, bl, 0, 0, bl, _DP_D180, _DP_D90, bl)
+        _dp_to(pt, x1 - br, y1)
+        if br > 0:
+            _dp_arc(pt, x1 - br, y1 - br, br, 0, 0, br, _DP_D90, 0, br)
+        _dp_to(pt, x1, y0 + tr)
+        if tr > 0:
+            _dp_arc(pt, x1 - tr, y0 + tr, tr, 0, 0, tr, _DP_D360, _DP_D270, tr)
+        _dp_close(pt)
+
+
+def _dp_rrect4(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, color: int):
+    if w <= 0 or h <= 0:
+        return
+    if not _dp_begin(pt, x, y, x + w, y + h):
+        return
+    _dp_set_color(pt, color)
+    _dp_fit_radii(pt, w, h, tl, tr, br, bl)
+    _dp_rrect_path(pt, x, y, x + w, y + h, pt.q_tl, pt.q_tr, pt.q_br, pt.q_bl, False)
+    _dp_sweep(pt, pix)
+
+
+def dui_paint_rrect4(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, color: int):
+    """Fill a rounded rectangle with one radius per corner (top-left,
+    top-right, bottom-right, bottom-left). Edges may be fractional."""
+    _dp_rrect4(pt, pix, x, y, w, h, tl, tr, br, bl, color)
+    pt.pmode = 0
+
+
+def dui_paint_rrect(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, r: int, color: int):
+    """Fill a rounded rectangle, the same radius on all corners."""
+    _dp_rrect4(pt, pix, x, y, w, h, r, r, r, r, color)
+    pt.pmode = 0
+
+
+def dui_paint_rect(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, color: int):
+    """Fill a rectangle. Fractional edges cover their pixels in proportion."""
+    _dp_rrect4(pt, pix, x, y, w, h, 0, 0, 0, 0, color)
+    pt.pmode = 0
+
+
+def _dp_grow_radius(r: int, o: int) -> int:
+    """Radius of a corner moved outwards by `o`: a sharp corner stays sharp."""
+    if r <= 0:
+        return 0
+    return r + o
+
+
+def _dp_rrect4_stroke(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, width: int, align: int, color: int):
+    if width <= 0 or w <= 0 or h <= 0:
+        return
+    o = 0
+    if align == DUI_STROKE_CENTER:
+        o = width // 2
+    elif align == DUI_STROKE_OUTSIDE:
+        o = width
+    ox = x - o
+    oy = y - o
+    ow = w + 2 * o
+    oh = h + 2 * o
+    if not _dp_begin(pt, ox, oy, ox + ow, oy + oh):
+        return
+    _dp_set_color(pt, color)
+    _dp_fit_radii(pt, w, h, tl, tr, br, bl)
+    otl = _dp_grow_radius(pt.q_tl, o)
+    otr = _dp_grow_radius(pt.q_tr, o)
+    obr = _dp_grow_radius(pt.q_br, o)
+    obl = _dp_grow_radius(pt.q_bl, o)
+    _dp_rrect_path(pt, ox, oy, ox + ow, oy + oh, otl, otr, obr, obl, False)
+    iw = ow - 2 * width
+    ih = oh - 2 * width
+    if iw > 0 and ih > 0:
+        _dp_fit_radii(pt, iw, ih, otl - width, otr - width, obr - width, obl - width)
+        ix = ox + width
+        iy = oy + width
+        _dp_rrect_path(pt, ix, iy, ix + iw, iy + ih, pt.q_tl, pt.q_tr, pt.q_br, pt.q_bl, True)
+    _dp_sweep(pt, pix)
+
+
+def dui_paint_rrect4_stroke(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, width: int, align: int, color: int):
+    """Stroke the outline of a rounded rectangle `width` wide. `align` is
+    DUI_STROKE_INSIDE (a CSS border), _CENTER or _OUTSIDE (a ring around the
+    rectangle). The inner corner radius is the outer one minus the width. A
+    whole-pixel width on a pixel-aligned rectangle gives hard edges."""
+    _dp_rrect4_stroke(pt, pix, x, y, w, h, tl, tr, br, bl, width, align, color)
+    pt.pmode = 0
+
+
+def dui_paint_rrect_stroke(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, r: int, width: int, align: int, color: int):
+    """`dui_paint_rrect4_stroke` with the same radius on all corners."""
+    _dp_rrect4_stroke(pt, pix, x, y, w, h, r, r, r, r, width, align, color)
+    pt.pmode = 0
+
+
+# ---------------------------------------------------------- circles and arcs ---
+
+def _dp_ellipse_path(pt: DuiPainter, cx: int, cy: int, rx: int, ry: int, rev: bool):
+    r = rx
+    if ry > r:
+        r = ry
+    _dp_move(pt, cx + rx, cy)
+    if rev:
+        _dp_arc(pt, cx, cy, rx, 0, 0, ry, _DP_D360, 0, r)
+    else:
+        _dp_arc(pt, cx, cy, rx, 0, 0, ry, 0, _DP_D360, r)
+    _dp_close(pt)
+
+
+def _dp_ellipse(pt: DuiPainter, pix: list[int], cx: int, cy: int, rx: int, ry: int, color: int):
+    if rx <= 0 or ry <= 0:
+        return
+    if not _dp_begin(pt, cx - rx, cy - ry, cx + rx, cy + ry):
+        return
+    _dp_set_color(pt, color)
+    _dp_ellipse_path(pt, cx, cy, rx, ry, False)
+    _dp_sweep(pt, pix)
+
+
+def dui_paint_ellipse(pt: DuiPainter, pix: list[int], cx: int, cy: int, rx: int, ry: int, color: int):
+    """Fill an ellipse with centre (cx, cy) and radii rx, ry."""
+    _dp_ellipse(pt, pix, cx, cy, rx, ry, color)
+    pt.pmode = 0
+
+
+def dui_paint_circle(pt: DuiPainter, pix: list[int], cx: int, cy: int, r: int, color: int):
+    """Fill a circle."""
+    _dp_ellipse(pt, pix, cx, cy, r, r, color)
+    pt.pmode = 0
+
+
+def _dp_ellipse_stroke(pt: DuiPainter, pix: list[int], cx: int, cy: int, rx: int, ry: int, width: int, color: int):
+    if width <= 0 or rx < 0 or ry < 0:
+        return
+    o = width // 2
+    orx = rx + o
+    ory = ry + o
+    if not _dp_begin(pt, cx - orx, cy - ory, cx + orx, cy + ory):
+        return
+    _dp_set_color(pt, color)
+    _dp_ellipse_path(pt, cx, cy, orx, ory, False)
+    irx = orx - width
+    iry = ory - width
+    if irx > 0 and iry > 0:
+        _dp_ellipse_path(pt, cx, cy, irx, iry, True)
+    _dp_sweep(pt, pix)
+
+
+def dui_paint_ellipse_stroke(pt: DuiPainter, pix: list[int], cx: int, cy: int, rx: int, ry: int, width: int, color: int):
+    """Stroke an ellipse, `width` wide, centred on the outline (the edges are
+    the ellipses with radii +- width / 2, exact for a circle)."""
+    _dp_ellipse_stroke(pt, pix, cx, cy, rx, ry, width, color)
+    pt.pmode = 0
+
+
+def dui_paint_circle_stroke(pt: DuiPainter, pix: list[int], cx: int, cy: int, r: int, width: int, color: int):
+    """Stroke a circle, `width` wide, centred on radius `r`."""
+    _dp_ellipse_stroke(pt, pix, cx, cy, r, r, width, color)
+    pt.pmode = 0
+
+
+def _dp_arc_stroke(pt: DuiPainter, pix: list[int], cx: int, cy: int, r: int, width: int, a0: int, a1: int, cap: int, color: int):
+    if width <= 0 or r < 0:
+        return
+    if a1 < a0:
+        t = a0
+        a0 = a1
+        a1 = t
+    hw = width // 2
+    ro = r + hw
+    ri = ro - width
+    if ri < 0:
+        ri = 0
+    ext = ro + hw + 256
+    if not _dp_begin(pt, cx - ext, cy - ext, cx + ext, cy + ext):
+        return
+    _dp_set_color(pt, color)
+    if a1 - a0 >= _DP_D360:
+        _dp_ellipse_path(pt, cx, cy, ro, ro, False)
+        if ri > 0:
+            _dp_ellipse_path(pt, cx, cy, ri, ri, True)
+        _dp_sweep(pt, pix)
+        return
+    c0 = dui_paint_cos(pt, a0)
+    s0 = dui_paint_sin(pt, a0)
+    c1 = dui_paint_cos(pt, a1)
+    s1 = dui_paint_sin(pt, a1)
+    _dp_move(pt, cx + _dp_r16(ro * c0), cy + _dp_r16(ro * s0))
+    _dp_arc(pt, cx, cy, ro, 0, 0, ro, a0, a1, ro)
+    if cap == DUI_CAP_ROUND:
+        ux = _dp_r16(hw * c1)
+        uy = _dp_r16(hw * s1)
+        _dp_arc(pt, cx + _dp_r16(r * c1), cy + _dp_r16(r * s1), ux, uy, 0 - uy, ux, 0, _DP_D180, hw)
+    if ri > 0:
+        _dp_arc(pt, cx, cy, ri, 0, 0, ri, a1, a0, ri)
+    else:
+        _dp_to(pt, cx, cy)
+    if cap == DUI_CAP_ROUND:
+        ux = _dp_r16(hw * c0)
+        uy = _dp_r16(hw * s0)
+        _dp_arc(pt, cx + _dp_r16(r * c0), cy + _dp_r16(r * s0), ux, uy, 0 - uy, ux, _DP_D180, _DP_D360, hw)
+    _dp_close(pt)
+    _dp_sweep(pt, pix)
+
+
+def dui_paint_arc(pt: DuiPainter, pix: list[int], cx: int, cy: int, r: int, width: int, a0: int, a1: int, cap: int, color: int):
+    """Stroke the part of a circle of radius `r` between the angles a0 and
+    a1 (24.8 degrees, clockwise on screen from the +x axis; 270 degrees is
+    straight up): a ring segment `width` wide. `cap` is DUI_CAP_BUTT or
+    DUI_CAP_ROUND. A sweep of 360 degrees or more is the whole ring."""
+    _dp_arc_stroke(pt, pix, cx, cy, r, width, a0, a1, cap, color)
+    pt.pmode = 0
+
+
+# -------------------------------------------------------- lines and polygons ---
+
+def _dp_capsule(pt: DuiPainter, pix: list[int], x0: int, y0: int, x1: int, y1: int, width: int, cap: int):
+    """Accumulate and sweep one thick line (paint already set)."""
+    dx = x1 - x0
+    dy = y1 - y0
+    ln = dui_paint_isqrt(dx * dx + dy * dy)
+    hw = width // 2
+    if ln == 0:
+        if cap == DUI_CAP_ROUND and hw > 0:
+            if _dp_begin(pt, x0 - hw, y0 - hw, x0 + hw, y0 + hw):
+                _dp_ellipse_path(pt, x0, y0, hw, hw, False)
+                _dp_sweep(pt, pix)
+        return
+    # n = the direction turned a quarter clockwise, half a width long.
+    nx = _dp_rdiv((0 - dy) * width, 2 * ln)
+    ny = _dp_rdiv(dx * width, 2 * ln)
+    bx0 = x0
+    if x1 < bx0:
+        bx0 = x1
+    bx1 = x0
+    if x1 > bx1:
+        bx1 = x1
+    by0 = y0
+    if y1 < by0:
+        by0 = y1
+    by1 = y0
+    if y1 > by1:
+        by1 = y1
+    ext = hw + 256
+    if not _dp_begin(pt, bx0 - ext, by0 - ext, bx1 + ext, by1 + ext):
+        return
+    _dp_move(pt, x0 - nx, y0 - ny)
+    _dp_to(pt, x1 - nx, y1 - ny)
+    if cap == DUI_CAP_ROUND:
+        _dp_arc(pt, x1, y1, 0 - nx, 0 - ny, ny, 0 - nx, 0, _DP_D180, hw)
+    _dp_to(pt, x1 + nx, y1 + ny)
+    _dp_to(pt, x0 + nx, y0 + ny)
+    if cap == DUI_CAP_ROUND:
+        _dp_arc(pt, x0, y0, 0 - nx, 0 - ny, ny, 0 - nx, _DP_D180, _DP_D360, hw)
+    _dp_close(pt)
+    _dp_sweep(pt, pix)
+
+
+def dui_paint_line(pt: DuiPainter, pix: list[int], x0: int, y0: int, x1: int, y1: int, width: int, cap: int, color: int):
+    """A straight line `width` wide from (x0, y0) to (x1, y1), with butt or
+    round caps. The coordinates are the centre line: a 1 px horizontal line
+    that fills pixel row y exactly runs along y + 0.5."""
+    if width > 0:
+        _dp_set_color(pt, color)
+        _dp_capsule(pt, pix, x0, y0, x1, y1, width, cap)
+    pt.pmode = 0
+
+
+def _dp_mask_begin(pt: DuiPainter, bx0: int, by0: int, bx1: int, by1: int) -> bool:
+    """Send coverage to a cleared mask covering the 24.8 box given (clipped)
+    instead of the pixels. False when the box misses the clip rectangle."""
+    # --- ONO-0444: the mask of a transformed polyline ---
+    if pt.xf_on:
+        _dp_xf_box(pt, bx0, by0, bx1, by1)
+        bx0 = pt.xb_x0
+        by0 = pt.xb_y0
+        bx1 = pt.xb_x1
+        by1 = pt.xb_y1
+    # --- end ONO-0444 ---
+    x0 = bx0 >> 8
+    y0 = by0 >> 8
+    x1 = (bx1 + 255) >> 8
+    y1 = (by1 + 255) >> 8
+    if x0 < pt.cx0:
+        x0 = pt.cx0
+    if y0 < pt.cy0:
+        y0 = pt.cy0
+    if x1 > pt.cx1:
+        x1 = pt.cx1
+    if y1 > pt.cy1:
+        y1 = pt.cy1
+    if x1 <= x0 or y1 <= y0:
+        return False
+    pt.m_x0 = x0
+    pt.m_y0 = y0
+    pt.m_w = x1 - x0
+    pt.m_h = y1 - y0
+    n = pt.m_w * pt.m_h
+    have = len(pt.mask)
+    i = 0
+    while i < n:
+        if i < have:
+            pt.mask[i] = 0
+        else:
+            pt.mask.append(0)
+        i += 1
+    pt.emode = 1
+    return True
+
+
+def _dp_mask_flush(pt: DuiPainter, pix: list[int]):
+    """Blend the mask with the current paint and go back to direct drawing."""
+    pt.emode = 0
+    w = pt.m_w
+    y = 0
+    while y < pt.m_h:
+        base = y * w
+        x = 0
+        while x < w:
+            c = pt.mask[base + x]
+            if c == 0:
+                x += 1
+            else:
+                x2 = x + 1
+                going = True
+                while going:
+                    if x2 >= w:
+                        going = False
+                    elif pt.mask[base + x2] != c:
+                        going = False
+                    else:
+                        x2 += 1
+                if pt.pmode == 0:
+                    _dp_span_solid(pt, pix, pt.m_y0 + y, pt.m_x0 + x, pt.m_x0 + x2, c)
+                else:
+                    _dp_span_grad(pt, pix, pt.m_y0 + y, pt.m_x0 + x, pt.m_x0 + x2, c)
+                x = x2
+        y += 1
+
+
+def _dp_polyline(pt: DuiPainter, pix: list[int], xs: list[int], ys: list[int], width: int, closed: bool, color: int):
+    n = len(xs)
+    if len(ys) < n:
+        n = len(ys)
+    if n == 0 or width <= 0:
+        return
+    _dp_set_color(pt, color)
+    if n == 1:
+        _dp_capsule(pt, pix, xs[0], ys[0], xs[0], ys[0], width, DUI_CAP_ROUND)
+        return
+    if n == 2:
+        _dp_capsule(pt, pix, xs[0], ys[0], xs[1], ys[1], width, DUI_CAP_ROUND)
+        return
+    bx0 = xs[0]
+    bx1 = xs[0]
+    by0 = ys[0]
+    by1 = ys[0]
+    i = 1
+    while i < n:
+        if xs[i] < bx0:
+            bx0 = xs[i]
+        if xs[i] > bx1:
+            bx1 = xs[i]
+        if ys[i] < by0:
+            by0 = ys[i]
+        if ys[i] > by1:
+            by1 = ys[i]
+        i += 1
+    ext = width // 2 + 256
+    if not _dp_mask_begin(pt, bx0 - ext, by0 - ext, bx1 + ext, by1 + ext):
+        return
+    i = 0
+    while i + 1 < n:
+        _dp_capsule(pt, pix, xs[i], ys[i], xs[i + 1], ys[i + 1], width, DUI_CAP_ROUND)
+        i += 1
+    if closed:
+        _dp_capsule(pt, pix, xs[n - 1], ys[n - 1], xs[0], ys[0], width, DUI_CAP_ROUND)
+    _dp_mask_flush(pt, pix)
+
+
+def dui_paint_polyline(pt: DuiPainter, pix: list[int], xs: list[int], ys: list[int], width: int, closed: bool, color: int):
+    """A connected run of thick lines through the points (xs[i], ys[i]) with
+    round joins and round caps; `closed` joins the last point to the first.
+    The segments are combined as a union (the maximum of their coverages), so
+    a translucent colour is not doubled where they overlap."""
+    _dp_polyline(pt, pix, xs, ys, width, closed, color)
+    pt.pmode = 0
+    pt.emode = 0
+
+
+def _dp_polygon(pt: DuiPainter, pix: list[int], xs: list[int], ys: list[int], color: int):
+    n = len(xs)
+    if len(ys) < n:
+        n = len(ys)
+    if n < 3:
+        return
+    bx0 = xs[0]
+    bx1 = xs[0]
+    by0 = ys[0]
+    by1 = ys[0]
+    i = 1
+    while i < n:
+        if xs[i] < bx0:
+            bx0 = xs[i]
+        if xs[i] > bx1:
+            bx1 = xs[i]
+        if ys[i] < by0:
+            by0 = ys[i]
+        if ys[i] > by1:
+            by1 = ys[i]
+        i += 1
+    if not _dp_begin(pt, bx0, by0, bx1, by1):
+        return
+    _dp_set_color(pt, color)
+    _dp_move(pt, xs[0], ys[0])
+    i = 1
+    while i < n:
+        _dp_to(pt, xs[i], ys[i])
+        i += 1
+    _dp_close(pt)
+    _dp_sweep(pt, pix)
+
+
+def dui_paint_polygon(pt: DuiPainter, pix: list[int], xs: list[int], ys: list[int], color: int):
+    """Fill the closed polygon through the points (xs[i], ys[i]). Exact for
+    convex and other simple polygons, either orientation. For a polygon that
+    crosses itself the rule is |winding| clamped to 1: lobes of either
+    orientation are filled, a region wound twice the same way is filled once."""
+    _dp_polygon(pt, pix, xs, ys, color)
+    pt.pmode = 0
+
+
+def dui_paint_triangle(pt: DuiPainter, pix: list[int], x0: int, y0: int, x1: int, y1: int, x2: int, y2: int, color: int):
+    """Fill a triangle (arrow heads, chevron wedges)."""
+    bx0 = x0
+    if x1 < bx0:
+        bx0 = x1
+    if x2 < bx0:
+        bx0 = x2
+    bx1 = x0
+    if x1 > bx1:
+        bx1 = x1
+    if x2 > bx1:
+        bx1 = x2
+    by0 = y0
+    if y1 < by0:
+        by0 = y1
+    if y2 < by0:
+        by0 = y2
+    by1 = y0
+    if y1 > by1:
+        by1 = y1
+    if y2 > by1:
+        by1 = y2
+    if _dp_begin(pt, bx0, by0, bx1, by1):
+        _dp_set_color(pt, color)
+        _dp_move(pt, x0, y0)
+        _dp_to(pt, x1, y1)
+        _dp_to(pt, x2, y2)
+        _dp_close(pt)
+        _dp_sweep(pt, pix)
+    pt.pmode = 0
+
+
+# ------------------------------------------- part of a rounded-rect outline ---
+
+def _dp_tpush(pt: DuiPainter, x: int, y: int):
+    n = pt.t_n
+    if n < len(pt.t_x):
+        pt.t_x[n] = x
+        pt.t_y[n] = y
+    else:
+        pt.t_x.append(x)
+        pt.t_y.append(y)
+    pt.t_n = n + 1
+
+
+def _dp_ring_point(pt: DuiPainter, x: int, y: int, w: int, h: int, r: int, hw: int, s: int, first: bool):
+    """Outer and inner edge points of the stroke at distance `s` (24.8 px,
+    0 <= s <= perimeter) along the outline, clockwise from the left end of
+    the top edge. The outer point continues the outline being built, the
+    inner one is pushed on the scratch list."""
+    arc = (r * 102944) >> 16             # quarter-circle length, pi / 2 * r
+    sw = w - 2 * r
+    sh = h - 2 * r
+    ri = r - hw                          # inner corner radius; a sharp inner corner when < 0
+    if ri < 0:
+        ri = 0
+    ox = 0
+    oy = 0
+    ix = 0
+    iy = 0
+    k = 0
+    while k < 8:
+        ln = sw
+        if (k & 1) == 1:
+            ln = arc
+        elif (k & 3) == 2:
+            ln = sh
+        if s <= ln or k == 7:
+            if s > ln:
+                s = ln
+            if k == 0:
+                ox = x + r + s
+                oy = y - hw
+                ix = ox
+                iy = y + hw
+            elif k == 2:
+                ox = x + w + hw
+                oy = y + r + s
+                ix = x + w - hw
+                iy = oy
+            elif k == 4:
+                ox = x + w - r - s
+                oy = y + h + hw
+                ix = ox
+                iy = y + h - hw
+            elif k == 6:
+                ox = x - hw
+                oy = y + h - r - s
+                ix = x + hw
+                iy = oy
+            else:
+                ccx = x + w - r
+                ccy = y + r
+                a0 = _DP_D270
+                if k == 3:
+                    ccy = y + h - r
+                    a0 = 0
+                elif k == 5:
+                    ccx = x + r
+                    ccy = y + h - r
+                    a0 = _DP_D90
+                elif k == 7:
+                    ccx = x + r
+                    a0 = _DP_D180
+                a = a0
+                if arc > 0:
+                    a = a0 + (s * _DP_D90) // arc
+                c = dui_paint_cos(pt, a)
+                sn = dui_paint_sin(pt, a)
+                ox = ccx + _dp_r16((r + hw) * c)
+                oy = ccy + _dp_r16((r + hw) * sn)
+                if r >= hw:
+                    ix = ccx + _dp_r16(ri * c)
+                    iy = ccy + _dp_r16(ri * sn)
+                else:
+                    # the inner edge has a sharp corner here
+                    ix = x + hw
+                    if k == 1 or k == 3:
+                        ix = x + w - hw
+                    iy = y + hw
+                    if k == 3 or k == 5:
+                        iy = y + h - hw
+            k = 8
+        else:
+            s -= ln
+            k += 1
+    # A corner radius smaller than half the width: the inner edge is a plain
+    # rectangle, its sides stop at its corners.
+    if ix < x + hw:
+        ix = x + hw
+    if ix > x + w - hw:
+        ix = x + w - hw
+    if iy < y + hw:
+        iy = y + hw
+    if iy > y + h - hw:
+        iy = y + h - hw
+    if first:
+        _dp_move(pt, ox, oy)
+    else:
+        _dp_to(pt, ox, oy)
+    _dp_tpush(pt, ix, iy)
+
+
+def _dp_rrect_sweep(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, r: int, width: int, t0: int, t1: int, cap: int, color: int):
+    if width <= 0 or w <= 0 or h <= 0:
+        return
+    if t1 < t0:
+        t = t0
+        t0 = t1
+        t1 = t
+    if t1 - t0 >= 65536:
+        _dp_rrect4_stroke(pt, pix, x, y, w, h, r, r, r, r, width, DUI_STROKE_CENTER, color)
+        return
+    if t1 == t0:
+        return
+    if r < 0:
+        r = 0
+    if 2 * r > w:
+        r = w // 2
+    if 2 * r > h:
+        r = h // 2
+    hw = width // 2
+    ext = hw + 256
+    if not _dp_begin(pt, x - ext - hw, y - ext - hw, x + w + ext + hw, y + h + ext + hw):
+        return
+    _dp_set_color(pt, color)
+    arc = (r * 102944) >> 16
+    per = 2 * (w - 2 * r) + 2 * (h - 2 * r) + 4 * arc
+    if per <= 0:
+        return
+    turn = t1 - t0
+    t0 = t0 % 65536
+    if t0 < 0:
+        t0 += 65536
+    t1 = t0 + turn
+    s0 = (t0 * per) >> 16
+    s1 = (t1 * per) >> 16
+    # Sample the outline every `step`: fine enough for the corner arcs.
+    n = dui_paint_isqrt(((_DP_D90 * _DP_D90) * (r + hw)) // _DP_ARC_K) + 1
+    step = per
+    if arc > 0:
+        step = arc // n
+    if step < 64:
+        step = 64
+    pt.t_n = 0
+    s = s0
+    first = True
+    going = True
+    while going:
+        ss = s
+        if ss >= per:
+            ss -= per
+        _dp_ring_point(pt, x, y, w, h, r, hw, ss, first)
+        first = False
+        if s >= s1:
+            going = False
+        else:
+            s += step
+            if s > s1:
+                s = s1
+    # End cap, then the inner edge backwards, then the start cap.
+    n_in = pt.t_n
+    if cap == DUI_CAP_ROUND and n_in > 0:
+        ex = pt.t_x[n_in - 1]
+        ey = pt.t_y[n_in - 1]
+        mx = (pt.p_x + ex) // 2
+        my = (pt.p_y + ey) // 2
+        ux = pt.p_x - mx
+        uy = pt.p_y - my
+        _dp_arc(pt, mx, my, ux, uy, 0 - uy, ux, 0, _DP_D180, hw)
+    i = n_in - 1
+    while i >= 0:
+        _dp_to(pt, pt.t_x[i], pt.t_y[i])
+        i -= 1
+    if cap == DUI_CAP_ROUND and n_in > 0:
+        mx = (pt.p_sx + pt.t_x[0]) // 2
+        my = (pt.p_sy + pt.t_y[0]) // 2
+        ux = pt.p_sx - mx
+        uy = pt.p_sy - my
+        _dp_arc(pt, mx, my, ux, uy, 0 - uy, ux, _DP_D180, _DP_D360, hw)
+    _dp_close(pt)
+    _dp_sweep(pt, pix)
+
+
+def dui_paint_rrect_sweep(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, r: int, width: int, t0: int, t1: int, cap: int, color: int):
+    """Stroke a PART of the outline of a rounded rectangle (radius `r` on all
+    corners), `width` wide and centred on the outline: the moving highlight
+    of a state ring. `t0` and `t1` are positions along the perimeter in
+    1/65536 of a turn, clockwise from the left end of the top edge; t1 may
+    exceed 65536 to run through the start point, and a difference of 65536 or
+    more is the whole ring. `cap` is DUI_CAP_BUTT or DUI_CAP_ROUND."""
+    _dp_rrect_sweep(pt, pix, x, y, w, h, r, width, t0, t1, cap, color)
+    pt.pmode = 0
+
+
+# ------------------------------------------------------------------ shadows ---
+
+def _dp_spread_radius(r: int, spread: int) -> int:
+    """Corner radius of a box shadow's shape (CSS Backgrounds 3): r + spread,
+    reduced smoothly when r < spread so that a sharp corner stays sharp."""
+    if spread <= 0:
+        v = r + spread
+        if v < 0:
+            return 0
+        return v
+    if r >= spread:
+        return r + spread
+    q = (r * 65536) // spread - 65536    # r / spread - 1, in -1..0
+    m3 = (((q * q) >> 16) * q) >> 16
+    return r + (spread * (65536 + m3)) // 65536
+
+
+def _dp_blur_kernel(pt: DuiPainter, blur: int):
+    """Choose the kernel that stands for a Gaussian of sigma = blur / 2 (the
+    CSS definition of a blur radius): three box blurs of odd widths k_d1..3,
+    the widest triple (d, d, d), (d, d, d+2) or (d, d+2, d+2) whose variance
+    does not exceed sigma^2, then a 3-tap pass (k_w, 1 - 2 k_w, k_w) for the
+    remaining variance (side weight at most 1/3)."""
+    if blur > DUI_PAINT_BLUR_MAX:
+        blur = DUI_PAINT_BLUR_MAX
+    v12 = 3 * blur * blur                # 12 * sigma^2 in px^2, scaled by 65536
+    d = 1
+    while 3 * ((d + 2) * (d + 2) - 1) * 65536 <= v12:
+        d += 2
+    s = 3 * (d * d - 1)
+    pt.k_d1 = d
+    pt.k_d2 = d
+    pt.k_d3 = d
+    if (s + 8 * d + 8) * 65536 <= v12:
+        pt.k_d2 = d + 2
+        pt.k_d3 = d + 2
+        s = s + 8 * d + 8
+    elif (s + 4 * d + 4) * 65536 <= v12:
+        pt.k_d3 = d + 2
+        s = s + 4 * d + 4
+    rem = v12 - s * 65536
+    wgt = rem // 24
+    if wgt > 21845:
+        wgt = 21845
+    if rem * 32 < v12:
+        wgt = 0                          # under 3 % of the variance: not worth two passes
+    pt.k_w = wgt
+
+
+def _dp_box_1d(src: list[int], dst: list[int], start: int, stride: int, n: int, half: int):
+    """dst[i] = sum of src[i - half .. i + half] along one row or column of n
+    elements (zero outside), by a sliding window."""
+    s = 0
+    lim = half
+    if lim >= n:
+        lim = n - 1
+    i = start
+    k = 0
+    while k <= lim:
+        s += src[i]
+        i += stride
+        k += 1
+    ia = start + (half + 1) * stride
+    ir = start - half * stride
+    end = start + n * stride
+    o = start
+    while o < end:
+        dst[o] = s
+        if ia < end:
+            s += src[ia]
+        if ir >= start:
+            s -= src[ir]
+        ia += stride
+        ir += stride
+        o += stride
+
+
+def _dp_tap3_1d(src: list[int], dst: list[int], start: int, stride: int, n: int, wgt: int):
+    """dst = src convolved with (wgt, 65536 - 2 wgt, wgt) / 65536 along one
+    row or column, zero outside."""
+    mid = 65536 - 2 * wgt
+    prev = 0
+    cur = src[start]
+    o = start
+    k = 0
+    while k < n:
+        nxt = 0
+        if k + 1 < n:
+            nxt = src[o + stride]
+        dst[o] = (wgt * (prev + nxt) + mid * cur + 32768) >> 16
+        prev = cur
+        cur = nxt
+        o += stride
+        k += 1
+
+
+def _dp_shadow_cache_clear(pt: DuiPainter):
+    k: list[int] = []
+    p: list[int] = []
+    pt.sh_keys = k
+    pt.sh_pool = p
+
+
+def _dp_grow_zero(buf: list[int], n: int):
+    """Make `buf` at least n long and zero its first n elements."""
+    have = len(buf)
+    i = 0
+    while i < n:
+        if i < have:
+            buf[i] = 0
+        else:
+            buf.append(0)
+        i += 1
+
+
+def _dp_shadow_mask(pt: DuiPainter, pix: list[int], tl: int, tr: int, br: int, bl: int, fx: int, fy: int, sw: int, sh: int, e: int) -> int:
+    """Blurred coverage of a rounded rectangle of size (sw, sh) placed at
+    (e + fx / 256, e + fy / 256) in a mask of
+    (ceil(fx + sw) + 2e) x (ceil(fy + sh) + 2e) pixels, with the kernel in
+    k_*. Returns the offset of the mask (one 0..255 value per pixel,
+    row-major) in `sh_pool`; masks are cached."""
+    d1 = pt.k_d1
+    d2 = pt.k_d2
+    d3 = pt.k_d3
+    wgt = pt.k_w
+    nk = len(pt.sh_keys)
+    i = 0
+    while i < nk:
+        if pt.sh_keys[i] == tl and pt.sh_keys[i + 1] == tr and pt.sh_keys[i + 2] == br and pt.sh_keys[i + 3] == bl:
+            if pt.sh_keys[i + 4] == fx and pt.sh_keys[i + 5] == fy and pt.sh_keys[i + 6] == sw and pt.sh_keys[i + 7] == sh:
+                if pt.sh_keys[i + 8] == d1 and pt.sh_keys[i + 9] == d2 and pt.sh_keys[i + 10] == d3 and pt.sh_keys[i + 11] == wgt:
+                    pt.sh_hits += 1
+                    return pt.sh_keys[i + 12]
+        i += _DP_SHADOW_KEY
+    pt.sh_misses += 1
+    wr = ((fx + sw + 255) >> 8) + 2 * e
+    hr = ((fy + sh + 255) >> 8) + 2 * e
+    need = wr * hr
+    if len(pt.sh_pool) + need > _DP_SHADOW_POOL_MAX:
+        _dp_shadow_cache_clear(pt)
+    # 1. Coverage of the shape, 0..255, in `mask`.
+    _dp_grow_zero(pt.mask, need)
+    _dp_grow_zero(pt.ba, need)
+    _dp_grow_zero(pt.bb, need)
+    scx0 = pt.cx0
+    scy0 = pt.cy0
+    scx1 = pt.cx1
+    scy1 = pt.cy1
+    spm = pt.pmode
+    pt.cx0 = 0
+    pt.cy0 = 0
+    pt.cx1 = wr
+    pt.cy1 = hr
+    pt.m_x0 = 0
+    pt.m_y0 = 0
+    pt.m_w = wr
+    pt.m_h = hr
+    pt.emode = 1
+    x0 = e * 256 + fx
+    y0 = e * 256 + fy
+    if _dp_begin(pt, x0, y0, x0 + sw, y0 + sh):
+        _dp_rrect_path(pt, x0, y0, x0 + sw, y0 + sh, tl, tr, br, bl, False)
+        _dp_sweep(pt, pix)
+    pt.emode = 0
+    pt.pmode = spm
+    pt.cx0 = scx0
+    pt.cy0 = scy0
+    pt.cx1 = scx1
+    pt.cy1 = scy1
+    # 2. Three box sums along the rows. Rows above and below the shape are
+    #    zero and stay zero; the rows between the corner bands are all the
+    #    same, so one is computed and copied.
+    h1 = (d1 - 1) // 2
+    h2 = (d2 - 1) // 2
+    h3 = (d3 - 1) // 2
+    rt = tl
+    if tr > rt:
+        rt = tr
+    rb = bl
+    if br > rb:
+        rb = br
+    ma = e + ((fy + rt + 255) >> 8)      # first row of the identical middle rows
+    mb = e + ((fy + sh - rb) >> 8)       # one past the last
+    row = e
+    while row < hr - e:
+        base = row * wr
+        if row > ma and row < mb:
+            src = ma * wr
+            k = 0
+            while k < wr:
+                pt.ba[base + k] = pt.ba[src + k]
+                k += 1
+        else:
+            _dp_box_1d(pt.mask, pt.ba, base, 1, wr, h1)
+            _dp_box_1d(pt.ba, pt.bb, base, 1, wr, h2)
+            _dp_box_1d(pt.bb, pt.ba, base, 1, wr, h3)
+        row += 1
+    # 3. Three box sums down every column: ba -> bb -> ba -> bb.
+    col = 0
+    while col < wr:
+        _dp_box_1d(pt.ba, pt.bb, col, wr, hr, h1)
+        _dp_box_1d(pt.bb, pt.ba, col, wr, hr, h2)
+        _dp_box_1d(pt.ba, pt.bb, col, wr, hr, h3)
+        col += 1
+    # 4. Normalize, the 3-tap pass if any, and store 0..255.
+    off = len(pt.sh_pool)
+    nn = d1 * d2 * d3
+    nn = nn * nn
+    half = nn // 2
+    if wgt == 0:
+        i = 0
+        while i < need:
+            v = (pt.bb[i] + half) // nn
+            pt.sh_pool.append(v)
+            i += 1
+    else:
+        i = 0
+        while i < need:
+            pt.ba[i] = (pt.bb[i] * 256 + half) // nn
+            i += 1
+        row = 0
+        while row < hr:
+            _dp_tap3_1d(pt.ba, pt.bb, row * wr, 1, wr, wgt)
+            row += 1
+        col = 0
+        while col < wr:
+            _dp_tap3_1d(pt.bb, pt.ba, col, wr, hr, wgt)
+            col += 1
+        i = 0
+        while i < need:
+            v = (pt.ba[i] + 128) >> 8
+            pt.sh_pool.append(v)
+            i += 1
+    pt.sh_keys.append(tl)
+    pt.sh_keys.append(tr)
+    pt.sh_keys.append(br)
+    pt.sh_keys.append(bl)
+    pt.sh_keys.append(fx)
+    pt.sh_keys.append(fy)
+    pt.sh_keys.append(sw)
+    pt.sh_keys.append(sh)
+    pt.sh_keys.append(d1)
+    pt.sh_keys.append(d2)
+    pt.sh_keys.append(d3)
+    pt.sh_keys.append(wgt)
+    pt.sh_keys.append(off)
+    pt.sh_keys.append(wr)
+    pt.sh_keys.append(hr)
+    pt.sh_keys.append(0)
+    return off
+
+
+def _dp_alpha_run(pix: list[int], pool: list[int], i: int, src: int, n: int, rgb: int, ca: int, dst_alpha: bool):
+    """Blend a solid colour through n mask values pool[src..] over pix[i..]."""
+    sr = (rgb >> 16) & 255
+    sg = (rgb >> 8) & 255
+    sb = rgb & 255
+    end = i + n
+    while i < end:
+        m = pool[src]
+        if m != 0:
+            a = m
+            if ca != 255:
+                a = (m * ca + 127) // 255
+            if a != 0:
+                d = pix[i]
+                if dst_alpha:
+                    v = dui_color_over(d, (a << 24) | rgb)
+                    pix[i] = v
+                elif a == 255:
+                    pix[i] = 0xFF000000 | rgb
+                else:
+                    na = 255 - a
+                    r = (sr * a + ((d >> 16) & 255) * na + 127) // 255
+                    g = (sg * a + ((d >> 8) & 255) * na + 127) // 255
+                    b = (sb * a + (d & 255) * na + 127) // 255
+                    pix[i] = 0xFF000000 | (r << 16) | (g << 8) | b
+        src += 1
+        i += 1
+
+
+def _dp_shadow_row(pt: DuiPainter, pix: list[int], y: int, xa: int, xb: int, base: int, ox: int, mxs: int, cutx: int):
+    """Blend the pixels [xa, xb) of row y from the mask row at `base`. Mask
+    column `mxs` stands for the cutx + 1 destination columns from ox + mxs."""
+    z1 = ox + mxs
+    z2 = z1 + cutx + 1
+    b = xb
+    if b > z1:
+        b = z1
+    if b > xa:
+        _dp_alpha_run(pix, pt.sh_pool, y * pt.w + xa, base + (xa - ox), b - xa, pt.prgb, pt.pa, pt.dst_alpha)
+    a = xa
+    if a < z1:
+        a = z1
+    b = xb
+    if b > z2:
+        b = z2
+    if b > a:
+        m = pt.sh_pool[base + mxs]
+        if m > 0:
+            _dp_span_solid(pt, pix, y, a, b, m)
+    a = xa
+    if a < z2:
+        a = z2
+    if xb > a:
+        _dp_alpha_run(pix, pt.sh_pool, y * pt.w + a, base + (a - ox - cutx), xb - a, pt.prgb, pt.pa, pt.dst_alpha)
+
+
+def _dp_shadow(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, dx: int, dy: int, blur: int, spread: int, color: int, occluded: bool):
+    if ((color >> 24) & 255) == 0 or w <= 0 or h <= 0:
+        return
+    sx0 = x + dx - spread
+    sy0 = y + dy - spread
+    sw = w + 2 * spread
+    sh = h + 2 * spread
+    if sw <= 0 or sh <= 0:
+        return
+    _dp_fit_radii(pt, w, h, tl, tr, br, bl)
+    btl = pt.q_tl
+    btr = pt.q_tr
+    bbr = pt.q_br
+    bbl = pt.q_bl
+    _dp_fit_radii(pt, sw, sh, _dp_spread_radius(btl, spread), _dp_spread_radius(btr, spread), _dp_spread_radius(bbr, spread), _dp_spread_radius(bbl, spread))
+    tl = pt.q_tl
+    tr = pt.q_tr
+    br = pt.q_br
+    bl = pt.q_bl
+    if blur < 32:
+        # No visible blur: the shape itself.
+        keep = pt.pmode
+        pt.pmode = 0
+        _dp_rrect4(pt, pix, sx0, sy0, sw, sh, tl, tr, br, bl, color)
+        pt.pmode = keep
+        return
+    _dp_blur_kernel(pt, blur)
+    e = (pt.k_d1 + pt.k_d2 + pt.k_d3 - 3) // 2
+    if pt.k_w > 0:
+        e += 1
+    ox = (sx0 >> 8) - e
+    oy = (sy0 >> 8) - e
+    fx = sx0 - ((sx0 >> 8) << 8)
+    fy = sy0 - ((sy0 >> 8) << 8)
+    wf = ((fx + sw + 255) >> 8) + 2 * e
+    hf = ((fy + sh + 255) >> 8) + 2 * e
+    # Clip early: nothing to do when the shadow's box misses the clip.
+    if ox >= pt.cx1 or oy >= pt.cy1 or ox + wf <= pt.cx0 or oy + hf <= pt.cy0:
+        return
+    # Nine-slice reduction. Output columns [mxs, mxs + cutx] are identical
+    # (they see only the straight part of the top and bottom edges), so the
+    # mask is built for a shape that is cutx pixels narrower; same for rows.
+    rl = tl
+    if bl > rl:
+        rl = bl
+    rr = tr
+    if br > rr:
+        rr = br
+    rt = tl
+    if tr > rt:
+        rt = tr
+    rb = bl
+    if br > rb:
+        rb = br
+    mxs = 2 * e + ((fx + rl + 255) >> 8)
+    cutx = (e + ((fx + sw - rr) >> 8)) - e - mxs - 1
+    mys = 2 * e + ((fy + rt + 255) >> 8)
+    cuty = (e + ((fy + sh - rb) >> 8)) - e - mys - 1
+    if cutx < 0 or not pt.sh_reduce:
+        cutx = 0
+    if cuty < 0 or not pt.sh_reduce:
+        cuty = 0
+    off = _dp_shadow_mask(pt, pix, tl, tr, br, bl, fx, fy, sw - cutx * 256, sh - cuty * 256, e)
+    wr = wf - cutx
+    # The part an opaque box will cover: everything but its four corner squares.
+    pt.oc_ay0 = 0
+    pt.oc_ay1 = 0
+    pt.oc_by0 = 0
+    pt.oc_by1 = 0
+    if occluded:
+        cl = btl
+        if bbl > cl:
+            cl = bbl
+        cr = btr
+        if bbr > cr:
+            cr = bbr
+        ct = btl
+        if btr > ct:
+            ct = btr
+        cb = bbl
+        if bbr > cb:
+            cb = bbr
+        pt.oc_ax0 = (x + 255) >> 8
+        pt.oc_ax1 = (x + w) >> 8
+        pt.oc_ay0 = (y + ct + 255) >> 8
+        pt.oc_ay1 = (y + h - cb) >> 8
+        pt.oc_bx0 = (x + cl + 255) >> 8
+        pt.oc_bx1 = (x + w - cr) >> 8
+        pt.oc_by0 = (y + 255) >> 8
+        pt.oc_by1 = (y + h) >> 8
+    _dp_set_color(pt, color)
+    spm = pt.pmode
+    pt.pmode = 0
+    ya = oy
+    if ya < pt.cy0:
+        ya = pt.cy0
+    yb = oy + hf
+    if yb > pt.cy1:
+        yb = pt.cy1
+    xa = ox
+    if xa < pt.cx0:
+        xa = pt.cx0
+    xb = ox + wf
+    if xb > pt.cx1:
+        xb = pt.cx1
+    yy = ya
+    while yy < yb:
+        j = yy - oy
+        rrow = j
+        if j >= mys:
+            if j <= mys + cuty:
+                rrow = mys
+            else:
+                rrow = j - cuty
+        base = off + rrow * wr
+        s0 = xb
+        s1 = xb
+        if yy >= pt.oc_ay0 and yy < pt.oc_ay1:
+            s0 = pt.oc_ax0
+            s1 = pt.oc_ax1
+        elif yy >= pt.oc_by0 and yy < pt.oc_by1:
+            s0 = pt.oc_bx0
+            s1 = pt.oc_bx1
+        if s1 <= s0 or s0 >= xb or s1 <= xa:
+            _dp_shadow_row(pt, pix, yy, xa, xb, base, ox, mxs, cutx)
+        else:
+            if s0 > xa:
+                _dp_shadow_row(pt, pix, yy, xa, s0, base, ox, mxs, cutx)
+            if s1 < xb:
+                _dp_shadow_row(pt, pix, yy, s1, xb, base, ox, mxs, cutx)
+        yy += 1
+    pt.pmode = spm
+
+
+def dui_paint_shadow4(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int, dx: int, dy: int, blur: int, spread: int, color: int, occluded: bool):
+    """One layer of a CSS `box-shadow` for the rounded rectangle
+    (x, y, w, h, radii): offset (dx, dy), blur radius `blur`, spread distance
+    `spread`, colour `color`. Call it once per layer, first layer of the CSS
+    list LAST, then draw the box itself.
+
+    The shadow's shape is the box grown by `spread` (radii as CSS defines),
+    moved by the offset and blurred with a Gaussian of standard deviation
+    blur / 2, approximated by three box blurs. `blur` is limited to
+    DUI_PAINT_BLUR_MAX. A solid colour only; an armed gradient is ignored
+    and stays armed.
+
+    `occluded` = True promises that an opaque box will be painted over
+    (x, y, w, h) afterwards: the pixels it is sure to cover are skipped. That
+    changes the result only if the promise is broken. (CSS itself never shows
+    an outer shadow under its box; with `occluded` = False the whole shadow
+    is painted, as egui does.)"""
+    _dp_shadow(pt, pix, x, y, w, h, tl, tr, br, bl, dx, dy, blur, spread, color, occluded)
+
+
+def dui_paint_shadow(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, r: int, dx: int, dy: int, blur: int, spread: int, color: int, occluded: bool):
+    """`dui_paint_shadow4` with the same radius on all corners."""
+    _dp_shadow(pt, pix, x, y, w, h, r, r, r, r, dx, dy, blur, spread, color, occluded)
+
+def dui_paint_shadow_layers(pt: DuiPainter, pix: list[int], x: int, y: int, w: int, h: int, r: int, layers: list[int], occluded: bool):
+    """A multi-layer box shadow: `layers` holds five ints per layer (dx, dy,
+    blur, spread in 24.8, then the colour); they are painted in list order,
+    the first one underneath (the layout of the theme's shadow presets)."""
+    n = len(layers)
+    i = 0
+    while i + 4 < n:
+        _dp_shadow(pt, pix, x, y, w, h, r, r, r, r, layers[i], layers[i + 1], layers[i + 2], layers[i + 3], layers[i + 4], occluded)
+        i += 5

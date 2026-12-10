@@ -1,0 +1,484 @@
+# compiler/wasm/wasm_module.tg  (ONO-0408)
+#
+# WebAssembly binary writer in Tigr: LEB128 numbers, a function-body
+# builder (`WasmFn`) with one method per instruction form the back end
+# uses, and a module (`WasmModule`) that collects types, imports,
+# functions, the memory, globals, exports, function bodies, one data
+# segment and a `name` section, and serialises them (`wasm_module_bytes`)
+# into the bytes of a `.wasm` file (MVP binary format, version 1, plus the
+# bulk-memory instruction `memory.copy`).
+#
+# Written inside the language subset the self-hosted front end accepts
+# (ints, bools, strings, lists, dict[str, V], classes; no bit operators:
+# LEB128 uses `//` and `%`, which round toward minus infinity, so the
+# signed encoding works for negative numbers as it stands).
+#
+# Nothing runs at import time. Top-level names start with `wasm_` / `Wasm`
+# / `WASM_`.
+
+WASM_I32: int = 127
+WASM_I64: int = 126
+WASM_VOID: int = 64
+
+# Opcodes used by the code generator and the runtime.
+WASM_UNREACHABLE: int = 0
+WASM_BLOCK: int = 2
+WASM_LOOP: int = 3
+WASM_IF: int = 4
+WASM_ELSE: int = 5
+WASM_END: int = 11
+WASM_BR: int = 12
+WASM_BR_IF: int = 13
+WASM_BR_TABLE: int = 14
+WASM_RETURN: int = 15
+WASM_CALL: int = 16
+WASM_DROP: int = 26
+WASM_LOCAL_GET: int = 32
+WASM_LOCAL_SET: int = 33
+WASM_LOCAL_TEE: int = 34
+WASM_GLOBAL_GET: int = 35
+WASM_GLOBAL_SET: int = 36
+WASM_I64_LOAD: int = 41
+WASM_I64_LOAD8_U: int = 49
+WASM_I64_STORE: int = 55
+WASM_I64_STORE8: int = 60
+WASM_MEMORY_SIZE: int = 63
+WASM_MEMORY_GROW: int = 64
+WASM_I32_CONST: int = 65
+WASM_I64_CONST: int = 66
+WASM_I32_EQZ: int = 69
+WASM_I32_NE: int = 71
+WASM_I64_EQZ: int = 80
+WASM_I64_EQ: int = 81
+WASM_I64_NE: int = 82
+WASM_I64_LT_S: int = 83
+WASM_I64_LT_U: int = 84
+WASM_I64_GT_S: int = 85
+WASM_I64_LE_S: int = 87
+WASM_I64_GE_S: int = 89
+WASM_I64_GE_U: int = 90
+WASM_I32_ADD: int = 106
+WASM_I32_AND: int = 113
+WASM_I64_ADD: int = 124
+WASM_I64_SUB: int = 125
+WASM_I64_MUL: int = 126
+WASM_I64_DIV_S: int = 127
+WASM_I64_DIV_U: int = 128
+WASM_I64_REM_S: int = 129
+WASM_I64_REM_U: int = 130
+WASM_I64_AND: int = 131
+WASM_I64_XOR: int = 133
+WASM_I64_SHR_U: int = 136
+WASM_I32_WRAP_I64: int = 167
+WASM_I64_EXTEND_I32_U: int = 173
+
+# ------------------------------------------------------------------ numbers
+
+def wasm_u(out: list[int], value: int) -> None:
+    """Unsigned LEB128 of a value >= 0."""
+    v: int = value
+    going: bool = True
+    while going:
+        low: int = v % 128
+        v = v // 128
+        if v == 0:
+            out.append(low)
+            going = False
+        else:
+            out.append(low + 128)
+
+def wasm_s(out: list[int], value: int) -> None:
+    """Signed LEB128 (any 64-bit value)."""
+    v: int = value
+    going: bool = True
+    while going:
+        low: int = v % 128
+        v = v // 128
+        if (v == 0 and low < 64) or (v == -1 and low >= 64):
+            out.append(low)
+            going = False
+        else:
+            out.append(low + 128)
+
+def wasm_le64(out: list[int], value: int) -> None:
+    """Eight little-endian bytes of a value >= 0."""
+    v: int = value
+    k: int = 0
+    while k < 8:
+        out.append(v % 256)
+        v = v // 256
+        k += 1
+
+def wasm_utf8(out: list[int], text: str) -> None:
+    """Append the UTF-8 bytes of `text`. The text is walked in slices of
+    256 characters: indexing a long string under the interpreter costs time
+    proportional to its length, indexing a short slice does not."""
+    n: int = len(text)
+    start: int = 0
+    while start < n:
+        stop: int = start + 256
+        if stop > n:
+            stop = n
+        piece: str = text[start:stop]
+        m: int = stop - start
+        i: int = 0
+        while i < m:
+            c: int = ord(piece[i])
+            if c < 128:
+                out.append(c)
+            elif c < 2048:
+                out.append(192 + c // 64)
+                out.append(128 + c % 64)
+            elif c < 65536:
+                out.append(224 + c // 4096)
+                out.append(128 + (c // 64) % 64)
+                out.append(128 + c % 64)
+            else:
+                out.append(240 + c // 262144)
+                out.append(128 + (c // 4096) % 64)
+                out.append(128 + (c // 64) % 64)
+                out.append(128 + c % 64)
+            i += 1
+        start = stop
+
+def wasm_name(out: list[int], text: str) -> None:
+    """A name: byte length, then the UTF-8 bytes."""
+    raw: list[int] = []
+    wasm_utf8(raw, text)
+    wasm_u(out, len(raw))
+    for b in raw:
+        out.append(b)
+
+def wasm_append_all(out: list[int], more: list[int]) -> None:
+    for b in more:
+        out.append(b)
+
+# ------------------------------------------------------------ function body
+
+class WasmFn:
+    """The body of one function under construction. `extra` lists the value
+    types of the declared locals beyond the parameters, in index order."""
+
+    code: list[int]
+    extra: list[int]
+
+    def __init__(self) -> None:
+        self.code = []
+        self.extra = []
+
+    def b(self, v: int) -> None:
+        self.code.append(v)
+
+    def op(self, v: int) -> None:
+        self.code.append(v)
+
+    def u(self, v: int) -> None:
+        wasm_u(self.code, v)
+
+    def lget(self, i: int) -> None:
+        self.code.append(WASM_LOCAL_GET)
+        wasm_u(self.code, i)
+
+    def lset(self, i: int) -> None:
+        self.code.append(WASM_LOCAL_SET)
+        wasm_u(self.code, i)
+
+    def ltee(self, i: int) -> None:
+        self.code.append(WASM_LOCAL_TEE)
+        wasm_u(self.code, i)
+
+    def gget(self, i: int) -> None:
+        self.code.append(WASM_GLOBAL_GET)
+        wasm_u(self.code, i)
+
+    def gset(self, i: int) -> None:
+        self.code.append(WASM_GLOBAL_SET)
+        wasm_u(self.code, i)
+
+    def i32c(self, v: int) -> None:
+        self.code.append(WASM_I32_CONST)
+        wasm_s(self.code, v)
+
+    def i64c(self, v: int) -> None:
+        self.code.append(WASM_I64_CONST)
+        wasm_s(self.code, v)
+
+    def call(self, f: int) -> None:
+        self.code.append(WASM_CALL)
+        wasm_u(self.code, f)
+
+    def block(self) -> None:
+        self.code.append(WASM_BLOCK)
+        self.code.append(WASM_VOID)
+
+    def loop(self) -> None:
+        self.code.append(WASM_LOOP)
+        self.code.append(WASM_VOID)
+
+    def if_(self) -> None:
+        self.code.append(WASM_IF)
+        self.code.append(WASM_VOID)
+
+    def if_i64(self) -> None:
+        self.code.append(WASM_IF)
+        self.code.append(WASM_I64)
+
+    def else_(self) -> None:
+        self.code.append(WASM_ELSE)
+
+    def end(self) -> None:
+        self.code.append(WASM_END)
+
+    def br(self, depth: int) -> None:
+        self.code.append(WASM_BR)
+        wasm_u(self.code, depth)
+
+    def br_if(self, depth: int) -> None:
+        self.code.append(WASM_BR_IF)
+        wasm_u(self.code, depth)
+
+    def ret(self) -> None:
+        self.code.append(WASM_RETURN)
+
+    def ld(self, offset: int) -> None:
+        """i64.load at (i32 address on the stack) + offset."""
+        self.code.append(WASM_I64_LOAD)
+        self.code.append(3)
+        wasm_u(self.code, offset)
+
+    def st(self, offset: int) -> None:
+        """i64.store: address, value -> ."""
+        self.code.append(WASM_I64_STORE)
+        self.code.append(3)
+        wasm_u(self.code, offset)
+
+    def ld8(self, offset: int) -> None:
+        self.code.append(WASM_I64_LOAD8_U)
+        self.code.append(0)
+        wasm_u(self.code, offset)
+
+    def st8(self, offset: int) -> None:
+        self.code.append(WASM_I64_STORE8)
+        self.code.append(0)
+        wasm_u(self.code, offset)
+
+    def addr(self, i: int) -> None:
+        """Local i (an i64 holding a pointer) as an i32 address."""
+        self.code.append(WASM_LOCAL_GET)
+        wasm_u(self.code, i)
+        self.code.append(WASM_I32_WRAP_I64)
+
+    def wrap(self) -> None:
+        self.code.append(WASM_I32_WRAP_I64)
+
+    def memcopy(self) -> None:
+        """memory.copy: dst, src, len (all i32) -> ."""
+        self.code.append(252)
+        self.code.append(10)
+        self.code.append(0)
+        self.code.append(0)
+
+    def locals_i64(self, count: int) -> int:
+        """Declare `count` more i64 locals; returns the index of the first
+        one counted from the first declared local (add the parameter
+        count for the wasm index)."""
+        first: int = len(self.extra)
+        k: int = 0
+        while k < count:
+            self.extra.append(WASM_I64)
+            k += 1
+        return first
+
+# ------------------------------------------------------------------ module
+
+class WasmModule:
+    """A module under construction. Function indices: imports first, then
+    the defined functions in the order of `add_func`; bodies must be added
+    (`add_body`) in that same order."""
+
+    type_keys: list[str]
+    types: list[int]
+    type_count: int
+    imports: list[int]
+    import_count: int
+    func_types: list[int]
+    func_names: list[str]
+    bodies: list[int]
+    body_count: int
+    globals: list[int]
+    global_count: int
+    exports: list[int]
+    export_count: int
+    data: list[int]
+    data_base: int
+    memory_pages: int
+    error: str
+
+    def __init__(self) -> None:
+        self.type_keys = []
+        self.types = []
+        self.type_count = 0
+        self.imports = []
+        self.import_count = 0
+        self.func_types = []
+        self.func_names = []
+        self.bodies = []
+        self.body_count = 0
+        self.globals = []
+        self.global_count = 0
+        self.exports = []
+        self.export_count = 0
+        self.data = []
+        self.data_base = 16
+        self.memory_pages = 1
+        self.error = ""
+
+def wasm_type_index(m: WasmModule, params: int, param_type: int, results: int) -> int:
+    """Index of the function type with `params` parameters of `param_type`
+    and `results` (0 or 1) i64 results; created on first use."""
+    key: str = str(params) + ":" + str(param_type) + ":" + str(results)
+    i: int = 0
+    n: int = len(m.type_keys)
+    while i < n:
+        if m.type_keys[i] == key:
+            return i
+        i += 1
+    m.type_keys.append(key)
+    m.types.append(96)
+    wasm_u(m.types, params)
+    k: int = 0
+    while k < params:
+        m.types.append(param_type)
+        k += 1
+    wasm_u(m.types, results)
+    if results == 1:
+        m.types.append(WASM_I64)
+    m.type_count += 1
+    return n
+
+def wasm_add_import(m: WasmModule, module: str, name: str, type_index: int, shown: str) -> int:
+    """Import a function; returns its function index. Imports must all be
+    added before the first `wasm_add_func`."""
+    if len(m.func_types) > 0:
+        m.error = "import added after a defined function: " + name
+    wasm_name(m.imports, module)
+    wasm_name(m.imports, name)
+    m.imports.append(0)
+    wasm_u(m.imports, type_index)
+    m.func_names.append(shown)
+    m.import_count += 1
+    return m.import_count - 1
+
+def wasm_add_func(m: WasmModule, type_index: int, shown: str) -> int:
+    """Declare a defined function; returns its function index."""
+    m.func_types.append(type_index)
+    m.func_names.append(shown)
+    return m.import_count + len(m.func_types) - 1
+
+def wasm_add_body(m: WasmModule, params: int, f: WasmFn) -> None:
+    """Append the body of the next defined function: the local
+    declarations (runs of equal types) and the code, closed with `end`."""
+    entry: list[int] = []
+    groups: list[int] = []
+    group_types: list[int] = []
+    n: int = len(f.extra)
+    i: int = 0
+    while i < n:
+        t: int = f.extra[i]
+        g: int = len(groups)
+        if g > 0 and group_types[g - 1] == t:
+            groups[g - 1] = groups[g - 1] + 1
+        else:
+            groups.append(1)
+            group_types.append(t)
+        i += 1
+    wasm_u(entry, len(groups))
+    k: int = 0
+    while k < len(groups):
+        wasm_u(entry, groups[k])
+        entry.append(group_types[k])
+        k += 1
+    wasm_append_all(entry, f.code)
+    entry.append(WASM_END)
+    wasm_u(m.bodies, len(entry))
+    wasm_append_all(m.bodies, entry)
+    m.body_count += 1
+
+def wasm_add_global(m: WasmModule, value_type: int, value: int) -> int:
+    """A mutable global with a constant initial value; returns its index."""
+    m.globals.append(value_type)
+    m.globals.append(1)
+    if value_type == WASM_I32:
+        m.globals.append(WASM_I32_CONST)
+    else:
+        m.globals.append(WASM_I64_CONST)
+    wasm_s(m.globals, value)
+    m.globals.append(WASM_END)
+    m.global_count += 1
+    return m.global_count - 1
+
+def wasm_add_export(m: WasmModule, name: str, kind: int, index: int) -> None:
+    """kind: 0 function, 2 memory, 3 global."""
+    wasm_name(m.exports, name)
+    m.exports.append(kind)
+    wasm_u(m.exports, index)
+    m.export_count += 1
+
+def wasm_data_align(m: WasmModule) -> None:
+    while len(m.data) % 8 != 0:
+        m.data.append(0)
+
+def wasm_data_end(m: WasmModule) -> int:
+    """Address just after the data, rounded up to 8."""
+    wasm_data_align(m)
+    return m.data_base + len(m.data)
+
+def wasm_section(out: list[int], id: int, count: int, body: list[int]) -> None:
+    """A section holding a vector of `count` entries."""
+    content: list[int] = []
+    wasm_u(content, count)
+    wasm_append_all(content, body)
+    out.append(id)
+    wasm_u(out, len(content))
+    wasm_append_all(out, content)
+
+def wasm_module_bytes(m: WasmModule) -> list[int]:
+    out: list[int] = [0, 97, 115, 109, 1, 0, 0, 0]
+    if m.body_count != len(m.func_types):
+        m.error = "function count " + str(len(m.func_types)) + " but " + str(m.body_count) + " bodies"
+    wasm_section(out, 1, m.type_count, m.types)
+    wasm_section(out, 2, m.import_count, m.imports)
+    funcs: list[int] = []
+    for t in m.func_types:
+        wasm_u(funcs, t)
+    wasm_section(out, 3, len(m.func_types), funcs)
+    memory: list[int] = [0]
+    wasm_u(memory, m.memory_pages)
+    wasm_section(out, 5, 1, memory)
+    wasm_section(out, 6, m.global_count, m.globals)
+    wasm_section(out, 7, m.export_count, m.exports)
+    wasm_section(out, 10, m.body_count, m.bodies)
+    # One active data segment for memory 0 at data_base.
+    segment: list[int] = [0, WASM_I32_CONST]
+    wasm_s(segment, m.data_base)
+    segment.append(WASM_END)
+    wasm_u(segment, len(m.data))
+    wasm_append_all(segment, m.data)
+    wasm_section(out, 11, 1, segment)
+    # Custom section "name", subsection 1: function names.
+    names: list[int] = []
+    wasm_u(names, len(m.func_names))
+    i: int = 0
+    while i < len(m.func_names):
+        wasm_u(names, i)
+        wasm_name(names, m.func_names[i])
+        i += 1
+    custom: list[int] = []
+    wasm_name(custom, "name")
+    custom.append(1)
+    wasm_u(custom, len(names))
+    wasm_append_all(custom, names)
+    out.append(0)
+    wasm_u(out, len(custom))
+    wasm_append_all(out, custom)
+    return out

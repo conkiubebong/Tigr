@@ -1,0 +1,152 @@
+"""Little-endian RV32I and RV64I encoding with checked local branches."""
+
+from linux_elf import elf_put_uint
+
+RV_ZERO: int = 0
+RV_RA: int = 1
+RV_SP: int = 2
+RV_EQ: int = 0
+RV_NE: int = 1
+RV_LT: int = 4
+RV_GE: int = 5
+RV_LTU: int = 6
+RV_GEU: int = 7
+
+
+class RiscvAsm:
+    """Emit base integer instructions for one RISC-V register width."""
+
+    xlen: int
+    words: list[int]
+    labels: list[int]
+    fix_at: list[int]
+    fix_label: list[int]
+    error: str
+
+    def __init__(self, xlen: int) -> None:
+        """Select RV32I or RV64I and initialize the instruction buffer."""
+        self.xlen = xlen
+        self.words = []
+        self.labels = []
+        self.fix_at = []
+        self.fix_label = []
+        self.error = "" if xlen == 32 or xlen == 64 else "invalid RISC-V register width"
+
+    def new_label(self) -> int:
+        """Allocate an unbound label."""
+        self.labels.append(-1)
+        return len(self.labels) - 1
+
+    def bind(self, label: int) -> None:
+        """Bind a label at the next instruction, rejecting duplicate definitions."""
+        if label < 0 or label >= len(self.labels) or self.labels[label] >= 0:
+            self.error = "invalid or duplicate RISC-V label"
+            return
+        self.labels[label] = len(self.words)
+
+    def addi(self, dst: int, source: int, value: int) -> None:
+        """Add a signed 12-bit immediate at the selected register width."""
+        self._immediate(0x13, 0, dst, source, value)
+
+    def add(self, dst: int, left: int, right: int) -> None:
+        """Add two registers, discarding carry beyond XLEN."""
+        if not _reg(dst) or not _reg(left) or not _reg(right):
+            self.error = "invalid RISC-V add register"
+            return
+        self.words.append(0x33 + dst * 128 + left * 32768 + right * 1048576)
+
+    def load(self, dst: int, base: int, offset: int) -> None:
+        """Load a word on RV32 and a doubleword on RV64."""
+        self._immediate(0x03, 2 if self.xlen == 32 else 3, dst, base, offset)
+
+    def store(self, value: int, base: int, offset: int) -> None:
+        """Store an XLEN-sized register at a signed 12-bit byte offset."""
+        if not _reg(value) or not _reg(base) or offset < -2048 or offset > 2047:
+            self.error = "invalid RISC-V store operand"
+            return
+        immediate: int = offset % 4096
+        width: int = 2 if self.xlen == 32 else 3
+        self.words.append(0x23 + immediate % 32 * 128 + width * 4096 + base * 32768 +
+                          value * 1048576 + immediate // 32 * 33554432)
+
+    def branch(self, condition: int, left: int, right: int, label: int) -> None:
+        """Branch on two registers using BEQ, BNE, BLT, BGE, BLTU or BGEU."""
+        if (not _reg(left) or not _reg(right) or condition < 0 or condition > 7 or
+                condition == 2 or condition == 3):
+            self.error = "invalid RISC-V branch operand"
+            return
+        self._target(label, 0x63 + condition * 4096 + left * 32768 + right * 1048576)
+
+    def jump(self, label: int, link: int = RV_ZERO) -> None:
+        """Emit JAL with an optional return-address register."""
+        if not _reg(link):
+            self.error = "invalid RISC-V jump register"
+            return
+        self._target(label, 0x6F + link * 128)
+
+    def ret(self) -> None:
+        """Return to the address in ra."""
+        self._immediate(0x67, 0, RV_ZERO, RV_RA, 0)
+
+    def ecall(self) -> None:
+        """Emit an environment call. The caller supplies the OS ABI."""
+        self.words.append(0x00000073)
+
+    def finish(self) -> list[int]:
+        """Resolve local displacements and serialize machine words without mutating them."""
+        result: list[int] = []
+        if self.error != "":
+            return result
+        fixed: list[int] = []
+        for word in self.words:
+            fixed.append(word)
+        for i in range(len(self.fix_at)):
+            at: int = self.fix_at[i]
+            target: int = self.labels[self.fix_label[i]]
+            if target < 0 or target >= len(fixed):
+                self.error = "RISC-V branch target has no instruction"
+                return []
+            delta: int = (target - at) * 4
+            if fixed[at] % 128 == 0x63:
+                if delta < -4096 or delta >= 4096:
+                    self.error = "RISC-V conditional branch target is out of range"
+                    return []
+                fixed[at] += _branch_bits(delta)
+            else:
+                if delta < -1048576 or delta >= 1048576:
+                    self.error = "RISC-V jump target is out of range"
+                    return []
+                fixed[at] += _jump_bits(delta)
+        for word in fixed:
+            elf_put_uint(result, word, 4)
+        return result
+
+    def _immediate(self, opcode: int, fn: int, dst: int, source: int, value: int) -> None:
+        if not _reg(dst) or not _reg(source) or value < -2048 or value > 2047:
+            self.error = "invalid RISC-V immediate operand"
+            return
+        self.words.append(opcode + dst * 128 + fn * 4096 + source * 32768 + value % 4096 * 1048576)
+
+    def _target(self, label: int, word: int) -> None:
+        if label < 0 or label >= len(self.labels):
+            self.error = "invalid RISC-V branch label"
+            return
+        self.fix_label.append(label)
+        self.fix_at.append(len(self.words))
+        self.words.append(word)
+
+
+def _reg(value: int) -> bool:
+    return value >= 0 and value < 32
+
+
+def _branch_bits(delta: int) -> int:
+    bits: int = delta % 8192
+    return (bits // 4096 * 2147483648 + bits // 32 % 64 * 33554432 +
+            bits // 2 % 16 * 256 + bits // 2048 % 2 * 128)
+
+
+def _jump_bits(delta: int) -> int:
+    bits: int = delta % 2097152
+    return (bits // 1048576 * 2147483648 + bits // 2 % 1024 * 2097152 +
+            bits // 2048 % 2 * 1048576 + bits // 4096 % 256 * 4096)

@@ -1,0 +1,271 @@
+# compiler/native/ssa_div.tg
+#
+# `x // d` and `x % d` for a constant d without `idiv` (ONO-0441,
+# `--ssa-no-divconst` switches it off).
+#
+#   d = 1                 x // 1 is x, x % 1 is 0
+#   d = 2**k, k >= 1      x // d is x >> k (the arithmetic shift rounds down, as `//` does);
+#                         x % d is x & (d - 1) (never negative, as `%` with a positive d)
+#   3 <= d < 2**62,       q = (mulhi(x, M) + x) >> (l - 1), l = ceil(log2 d),
+#   not a power of two    M = floor(2**(63 + l) / d) + 1 - 2**64 (Granlund and Montgomery,
+#                         "Division by invariant integers using multiplication", 1994, the
+#                         case of a multiplier of 64 bits): q is floor(x / d) for x >= 0 and
+#                         one less than the quotient rounded towards zero for x < 0. Then
+#                             qt = q - (x >> 63)          rounded towards zero
+#                             r  = x - qt * d             remainder with the sign of x
+#                             s  = r >> 63                -1 when the remainder is negative
+#                             x // d = qt + s             rounded down
+#                             x % d  = r + (s & d)        sign of the divisor
+#                         When x is known not to be negative (ssa_range.tg) the three
+#                         corrections are left out.
+#   anything else         (zero, negative, 2**62 and above) stays an `idiv`: a zero divisor
+#                         keeps its ZeroDivisionError and INT_MIN // -1 its trap.
+#
+# None of the new instructions can overflow (they are marked aux = 1): |qt * d| <= |x|,
+# |r| < d, and the sum mulhi + x is the high part of x * (M + 2**64), which is below |x|.
+#
+# A non-constant divisor is marked aux = 1 here (x64_emit.tg tries a runtime-checked
+# 32-bit `div` before falling back to `idiv`) unless ssa_range.tg already set aux = 2 on
+# it (ONO-OPT-DIV32): both operands proven in [0, 2**31) ahead of time, so x64_emit.tg can
+# skip that runtime check entirely and go straight to the 32-bit `div`.
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `Ssa`.
+
+from ssa_ir import SsaFn
+from ssa_ir import SSA_NOP, SSA_CONST, SSA_ADD, SSA_SUB, SSA_MUL, SSA_AND, SSA_DIV, SSA_MOD, SSA_SHR, SSA_SHL
+from ssa_ir import SSA_MULHI, SSA_T_I64
+from ssa_cfg import ssa_new_ins, ssa_link_after
+from ssa_opt import SsaOpt, ssa_opt_new, ssa_opt_grow, ssa_opt_rewrite
+
+SSA_DIV_LIMIT: int = 4611686018427387904
+
+def ssa_div_log2_ceil(d: int) -> int:
+    l: int = 0
+    p: int = 1
+    while p < d:
+        p = p * 2
+        l += 1
+    return l
+
+def ssa_div_magic(d: int, l: int) -> int:
+    """floor(2**(63 + l) / d) + 1 - 2**64 for 3 <= d < 2**62, by long division one
+    bit at a time; the quotient is kept in two halves of 32 bits so that nothing
+    here leaves the range of int."""
+    r: int = 1
+    hi: int = 0
+    lo: int = 0
+    k: int = 0
+    while k < 63 + l:
+        r = r * 2
+        bit: int = 0
+        if r >= d:
+            r -= d
+            bit = 1
+        hi = hi * 2 + lo // 2147483648
+        lo = (lo % 2147483648) * 2 + bit
+        k += 1
+    lo += 1
+    if lo == 4294967296:
+        lo = 0
+        hi += 1
+    return (hi - 4294967296) * 4294967296 + lo
+
+class SsaDivEmit:
+    """Where the next new instruction goes."""
+
+    b: int
+    prev: int
+
+    def __init__(self) -> None:
+        self.b = 0
+        self.prev = -1
+
+def ssa_div_ins(f: SsaFn, at: SsaDivEmit, op: int, imm: int, x: int, y: int) -> int:
+    i: int = ssa_new_ins(f, at.b, op, SSA_T_I64, imm, x, y)
+    if op == SSA_ADD or op == SSA_SUB or op == SSA_MUL:
+        f.aux[i] = 1
+    ssa_link_after(f, at.b, at.prev, i)
+    at.prev = i
+    return i
+
+def ssa_div_expand(f: SsaFn, at: SsaDivEmit, x: int, d: int, want_mod: bool, nonneg: bool) -> int:
+    """The instructions for x // d or x % d (3 <= d < 2**62, not a power of two),
+    linked after at.prev; returns the result."""
+    l: int = ssa_div_log2_ceil(d)
+    cm: int = ssa_div_ins(f, at, SSA_CONST, ssa_div_magic(d, l), -1, -1)
+    h: int = ssa_div_ins(f, at, SSA_MULHI, 0, x, cm)
+    t: int = ssa_div_ins(f, at, SSA_ADD, 0, h, x)
+    cs: int = ssa_div_ins(f, at, SSA_CONST, l - 1, -1, -1)
+    q: int = ssa_div_ins(f, at, SSA_SHR, 0, t, cs)
+    if nonneg and not want_mod:
+        return q
+    c63: int = -1
+    if not nonneg:
+        c63 = ssa_div_ins(f, at, SSA_CONST, 63, -1, -1)
+        sg: int = ssa_div_ins(f, at, SSA_SHR, 0, x, c63)
+        q = ssa_div_ins(f, at, SSA_SUB, 0, q, sg)
+    cd: int = ssa_div_ins(f, at, SSA_CONST, d, -1, -1)
+    p: int = ssa_div_ins(f, at, SSA_MUL, 0, q, cd)
+    r: int = ssa_div_ins(f, at, SSA_SUB, 0, x, p)
+    if nonneg:
+        return r
+    ng: int = ssa_div_ins(f, at, SSA_SHR, 0, r, c63)
+    if want_mod:
+        back: int = ssa_div_ins(f, at, SSA_AND, 0, ng, cd)
+        return ssa_div_ins(f, at, SSA_ADD, 0, r, back)
+    return ssa_div_ins(f, at, SSA_ADD, 0, q, ng)
+
+def ssa_divconst(f: SsaFn, lo: list[int]) -> None:
+    """Rewrites every `floordiv` / `mod` by a suitable constant. lo[v] is a lower
+    bound of value v where the list has one (ssa_range.tg), else nothing is known."""
+    o: SsaOpt = ssa_opt_new(f)
+    at: SsaDivEmit = SsaDivEmit()
+    known: int = len(lo)
+    changed: bool = False
+    bi: int = 0
+    while bi < len(f.order):
+        b: int = f.order[bi]
+        prev: int = -1
+        i: int = f.b_head[b]
+        while i >= 0:
+            op: int = f.op[i]
+            if op == SSA_DIV or op == SSA_MOD:
+                x: int = f.pool[f.arg_at[i]]
+                y: int = f.pool[f.arg_at[i] + 1]
+                if f.op[y] == SSA_CONST and f.imm[y] >= 1 and f.imm[y] < SSA_DIV_LIMIT:
+                    d: int = f.imm[y]
+                    at.b = b
+                    at.prev = prev
+                    res: int = -1
+                    l: int = ssa_div_log2_ceil(d)
+                    exact: int = 1
+                    k: int = 0
+                    while k < l:
+                        exact = exact * 2
+                        k += 1
+                    if d == 1:
+                        if op == SSA_DIV:
+                            res = x
+                        else:
+                            res = ssa_div_ins(f, at, SSA_CONST, 0, -1, -1)
+                    elif exact == d:
+                        if op == SSA_DIV:
+                            ck: int = ssa_div_ins(f, at, SSA_CONST, l, -1, -1)
+                            res = ssa_div_ins(f, at, SSA_SHR, 0, x, ck)
+                        else:
+                            cmask: int = ssa_div_ins(f, at, SSA_CONST, d - 1, -1, -1)
+                            res = ssa_div_ins(f, at, SSA_AND, 0, x, cmask)
+                    else:
+                        nonneg: bool = x < known and lo[x] >= 0
+                        res = ssa_div_expand(f, at, x, d, op == SSA_MOD, nonneg)
+                    ssa_opt_grow(f, o)
+                    o.repl[i] = res
+                    f.op[i] = SSA_NOP
+                    changed = True
+                elif f.aux[i] != 2:
+                    # A divisor that is not such a constant: the division stays, with the
+                    # note for the code generator to try the 32-bit one first (x64_emit.tg).
+                    # (aux = 2, set by ssa_range.tg/ONO-OPT-DIV32 before this pass runs, means
+                    # the range analysis already proved the narrower, guardless 32-bit path
+                    # safe; that is strictly better than the runtime-checked aux = 1 path, so
+                    # it is left alone here.)
+                    f.aux[i] = 1
+            prev = i
+            i = f.nxt[i]
+        bi += 1
+    if changed:
+        ssa_opt_rewrite(f, o)
+
+# -------------------------------------------------- mul by a small constant (ONO-OPT-STRRED)
+#
+# `c * x` / `x * c` becomes cheaper than a general multiply for two shapes of c:
+#
+#   c == 2**k            `x << k` alone (k >= 1; k == 0 is c == 1, already folded
+#                         by ssa_opt_fold_binary's own x * 1 identity before this
+#                         pass ever runs)
+#   c == 2**k + 1         `(x << k) + x` (k >= 1; 3, 5, 9, 17, 33, 65, ... for
+#                         k = 1, 2, 3, 4, 5, 6, ...)
+#
+# This fires only where ssa_range.tg has already set f.aux[i] = 1 on the `mul`
+# (proven not to overflow for every value the multiplicand can hold there). On
+# an *unproven* multiply the two sides can trap on different inputs with a
+# different message (XE_T_OVF_MUL vs. XE_T_SHL / XE_T_OVF_ADD, x64_emit.tg) even
+# though both report "overflow" in the end, so the rewrite stays off there
+# rather than change what is reported. When the precondition holds, both new
+# instructions are safe too: for c == 2**k, x << k computes exactly x * c, so it
+# overflows iff the already-proven-safe `mul` would have -- never. For
+# c == 2**k + 1, 2**k < c, so |x << k| == |x * 2**k| <= |x * c| (same sign,
+# smaller magnitude): never less safe than the proven-safe `mul` either, and the
+# following add (x << k) + x reconstructs x * c exactly. Both are marked
+# aux = 1 for the same reason the `mul` they replace no longer needs a trap.
+#
+# A third shape, c == 2**k - 1 (`(x << k) - x`, e.g. 7, 15, 31, 63), was found by
+# the same search that extended the k == 1..3 table above to any k
+# (compiler/tools/ssa_strred_miner.tg, ONO-OPT-PEEPHOLE) but is deliberately
+# NOT wired in here: for this shape 2**k > c, so the intermediate `x << k` can be
+# LARGER in magnitude than the original, proven-safe `x * c` -- the shift itself
+# could then overflow on an input the original `mul` handles fine, which would
+# make the rewrite trap where the un-rewritten code would not have. Fixing that
+# needs the shift's own range checked against ssa_range.tg's actual bounds (the
+# `lo`/`hi` ssa_divconst already receives), not just the `mul`'s aux flag; left
+# for a follow-up rather than forced in here with a weaker, unproven safety
+# argument.
+#
+# (`--ssa-no-mulconst` switches it off.)
+
+def ssa_mulconst_classify(c: int) -> list[int]:
+    """[k, form] for a constant c of one of the two shapes above: form = 1 for
+    c == 2**k (k >= 1), form = 2 for c == 2**k + 1 (k >= 1); else [0, 0]."""
+    k: int = 1
+    p2: int = 2
+    while k <= 61:
+        if p2 == c:
+            return [k, 1]
+        if p2 + 1 == c:
+            return [k, 2]
+        p2 = p2 * 2
+        k += 1
+    return [0, 0]
+
+def ssa_mulconst(f: SsaFn) -> None:
+    """Rewrites every range-proven `mul` by a constant of the shapes above."""
+    o: SsaOpt = ssa_opt_new(f)
+    at: SsaDivEmit = SsaDivEmit()
+    changed: bool = False
+    bi: int = 0
+    while bi < len(f.order):
+        b: int = f.order[bi]
+        prev: int = -1
+        i: int = f.b_head[b]
+        while i >= 0:
+            if f.op[i] == SSA_MUL and f.aux[i] == 1:
+                x0: int = f.pool[f.arg_at[i]]
+                y0: int = f.pool[f.arg_at[i] + 1]
+                xv: int = -1
+                cl: list[int] = [0, 0]
+                if f.op[y0] == SSA_CONST:
+                    cl = ssa_mulconst_classify(f.imm[y0])
+                    xv = x0
+                elif f.op[x0] == SSA_CONST:
+                    cl = ssa_mulconst_classify(f.imm[x0])
+                    xv = y0
+                k: int = cl[0]
+                form: int = cl[1]
+                if form != 0:
+                    at.b = b
+                    at.prev = prev
+                    ck: int = ssa_div_ins(f, at, SSA_CONST, k, -1, -1)
+                    sh: int = ssa_div_ins(f, at, SSA_SHL, 0, xv, ck)
+                    f.aux[sh] = 1
+                    res: int = sh
+                    if form == 2:
+                        res = ssa_div_ins(f, at, SSA_ADD, 0, sh, xv)
+                    ssa_opt_grow(f, o)
+                    o.repl[i] = res
+                    f.op[i] = SSA_NOP
+                    changed = True
+            prev = i
+            i = f.nxt[i]
+        bi += 1
+    if changed:
+        ssa_opt_rewrite(f, o)

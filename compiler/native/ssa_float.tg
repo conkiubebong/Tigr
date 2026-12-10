@@ -1,0 +1,297 @@
+# compiler/native/ssa_float.tg
+#
+# The clean-up of the float conversions of the SSA back end (ONO-0441).
+#
+# ssa_build.tg keeps a float as its 64 bits in a word wherever the stack back
+# end does (operand stack, variables, arguments, fields, list elements): the
+# result of every float instruction is followed by SSA_FWORD (f64 -> word), and
+# a float instruction whose operand is a word puts SSA_FBITS (word -> f64) in
+# front of it. After the block parameters are pruned (ssa_opt.tg) many of the
+# words turn out to be the SSA_FWORD of a known f64 value:
+#
+#   0. A block parameter that float instructions read and that receives the
+#      bits of an f64 on some path becomes an f64 itself (ssa_float_promote):
+#      a float carried round a loop stays in an XMM register.
+#   1. SSA_FBITS(SSA_FWORD(x)) is x.
+#   2. A conversion or a pure float instruction that nobody uses goes.
+#
+# What is left moves between an XMM register and a general register only where
+# a float really crosses a call or memory. This pass must run after every other
+# SSA pass: nothing else knows a block parameter of type f64.
+#
+# Nothing runs at import time. Top-level names start with `ssa_float_`.
+
+from ssa_ir import SsaFn, ssa_raw, ssa_add_arg
+from ssa_ir import SSA_T_ANY, SSA_T_F64, SSA_PARAM
+from ssa_ir import SSA_NOP, SSA_JUMP, SSA_FBITS, SSA_FWORD, SSA_FADD, SSA_FSUB, SSA_FMUL, SSA_FCMP, SSA_ITOF
+
+def ssa_float_pure(op: int) -> bool:
+    """True for the instructions of this file's concern that have no effect."""
+    if op == SSA_FBITS or op == SSA_FWORD or op == SSA_ITOF or op == SSA_FCMP:
+        return True
+    return op == SSA_FADD or op == SSA_FSUB or op == SSA_FMUL
+
+def ssa_float_in(f: SsaFn, cand: list[int], n: int, a: int) -> bool:
+    """True when jump argument `a` already is the bits of an f64 value: an SSA_FWORD
+    or a parameter that is being promoted."""
+    if f.op[a] == SSA_FWORD:
+        return True
+    return a < n and cand[a] != 0
+
+def ssa_float_promote(f: SsaFn) -> None:
+    """Step 0: a block parameter that float instructions read (SSA_FBITS), or that is
+    passed on to such a parameter, and that receives the bits of an f64 value on at
+    least one path becomes an f64 itself, so that a float carried round a loop stays in
+    an XMM register. An argument that is a plain word (a constant, a load) is converted
+    at the end of its predecessor block; the float readers take the parameter directly
+    (step 1); any other reader gets an SSA_FWORD of it in front of itself."""
+    n: int = len(f.op)
+    # cand[v] = 1 for a live parameter that an SSA_FBITS reads ...
+    cand: list[int] = []
+    i: int = 0
+    while i < n:
+        cand.append(0)
+        i += 1
+    count: int = 0
+    i = 0
+    while i < n:
+        if f.op[i] == SSA_FBITS:
+            w: int = f.pool[f.arg_at[i]]
+            if f.op[w] == SSA_PARAM and cand[w] == 0:
+                cand[w] = 1
+                count += 1
+        i += 1
+    if count == 0:
+        return
+    # ... or that a jump passes to such a parameter.
+    more: bool = True
+    while more:
+        more = False
+        bi0: int = 0
+        while bi0 < len(f.order):
+            t0: int = f.b_tail[f.order[bi0]]
+            if t0 >= 0 and f.op[t0] == SSA_JUMP:
+                target0: int = f.imm[t0]
+                s0: int = 0
+                while s0 < f.b_np[target0]:
+                    q0: int = f.bparams[f.b_pat[target0] + s0]
+                    if q0 >= 0 and cand[q0] != 0:
+                        a0: int = f.pool[f.arg_at[t0] + s0]
+                        if f.op[a0] == SSA_PARAM and cand[a0] == 0:
+                            cand[a0] = 1
+                            count += 1
+                            more = True
+                    s0 += 1
+            bi0 += 1
+    # Keep the candidates that get an f64 on some path; dropping one can drop another.
+    good: list[int] = []
+    i = 0
+    while i < n:
+        good.append(0)
+        i += 1
+    again: bool = True
+    while again and count > 0:
+        again = False
+        i = 0
+        while i < n:
+            good[i] = 0
+            i += 1
+        bi: int = 0
+        while bi < len(f.order):
+            t: int = f.b_tail[f.order[bi]]
+            if t >= 0 and f.op[t] == SSA_JUMP:
+                target: int = f.imm[t]
+                s: int = 0
+                while s < f.b_np[target]:
+                    q: int = f.bparams[f.b_pat[target] + s]
+                    if q >= 0 and cand[q] != 0 and ssa_float_in(f, cand, n, f.pool[f.arg_at[t] + s]):
+                        good[q] = 1
+                    s += 1
+            bi += 1
+        i = 0
+        while i < n:
+            if cand[i] != 0 and good[i] == 0:
+                cand[i] = 0
+                count -= 1
+                again = True
+            i += 1
+    if count <= 0:
+        return
+    # word[p] = the newest SSA_FWORD of promoted parameter p, which stands in block
+    # wblk[p] in front of the instruction that needed it; ghost[p] = an SSA_FWORD of p
+    # that is in no block (see the end).
+    word: list[int] = []
+    wblk: list[int] = []
+    ghost: list[int] = []
+    i = 0
+    while i < n:
+        word.append(-1)
+        wblk.append(-1)
+        ghost.append(-1)
+        i += 1
+    bi2: int = 0
+    while bi2 < len(f.order):
+        b: int = f.order[bi2]
+        j: int = f.b_head[b]
+        while j >= 0:
+            op: int = f.op[j]
+            at: int = f.arg_at[j]
+            if op == SSA_JUMP:
+                target2: int = f.imm[j]
+                s2: int = 0
+                while s2 < f.b_np[target2]:
+                    q2: int = f.bparams[f.b_pat[target2] + s2]
+                    if q2 >= 0:
+                        a2: int = f.pool[at + s2]
+                        if cand[q2] != 0:
+                            # The parameter takes the f64 itself.
+                            if f.op[a2] == SSA_FWORD:
+                                f.pool[at + s2] = f.pool[f.arg_at[a2]]
+                            elif not (a2 < n and cand[a2] != 0):
+                                # A plain word: converted here, in front of the jump.
+                                c: int = ssa_raw(f, b, SSA_FBITS, SSA_T_F64, 0)
+                                ssa_add_arg(f, c, a2)
+                                ssa_float_insert(f, b, c, j)
+                                f.pool[at + s2] = c
+                        elif a2 < n and cand[a2] != 0:
+                            f.pool[at + s2] = ssa_float_word(f, word, wblk, a2, b, j)
+                    s2 += 1
+            elif op != SSA_NOP and op != SSA_FBITS and op != SSA_FWORD:
+                s3: int = 0
+                while s3 < f.arg_n[j]:
+                    a3: int = f.pool[at + s3]
+                    if a3 < n and cand[a3] != 0:
+                        f.pool[at + s3] = ssa_float_word(f, word, wblk, a3, b, j)
+                    s3 += 1
+            j = f.nxt[j]
+        bi2 += 1
+    # The promoted parameters are f64 now. An SSA_FBITS of one reads it through an
+    # SSA_FWORD that is in no block, and step 1 cancels the pair.
+    i = 0
+    while i < n:
+        if cand[i] != 0:
+            f.ty[i] = SSA_T_F64
+        i += 1
+    i = 0
+    while i < n:
+        if f.op[i] == SSA_FBITS:
+            w2: int = f.pool[f.arg_at[i]]
+            if w2 < n and cand[w2] != 0:
+                if ghost[w2] < 0:
+                    g: int = ssa_raw(f, f.blk[w2], SSA_FWORD, SSA_T_ANY, 0)
+                    ssa_add_arg(f, g, w2)
+                    ghost[w2] = g
+                f.pool[f.arg_at[i]] = ghost[w2]
+        i += 1
+
+def ssa_float_insert(f: SsaFn, b: int, c: int, j: int) -> None:
+    """Links the new instruction `c` into block `b` in front of instruction `j`."""
+    f.nxt[c] = j
+    before: int = -1
+    x: int = f.b_head[b]
+    while x != j:
+        before = x
+        x = f.nxt[x]
+    if before < 0:
+        f.b_head[b] = c
+    else:
+        f.nxt[before] = c
+
+def ssa_float_word(f: SsaFn, word: list[int], wblk: list[int], p: int, b: int, j: int) -> int:
+    """An SSA_FWORD of promoted parameter `p` for instruction `j` of block `b`: the
+    one made earlier for this block, else a new one in front of `j`."""
+    if word[p] >= 0 and wblk[p] == b:
+        return word[p]
+    i: int = ssa_raw(f, b, SSA_FWORD, SSA_T_ANY, 0)
+    ssa_add_arg(f, i, p)
+    ssa_float_insert(f, b, i, j)
+    word[p] = i
+    wblk[p] = b
+    return i
+
+def ssa_float_tidy(f: SsaFn) -> None:
+    """Runs the two steps on `f` in place (after ssa_optimise)."""
+    n: int = len(f.op)
+    found: bool = False
+    i: int = 0
+    while i < n and not found:
+        if f.op[i] == SSA_FWORD or f.op[i] == SSA_FBITS:
+            found = True
+        i += 1
+    if not found:
+        return
+    ssa_float_promote(f)
+    n = len(f.op)
+    # 1. FBITS(FWORD(x)) -> x.
+    repl: list[int] = []
+    i = 0
+    while i < n:
+        repl.append(-1)
+        i += 1
+    any_repl: bool = False
+    i = 0
+    while i < n:
+        if f.op[i] == SSA_FBITS:
+            w: int = f.pool[f.arg_at[i]]
+            if f.op[w] == SSA_FWORD:
+                repl[i] = f.pool[f.arg_at[w]]
+                any_repl = True
+        i += 1
+    if any_repl:
+        k: int = 0
+        np: int = len(f.pool)
+        while k < np:
+            v: int = f.pool[k]
+            while repl[v] >= 0:
+                v = repl[v]
+            f.pool[k] = v
+            k += 1
+        i = 0
+        while i < n:
+            if repl[i] >= 0:
+                f.op[i] = SSA_NOP
+            i += 1
+    # 2. Unused pure float instructions, to a fixed point.
+    uses: list[int] = []
+    i = 0
+    while i < n:
+        uses.append(0)
+        i += 1
+    bi: int = 0
+    while bi < len(f.order):
+        j: int = f.b_head[f.order[bi]]
+        while j >= 0:
+            op: int = f.op[j]
+            if op == SSA_JUMP:
+                target: int = f.imm[j]
+                s: int = 0
+                while s < f.b_np[target]:
+                    if f.bparams[f.b_pat[target] + s] >= 0:
+                        a: int = f.pool[f.arg_at[j] + s]
+                        uses[a] = uses[a] + 1
+                    s += 1
+            elif op != SSA_NOP:
+                s2: int = 0
+                while s2 < f.arg_n[j]:
+                    a2: int = f.pool[f.arg_at[j] + s2]
+                    uses[a2] = uses[a2] + 1
+                    s2 += 1
+            j = f.nxt[j]
+        bi += 1
+    again: bool = True
+    while again:
+        again = False
+        bi = 0
+        while bi < len(f.order):
+            j2: int = f.b_head[f.order[bi]]
+            while j2 >= 0:
+                if uses[j2] == 0 and ssa_float_pure(f.op[j2]):
+                    s3: int = 0
+                    while s3 < f.arg_n[j2]:
+                        a3: int = f.pool[f.arg_at[j2] + s3]
+                        uses[a3] = uses[a3] - 1
+                        s3 += 1
+                    f.op[j2] = SSA_NOP
+                    again = True
+                j2 = f.nxt[j2]
+            bi += 1

@@ -1,0 +1,575 @@
+# compiler/native/win_pe.tg
+#
+# MIR instruction list -> bytes of a runnable Windows x64 console .exe
+# (ONO-0389). This is the glue between the code generator
+# (win_codegen.tg + win_runtime.tg) and the pure-Tigr PE writer
+# (pe_writer.tg, ONO-0386): no Cranelift, no Rust linker, no object files.
+#
+# Order of work, dictated by the PE writer's two-phase API:
+#   1. scan the MIR (functions, classes, globals, string literals);
+#   2. declare the kernel32 imports, put every string literal and
+#      runtime message into .rdata as a ready-made str object, reserve the
+#      zero-filled globals;
+#   3. pe_layout with an upper bound of the code size -> all RVAs are fixed;
+#   4. generate the code against those RVAs;
+#   5. pe_emit.
+#
+# Nothing runs at import time. Top-level names start with `win_` / `Win`.
+
+from pe_writer import pe_new, pe_add_import, pe_add_rdata, pe_add_bss, pe_layout
+from pe_writer import pe_text_rva, pe_iat_rva, pe_rdata_rva, pe_bss_rva, pe_emit
+from pe_writer import PeImage, PE_SUBSYSTEM_CONSOLE
+from win_x64 import X64Asm
+from win_runtime import TargetEnv
+from win_runtime import win_str_tag_of, win_str_chars_table, win_rt_fault_kinds, WIN_STR_CACHE_SLOTS  # ONO-0439
+from win_runtime import win_obj_append_immortal, WIN_OBJ_HEADER  # ONO-0494
+from win_codegen import WinProgram, win_scan, win_cg_program, win_resolve  # win_resolve: ONO-0504 (M6)
+from win_sized import win_sx_add_rdata, win_sx_set_rvas
+from win_ffi import win_ffi_add_imports, win_ffi_resolve_imports, win_ffi_has_double  # ONO-0422
+from win_library import WinExports
+from ssa_ir import SsaBackend  # ONO-0431
+# --- ONO-0467: --mem-stats ---
+from win_memstats import WinMemStats, win_mem_bss_size, win_mem_declare, win_mem_emit_report
+# --- end ONO-0467 ---
+# --- ONO-0495: retain / release / destroy, step M2 of MEMORY.md ---
+from win_gc import WinGc, win_gc_bss_size, win_gc_del_offset  # win_gc_del_offset: ONO-0504 (M6)
+# --- end ONO-0495 ---
+
+class WinBuild:
+    """Outcome of win_build_image: `error` is "" on success."""
+
+    error: str
+    code_size: int
+    function_count: int
+    string_count: int
+    ssa: SsaBackend  # ONO-0431: options and statistics of the SSA back end (off by default)
+    mem_stats: bool  # ONO-0467: --mem-stats
+    mem_table: bool  # ONO-0467: --mem-stats-table
+    mem_debug: bool  # ONO-0495: --mem-debug
+    library: bool
+
+    def __init__(self) -> None:
+        self.ssa = SsaBackend()  # ONO-0431
+        self.mem_stats = False  # ONO-0467
+        self.mem_table = False  # ONO-0467
+        self.mem_debug = False  # ONO-0495
+        self.library = False
+        self.error = ""
+        self.code_size = 0
+        self.function_count = 0
+        self.string_count = 0
+
+def win_append_u64(out: list[int], v: int) -> None:
+    """Append a non-negative int as 8 little-endian bytes."""
+    k: int = 0
+    rest: int = v
+    while k < 8:
+        out.append(rest % 256)
+        rest = rest // 256
+        k += 1
+
+def win_strings_are_bytes() -> bool:
+    """True when this code runs as native code (ONO-0418): there a str is a byte string,
+    so the one-character literal below is two bytes long (one code point under the
+    interpreter). No chr(): an older native compiler traps on chr(233)."""
+    return len("é") > 1
+
+def win_append_utf8(out: list[int], text: str) -> None:
+    """Append the UTF-8 encoding of `text`. Run as native code the text already is UTF-8
+    bytes, which are copied unchanged (ONO-0418; before, a non-ASCII byte was encoded a
+    second time)."""
+    n: int = len(text)
+    i: int = 0
+    if win_strings_are_bytes():
+        while i < n:
+            out.append(ord(text[i]))
+            i += 1
+        return
+    while i < n:
+        c: int = ord(text[i])
+        if c < 128:
+            out.append(c)
+        elif c < 2048:
+            out.append(192 + c // 64)
+            out.append(128 + c % 64)
+        elif c < 65536:
+            out.append(224 + c // 4096)
+            out.append(128 + (c // 64) % 64)
+            out.append(128 + c % 64)
+        else:
+            out.append(240 + c // 262144)
+            out.append(128 + (c // 4096) % 64)
+            out.append(128 + (c // 64) % 64)
+            out.append(128 + c % 64)
+        i += 1
+
+# --- ONO-0439 ---
+# Stack reserve of every image (PE header SizeOfStackReserve; was the writer's default
+# of 2 MiB). 64 MiB: ordinary recursion reaches about a million frames of the stack back
+# end before `trap: stack overflow`. Only reserved address space: pages are committed as
+# the stack grows. `tigrc run --native` runs the program on the compiler's main thread,
+# whose reserve is the same value (tigrc.exe is built by this back end).
+WIN_STACK_RESERVE: int = 67108864
+
+def win_hex_value(text: str) -> int:
+    """The value of upper-case hexadecimal digits (compile time)."""
+    v: int = 0
+    i: int = 0
+    while i < len(text):
+        c: int = ord(text[i])
+        if c >= 65:
+            v = v * 16 + c - 55
+        else:
+            v = v * 16 + c - 48
+        i += 1
+    return v
+# --- end ONO-0439 ---
+
+def win_add_str(pe: PeImage, text: str) -> int:
+    """Put a str object ([1][byte length][bytes]) into .rdata; returns its offset.
+    ONO-0494: preceded by the immortal count word; the offset is that of the object."""
+    payload: list[int] = []
+    win_append_utf8(payload, text)
+    box: list[int] = []
+    win_obj_append_immortal(box)  # ONO-0494
+    win_append_u64(box, win_str_tag_of(payload))  # ONO-0439: exact ASCII flag / code-point count
+    win_append_u64(box, len(payload))
+    for b in payload:
+        box.append(b)
+    return pe_add_rdata(pe, box, 8) + WIN_OBJ_HEADER  # ONO-0494
+
+# --- ONO-0416: floats ---
+def win_float_scan(lines: list[str], names: list[str]) -> bool:
+    """Appends to `names` the C run-time functions the MIR calls with `fcall` (each
+    once, in order of first use); True when the MIR divides floats (`fdiv`)."""
+    divides: bool = False
+    n: int = len(lines)
+    i: int = 0
+    while i < n:
+        line: str = lines[i]
+        if line[0:1] == "f":
+            if line == "fdiv":
+                divides = True
+            elif line[0:6] == "fcall ":
+                name: str = line[6:len(line)]
+                known: bool = False
+                k: int = 0
+                while k < len(names):
+                    if names[k] == name:
+                        known = True
+                    k += 1
+                if not known:
+                    names.append(name)
+        i += 1
+    return divides
+# --- end ONO-0416 ---
+
+# --- ONO-0467: --mem-stats ---
+def win_mem_prepare(pe: PeImage, p: WinProgram, result: WinBuild, ms: WinMemStats) -> list[int]:
+    """With --mem-stats: the class names by class id, the texts of the report in .rdata
+    (their offsets are returned; win_mem_emit_report is run once on a scratch assembler
+    to learn them). Without the option: nothing, an empty list."""
+    offs: list[int] = []
+    if not result.mem_stats:
+        return offs
+    ms.on = True
+    ms.table = result.mem_table
+    c: int = 0
+    while c < len(p.class_names):
+        ms.class_names.append("")
+        c += 1
+    c = 0
+    while c < len(p.class_names):
+        if p.class_id[c] >= 0 and p.class_id[c] < len(ms.class_names):
+            ms.class_names[p.class_id[c]] = p.class_names[c]
+        c += 1
+    scratch: X64Asm = X64Asm(0)
+    ms.collecting = True
+    win_mem_declare(scratch, ms)
+    win_mem_emit_report(scratch, ms)
+    ms.collecting = False
+    t: int = 0
+    while t < len(ms.texts):
+        offs.append(win_add_str(pe, ms.texts[t]))
+        t += 1
+    return offs
+# --- end ONO-0467 ---
+
+# --- ONO-0495: retain / release / destroy, step M2 of MEMORY.md ---
+def win_gc_prepare(p: WinProgram, result: WinBuild, gc: WinGc) -> None:
+    """The class table (MEMORY.md 5.2), indexed by runtime class id, built from the
+    scan's class_size / class_id / class_refmask (same source `win_mem_prepare` reads
+    for --mem-stats' class names). ONO-0504 (M6): also `del_fns`, the label of each
+    class's own or inherited `__del__` (`win_resolve`, the same lookup
+    `win_emit_stubs`'s virtual-dispatch stubs use), or -1 when it and every base have
+    none. `win_resolve` only needs `p.fn_names` (filled by `win_scan`, already run by
+    the time this is called), not `p.fn_labels` (filled later, during code generation:
+    `win_cg_program`, win_codegen.tg) - so this stores the *function index*, and
+    `win_gc_emit_class_table` (called from `win_cg_program`, once `p.fn_labels` exists)
+    turns it into the label to `lea_label`."""
+    gc.mem_debug = result.mem_debug
+    gc.n_classes = len(p.class_names)
+    i: int = 0
+    while i < gc.n_classes:
+        gc.slot_counts.append(0)
+        gc.masks.append(0)
+        gc.del_fns.append(-1)
+        i += 1
+    c: int = 0
+    while c < len(p.class_names):
+        if p.class_id[c] >= 0 and p.class_id[c] < gc.n_classes:
+            # ONO-0504 (M6): `d_k_object` (win_gc.tg) reads the mask bit at the current
+            # slot cursor with `shr r9, cl` on a 64-bit register - x64 masks a 64-bit
+            # shift count to 6 bits (mod 64), so a cursor of 64 or more does not read
+            # "always false" as a slot beyond the mask's last bit should, it silently
+            # wraps around and re-reads a LOW bit of the same mask instead (the
+            # compiler's own classes gave the first concrete case: `OwnershipChecker`,
+            # 101 own fields, crashed self-compiling tigrc.tg - a plain `bool` /
+            # `int` field at slot 64+ was read back as "is a reference" because its
+            # wrapped index happened to land on a bit this class's mask does set,
+            # then dereferenced as a pointer). Capped at 64 (not 63): slots 0..63 are
+            # exactly the ones `shr ..., cl` still answers correctly for a 64-bit
+            # mask; slot 63 itself is safe because the lowerer's own `bit < 63` guard
+            # (pipeline_v2.tg's `lower_class_refs`) never sets it, so it always reads
+            # 0 - true both before and after this cap. Slots at or beyond 64 are
+            # simply never visited by the destroy walk, the same "leaking a kind that
+            # is not counted yet is safe" fallback MEMORY.md section 4 already allows.
+            cap: int = p.class_size[c]
+            if cap > 64:
+                cap = 64
+            gc.slot_counts[p.class_id[c]] = cap
+            gc.masks[p.class_id[c]] = p.class_refmask[c]
+            gc.del_fns[p.class_id[c]] = win_resolve(p, c, "__del__")
+        c += 1
+# --- end ONO-0495 ---
+
+def win_host_calls(lines: list[str]) -> list[str]:
+    """Lower private native host calls into Win64 imports."""
+    lowered: list[str] = []
+    imports: list[str] = []
+    for line in lines:
+        declaration: str = ""
+        if line == "call __rt_host_monotonic_ms 0":
+            lowered.append("call_c __rt_host_monotonic_ms 0 u64")
+            declaration = "extern_c __rt_host_monotonic_ms KERNEL32.dll GetTickCount64"
+        elif line == "call __rt_host_pid 0":
+            lowered.append("call_c __rt_host_pid 0 u32")
+            declaration = "extern_c __rt_host_pid KERNEL32.dll GetCurrentProcessId"
+        else:
+            lowered.append(line)
+        if declaration != "" and declaration not in imports:
+            imports.append(declaration)
+    for declaration in imports:
+        lowered.append(declaration)
+    return lowered
+
+
+def win_build_image(input_lines: list[str], result: WinBuild) -> list[int]:
+    """Compile the MIR to an EXE, or return an empty image and set result.error."""
+    lines: list[str] = input_lines
+    if "call __rt_host_monotonic_ms 0" in input_lines or "call __rt_host_pid 0" in input_lines:
+        lines = win_host_calls(input_lines)
+    image: list[int] = []
+    p: WinProgram = win_scan(lines)
+    if p.error != "":
+        result.error = p.error
+        return image
+    if win_ffi_has_double(p.ffi):
+        result.error = "x64 native C calls with double are unsupported"
+        return image
+
+    pe: PeImage = pe_new(PE_SUBSYSTEM_CONSOLE)
+    exports = WinExports()
+    if result.library:
+        exports.reserve(pe, p.ffi.cb_names)
+        if pe.error != "":
+            result.error = pe.error
+            return image
+    i_exit: int = pe_add_import(pe, "KERNEL32.dll", "ExitProcess")
+    i_getstd: int = pe_add_import(pe, "KERNEL32.dll", "GetStdHandle")
+    i_write: int = pe_add_import(pe, "KERNEL32.dll", "WriteFile")
+    i_getheap: int = pe_add_import(pe, "KERNEL32.dll", "GetProcessHeap")
+    i_alloc: int = pe_add_import(pe, "KERNEL32.dll", "HeapAlloc")
+    i_free: int = pe_add_import(pe, "KERNEL32.dll", "HeapFree")
+    i_cmdline: int = pe_add_import(pe, "KERNEL32.dll", "GetCommandLineW")
+    i_wc2mb: int = pe_add_import(pe, "KERNEL32.dll", "WideCharToMultiByte")
+    i_mb2wc: int = pe_add_import(pe, "KERNEL32.dll", "MultiByteToWideChar")
+    i_createfile: int = pe_add_import(pe, "KERNEL32.dll", "CreateFileW")
+    i_readfile: int = pe_add_import(pe, "KERNEL32.dll", "ReadFile")
+    i_close: int = pe_add_import(pe, "KERNEL32.dll", "CloseHandle")
+    i_filesize: int = pe_add_import(pe, "KERNEL32.dll", "GetFileSizeEx")
+    i_fileattrs: int = pe_add_import(pe, "KERNEL32.dll", "GetFileAttributesW")
+    # --- ONO-0439: fault handlers and the stack reserve ---
+    i_addveh: int = pe_add_import(pe, "KERNEL32.dll", "AddVectoredExceptionHandler")
+    i_setuef: int = pe_add_import(pe, "KERNEL32.dll", "SetUnhandledExceptionFilter")
+    i_guarantee: int = pe_add_import(pe, "KERNEL32.dll", "SetThreadStackGuarantee")
+    i_terminate: int = pe_add_import(pe, "KERNEL32.dll", "TerminateProcess")
+    i_replace: int = -1
+    i_lock_delete: int = -1
+    i_create_dir: int = -1
+    i_remove_dir: int = -1
+    i_system_dir: int = -1
+    i_worker_module: int = -1
+    i_worker_create: int = -1
+    i_worker_wait: int = -1
+    i_worker_status: int = -1
+    i_host_cwd: int = -1
+    i_console_mode: int = -1
+    if "call __rt_host_replace 3" in lines:
+        i_replace = pe_add_import(pe, "KERNEL32.dll", "MoveFileExW")
+        i_lock_delete = pe_add_import(pe, "KERNEL32.dll", "DeleteFileW")
+        i_create_dir = pe_add_import(pe, "KERNEL32.dll", "CreateDirectoryW")
+        i_remove_dir = pe_add_import(pe, "KERNEL32.dll", "RemoveDirectoryW")
+    if "call __rt_worker_spawn 3" in lines:
+        i_worker_module = pe_add_import(pe, "KERNEL32.dll", "GetModuleFileNameW")
+        i_worker_create = pe_add_import(pe, "KERNEL32.dll", "CreateProcessW")
+        i_system_dir = pe_add_import(pe, "KERNEL32.dll", "GetSystemDirectoryW")
+    if "call __rt_worker_wait 1" in lines:
+        i_worker_wait = pe_add_import(pe, "KERNEL32.dll", "WaitForSingleObject")
+        i_worker_status = pe_add_import(pe, "KERNEL32.dll", "GetExitCodeProcess")
+    if "call __rt_host_cwd 0" in lines:
+        i_host_cwd = pe_add_import(pe, "KERNEL32.dll", "GetCurrentDirectoryW")
+    if "call __rt_host_stdout_ansi 0" in lines:
+        i_console_mode = pe_add_import(pe, "KERNEL32.dll", "GetConsoleMode")
+    pe.stack_reserve = WIN_STACK_RESERVE
+    # --- end ONO-0439 ---
+    win_ffi_add_imports(pe, p.ffi)  # ONO-0422: the program's `extern_c` imports
+    # --- ONO-0467: --mem-stats: HeapSize, the report's texts ---
+    ms: WinMemStats = WinMemStats()
+    i_heapsize: int = -1
+    if result.mem_stats:
+        i_heapsize = pe_add_import(pe, "KERNEL32.dll", "HeapSize")
+    ms_offs: list[int] = win_mem_prepare(pe, p, result, ms)
+    # --- end ONO-0467 ---
+
+    # --- ONO-0495: the class table (MEMORY.md 5.2) ---
+    gc: WinGc = WinGc()
+    win_gc_prepare(p, result, gc)
+    # --- end ONO-0495 ---
+    m_index: int = win_add_str(pe, "trap: index out of range\n")
+    m_key: int = win_add_str(pe, "trap: key not found\n")
+    # (ONO-0419: `//` by zero is a ZeroDivisionError, exit status 1; `%` has m_mod.)
+    m_div: int = win_add_str(pe, "ZeroDivisionError: integer division or modulo by zero\n")
+    m_oom: int = win_add_str(pe, "trap: out of memory\n")
+    m_type: int = win_add_str(pe, "trap: unsupported operand type\n")
+    m_method: int = win_add_str(pe, "trap: no such method\n")
+    m_nl: int = win_add_str(pe, "\n")
+    m_true: int = win_add_str(pe, "True\n")
+    m_false: int = win_add_str(pe, "False\n")
+    m_file: int = win_add_str(pe, "trap: cannot open file: ")
+    m_io: int = win_add_str(pe, "trap: reading or writing a file failed\n")
+    m_byte: int = win_add_str(pe, "trap: byte value outside 0..255\n")
+    m_shl: int = win_add_str(pe, "trap: integer overflow in '<<'\n")
+    # (ONO-0419: a ValueError, exit status 1.)
+    m_shift: int = win_add_str(pe, "ValueError: negative shift count\n")
+    m_u32: int = win_add_str(pe, "trap: integer out of range in u32()\n")
+    m_u64: int = win_add_str(pe, "trap: integer out of range in u64()\n")
+    m_to_int: int = win_add_str(pe, "trap: integer out of range in int()\n")
+    # --- ONO-0424: messages and bytes constants ---
+    sx_keys: list[str] = []
+    sx_offs: list[int] = []
+    sx_msg_offs: list[int] = win_sx_add_rdata(pe, lines, sx_keys, sx_offs)
+    # --- ONO-0416: floats --- only in an image whose MIR has the instructions.
+    fl_names: list[str] = []
+    fl_slots: list[int] = []
+    m_fdiv: int = -1
+    if win_float_scan(lines, fl_names):
+        m_fdiv = win_add_str(pe, "ZeroDivisionError: float division by zero\n")  # ONO-0465: an exception nobody catches
+    fk: int = 0
+    while fk < len(fl_names):
+        fl_slots.append(pe_add_import(pe, "ucrtbase.dll", fl_names[fk]))
+        fk += 1
+    # --- ONO-0418: strings ---
+    m_ord: int = win_add_str(pe, "TypeError: ord() expected a character\n")
+    m_chr: int = win_add_str(pe, "ValueError: chr() arg not in range(0x110000)\n")
+    m_none: int = win_add_str(pe, "trap: field or method of None\n")  # ONO-0420
+    # --- ONO-0419: `%` by zero (an exception, exit status 1) ---
+    m_mod: int = win_add_str(pe, "ZeroDivisionError: integer modulo by zero\n")
+    # --- end ONO-0419 ---
+    # --- ONO-0495: --mem-debug traps (MEMORY.md section 7) ---
+    m_uaf: int = win_add_str(pe, "trap: use after free\n")
+    m_owners: int = win_add_str(pe, "trap: unique value has other owners\n")
+    # --- end ONO-0495 ---
+    # --- ONO-0439: one-character strings, fault messages ---
+    m_chars: int = pe_add_rdata(pe, win_str_chars_table(), 8)
+    m_stack: int = win_add_str(pe, "trap: stack overflow\n")
+    m_fatal: int = win_add_str(pe, "fatal: ")
+    m_at: int = win_add_str(pe, " at 0x")
+    m_inside: int = win_add_str(pe, " (offset in the program image)\n")
+    m_outside: int = win_add_str(pe, " (outside the program image)\n")
+    kinds: list[str] = win_rt_fault_kinds()
+    kind_offs: list[int] = []
+    kk: int = 1
+    while kk < len(kinds):
+        kind_offs.append(win_add_str(pe, kinds[kk]))
+        kk += 2
+    kind_offs.append(win_add_str(pe, "exception"))
+    # --- end ONO-0439 ---
+    string_offs: list[int] = []
+    s: int = 0
+    while s < len(p.strings):
+        off: int = win_add_str(pe, p.strings[s])
+        string_offs.append(off)
+        s += 1
+    # Two runtime globals (heap handle, stdout handle), then the program's.
+    # (ONO-0419: and after them the pending-exception slot.)
+    bss: int = pe_add_bss(pe, 16 + 8 * len(p.globals) + 8, 8)
+    cache_bss: int = pe_add_bss(pe, 24 * WIN_STR_CACHE_SLOTS, 8)  # ONO-0439: code-point cache
+    depth_bss: int = pe_add_bss(pe, 8, 8)  # ONO-0439: nested calls (WIN_MAX_DEPTH)
+    # --- ONO-0467: the counters, and room for the hooks and the report ---
+    mem_bss: int = -1
+    if ms.on:
+        mem_bss = pe_add_bss(pe, win_mem_bss_size(ms), 16)
+    # --- end ONO-0467 ---
+    # --- ONO-0495: the destruction stack head and the class table ---
+    gc_bss: int = pe_add_bss(pe, win_gc_bss_size(gc), 8)
+    # --- end ONO-0495 ---
+
+    capacity: int = 16384 + 256 * len(lines)
+    # --- ONO-0419: an `exc_match` costs code per class it names ---
+    capacity += 16 * p.exc_names
+    # --- end ONO-0419 ---
+    if ms.on:  # ONO-0467
+        capacity += 16384 + 16 * len(lines) + 160 * len(ms.class_names)
+    capacity += 4096 + 48 * len(gc.slot_counts)  # ONO-0495, ONO-0504 (M6): the class table's stores (+ g_class_del)
+    pe_layout(pe, capacity)
+    if pe.error != "":
+        result.error = pe.error
+        return image
+
+    e: TargetEnv = TargetEnv()
+    e.library = result.library
+    e.iat_exit = pe_iat_rva(pe, i_exit)
+    e.iat_getstd = pe_iat_rva(pe, i_getstd)
+    e.iat_write = pe_iat_rva(pe, i_write)
+    e.iat_getheap = pe_iat_rva(pe, i_getheap)
+    e.iat_alloc = pe_iat_rva(pe, i_alloc)
+    e.iat_free = pe_iat_rva(pe, i_free)
+    e.iat_cmdline = pe_iat_rva(pe, i_cmdline)
+    e.iat_wc2mb = pe_iat_rva(pe, i_wc2mb)
+    e.iat_mb2wc = pe_iat_rva(pe, i_mb2wc)
+    e.iat_createfile = pe_iat_rva(pe, i_createfile)
+    e.iat_readfile = pe_iat_rva(pe, i_readfile)
+    e.iat_close = pe_iat_rva(pe, i_close)
+    e.iat_filesize = pe_iat_rva(pe, i_filesize)
+    e.iat_fileattrs = pe_iat_rva(pe, i_fileattrs)
+    win_ffi_resolve_imports(pe, p.ffi)  # ONO-0422
+    e.g_heap = pe_bss_rva(pe, bss)
+    e.g_stdout = pe_bss_rva(pe, bss + 8)
+    e.msg_index = pe_rdata_rva(pe, m_index)
+    e.msg_key = pe_rdata_rva(pe, m_key)
+    e.msg_div = pe_rdata_rva(pe, m_div)
+    e.msg_oom = pe_rdata_rva(pe, m_oom)
+    e.msg_type = pe_rdata_rva(pe, m_type)
+    e.msg_method = pe_rdata_rva(pe, m_method)
+    e.msg_nl = pe_rdata_rva(pe, m_nl)
+    e.msg_true = pe_rdata_rva(pe, m_true)
+    e.msg_false = pe_rdata_rva(pe, m_false)
+    e.msg_file = pe_rdata_rva(pe, m_file)
+    e.msg_io = pe_rdata_rva(pe, m_io)
+    e.msg_byte = pe_rdata_rva(pe, m_byte)
+    e.msg_shl = pe_rdata_rva(pe, m_shl)
+    e.msg_shift = pe_rdata_rva(pe, m_shift)
+    e.msg_u32 = pe_rdata_rva(pe, m_u32)
+    e.msg_u64 = pe_rdata_rva(pe, m_u64)
+    e.msg_to_int = pe_rdata_rva(pe, m_to_int)
+    win_sx_set_rvas(pe, e, sx_msg_offs, sx_keys, sx_offs)
+    if m_fdiv >= 0:
+        e.fl.msg_div = pe_rdata_rva(pe, m_fdiv)
+    fk = 0
+    while fk < len(fl_names):
+        e.fl.names.append(fl_names[fk])
+        e.fl.rvas.append(pe_iat_rva(pe, fl_slots[fk]))
+        fk += 1
+    e.msg_ord = pe_rdata_rva(pe, m_ord)
+    e.msg_chr = pe_rdata_rva(pe, m_chr)
+    e.msg_none = pe_rdata_rva(pe, m_none)
+    # --- ONO-0419: exceptions ---
+    e.msg_mod = pe_rdata_rva(pe, m_mod)
+    e.g_exc = pe_bss_rva(pe, bss + 16 + 8 * len(p.globals))
+    # --- end ONO-0419 ---
+    # --- ONO-0439 ---
+    e.rf.g_cache = pe_bss_rva(pe, cache_bss)
+    e.rf.g_depth = pe_bss_rva(pe, depth_bss)
+    e.rf.chars = pe_rdata_rva(pe, m_chars) + WIN_OBJ_HEADER  # ONO-0494: the first str, after its count word
+    e.rf.iat_addveh = pe_iat_rva(pe, i_addveh)
+    e.rf.iat_setuef = pe_iat_rva(pe, i_setuef)
+    e.rf.iat_guarantee = pe_iat_rva(pe, i_guarantee)
+    e.rf.iat_terminate = pe_iat_rva(pe, i_terminate)
+    e.rf.msg_stack = pe_rdata_rva(pe, m_stack)
+    e.rf.msg_fatal = pe_rdata_rva(pe, m_fatal)
+    e.rf.msg_at = pe_rdata_rva(pe, m_at)
+    e.rf.msg_inside = pe_rdata_rva(pe, m_inside)
+    e.rf.msg_outside = pe_rdata_rva(pe, m_outside)
+    kk = 0
+    while kk < len(kind_offs):
+        e.rf.kind_msgs.append(pe_rdata_rva(pe, kind_offs[kk]))
+        if 2 * kk < len(kinds):
+            e.rf.kind_codes.append(win_hex_value(kinds[2 * kk]))
+        kk += 1
+    e.rf.text_end = pe_text_rva(pe) + capacity
+    # --- end ONO-0439 ---
+    # --- ONO-0467 ---
+    if ms.on:
+        ms.base = pe_bss_rva(pe, mem_bss)
+        ms.g_heap = e.g_heap
+        ms.iat_getstd = e.iat_getstd
+        ms.iat_write = e.iat_write
+        ms.iat_heapsize = pe_iat_rva(pe, i_heapsize)
+        mo: int = 0
+        while mo < len(ms_offs):
+            ms.text_rvas.append(pe_rdata_rva(pe, ms_offs[mo]))
+            mo += 1
+    e.ms = ms
+    # --- end ONO-0467 ---
+    # --- ONO-0495 ---
+    gc.g_head = pe_bss_rva(pe, gc_bss)
+    gc.g_class_tab = pe_bss_rva(pe, gc_bss + 8)
+    gc.g_class_del = pe_bss_rva(pe, gc_bss + win_gc_del_offset(gc))  # ONO-0504 (M6)
+    gc.msg_uaf = pe_rdata_rva(pe, m_uaf)
+    gc.msg_owners = pe_rdata_rva(pe, m_owners)
+    e.gc = gc
+    # --- end ONO-0495 ---
+    p.globals_rva = pe_bss_rva(pe, bss + 16)
+    s = 0
+    while s < len(string_offs):
+        p.string_rvas.append(pe_rdata_rva(pe, string_offs[s]))
+        s += 1
+
+    a: X64Asm = X64Asm(pe_text_rva(pe))
+    if i_replace >= 0:
+        e.iat_replace = pe_iat_rva(pe, i_replace)
+        e.iat_lock_delete = pe_iat_rva(pe, i_lock_delete)
+        e.iat_create_dir = pe_iat_rva(pe, i_create_dir)
+        e.iat_remove_dir = pe_iat_rva(pe, i_remove_dir)
+    if i_worker_module >= 0:
+        e.iat_worker_module = pe_iat_rva(pe, i_worker_module)
+        e.iat_worker_create = pe_iat_rva(pe, i_worker_create)
+        e.iat_system_dir = pe_iat_rva(pe, i_system_dir)
+    if i_worker_wait >= 0:
+        e.iat_worker_wait = pe_iat_rva(pe, i_worker_wait)
+        e.iat_worker_status = pe_iat_rva(pe, i_worker_status)
+    if i_host_cwd >= 0:
+        e.iat_host_cwd = pe_iat_rva(pe, i_host_cwd)
+    if i_console_mode >= 0:
+        e.iat_console_mode = pe_iat_rva(pe, i_console_mode)
+    problem: str = win_cg_program(a, e, p, lines, result.ssa)  # ONO-0431: + result.ssa
+    if problem != "":
+        result.error = problem
+        return image
+    if len(a.code) > capacity:
+        result.error = "generated code exceeds the reserved .text size"
+        return image
+    result.code_size = len(a.code)
+    result.function_count = len(p.fn_names)
+    result.string_count = len(p.strings)
+
+    if result.library:
+        exports.fill(pe, a, p.ffi.cb_labels)
+    built: list[int] = pe_emit(pe, a.code, 0)
+    if pe.error != "":
+        result.error = pe.error
+        return image
+    if result.library:
+        exports.header(built, pe)
+    return built

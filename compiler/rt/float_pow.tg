@@ -1,0 +1,384 @@
+# compiler/rt/float_pow.tg  (ONO-0416)
+#
+# x ** y on floats: a port of musl 1.2.5 `src/math/pow.c` (configuration: x86-64 without
+# FMA), the function the Rust-hosted compiler uses for `**` and `math.pow`
+# (crates/tigr_math/src/pow.rs), so that both produce the same bits.
+#
+# Original notice:
+#
+#   Double-precision x^y function.
+#
+#   Copyright (c) 2018, Arm Limited.
+#   SPDX-License-Identifier: MIT
+#
+# musl took the file from Arm's optimized-routines. The tables (float_pow_log.tg and
+# float_pow_exp.tg) are musl's `pow_data.c` and `exp_data.c` (same copyright and licence),
+# as the bit patterns of crates/tigr_math/src/tables.rs in hexadecimal.
+#
+# What the port changes:
+#   - the order of every floating-point operation is the order of the C source; each one is
+#     a separate SSE2 scalar instruction (no contraction of `a * b + c`);
+#   - the bit patterns are Tigr ints (signed 64 bits). The C code relies on unsigned
+#     wrap-around in a few places; here every such place is written so that no int
+#     operation overflows (`rt_float_pow_wadd` adds modulo 2^64 without overflowing);
+#   - a finite negative base with a non-integral exponent gives the canonical quiet NaN;
+#   - the tables are filled at the first use, so a program that never raises a float to a
+#     power does not carry them (the unused functions are removed from the image).
+#
+# `rt_float_pow` is `x ** y` and `math.pow` with the checks of type system section 6.3,
+# rule 3; `rt_float_sqrt` is `math.sqrt`. Loaded when the program has a `**` or imports
+# math. Compiled only by the self-hosted compiler (see float.tg).
+#
+# Top-level names start with `rt_float_pow_` / `RT_FLOAT_POW_`.
+
+from float import rt_float_finite, rt_float_trunc_f
+from float_pow_log import rt_float_pow_log_rows
+from float_pow_exp import rt_float_pow_exp_rows
+
+# (invc, logc, logctail) per subinterval: 128 triples.
+RT_FLOAT_POW_LOG: list[int] = []
+# (tail, scale bits) per k in 0..128: 128 pairs.
+RT_FLOAT_POW_EXP: list[int] = []
+
+def rt_float_pow_hex(text: str, table: list[int]) -> None:
+    """Appends to `table` the 64-bit patterns written in `text`, 16 hexadecimal digits
+    each (as signed ints)."""
+    n: int = len(text)
+    i: int = 0
+    while i < n:
+        high: int = 0
+        low: int = 0
+        k: int = 0
+        while k < 16:
+            c: int = ord(text[i + k])
+            d: int = c - 48
+            if c >= 97:
+                d = c - 87
+            if k < 8:
+                high = high * 16 + d
+            else:
+                low = low * 16 + d
+            k += 1
+        if high >= 2147483648:
+            high -= 4294967296
+        table.append(high * 4294967296 + low)
+        i += 16
+
+def rt_float_pow_fill() -> None:
+    """Fills the two tables (once, at the first use)."""
+    rows: list[str] = []
+    rt_float_pow_log_rows(rows)
+    for row in rows:
+        rt_float_pow_hex(row, RT_FLOAT_POW_LOG)
+    more: list[str] = []
+    rt_float_pow_exp_rows(more)
+    for row2 in more:
+        rt_float_pow_hex(row2, RT_FLOAT_POW_EXP)
+
+def rt_float_pow_wadd(a: int, b: int) -> int:
+    """a + b modulo 2^64 (the sum of two bit patterns), without overflow."""
+    low: int = 0 - 9223372036854775807 - 1
+    if a >= 0 and b > 0:
+        if a > 9223372036854775807 - b:
+            return (a + low) + (b + low)
+    elif a < 0 and b < 0:
+        if a < low - b:
+            return (a - low) + (b - low)
+    return a + b
+
+def rt_float_pow_checkint(iy: int) -> int:
+    """0 when the non-zero finite float with the bits `iy` is not an integer, 1 when it
+    is an odd integer, 2 when it is an even one."""
+    e: int = (iy >> 52) & 0x7ff
+    if e < 0x3ff:
+        return 0
+    if e > 0x3ff + 52:
+        return 2
+    bit: int = 1 << (0x3ff + 52 - e)
+    if (iy & (bit - 1)) != 0:
+        return 0
+    if (iy & bit) != 0:
+        return 1
+    return 2
+
+def rt_float_pow_inf(negative: bool) -> float:
+    """`__math_oflow`: the infinity of the given sign."""
+    if negative:
+        return -__float_from_bits(0x7ff0000000000000)
+    return __float_from_bits(0x7ff0000000000000)
+
+def rt_float_pow_zero(negative: bool) -> float:
+    """`__math_uflow`: the zero of the given sign."""
+    if negative:
+        return -0.0
+    return 0.0
+
+def rt_float_pow_special(tmp: float, sbits: int, ki: int) -> float:
+    """`specialcase`: scale * (1 + tmp) when the result may overflow or underflow; the
+    exponent in `sbits` may have run over into the sign bit."""
+    if (ki & 0x80000000) == 0:
+        # k > 0: the exponent of scale might have overflowed by <= 460.
+        up: int = rt_float_pow_wadd(sbits, 0 - 4544132024016830464)
+        scale_up: float = __float_from_bits(up)
+        # 2^1009
+        return __float_from_bits(9151314442816847872) * (scale_up + scale_up * tmp)
+    # k < 0: special care in the subnormal range.
+    down: int = rt_float_pow_wadd(sbits, 4602678819172646912)
+    scale: float = __float_from_bits(down)
+    y: float = scale + scale * tmp
+    if abs(y) < 1.0:
+        # Round y to the right precision before scaling it into the subnormal range.
+        one: float = 1.0
+        if y < 0.0:
+            one = -1.0
+        lo: float = scale - y + scale * tmp
+        hi: float = one + y
+        lo = one - hi + y + lo
+        y = (hi + lo) - one
+        # Fix the sign of 0.
+        if y == 0.0:
+            y = rt_float_pow_zero(down < 0)
+    # 2^-1022
+    return __float_from_bits(4503599627370496) * y
+
+def rt_float_pow_exp(x: float, xtail: float, sign_bias: int) -> float:
+    """`exp_inline`: sign * exp(x + xtail); `sign_bias` is 0 or 0x800 << 7 (negative
+    result)."""
+    bx: int = __float_bits(x)
+    abstop: int = (bx >> 52) & 0x7ff
+    if abstop < 0x3c9 or abstop >= 0x408:
+        if abstop < 0x3c9:
+            # Tiny x: avoid spurious underflow.
+            one: float = 1.0 + x
+            if sign_bias != 0:
+                return -one
+            return one
+        if abstop >= 0x409:
+            if bx < 0:
+                return rt_float_pow_zero(sign_bias != 0)
+            return rt_float_pow_inf(sign_bias != 0)
+        # Large x is special cased below.
+        abstop = 0
+    # exp(x) = 2^(k/N) * exp(r), with exp(r) in [2^(-1/2N), 2^(1/2N)].
+    z: float = __float_from_bits(4640701337412797182) * x
+    shift: float = __float_from_bits(4843621399236968448)
+    kd: float = z + shift
+    ki: int = __float_bits(kd)
+    kd = kd - shift
+    r: float = x + kd * __float_from_bits(0 - 4650478699932942336) + kd * __float_from_bits(0 - 4824208856859133126)
+    r = r + xtail
+    # 2^(k/N) ~= scale * (1 + tail).
+    idx: int = 2 * (ki & 127)
+    # top = (ki + sign_bias) << 45 modulo 2^64: the low 19 bits, as a signed number.
+    low19: int = (ki + sign_bias) & 524287
+    if low19 >= 262144:
+        low19 -= 524288
+    top: int = low19 * 35184372088832
+    tail: float = __float_from_bits(RT_FLOAT_POW_EXP[idx])
+    sbits: int = rt_float_pow_wadd(RT_FLOAT_POW_EXP[idx + 1], top)
+    r2: float = r * r
+    c2: float = __float_from_bits(4602678819172646333)
+    c3: float = __float_from_bits(4595172819793695804)
+    c4: float = __float_from_bits(4586165622581701521)
+    c5: float = __float_from_bits(4575957462836105239)
+    tmp: float = tail + r + r2 * (c2 + r * c3) + r2 * r2 * (c4 + r * c5)
+    if abstop == 0:
+        return rt_float_pow_special(tmp, sbits, ki)
+    scale: float = __float_from_bits(sbits)
+    return scale + scale * tmp
+
+def rt_float_pow_core(x: float, y: float) -> float:
+    """C99 `pow(x, y)`, round to nearest; the special cases of Annex F (an infinity for
+    `pow(0, negative)` and for overflow, NaN for a negative base with a non-integral
+    exponent)."""
+    if len(RT_FLOAT_POW_LOG) == 0:
+        rt_float_pow_fill()
+    mag: int = 0x7fffffffffffffff
+    inf: int = 0x7ff0000000000000
+    one: int = 0x3ff0000000000000
+    sign_bias: int = 0
+    ix: int = __float_bits(x)
+    iy: int = __float_bits(y)
+    topx: int = (ix >> 52) & 0xfff
+    topy: int = (iy >> 52) & 0xfff
+    ty: int = topy & 0x7ff
+    if topx == 0 or topx >= 0x7ff or ty < 0x3be or ty >= 0x43e:
+        # x < 2^-1022, negative, infinite or NaN; or |y| < 2^-65, |y| >= 2^63 or NaN.
+        ax: int = ix & mag
+        ay: int = iy & mag
+        if ay == 0 or ay >= inf:
+            if ay == 0:
+                if ax > inf and (ax & 0x8000000000000) == 0:
+                    return x + y
+                return 1.0
+            if ix == one:
+                if ay > inf and (ay & 0x8000000000000) == 0:
+                    return x + y
+                return 1.0
+            if ax > inf or ay > inf:
+                return x + y
+            if ax == one:
+                return 1.0
+            if (ax < one) == (iy >= 0):
+                # |x| < 1 and y == inf, or |x| > 1 and y == -inf.
+                return 0.0
+            return y * y
+        if ax == 0 or ax >= inf:
+            x2: float = x * x
+            if ix < 0 and rt_float_pow_checkint(iy) == 1:
+                x2 = -x2
+            if iy < 0:
+                if x2 == 0.0:
+                    return rt_float_pow_inf(__float_bits(x2) < 0)
+                return 1.0 / x2
+            return x2
+        # Here x and y are non-zero finite.
+        if ix < 0:
+            # Finite x < 0.
+            yint: int = rt_float_pow_checkint(iy)
+            if yint == 0:
+                return __float_from_bits(0x7ff8000000000000)
+            if yint == 1:
+                sign_bias = 262144
+            ix = ix & mag
+            topx = topx & 0x7ff
+        if ty < 0x3be or ty >= 0x43e:
+            # (sign_bias == 0 here because y is not odd.)
+            if ix == one:
+                return 1.0
+            if ty < 0x3be:
+                # |y| < 2^-65: x^y ~= 1 + y * log(x).
+                if ix > one:
+                    return 1.0 + y
+                return 1.0 - y
+            if (ix > one) == (topy < 0x800):
+                return rt_float_pow_inf(False)
+            return rt_float_pow_zero(False)
+        if topx == 0:
+            # Normalize a subnormal x so that the exponent becomes negative.
+            ix = __float_bits(x * __float_from_bits(4841369599423283200)) & mag
+            ix = ix - 234187180623265792
+
+    # log_inline: hi + lo = log(x); x = 2^k z with z in [OFF, 2 * OFF).
+    tmp: int = ix - 0x3fe6955500000000
+    i: int = (tmp >> 45) & 127
+    k: int = tmp >> 52
+    iz: int = ix - k * 4503599627370496
+    z: float = __float_from_bits(iz)
+    kd: float = float(k)
+    invc: float = __float_from_bits(RT_FLOAT_POW_LOG[3 * i])
+    logc: float = __float_from_bits(RT_FLOAT_POW_LOG[3 * i + 1])
+    logctail: float = __float_from_bits(RT_FLOAT_POW_LOG[3 * i + 2])
+    # Split z such that rhi, rlo and rhi * rhi are exact and |rlo| <= |r|.
+    zr: int = iz + 2147483648
+    zhi: float = __float_from_bits(zr - (zr & 4294967295))
+    zlo: float = z - zhi
+    rhi: float = zhi * invc - 1.0
+    rlo: float = zlo * invc
+    r: float = rhi + rlo
+    # k * Ln2 + log(c) + r.
+    t1: float = kd * __float_from_bits(4604418534313441280) + logc
+    t2: float = t1 + r
+    lo1: float = kd * __float_from_bits(4408728642709317424) + logctail
+    lo2: float = t1 - t2 + r
+    a0: float = __float_from_bits(0 - 4620693217682128896)
+    a1: float = __float_from_bits(0 - 4619192017806338720)
+    a2: float = __float_from_bits(4602678819172646918)
+    a3: float = __float_from_bits(4605380978944857422)
+    a4: float = __float_from_bits(0 - 4619192017809202054)
+    a5: float = __float_from_bits(0 - 4615546010305280535)
+    a6: float = __float_from_bits(4607182605818150851)
+    ar: float = a0 * r
+    ar2: float = r * ar
+    ar3: float = r * ar2
+    # k * Ln2 + log(c) + r + A[0] * r * r.
+    arhi: float = a0 * rhi
+    arhi2: float = rhi * arhi
+    hi: float = t2 + arhi2
+    lo3: float = rlo * (ar + arhi)
+    lo4: float = t2 - hi + arhi2
+    # p = log1p(r) - r - A[0] * r * r.
+    p: float = ar3 * (a1 + r * a2 + ar2 * (a3 + r * a4 + ar2 * (a5 + r * a6)))
+    lo: float = lo1 + lo2 + lo3 + lo4 + p
+    lg: float = hi + lo
+    lg_tail: float = hi - lg + lo
+
+    # exp(y * log(x)), the product in two parts.
+    yhi: float = __float_from_bits(iy - (iy & 134217727))
+    ylo: float = y - yhi
+    lgb: int = __float_bits(lg)
+    lhi: float = __float_from_bits(lgb - (lgb & 134217727))
+    llo: float = lg - lhi + lg_tail
+    ehi: float = yhi * lhi
+    elo: float = ylo * lhi + y * llo
+    return rt_float_pow_exp(ehi, elo, sign_bias)
+
+def rt_float_pow(x: float, y: float) -> float:
+    """`x ** y` on floats and `math.pow` (type system section 6.3, rule 3, in the order
+    of the rule)."""
+    if y == 0.0 or x == 1.0:
+        return 1.0
+    x_finite: bool = rt_float_finite(x)
+    y_finite: bool = rt_float_finite(y)
+    if x == 0.0 and y < 0.0 and y_finite:
+        raise ZeroDivisionError("0.0 cannot be raised to a negative power")  # ONO-0465
+    if x_finite and x < 0.0 and y_finite and rt_float_trunc_f(y) != y:
+        __rt_trap("trap: complex result in '**'\n")
+        return 0.0
+    result: float = rt_float_pow_core(x, y)
+    if x_finite and y_finite and (__float_bits(result) & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000:
+        raise OverflowError("(34, 'Result too large')")  # ONO-0465: CPython's text
+    return result
+
+def rt_float_sqrt(x: float) -> float:
+    """`math.sqrt(x)`: x ** 0.5, as the Rust-hosted compiler defines it."""
+    # --- ONO-0465: a negative argument is CPython's ValueError (the Rust-hosted
+    # compiler traps with `complex result in '**'`) ---
+    if x < 0.0:
+        raise ValueError("math domain error")
+    # --- end ONO-0465 ---
+    return rt_float_pow(x, 0.5)
+
+# --- ONO-0465: the domain and range errors of the math module, as in CPython 3.11 ---
+# math.pow differs from `**` there: 0.0 to a negative power and a negative base with a
+# fractional exponent are ValueError("math domain error"), an overflow is
+# OverflowError("math range error"). log, sin, cos and exp are the C library's (`fcall`);
+# the lowerer passes the argument through rt_float_log_arg / rt_float_trig_arg /
+# rt_float_exp_arg first, which raise where CPython raises.
+
+def rt_float_mpow(x: float, y: float) -> float:
+    """`math.pow(x, y)`."""
+    if y == 0.0 or x == 1.0:
+        return 1.0
+    if rt_float_finite(x) and rt_float_finite(y):
+        if x == 0.0 and y < 0.0:
+            raise ValueError("math domain error")
+        if x < 0.0 and rt_float_trunc_f(y) != y:
+            raise ValueError("math domain error")
+        result: float = rt_float_pow_core(x, y)
+        if (__float_bits(result) & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000:
+            raise OverflowError("math range error")
+        return result
+    return rt_float_pow_core(x, y)
+
+def rt_float_log_arg(x: float) -> float:
+    """The argument of `math.log`: zero and negative numbers (an infinity too) are
+    outside its domain; a NaN passes."""
+    if x <= 0.0:
+        raise ValueError("math domain error")
+    return x
+
+def rt_float_trig_arg(x: float) -> float:
+    """The argument of `math.sin` / `math.cos`: an infinity is outside the domain."""
+    if (__float_bits(x) & 0x7FFFFFFFFFFFFFFF) == 0x7FF0000000000000:
+        raise ValueError("math domain error")
+    return x
+
+def rt_float_exp_arg(x: float) -> float:
+    """The argument of `math.exp`: a finite x above log(DBL_MAX) overflows (an
+    infinity gives an infinity, no error). 709.782712893384 is the largest double whose
+    exp is finite (0x40862e42fefa39ef)."""
+    if x > 709.782712893384 and rt_float_finite(x):
+        raise OverflowError("math range error")
+    return x
+# --- end ONO-0465 ---

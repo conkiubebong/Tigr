@@ -1,0 +1,635 @@
+# compiler/native/win_x64.tg
+#
+# A small x86-64 machine-code assembler in pure Tigr (ONO-0389).
+#
+# The Windows back end (win_codegen.tg, win_runtime.tg) never writes raw
+# byte templates: every instruction goes through one of the encoder
+# methods of `X64Asm` below, and every branch/call target is a label that
+# `resolve()` patches once all code exists. Only 64-bit operand sizes are
+# offered, plus the byte loads/stores strings need.
+#
+# Relation to the Linux back end (origin/work: native/linux_x64.tg): that
+# file emits hand-assembled byte lists per IR instruction and resolves
+# branches by copying the body. The idea of a push/pop stack machine over
+# the hardware stack is adapted from it (see win_codegen.tg); the encoder
+# here is new, because the Windows x64 ABI needs different register and
+# frame usage in nearly every template.
+#
+# Nothing runs at import time. Top-level names start with `X64`.
+
+X64_RAX: int = 0
+X64_RCX: int = 1
+X64_RDX: int = 2
+X64_RBX: int = 3
+X64_RSP: int = 4
+X64_RBP: int = 5
+X64_RSI: int = 6
+X64_RDI: int = 7
+X64_R8: int = 8
+X64_R9: int = 9
+X64_R10: int = 10
+X64_R11: int = 11
+X64_R12: int = 12
+X64_R13: int = 13
+X64_R14: int = 14
+X64_R15: int = 15
+
+# Two-operand ALU opcodes, "op r/m64, r64" form (alu_rr, op_mr).
+X64_ADD: int = 0x01
+X64_OR: int = 0x09
+X64_AND: int = 0x21
+X64_SUB: int = 0x29
+X64_XOR: int = 0x31
+X64_CMP: int = 0x39
+X64_TEST: int = 0x85
+X64_MOV: int = 0x89
+# "op r64, r/m64" form (op_rm).
+X64_ADD_RM: int = 0x03
+X64_SUB_RM: int = 0x2B
+X64_CMP_RM: int = 0x3B
+X64_MOV_RM: int = 0x8B
+X64_LEA: int = 0x8D
+
+# /ext digits of the 81/83 immediate group (alu_ri, alu_mi).
+X64_I_ADD: int = 0
+X64_I_OR: int = 1
+X64_I_ADC: int = 2
+X64_I_AND: int = 4
+X64_I_SUB: int = 5
+X64_I_XOR: int = 6
+X64_I_CMP: int = 7
+
+# /ext digits of the F7 group (unary).
+X64_U_NOT: int = 2
+X64_U_NEG: int = 3
+X64_U_DIV: int = 6
+X64_U_IDIV: int = 7
+
+# /ext digits of the C1 shift group (shift_ri).
+X64_S_SHL: int = 4
+X64_S_SHR: int = 5
+X64_S_SAR: int = 7
+X64_PACKUSWB: int = 0x67
+X64_PACKSSDW: int = 0x6B
+X64_PAND: int = 0xDB
+X64_PUNPCKLQDQ: int = 0x6C
+X64_PCMPEQB: int = 0x74
+# --- ONO-0482: rotates (the same C1 / D3 group) and the bit-scan opcodes of bitscan ---
+X64_S_ROL: int = 0
+X64_S_ROR: int = 1
+X64_BSF: int = 0xBC
+X64_BSR: int = 0xBD
+# --- end ONO-0482 ---
+
+# Condition codes (jcc, setcc).
+X64_CC_B: int = 2
+X64_CC_AE: int = 3
+X64_CC_E: int = 4
+X64_CC_NE: int = 5
+X64_CC_BE: int = 6
+X64_CC_A: int = 7
+X64_CC_S: int = 8
+X64_CC_NS: int = 9
+X64_CC_L: int = 12
+X64_CC_GE: int = 13
+X64_CC_LE: int = 14
+X64_CC_G: int = 15
+
+# ONO-0416: the opcodes of X64Asm.sse_rr.
+X64_SD_SQRT: int = 0x51
+X64_SD_ADD: int = 0x58
+X64_SD_MUL: int = 0x59
+X64_SD_SUB: int = 0x5C
+X64_SD_DIV: int = 0x5E
+
+class X64Asm:
+
+    """Machine code under construction. `base_rva` is the RVA the first
+    byte will be loaded at; RIP-relative operands are computed from it."""
+
+    code: list[int]
+    base_rva: int
+    label_offs: list[int]
+    fix_at: list[int]
+    fix_label: list[int]
+    error: str
+
+    def __init__(self, base_rva: int) -> None:
+        self.code = []
+        self.base_rva = base_rva
+        self.label_offs = []
+        self.fix_at = []
+        self.fix_label = []
+        self.error = ""
+
+    # ------------------------------------------------------------ raw bytes
+
+    def b(self, v: int) -> None:
+        self.code.append(v % 256)
+
+    def here(self) -> int:
+        """Offset of the next byte."""
+        return len(self.code)
+
+    def imm8(self, v: int) -> None:
+        self.code.append((v + 256) % 256)
+
+    def imm32(self, v: int) -> None:
+        u: int = (v + 4294967296) % 4294967296
+        self.code.append(u % 256)
+        self.code.append((u // 256) % 256)
+        self.code.append((u // 65536) % 256)
+        self.code.append((u // 16777216) % 256)
+
+    def imm64(self, v: int) -> None:
+        low: int = v % 4294967296
+        high: int = (v // 4294967296) % 4294967296
+        self.imm32(low)
+        self.imm32(high)
+
+    # --------------------------------------------------------------- labels
+
+    def new_label(self) -> int:
+        self.label_offs.append(-1)
+        return len(self.label_offs) - 1
+
+    def bind(self, label: int) -> None:
+        """Place `label` at the next byte."""
+        if self.label_offs[label] >= 0:
+            if self.error == "":
+                self.error = "x64: label bound twice"
+        self.label_offs[label] = len(self.code)
+
+    def rel32_to(self, label: int) -> None:
+        self.fix_at.append(len(self.code))
+        self.fix_label.append(label)
+        self.imm32(0)
+
+    def resolve(self) -> None:
+        """Patch every rel32 that refers to a label."""
+        i: int = 0
+        n: int = len(self.fix_at)
+        while i < n:
+            at: int = self.fix_at[i]
+            target: int = self.label_offs[self.fix_label[i]]
+            if target < 0:
+                if self.error == "":
+                    self.error = "x64: reference to a label that was never bound"
+            else:
+                u: int = (target - (at + 4) + 4294967296) % 4294967296
+                self.code[at] = u % 256
+                self.code[at + 1] = (u // 256) % 256
+                self.code[at + 2] = (u // 65536) % 256
+                self.code[at + 3] = (u // 16777216) % 256
+            i += 1
+
+    # ------------------------------------------------------ operand encoding
+
+    def rex(self, w: int, reg: int, index: int, base: int) -> None:
+        """REX prefix; always emitted (0x40 alone is harmless and selects
+        the uniform byte registers sil/dil)."""
+        v: int = 0x40 + w * 8
+        if reg >= 8:
+            v += 4
+        if index >= 8:
+            v += 2
+        if base >= 8:
+            v += 1
+        self.code.append(v)
+
+    def modrm_rr(self, reg: int, rm: int) -> None:
+        self.code.append(0xC0 + (reg % 8) * 8 + (rm % 8))
+
+    def mem(self, reg: int, base: int, disp: int) -> None:
+        """ModRM (+SIB) (+disp) for [base + disp]."""
+        r: int = (reg % 8) * 8
+        bb: int = base % 8
+        mod: int = 0x80
+        if disp >= -128 and disp <= 127:
+            mod = 0x40
+        if disp == 0 and bb != 5:
+            mod = 0
+        self.code.append(mod + r + bb)
+        if bb == 4:
+            self.code.append(0x24)
+        if mod == 0x40:
+            self.imm8(disp)
+        elif mod == 0x80:
+            self.imm32(disp)
+
+    def memx(self, reg: int, base: int, index: int, scale_bits: int, disp: int) -> None:
+        """ModRM + SIB + disp for [base + index * 2**scale_bits + disp]."""
+        r: int = (reg % 8) * 8
+        mod: int = 0x80
+        if disp >= -128 and disp <= 127:
+            mod = 0x40
+        self.code.append(mod + r + 4)
+        self.code.append(scale_bits * 64 + (index % 8) * 8 + (base % 8))
+        if mod == 0x40:
+            self.imm8(disp)
+        else:
+            self.imm32(disp)
+
+    def rip_disp(self, target_rva: int, trailing: int) -> None:
+        """disp32 of a RIP-relative operand; `trailing` = immediate bytes
+        that follow the displacement in the same instruction."""
+        next_rva: int = self.base_rva + len(self.code) + 4 + trailing
+        self.imm32(target_rva - next_rva)
+
+    # ------------------------------------------------------------------ mov
+
+    def mov_rr(self, dst: int, src: int) -> None:
+        self.rex(1, src, 0, dst)
+        self.code.append(0x89)
+        self.modrm_rr(src, dst)
+
+    def mov_rr32(self, dst: int, src: int) -> None:
+        """Copy the low 32 bits and clear the high half of the destination."""
+        self.rex(0, src, 0, dst)
+        self.code.append(0x89)
+        self.modrm_rr(src, dst)
+
+    def mov_ri(self, dst: int, v: int) -> None:
+        """mov dst, imm (sign-extended imm32 when it fits, else imm64)."""
+        if v >= -2147483648 and v <= 2147483647:
+            self.rex(1, 0, 0, dst)
+            self.code.append(0xC7)
+            self.modrm_rr(0, dst)
+            self.imm32(v)
+        else:
+            self.rex(1, 0, 0, dst)
+            self.code.append(0xB8 + (dst % 8))
+            self.imm64(v)
+
+    def op_rm(self, op: int, reg: int, base: int, disp: int) -> None:
+        """op reg, [base+disp] with op one of X64_MOV_RM/ADD_RM/SUB_RM/CMP_RM/LEA."""
+        self.rex(1, reg, 0, base)
+        self.code.append(op)
+        self.mem(reg, base, disp)
+
+    def op_mr(self, op: int, base: int, disp: int, reg: int) -> None:
+        """op [base+disp], reg with op one of X64_MOV/ADD/SUB/CMP/..."""
+        self.rex(1, reg, 0, base)
+        self.code.append(op)
+        self.mem(reg, base, disp)
+
+    def load(self, dst: int, base: int, disp: int) -> None:
+        self.op_rm(0x8B, dst, base, disp)
+
+    def load32(self, dst: int, base: int, disp: int) -> None:
+        """Load exactly four bytes and clear the high half of the destination."""
+        self.rex(0, dst, 0, base)
+        self.code.append(0x8B)
+        self.mem(dst, base, disp)
+
+    def store(self, base: int, disp: int, src: int) -> None:
+        self.op_mr(0x89, base, disp, src)
+
+    def store_imm(self, base: int, disp: int, v: int) -> None:
+        """mov qword [base+disp], imm32 (sign-extended)."""
+        self.rex(1, 0, 0, base)
+        self.code.append(0xC7)
+        self.mem(0, base, disp)
+        self.imm32(v)
+
+    def lea(self, dst: int, base: int, disp: int) -> None:
+        self.op_rm(0x8D, dst, base, disp)
+
+    def loadx(self, dst: int, base: int, index: int, scale_bits: int, disp: int) -> None:
+        self.rex(1, dst, index, base)
+        self.code.append(0x8B)
+        self.memx(dst, base, index, scale_bits, disp)
+
+    def storex(self, base: int, index: int, scale_bits: int, disp: int, src: int) -> None:
+        self.rex(1, src, index, base)
+        self.code.append(0x89)
+        self.memx(src, base, index, scale_bits, disp)
+
+    def leax(self, dst: int, base: int, index: int, scale_bits: int, disp: int) -> None:
+        self.rex(1, dst, index, base)
+        self.code.append(0x8D)
+        self.memx(dst, base, index, scale_bits, disp)
+
+    def load_byte(self, dst: int, base: int, disp: int) -> None:
+        """movzx dst, byte [base+disp]."""
+        self.rex(1, dst, 0, base)
+        self.code.append(0x0F)
+        self.code.append(0xB6)
+        self.mem(dst, base, disp)
+
+    def load_bytex(self, dst: int, base: int, index: int, disp: int) -> None:
+        """movzx dst, byte [base+index+disp]."""
+        self.rex(1, dst, index, base)
+        self.code.append(0x0F)
+        self.code.append(0xB6)
+        self.memx(dst, base, index, 0, disp)
+
+    def store_byte(self, base: int, disp: int, src: int) -> None:
+        """mov byte [base+disp], src(low 8 bits)."""
+        self.rex(0, src, 0, base)
+        self.code.append(0x88)
+        self.mem(src, base, disp)
+
+    def store_byte_imm(self, base: int, disp: int, v: int) -> None:
+        self.rex(0, 0, 0, base)
+        self.code.append(0xC6)
+        self.mem(0, base, disp)
+        self.imm8(v)
+
+    # --------------------------------------------------------- RIP-relative
+
+    def lea_rip(self, dst: int, target_rva: int) -> None:
+        self.rex(1, dst, 0, 0)
+        self.code.append(0x8D)
+        self.code.append((dst % 8) * 8 + 5)
+        self.rip_disp(target_rva, 0)
+
+    def load_rip(self, dst: int, target_rva: int) -> None:
+        self.rex(1, dst, 0, 0)
+        self.code.append(0x8B)
+        self.code.append((dst % 8) * 8 + 5)
+        self.rip_disp(target_rva, 0)
+
+    def store_rip(self, target_rva: int, src: int) -> None:
+        self.rex(1, src, 0, 0)
+        self.code.append(0x89)
+        self.code.append((src % 8) * 8 + 5)
+        self.rip_disp(target_rva, 0)
+
+    def call_rip(self, target_rva: int) -> None:
+        """call qword ptr [rip+disp]: an import through its IAT slot."""
+        self.code.append(0xFF)
+        self.code.append(0x15)
+        self.rip_disp(target_rva, 0)
+
+    def push_rip(self, target_rva: int) -> None:
+        self.code.append(0xFF)
+        self.code.append(0x35)
+        self.rip_disp(target_rva, 0)
+
+    def pop_rip(self, target_rva: int) -> None:
+        self.code.append(0x8F)
+        self.code.append(0x05)
+        self.rip_disp(target_rva, 0)
+
+    # ----------------------------------------------------------- arithmetic
+
+    def alu_rr(self, op: int, dst: int, src: int) -> None:
+        """op dst, src with op one of X64_ADD/OR/AND/SUB/XOR/CMP/TEST."""
+        self.rex(1, src, 0, dst)
+        self.code.append(op)
+        self.modrm_rr(src, dst)
+
+    def alu_ri(self, ext: int, dst: int, v: int) -> None:
+        """op dst, imm with ext one of X64_I_*."""
+        self.rex(1, 0, 0, dst)
+        if v >= -128 and v <= 127:
+            self.code.append(0x83)
+            self.modrm_rr(ext, dst)
+            self.imm8(v)
+        else:
+            self.code.append(0x81)
+            self.modrm_rr(ext, dst)
+            self.imm32(v)
+
+    def alu_mi(self, ext: int, base: int, disp: int, v: int) -> None:
+        """op qword [base+disp], imm8."""
+        self.rex(1, 0, 0, base)
+        self.code.append(0x83)
+        self.mem(ext, base, disp)
+        self.imm8(v)
+
+    def cmov_rr(self, cc: int, dst: int, src: int) -> None:
+        """Emit a 64-bit register-to-register conditional move."""
+        self.rex(1, dst, 0, src)
+        self.code.append(0x0F)
+        self.code.append(0x40 + cc)
+        self.modrm_rr(dst, src)
+
+    def imul_rr(self, dst: int, src: int) -> None:
+        self.rex(1, dst, 0, src)
+        self.code.append(0x0F)
+        self.code.append(0xAF)
+        self.modrm_rr(dst, src)
+
+    def unary(self, ext: int, r: int) -> None:
+        """not/neg/div/idiv r with ext one of X64_U_*."""
+        self.rex(1, 0, 0, r)
+        self.code.append(0xF7)
+        self.modrm_rr(ext, r)
+
+    def cqo(self) -> None:
+        self.code.append(0x48)
+        self.code.append(0x99)
+
+    def shift_ri(self, ext: int, r: int, count: int) -> None:
+        self.rex(1, 0, 0, r)
+        self.code.append(0xC1)
+        self.modrm_rr(ext, r)
+        self.code.append(count)
+
+    def shift_cl(self, ext: int, r: int) -> None:
+        """shl/shr/sar r, cl with ext one of X64_S_* (the count is taken modulo 64)."""
+        self.rex(1, 0, 0, r)
+        self.code.append(0xD3)
+        self.modrm_rr(ext, r)
+
+    # --- ONO-0482: byte swap and bit scan ---
+
+    def bswap(self, r: int) -> None:
+        """bswap r (64 bits)."""
+        self.rex(1, 0, 0, r)
+        self.code.append(0x0F)
+        self.code.append(0xC8 + (r % 8))
+
+    def bitscan(self, op: int, dst: int, src: int) -> None:
+        """bsf / bsr dst, src with op X64_BSF or X64_BSR (dst is undefined when src is 0)."""
+        self.rex(1, dst, 0, src)
+        self.code.append(0x0F)
+        self.code.append(op)
+        self.modrm_rr(dst, src)
+
+    # --- end ONO-0482 ---
+
+    def setcc(self, cc: int, r: int) -> None:
+        """r = 1 when the condition holds, else 0 (full 64 bits)."""
+        self.rex(0, 0, 0, r)
+        self.code.append(0x0F)
+        self.code.append(0x90 + cc)
+        self.modrm_rr(0, r)
+        self.rex(1, r, 0, r)
+        self.code.append(0x0F)
+        self.code.append(0xB6)
+        self.modrm_rr(r, r)
+
+    # ---------------------------------------------------------------- stack
+
+    def push(self, r: int) -> None:
+        if r >= 8:
+            self.code.append(0x41)
+        self.code.append(0x50 + (r % 8))
+
+    def pop(self, r: int) -> None:
+        if r >= 8:
+            self.code.append(0x41)
+        self.code.append(0x58 + (r % 8))
+
+    def push_i(self, v: int) -> None:
+        """push imm32 (sign-extended to 64 bits)."""
+        if v >= -128 and v <= 127:
+            self.code.append(0x6A)
+            self.imm8(v)
+        else:
+            self.code.append(0x68)
+            self.imm32(v)
+
+    def push_m(self, base: int, disp: int) -> None:
+        """push qword [base+disp]."""
+        if base >= 8:
+            self.code.append(0x41)
+        self.code.append(0xFF)
+        self.mem(6, base, disp)
+
+    def pop_m(self, base: int, disp: int) -> None:
+        """pop qword [base+disp]."""
+        if base >= 8:
+            self.code.append(0x41)
+        self.code.append(0x8F)
+        self.mem(0, base, disp)
+
+    # --------------------------------------------------------- control flow
+
+    def jmp(self, label: int) -> None:
+        self.code.append(0xE9)
+        self.rel32_to(label)
+
+    def jcc(self, cc: int, label: int) -> None:
+        self.code.append(0x0F)
+        self.code.append(0x80 + cc)
+        self.rel32_to(label)
+
+    def call(self, label: int) -> None:
+        self.code.append(0xE8)
+        self.rel32_to(label)
+
+    def ret(self) -> None:
+        self.code.append(0xC3)
+
+    def leave(self) -> None:
+        self.code.append(0xC9)
+
+    def rep_movsb(self) -> None:
+        self.code.append(0xF3)
+        self.code.append(0xA4)
+
+    def int3(self) -> None:
+        self.code.append(0xCC)
+
+    # --- LINUXSSA-03: syscall is a plain x86-64 instruction, not a Windows or
+    # Linux concept by itself (the ABI of which registers it reads is OS-defined,
+    # but the opcode is not) -- it lives in this shared, OS-agnostic encoder next
+    # to int3/ret rather than in a Linux-only copy of X64Asm. Unused by the
+    # Windows back end (win_codegen.tg/win_runtime.tg never emit it).
+    def syscall(self) -> None:
+        self.code.append(0x0F)
+        self.code.append(0x05)
+    # --- end LINUXSSA-03 ---
+
+    # --- ONO-0416: floats --- SSE2 scalar double precision, register forms only.
+    # `x` operands are xmm0..xmm7; X64_SD_* are the opcodes of sse_rr.
+
+    def movq_xr(self, x: int, r: int) -> None:
+        """movq xmm, r64: the 64 bits of `r` become the double in `x`."""
+        self.code.append(0x66)
+        self.rex(1, x, 0, r)
+        self.code.append(0x0F)
+        self.code.append(0x6E)
+        self.modrm_rr(x, r)
+
+    def movq_rx(self, r: int, x: int) -> None:
+        """movq r64, xmm: the bits of the double in `x`."""
+        self.code.append(0x66)
+        self.rex(1, x, 0, r)
+        self.code.append(0x0F)
+        self.code.append(0x7E)
+        self.modrm_rr(x, r)
+
+    def movdqu_load(self, x: int, base: int) -> None:
+        """Load 16 unaligned bytes from base."""
+        self.movdqu_load_at(x, base, 0)
+
+    def movdqu_load_at(self, x: int, base: int, disp: int) -> None:
+        """Load 16 unaligned bytes from base plus displacement."""
+        self.code.append(0xF3)
+        self.rex(0, x, 0, base)
+        self.code.append(0x0F)
+        self.code.append(0x6F)
+        self.mem(x, base, disp)
+
+    def pshufd(self, dst: int, src: int, control: int) -> None:
+        """Select four 32-bit source lanes with the instruction's immediate."""
+        self.packed_rr(0x70, dst, src)
+        self.imm8(control)
+
+    def packed_rr(self, op: int, dst: int, src: int) -> None:
+        """Emit the register form of a 66-prefixed packed integer operation."""
+        self.code.append(0x66)
+        self.rex(0, dst, 0, src)
+        self.code.append(0x0F)
+        self.code.append(op)
+        self.modrm_rr(dst, src)
+
+    def pmovmskb(self, r: int, x: int) -> None:
+        """Collect the high bit of each byte lane in an XMM register."""
+        self.code.append(0x66)
+        self.rex(0, r, 0, x)
+        self.code.append(0x0F)
+        self.code.append(0xD7)
+        self.modrm_rr(r, x)
+
+    def sse_rr(self, op: int, dst: int, src: int) -> None:
+        """addsd / subsd / mulsd / divsd / sqrtsd dst, src (op one of X64_SD_*)."""
+        self.code.append(0xF2)
+        self.rex(0, dst, 0, src)
+        self.code.append(0x0F)
+        self.code.append(op)
+        self.modrm_rr(dst, src)
+
+    def cmpsd(self, dst: int, src: int, predicate: int) -> None:
+        """cmpsd dst, src, predicate: `dst` becomes all ones when the comparison holds,
+        else zero. Predicates: 0 equal, 1 less, 2 less or equal (false when either
+        operand is NaN), 4 not equal (true then)."""
+        self.code.append(0xF2)
+        self.rex(0, dst, 0, src)
+        self.code.append(0x0F)
+        self.code.append(0xC2)
+        self.modrm_rr(dst, src)
+        self.code.append(predicate)
+
+    def cvtsi2sd(self, x: int, r: int) -> None:
+        """cvtsi2sd xmm, r64: the signed int in `r` as a double, rounded to nearest."""
+        self.code.append(0xF2)
+        self.rex(1, x, 0, r)
+        self.code.append(0x0F)
+        self.code.append(0x2A)
+        self.modrm_rr(x, r)
+    # --- end ONO-0416 ---
+
+    # --- ONO-0421: function values ---
+
+    def call_r(self, r: int) -> None:
+
+        """call r (an indirect call through a register)."""
+        if r >= 8:
+            self.code.append(0x41)
+        self.code.append(0xFF)
+        self.code.append(0xD0 + (r % 8))
+
+    def lea_label(self, dst: int, label: int) -> None:
+        """lea dst, [rip + label]: the address of a code label."""
+        self.rex(1, dst, 0, 0)
+        self.code.append(0x8D)
+        self.code.append((dst % 8) * 8 + 5)
+        self.rel32_to(label)
+
+    # --- end ONO-0421 ---

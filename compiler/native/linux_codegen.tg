@@ -1,0 +1,1089 @@
+# compiler/native/linux_codegen.tg
+#
+# LINUXSSA-06: the Linux parallel of win_codegen.tg's win_cg_program +
+# win_pe.tg's win_build_image -- the real MIR-driven driver that makes the
+# Linux back end go through the shared SSA pipeline (ssa_driver.tg) instead
+# of only ever taking linux_x64.tg's own hand-rolled, whole-program path
+# (the LINUXSSA-05 demo hand-assembled its toplevel directly, bypassing the
+# SSA pipeline entirely -- this file is what replaces that).
+#
+# Entry point: linux_build_image(lines, result) -> list[int], the Linux
+# counterpart of win_build_image(lines, result) -> list[int] (win_pe.tg:215).
+#
+# --- win_scan: reused as-is, not ported ---
+# win_scan (win_codegen.tg) is a pure MIR-text scanner: it builds the
+# WinProgram tables (functions, classes, fields, globals, string literals)
+# from `lines` alone, and never touches a Windows API, a PE concept, or
+# even an already-resolved address (p.string_rvas / p.globals_rva are left
+# at their zero default by win_scan itself -- every caller, Windows or
+# Linux, fills those in afterward from its own image layout). Verified by
+# reading win_scan (win_codegen.tg:340-431) and WinProgram's own field list
+# (win_codegen.tg:179-312) in full on this branch: no field or helper it
+# touches is Windows-specific. So this file imports and calls win_scan
+# directly instead of writing a linux_scan -- the design doc's own guess
+# ("likely yes, since it only parses MIR text") is confirmed, not assumed.
+#
+# --- the real scope gap this file has to work around, found while wiring
+# this up (verified against the actual current code, not the design doc's
+# forecast) ---
+# win_codegen.tg's per-function fallback ("if not ssa_backend_function(...):
+# win_cg_body(...)", win_codegen.tg:2196) works because win_cg_body is
+# ITSELF written to emit through the same X64Asm at the assembler's current
+# position, so a stack-compiled function and SSA-compiled functions sit in
+# the same byte stream and can call each other by label. Linux's existing
+# stack back end (linux_x64.tg's x64_emit_body / x64_lower_lines) is NOT
+# that shape: it is a whole-program compiler that resolves every call via
+# its own name/offset tables (x64_resolve_branches, x64_call_runtime) over
+# a raw `list[int]` it owns outright, with no X64Asm, no labels, and no way
+# to be handed "just one function, emit at this position, here is the set
+# of other labels you may call". Rewriting it to be X64Asm/per-function
+# shaped (to get true per-function interleaving as win_cg_body does) is a
+# separate, much larger task than this one -- it would mean re-deriving
+# linux_x64.tg's own instruction encoder against win_x64.tg's, which is
+# exactly the kind of duplicate infrastructure the project avoids elsewhere.
+#
+# The fallback granularity this driver would need, given the above, is
+# therefore the WHOLE PROGRAM, not the function: linux_ssa_program_ok(p,
+# lines) pre-scans every function and the module level for any MIR
+# instruction outside the set linux_runtime2.tg's routines actually
+# implement today. LINUXSSA-03 covered fail/write/print_int/print_str/
+# alloc/free/alloc_obj/sys_exit/argv; LINUXSSA-04 added the core string/
+# list/dict family (str_concat/eq/cmp/repeat/contains/index/slice/ord/chr,
+# list_new/append/get/set/pop/slice/contains/contains_str, dict_new/find/
+# get/set/contains), and LINUXSSA-09 is what actually opened
+# `linux_ssa_program_ok`'s gate for those -- LINUXSSA-04 itself only added
+# the routines, it did not touch this file's allow-list. LINUXSSA-10 adds
+# the str_len/str_byte (UTF-8 code-point) routines and opens the gate for
+# them too -- see this file's LINUX_SSA_OPS comment for why that
+# specifically was the blocker for any dict[...] literal. `fs.*` IS now
+# allowed, as of LINUXSSA-FILEIO-1 -- see linux_ssa_call_allowed below and
+# linux_runtime2.tg's linux_rt_emit_files. Eligibility for each operation
+# is listed in LINUX_SSA_OPS and linux_ssa_call_allowed. `fs.*`
+# (fs.read_text/fs.read_bytes/fs.write_text/fs.write_bytes/fs.exists) IS
+# now allowed, as of LINUXSSA-FILEIO-1 -- see linux_ssa_call_allowed below
+# and linux_runtime2.tg's linux_rt_emit_files.
+#
+# --- a second, independent blocker found while wiring the fallback in,
+# which is why this file does NOT call linux_x64.tg at all (verified, not
+# assumed) ---
+# The obvious implementation of the whole-program fallback -- `from
+# linux_x64 import x64_lower_lines` + `from linux_elf import
+# elf64_linux_image`, then call them when linux_ssa_program_ok is False --
+# does not compile under pipeline_v2.tg's checker: merely IMPORTING
+# linux_x64.tg (regardless of whether x64_lower_lines is ever reached at
+# run time -- this is a whole-program static check, not a dead-code
+# exclusion) fails with over a dozen `error[E0405]` ownership findings in
+# x64_lower_lines itself ("value 'current_body' is owned on some execution
+# paths but not others", "run-time drop flags are not supported yet",
+# linux_x64.tg:928-986), confirmed by actually running `tigr run` on a
+# driver that imports it. linux_x64.tg was written against (and is only
+# ever exercised through) the OLDER main.tg front end + the Rust-hosted
+# `tigr dev self-host-compile` bridge (self_host.rs/ir_bridge.rs) or raw
+# `sed`-concatenation into that same bridge (compiler/tests/
+# check_native_elf.sh, x64_backend_driver.tg -- neither one `import`s
+# anything, which is the tell: they rely on concatenation, not the module
+# system) -- never through pipeline_v2.tg's `compile_program`/own_compile,
+# which is what this driver (and win_native_driver.tg, win_mir_driver.tg,
+# tigrc.tg itself) use. Making linux_x64.tg satisfy pipeline_v2.tg's
+# checker is a separate, nontrivial fix to a large, unfamiliar file this
+# task did not touch otherwise, so it is explicitly NOT attempted here;
+# see this task's completion report for the follow-up this implies.
+#
+# What this means in practice: this driver only compiles a program for
+# real when linux_ssa_program_ok is True (arithmetic, comparisons, control
+# flow, user function/method calls, basic single-inheritance object
+# construction and field access, print(int), print_str, sys.exit, sys.argv,
+# and -- as of LINUXSSA-09 -- string/list/dict operations: concatenation,
+# equality/ordering, repeat, contains, index/slice, ord/chr, list append/
+# get/set/pop/slice/contains, dict get/set/contains, and list/dict len) --
+# through ssa_build/ssa_passes/x64_mir/x64_regalloc/x64_emit
+# exactly as win_cg_program drives them, written out through
+# linux_elf2.tg's multi-segment ELF64 writer (LINUXSSA-05). Otherwise it
+# reports a clear `result.error` and emits nothing, rather than silently
+# producing a wrong image or depending on a path that cannot be reached
+# from pipeline_v2-compiled code today. Nothing already passing regresses:
+# no existing gate layer imports linux_x64.tg through pipeline_v2.tg
+# either (they all use the Rust bridge / sed concatenation), so this is a
+# strict addition of new, working coverage, not a removal of any.
+#
+# Nothing runs at import time. Top-level names start with `linux_`.
+
+from win_x64 import X64Asm
+from win_runtime import TargetEnv, win_obj_append_immortal, win_str_tag_of, WIN_OBJ_HEADER, win_rt_fail_with
+from win_runtime import win_rt_emit_depth, win_rt_raise_with, win_str_chars_table
+from win_runtime import win_rt_emit_ascii_pattern_count
+from win_pe import win_append_utf8
+from win_runtime import WIN_STR_CACHE_SLOTS  # ONO-0439; LINUX-GC: sizes e.rf.g_cache's bss region
+from win_codegen import WinProgram, win_scan, win_op, win_arg, win_ix, win_resolve
+from win_ffi import win_ffi_width
+from win_sized import win_sx_messages, win_sx_is_exception
+from win_gc import WinGc, win_gc_bss_size, win_gc_del_offset, win_gc_declare, win_gc_emit, win_gc_emit_class_table  # LINUX-GC (ONO-0495, ONO-0504 M6)
+from ssa_ir import SsaBackend
+from ssa_driver import ssa_backend_functions, ssa_backend_data, ssa_backend_classes, ssa_backend_mro
+from ssa_driver import ssa_backend_function, ssa_backend_toplevel
+from ssa_inline import ssa_inline_tables
+from linux_runtime2 import linux_rt_declare, linux_rt_emit_all, linux_rt_emit_free_slots, LINUX_RAW_POOL_HEAD_BYTES
+from linux_runtime2 import linux_rt_emit_free_managed
+from linux_tcp import linux_tcp_declare, linux_socket_emit_connect, linux_tcp_emit_transfer, linux_tcp_emit_close
+from linux_tcp import linux_file_emit_path_op, linux_file_emit_publish, linux_file_emit_handle_op
+from linux_tcp import linux_socket_emit_poll_read, linux_emit_monotonic_ms
+from linux_tcp import linux_emit_lock_io
+from host_platform import HOST_LINUX_X64, HOST_MACOS_X64
+from linux_entry import linux_rt_emit_entry
+from linux_elf2 import ElfImage, elf_new, elf_add_rdata, elf_add_bss, elf_layout
+from linux_elf2 import elf_text_rva, elf_rdata_rva, elf_bss_rva, elf_emit
+from linux_dyn import ElfImports, elf_dyn_import, elf_dyn_prepare, elf_dyn_finish, elf_dyn_slot
+from linux_library import linux_library_exports, linux_library_lifecycle, linux_library_emit_exports
+from linux_worker import linux_worker_emit
+from host_environment import linux_host_environment_emit
+from win_ffi import win_ffi_find, win_ffi_split, win_ffi_has_double
+from macos_macho import MACHO_X64, MachoLayout, macho_emit
+from macos_x64_entry import macos_x64_entry
+from macos_x64_host import macos_x64_host_emit, macos_x64_host_symbol
+from macos_x64_worker import macos_x64_worker_emit, macos_x64_worker_imports
+from posix_x64 import macos_x64_posix_emit, macos_x64_posix_imports
+
+class LinuxBuild:
+    """Outcome of linux_build_image: `error` is "" on success. `fallback`
+    is True when the program was outside the SSA pipeline's current Linux
+    coverage and could not be built at all (see this file's header: the
+    legacy stack back end exists but cannot be wired in from here yet)."""
+
+    error: str
+    ssa: SsaBackend
+    fallback: bool
+    library: bool
+    host_compiler: bool
+
+    def __init__(self) -> None:
+        self.error = ""
+        self.ssa = SsaBackend()
+        self.fallback = False
+        self.library = False
+        self.host_compiler = False
+
+# --------------------------------------------------- SSA-eligibility scan
+#
+# The instructions the Linux SSA pipeline target can actually run today,
+# given linux_runtime2.tg's current routine set (LINUXSSA-03: fail, write,
+# print_int, print_str, alloc, free, alloc_obj, sys_exit, argv; LINUXSSA-04:
+# the string/list/dict family -- str_concat/str_eq/str_cmp/str_repeat/
+# str_contains/str_index/str_slice/str_ord/str_chr, list_new/append/get(
+# "list_index")/set/pop/slice/contains/contains_str, dict_new("new_dict")/
+# find/get/set/contains). LINUXSSA-09 (this change) enables exactly those
+# MIR ops below, cross-checked one by one against linux_runtime2.tg's
+# `linux_rt_declare` label list (compiler/native/linux_runtime2.tg:171-
+# 210) so every op added here has a real e.l_* routine backing it on Linux,
+# not just a Windows one. `list_len`/`dict_len` need no runtime call at all
+# (ssa_build.tg just emits a plain SSA_LOAD of the header word), and
+# `list_index`/`list_set` normally lower to SSA_LISTGET/SSA_LISTSET --
+# inline, bounds-checked load/store instructions x64_mir.tg emits directly
+# with no runtime call either (ssa.inline_lists defaults to 1; only
+# `--ssa-no-inline`, which this driver never passes, falls them back to
+# e.l_list_get/e.l_list_set, which Linux also implements) -- both paths are
+# OS-independent, so they are safe to enable unconditionally.
+#
+# IMPORTANT CAVEAT, as it stood through LINUXSSA-09 (now resolved by
+# LINUXSSA-10, this change -- kept here so the history of the actual
+# blocker is not lost): enabling `new_dict`/`dict_get`/`dict_set`/
+# `dict_contains`/`dict_len` alone did NOT make a Tigr `dict[...]` literal
+# compile for Linux. pipeline_v2.tg's `hd_rewrite` pass
+# (compiler/pipeline/pipeline_v2.tg, search "Every dict instruction of
+# MIR.md becomes the call of the rt_coll_hd_* routine") unconditionally
+# rewrites every one of those MIR ops into a call of a hand-written
+# hash-table library (`RtCollDict` / `rt_coll_hd_*`, compiled as ordinary
+# user functions) before MIR ever reaches this file -- so none of
+# `new_dict`/`dict_get`/`dict_set`/`dict_contains`/`dict_len` ever actually
+# appears in the MIR text `linux_ssa_program_ok` scans for a program that
+# uses the `dict` type. Worse, that hash-table library's `rt_coll_hash_s` /
+# `rt_coll_hd_missing_s` helper functions -- needed ONLY for str-keyed
+# dicts -- are compiled into the program unconditionally alongside the
+# int-keyed (`rt_coll_hash_w` / `rt_coll_hd_missing_w`) ones regardless of
+# which key type the program actually uses, and `linux_ssa_program_ok`
+# scans every function `p.fn_names` lists, not just the reachable ones, so
+# a `str_len`/`str_byte` instruction inside `rt_coll_hash_s` alone was
+# enough to reject the whole program even when only `dict[int, int]` is
+# used. `str_byte` lowers to `e.rf.l_str_cp_at` (ssa_build.tg's
+# `ssa_b_str_byte`) -- the same routine family as `str_len`'s
+# `e.rf.l_str_len`. LINUXSSA-10 (this change) implements both real routines
+# in linux_runtime2.tg (linux_rt_emit_str_len_ops) and enables `str_len`/
+# `str_byte` below, which is what actually opens the gate for `dict[...]`
+# literals -- verified by compiling and running both a str-keyed and an
+# int-keyed `dict` literal through
+# compiler/tests/linux_codegen_driver.tg on this branch.
+#
+# Linux uses the shared code-point string emitters. Target eligibility remains
+# explicit below, including separate restrictions on dictionary operations.
+# File I/O is allowed as of LINUXSSA-FILEIO-1 -- see linux_ssa_call_allowed below
+# and linux_runtime2.tg's linux_rt_emit_files. `call str 1` (-> `str()`)
+# IS now allowed too -- e.l_int_to_str is declared and implemented in
+# linux_runtime2.tg's linux_rt_emit_str (ported 1:1 from win_runtime.tg's
+# int_to_str block).
+LINUX_SSA_OPS: list[str] = [
+    "iconst", "bconst", "none", "sconst", "load", "store", "pop",
+    "iadd", "isub", "imul", "ifloordiv", "imod", "ineg",
+    "iand", "ior", "ixor", "ishl", "ishr", "inot",
+    # The shared SSA emitter uses the x64 shift instructions and Linux's configured shift error.
+    "u32_from_int", "u32_wshl", "u32_wshr", "u64_wshl", "u64_wshr", "u64_from_int", "u64_to_int",
+    "fx_from",
+    "cmp_eq", "cmp_ne", "cmp_lt", "cmp_le", "cmp_gt", "cmp_ge", "bool_not",
+    "get_attr", "set_attr", "class_def",
+    "return", "label", "jump", "branch_false", "branch_true",
+    # These shared SSA instructions use the pending exception cell allocated by this target.
+    "exc_label", "exc_check", "exc_throw", "exc_take", "exc_match",
+    "print_str", "eprint_str", "print_raw", "print_bool", "sys_argv",
+    # LINUXSSA-09: string/list/dict ops backed by linux_runtime2.tg
+    # (LINUXSSA-04)'s real e.l_* routines.
+    "str_concat", "str_concat_list", "str_eq", "str_ne", "str_lt", "str_le", "str_gt", "str_ge",
+    "str_repeat", "str_contains", "str_index", "str_slice", "str_slice_from",
+    "str_ord", "str_chr",
+    "list_new", "list_append", "list_index", "list_set", "list_pop", "list_clear",
+    "list_slice", "list_slice_from", "list_contains", "list_contains_str",
+    "list_len",
+    "new_dict", "dict_get", "dict_set", "dict_contains", "dict_len",
+    # LINUXSSA-10: str_len/str_byte, backed by linux_runtime2.tg's new
+    # linux_rt_emit_str_len_ops (e.rf.l_str_len / e.rf.l_str_cp_at) -- the
+    # exact gap that blocked every dict[...] literal (see the caveat above).
+    "str_len", "str_byte",
+    # LINUXSSA-10: two more scan-time/trap ops found while actually
+    # compiling a dict[...] literal end to end (str_len/str_byte alone were
+    # NOT enough -- confirmed by trying): RtCollDict's class_def line is
+    # always followed by a `class_refs C HEX` line (ONO-0495's GC reference
+    # mask), a pure scan-time declaration win_codegen.tg's own win_cg_body
+    # treats as a no-op alongside class_def (win_codegen.tg:1773); and
+    # rt_coll_hd_missing_s's "key not found" trap compiles to `str_trap`
+    # (MIR) -> SSA_FAIL -> XM_FAIL, which is OS-independent itself (just
+    # moves the message pointer into rcx and jumps to e.l_fail, x64_emit.tg:
+    # 1201-1203) -- e.l_fail is already implemented on Linux since
+    # LINUXSSA-03, with the same documented limitation as every other Linux
+    # trap path (list/dict index-out-of-range, etc.): it exits with status
+    # 70 without printing the message (no rodata segment yet, LINUXSSA-05).
+    "class_refs", "str_trap",
+    # LINUXSSA-FP (this change): `extern_c` / `callback_c` are pure scan-time
+    # declarations with no runtime behaviour of their own -- ssa_build.tg's
+    # ssa_b_ffi already treats both as a no-op ("if op == "extern_c" or op ==
+    # "callback_c": return True", compiler/native/ssa_build.tg), the same
+    # shape as class_def/class_refs above, and that arm is OS-independent (no
+    # Windows call in it). Without this, merely IMPORTING a module that
+    # declares an `@extern` function (compiler/native/win_memrun.tg's
+    # kernel32.dll VirtualAlloc/VirtualProtect/etc., needed for `tigrc run
+    # --native` / `--mem-stats`) poisons the WHOLE program for Linux: an
+    # `@extern` `def` has no body to lower (pipeline_v2.tg's ffi_lower_def),
+    # so it becomes one `extern_c NAME DLL SYMBOL` line at the point of the
+    # declaration -- which, because win_memrun.tg's own declarations sit at
+    # ITS module's top level, ends up concatenated into tigrc.tg's own
+    # `p.top` (module-level code is whole-program, not per-module) and is
+    # therefore scanned by `linux_ssa_region_ok(p, lines, p.top)` on EVERY
+    # Linux build of tigrc.tg, whether or not `--native` is ever requested at
+    # run time (confirmed: the reported blocking line, "extern_c
+    # win_memrun.VirtualAlloc kernel32.dll VirtualAlloc", had no function-name
+    # prefix, i.e. linux_ssa_program_ok found it in `p.top`, not inside some
+    # unreached function -- this is not a reachability problem at all).
+    # Allowing the declaration itself is therefore always safe. What is NOT
+    # allowed below is calling a Windows DLL, using an indirect C target,
+    # or taking a C callback address. Direct ELF imports are checked against
+    # the declaration's SONAME before the relevant regions are emitted.
+    "extern_c", "callback_c",
+    # LINUXSSA-FP-RTCOLLDICT: `swap_attr` (MEMORY.md: `v obj -> old`, a
+    # set_attr that also pushes the value the field held) is the lowerer's
+    # choice over plain `set_attr` whenever the field being overwritten holds
+    # a uniquely-owned value that must be destroyed after the store
+    # (ONO-0495 step M2/M3) -- e.g. RtCollDict.__init__'s `self.keys = []`.
+    # This was missing from ssa_build.tg's shared ssa_b_line entirely (not a
+    # Windows-vs-Linux gap): get_attr and set_attr were each already there,
+    # but swap_attr -- their combination, same as native/win_codegen.tg's
+    # win_cg_line and interp/mir_interp.tg's op_swap_attr implement for the
+    # stack back end and the interpreter -- had no SSA lowering on EITHER
+    # OS. On Windows this was invisible: ssa_driver.tg's per-function
+    # fallback (ssa_fallback) quietly hands any function ssa_build.tg can't
+    # lower to the stack back end, so a program using swap_attr still built,
+    # just without SSA for that one function. Linux has no stack-back-end
+    # fallback wired in yet (see this file's header), so the exact same gap
+    # instead failed the whole-program eligibility scan. Fixed in
+    # ssa_build.tg's ssa_b_line (OS-independent); allowed here now that it
+    # has real SSA support on both back ends.
+    "swap_attr",
+    # LINUX-GC (this change): retain/release/destroy/mark_refs/list_swap
+    # (ONO-0495 MEMORY.md 5.1/section 4) now have real SSA lowering
+    # (ssa_build.tg's ssa_b_rare, OS-independent -- see that file's own
+    # comment) backed by a real Linux GC runtime (linux_build_image below
+    # wires up e.gc the same way win_pe.tg does for Windows, same WinGc
+    # module, same retain-count/object-layout conventions). Without these,
+    # no uniquely-owned list/dict/object/class instance construction or
+    # destruction could compile for Linux at all -- this was the real
+    # remaining blocker for the Linux self-hosting fixed-point milestone,
+    # not a Linux-only gap (ssa_build.tg had no lowering for these on EITHER
+    # back end before this change; see ssa_build.tg's own comment).
+    "retain", "release", "destroy", "mark_refs", "list_swap",
+]
+
+def linux_ssa_op_allowed(op: str) -> bool:
+    i: int = 0
+    while i < len(LINUX_SSA_OPS):
+        if LINUX_SSA_OPS[i] == op:
+            return True
+        i += 1
+    return False
+
+def linux_ssa_call_allowed(p: WinProgram, line: str) -> bool:
+    """`call NAME ARGC`: allowed when NAME is `print`/1 (-> e.l_print_int,
+    implemented), `str`/1 (-> e.l_int_to_str, implemented -- see
+    linux_runtime2.tg's linux_rt_emit_str int_to_str block), `sys.exit`/1
+    (-> e.l_sys_exit, implemented), `fs.*`
+    and scalar mem.read/write with their required arity
+    (fs.* -> e.l_fs_*, implemented as of LINUXSSA-FILEIO-1 -- see
+    linux_runtime2.tg's linux_rt_emit_files), a function or method of the
+    program (plain calls and non-virtual `C.M` method calls share the same
+    fn_names lookup, ssa_build.tg's ssa_b_call_named), or a class
+    constructor (-> e.l_alloc_obj, implemented). Everything else -- any
+    name that is none of the above -- is not."""
+    arg: str = win_arg(line)
+    name: str = win_op(arg)
+    argc_text: str = win_arg(arg)
+    if name == "print" and argc_text == "1":
+        return True
+    if name == "str" and argc_text == "1":
+        return True
+    if name == "sys.exit" and argc_text == "1":
+        return True
+    # Shared SSA emits the scalar loads/stores and their null checks directly.
+    if argc_text == "1" and win_ffi_width(name, "mem.read_") != "":
+        return True
+    if argc_text == "2" and win_ffi_width(name, "mem.write_") != "":
+        return True
+    if (name == "__rt_linux_tcp_connect" or name == "__rt_linux_unix_connect") and argc_text == "2":
+        return True
+    if (name == "__rt_linux_tcp_read_into" or name == "__rt_linux_file_read_into") and argc_text == "4":
+        return True
+    if (name == "__rt_linux_tcp_write_from" or name == "__rt_linux_file_write_from") and argc_text == "5":
+        return True
+    if (name == "__rt_linux_file_path_op" or name == "__rt_linux_file_publish") and argc_text == "2":
+        return True
+    if name == "__rt_linux_file_handle_op" and argc_text == "3":
+        return True
+    if name == "__rt_linux_tcp_close" and argc_text == "1":
+        return True
+    if name == "__rt_linux_poll_read" and argc_text == "3":
+        return True
+    if (name == "__rt_linux_monotonic_ms" or name == "__rt_host_monotonic_ms") and argc_text == "0":
+        return True
+    if ((name == "__rt_host_pid" or name == "__rt_host_platform") and argc_text == "0") or (name == "__rt_host_replace" and argc_text == "3") or (name == "__rt_host_write_executable" and argc_text == "2"):
+        return True
+    if (name == "__rt_worker_wait" and argc_text == "1") or (name == "__rt_worker_spawn" and argc_text == "3"):
+        return True
+    if (name == "__rt_host_cwd" or name == "__rt_host_stdout_ansi") and argc_text == "0":
+        return True
+    if name == "fs.exists" and argc_text == "1":
+        return True
+    if name == "fs.read_text" and argc_text == "1":
+        return True
+    if name == "fs.read_bytes" and argc_text == "1":
+        return True
+    if name == "fs.write_text" and argc_text == "2":
+        return True
+    if name == "fs.write_bytes" and argc_text == "2":
+        return True
+    if win_ix(p.fn_names, p.ix_fn, name) >= 0:
+        return True
+    if win_ix(p.class_names, p.ix_class, name) >= 0:
+        return True
+    return False
+
+class LinuxFfiCalls:
+    """Exact ELF SONAMEs keyed by the Tigr declaration names in MIR."""
+
+    names: list[str]
+    libraries: list[str]
+    symbols: list[str]
+    used: list[bool]
+
+    def __init__(self) -> None:
+        self.names = []
+        self.libraries = []
+        self.symbols = []
+        self.used = []
+
+
+def linux_ffi_declarations(p: WinProgram, lines: list[str], macos: bool = False) -> LinuxFfiCalls:
+    """Read target SONAMEs before the Windows scanner's case normalization."""
+    calls: LinuxFfiCalls = LinuxFfiCalls()
+    if len(p.ffi.ext_names) == 0:
+        return calls
+    for line in lines:
+        if win_op(line) == "extern_c":
+            words: list[str] = []
+            win_ffi_split(win_arg(line), " ", words)
+            # win_scan already validated the declaration shape.
+            library: str = words[1]
+            is_libsystem: bool = library == "libSystem.B.dylib" or library == "/usr/lib/libSystem.B.dylib"
+            if (macos and is_libsystem) or (not macos and (library.endswith(".so") or library.find(".so.") >= 0)):
+                symbol: str = words[0] if len(words) == 2 else words[2]
+                calls.names.append(words[0])
+                calls.libraries.append(library)
+                calls.symbols.append(symbol)
+                calls.used.append(False)
+    return calls
+
+
+def linux_ffi_call_index(calls: LinuxFfiCalls, line: str) -> int:
+    """Identify a direct ELF import used at a MIR call site."""
+    if len(calls.names) == 0:
+        return -1
+    words: list[str] = []
+    win_ffi_split(win_arg(line), " ", words)
+    if len(words) != 3:
+        return -1
+    return win_ffi_find(calls.names, words[0])
+
+
+def linux_ssa_region_ok(p: WinProgram, lines: list[str], idx: list[int], calls: LinuxFfiCalls) -> str:
+    """"" when every instruction at the line indexes in `idx` (one
+    function's body, or the module-level statements) is one the Linux SSA
+    pipeline's current routine set can actually execute; otherwise the
+    text of the first disallowed instruction (diagnostic: lets
+    linux_not_eligible name the actual missing op/call instead of only
+    saying "some instruction, somewhere")."""
+    k: int = 0
+    while k < len(idx):
+        line: str = lines[idx[k]]
+        op: str = win_op(line)
+        if op == "call":
+            if not linux_ssa_call_allowed(p, line):
+                return line
+        elif op == "call_c":
+            decl: int = linux_ffi_call_index(calls, line)
+            if decl < 0:
+                return line
+            calls.used[decl] = True
+        elif op == "fx_wadd":
+            if win_arg(line) != "i64" and win_arg(line) != "u64" and win_arg(line) != "u32":
+                return line
+        elif op == "fx_wmul":
+            if win_arg(line) != "i64" and win_arg(line) != "u64":
+                return line
+        elif op == "fx_rotr":
+            # The shared sized emitter needs only CPU registers for u32 rotate.
+            if win_arg(line) != "u32":
+                return line
+        elif op == "fx_mul":
+            if win_arg(line) != "u64":
+                return line
+        elif not linux_ssa_op_allowed(op):
+            return line
+        k += 1
+    return ""
+
+# --- LINUXSSA-FP: unsupported external calls and callbacks. The trap is
+# distinct from "unreachable":
+# compiler/native/win_memrun.tg's memrun_main (the `tigrc run --native`
+# feature) really is called, unconditionally present, from tigrc.tg's own
+# tigrc_main whenever `--native` is on the actual command line -- no static
+# analysis can prove that branch dead without evaluating argv. Rather than
+# reject the whole program for code that merely MIGHT run, such a function is
+# excluded from the eligibility scan and compiled as a single trap
+# instruction instead of through the SSA pipeline (linux_build_image), the
+# same "known limitation: fails cleanly at the actual call" shape already
+# used throughout this file for other not-yet-portable paths.
+def linux_ssa_uses_unsupported_ffi(lines: list[str], idx: list[int], calls: LinuxFfiCalls) -> bool:
+    """Identify functions that still require the existing unsupported-FFI trap."""
+    k: int = 0
+    while k < len(idx):
+        op: str = win_op(lines[idx[k]])
+        if op == "call_c_indirect" or op == "callback_addr":
+            return True
+        if op == "call_c" and linux_ffi_call_index(calls, lines[idx[k]]) < 0:
+            return True
+        k += 1
+    return False
+
+def linux_native_ffi_functions(p: WinProgram, lines: list[str], calls: LinuxFfiCalls) -> list[bool]:
+    """Mark functions with unsupported C calls or callbacks, in declaration order."""
+    out: list[bool] = []
+    f: int = 0
+    while f < len(p.fn_names):
+        idx: list[int] = []
+        k: int = p.fn_first[f]
+        while k < p.fn_last[f]:
+            idx.append(k)
+            k += 1
+        out.append(linux_ssa_uses_unsupported_ffi(lines, idx, calls))
+        f += 1
+    return out
+# --- end LINUXSSA-FP ---
+
+def linux_ssa_program_ok(p: WinProgram, lines: list[str], native_ffi: list[bool], calls: LinuxFfiCalls) -> str:
+    """"" when the WHOLE program (module level and every function not
+    flagged in `native_ffi`, see linux_native_ffi_functions) is eligible for
+    the SSA path; see this file's header for why the fallback granularity is
+    the whole program, not the function. Otherwise the text of the first
+    disallowed instruction found (module level first, then functions in
+    declaration order) -- see linux_ssa_region_ok."""
+    top_bad: str = linux_ssa_region_ok(p, lines, p.top, calls)
+    if top_bad != "":
+        return top_bad
+    f: int = 0
+    while f < len(p.fn_names):
+        if not native_ffi[f]:
+            idx: list[int] = []
+            k: int = p.fn_first[f]
+            while k < p.fn_last[f]:
+                idx.append(k)
+                k += 1
+            fn_bad: str = linux_ssa_region_ok(p, lines, idx, calls)
+            if fn_bad != "":
+                return p.fn_names[f] + ": " + fn_bad
+        f += 1
+    return ""
+
+# ------------------------------------------------------------- the fallback
+#
+# No legacy-path call here; see this file's header for why
+# (linux_x64.tg does not compile under pipeline_v2.tg's checker yet).
+
+def linux_not_eligible(result: LinuxBuild, reason: str) -> list[int]:
+    result.fallback = True
+    result.error = "linux: this program uses an instruction outside the SSA pipeline's current Linux routine coverage: " + reason + " (see linux_runtime2.tg/linux_codegen.tg's LINUX_SSA_OPS/linux_ssa_call_allowed); the legacy stack back end exists (linux_x64.tg) but is not wired into this driver yet (see linux_codegen.tg's header)"
+    return []
+
+# --------------------------------------------------------- rdata (strings)
+#
+# A str object's bytes ([immortal count word][tag][byte length][payload]),
+# matching win_runtime.tg's object layout (ONO-0494) exactly -- the value
+# model win_runtime.tg's own header documents as OS-independent, which is
+# why linux_runtime2.tg shares the native string layout. The payload uses UTF-8.
+
+def linux_append_u64(out: list[int], v: int) -> None:
+    k: int = 0
+    rest: int = v
+    while k < 8:
+        out.append(rest % 256)
+        rest = rest // 256
+        k += 1
+
+def linux_add_str(elf: ElfImage, text: str) -> int:
+    """Puts a str object into the RX segment's rodata; returns its offset
+    (pre-layout; see elf_rdata_rva for the final address, same two-phase
+    pattern as win_add_str/pe_add_rdata)."""
+    payload: list[int] = []
+    win_append_utf8(payload, text)
+    box: list[int] = []
+    win_obj_append_immortal(box)
+    linux_append_u64(box, win_str_tag_of(payload))
+    linux_append_u64(box, len(payload))
+    j: int = 0
+    while j < len(payload):
+        box.append(payload[j])
+        j += 1
+    return elf_add_rdata(elf, box, 8) + WIN_OBJ_HEADER
+
+# ----------------------------------------------------------------- LINUX-GC
+#
+# win_gc.tg's `WinGc`/`win_gc_declare`/`win_gc_emit` (ONO-0495, M2 of
+# MEMORY.md; ONO-0504, M6) is the ONLY implementation of retain/release/
+# destroy/mark_refs/list_swap anywhere -- reused verbatim here, not forked,
+# because it is already written against `TargetEnv`-level parameters
+# (`l_free`, `l_fail`, `msg_index`, `ms`, `g_exc`) rather than hardcoded
+# Windows calls, and the in-memory object layout (refcount header at p-8,
+# the kind word at p+0, the class table's [slot count][reference mask])
+# is the SAME layout both targets' allocators and object-construction code
+# already produce -- confirmed by reading win_gc.tg in full: the only
+# Windows-specific thing it ever does is CALL `l_free` (a parameter, not an
+# import), which is where the one genuine OS difference lives (see
+# `linux_build_image`'s own comment on the free-ABI mismatch, below).
+def linux_gc_prepare(p: WinProgram, gc: WinGc) -> None:
+    """Linux counterpart of win_pe.tg's `win_gc_prepare`: the class table
+    (MEMORY.md 5.2) built from the scan's class_size/class_id/class_refmask,
+    same source, same cap-at-64 rule as Windows (win_gc_prepare's own
+    docstring explains why: `shr r9, cl`'s 64-bit operand masks the shift
+    count to 6 bits, so an uncapped slot index at or past 64 would silently
+    alias a low bit of the same class's mask instead of reading "not a
+    reference"). Not a verbatim call to win_gc_prepare itself only because
+    that function takes a `WinBuild` (for `result.mem_debug`), not this
+    file's `LinuxBuild` -- `mem_debug` is simply always False here:
+    `--mem-debug` is not wired up for this target at all yet, so every
+    `if gc.mem_debug:` block in win_gc_emit (a build-time Python-level `if`
+    in this self-hosted compiler, not a run-time branch) is simply never
+    emitted, exactly as it would be for a Windows build run without the
+    flag."""
+    gc.mem_debug = False
+    gc.n_classes = len(p.class_names)
+    i: int = 0
+    while i < gc.n_classes:
+        gc.slot_counts.append(0)
+        gc.masks.append(0)
+        gc.del_fns.append(-1)
+        i += 1
+    c: int = 0
+    while c < len(p.class_names):
+        if p.class_id[c] >= 0 and p.class_id[c] < gc.n_classes:
+            cap: int = p.class_size[c]
+            if cap > 64:
+                cap = 64
+            gc.slot_counts[p.class_id[c]] = cap
+            gc.masks[p.class_id[c]] = p.class_refmask[c]
+            gc.del_fns[p.class_id[c]] = win_resolve(p, c, "__del__")
+        c += 1
+# --- end LINUX-GC (prepare) ---
+
+# ------------------------------------------------------------- the driver
+
+def linux_build_image(lines: list[str], result: LinuxBuild) -> list[int]:
+    """Compile the MIR in `lines`; returns the ELF64 bytes (empty on
+    error, with the reason in `result.error`). Mirrors win_build_image's
+    shape (win_pe.tg:215): scan, lay out the image's inputs, build the
+    code against the fixed addresses, emit."""
+    return _posix_x64_build_image(lines, result, False)
+
+
+def macos_x64_build_image(lines: list[str], result: LinuxBuild) -> list[int]:
+    """Compile supported MIR into an internal, ad-hoc-signed macOS executable.
+
+    Reject unported services before layout so a Mach-O image cannot contain
+    Linux-only syscall paths. The caller controls public target registration.
+    """
+    if result.library:
+        result.error = "macOS: shared libraries are not implemented"
+        return []
+    for line in lines:
+        op: str = win_op(line)
+        if op == "callback_c" or op == "callback_addr":
+            result.error = "macOS: C callbacks and indirect calls are not implemented: " + line
+            return []
+        if op == "call":
+            name: str = win_op(win_arg(line))
+            platform_intrinsic: bool = name.find("::") < 0 and (name.startswith("__rt_linux_") or name.startswith("__rt_worker_") or name.startswith("__rt_host_"))
+            worker: bool = name == "__rt_worker_spawn" or name == "__rt_worker_wait"
+            if platform_intrinsic and not worker and name != "__rt_host_write_executable" and name != "__rt_host_platform" and macos_x64_host_symbol(name) == "":
+                result.error = "macOS: runtime service is not implemented: " + name
+                return []
+    return _posix_x64_build_image(lines, result, True)
+
+
+def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) -> list[int]:
+    image: list[int] = []
+    p: WinProgram = win_scan(lines)
+    if p.error != "":
+        result.error = p.error
+        return image
+
+    if win_ffi_has_double(p.ffi):
+        result.error = "x64 native C calls with double are unsupported"
+        return image
+
+    calls: LinuxFfiCalls = linux_ffi_declarations(p, lines, macos)
+    native_ffi: list[bool] = linux_native_ffi_functions(p, lines, calls)
+    if macos:
+        for i in range(len(native_ffi)):
+            if native_ffi[i] and not (result.host_compiler and p.fn_names[i].startswith("win_memrun::")):
+                result.error = "macOS: unimplemented C call in " + p.fn_names[i]
+                return []
+    program_bad: str = linux_ssa_program_ok(p, lines, native_ffi, calls)
+    if program_bad != "":
+        return linux_not_eligible(result, program_bad)
+
+    elf: ElfImage = elf_new()
+    elf.shared = result.library
+    if elf.shared:
+        elf.image_base = 0
+    worker_executable_off: int = -1
+    worker_name_off: int = -1
+    worker_curl_off: int = -1
+    needs_worker_spawn: bool = "call __rt_worker_spawn 3" in lines
+    needs_worker_wait: bool = "call __rt_worker_wait 1" in lines
+    if needs_worker_spawn:
+        if not macos:
+            executable_bytes: list[int] = []
+            win_append_utf8(executable_bytes, "/proc/self/exe")
+            executable_bytes.append(0)
+            worker_executable_off = elf_add_rdata(elf, executable_bytes, 1)
+            curl_bytes: list[int] = []
+            win_append_utf8(curl_bytes, "/usr/bin/curl")
+            curl_bytes.append(0)
+            worker_curl_off = elf_add_rdata(elf, curl_bytes, 1)
+        worker_bytes: list[int] = []
+        win_append_utf8(worker_bytes, "__build-worker")
+        worker_bytes.append(0)
+        worker_name_off = elf_add_rdata(elf, worker_bytes, 1)
+    string_offs: list[int] = []
+    s: int = 0
+    while s < len(p.strings):
+        string_offs.append(linux_add_str(elf, p.strings[s]))
+        s += 1
+    # --- run-time trap messages ---
+    # x64_emit.tg's xe_trap_message (called for EVERY checked arithmetic op
+    # xe_emit compiles, whether or not the trap is ever reached at run
+    # time -- the code to report it is unconditionally emitted) reads
+    # e.sx_msgs[kind - XE_T_OVF_ADD] for integer overflow in '+'/'-'/'*'/
+    # '//' (x64_emit.tg:1372-1375) and e.msg_div / e.msg_index / e.msg_mod /
+    # e.msg_shift / e.msg_shl / e.msg_u32 / e.msg_u64 / e.msg_to_int / e.msg_
+    # type / e.msg_method / e.msg_none for the other trap kinds -- found by
+    # actually running this driver on an arithmetic test program, which
+    # crashed ("trap: list index out of range") compiling it before these
+    # were added: e.sx_msgs defaults to empty, so ANY checked `+`/`-`/`*`/
+    # `//` (i.e. almost every program) needs at least the first four
+    # messages. Built the same way win_sx_add_box / win_add_str do (an
+    # immortal str object, linux_add_str): same text as win_sx_messages()'s
+    # first four entries and win_build_image's own m_index/m_div/etc., so a
+    # trap prints the identical text on both targets.
+    sized_messages: list[str] = win_sx_messages()
+    sized_message_count: int = 4
+    for line in lines:
+        if win_op(line) == "fx_from" or win_op(line) == "fx_mul":
+            sized_message_count = len(sized_messages)
+            break
+    sized_message_offsets: list[int] = []
+    m: int = 0
+    while m < sized_message_count:
+        sized_message_offsets.append(linux_add_str(elf, sized_messages[m]))
+        m += 1
+    msg_index_off: int = linux_add_str(elf, "trap: index out of range\n")
+    msg_div_off: int = linux_add_str(elf, "ZeroDivisionError: integer division or modulo by zero\n")
+    msg_mod_off: int = linux_add_str(elf, "ZeroDivisionError: integer modulo by zero\n")
+    msg_ord_off: int = linux_add_str(elf, "TypeError: ord() expected a character\n")
+    chars_off: int = -1
+    if "str_index" in lines or "str_slice" in lines or "str_slice_from" in lines:
+        chars_off = elf_add_rdata(elf, win_str_chars_table(), 8)
+    msg_chr_off: int = linux_add_str(elf, "ValueError: chr() arg not in range(0x110000)\n")
+    msg_type_off: int = linux_add_str(elf, "trap: unsupported operand type\n")
+    msg_method_off: int = linux_add_str(elf, "trap: no such method\n")
+    msg_none_off: int = linux_add_str(elf, "trap: field or method of None\n")
+    msg_shift_off: int = linux_add_str(elf, "ValueError: negative shift count\n")
+    msg_shl_off: int = linux_add_str(elf, "trap: integer overflow in '<<'\n")
+    msg_u32_off: int = linux_add_str(elf, "trap: integer out of range in u32()\n")
+    msg_u64_off: int = linux_add_str(elf, "trap: integer out of range in u64()\n")
+    msg_to_int_off: int = linux_add_str(elf, "trap: integer out of range in int()\n")
+    # --- ONO-0439 nested-call counting (e.rf), unconditional for every
+    # non-module-level function (x64_emit.tg's xe_prologue/XM_RET always
+    # call win_rt_depth_enter/leave -> e.rf.l_depth_enter/leave, found the
+    # hard way: a program with a plain function call compiled clean but
+    # produced no output and exited 0 at run time before this was added,
+    # because e.rf.l_depth_enter/leave default to 0 -- the id `linux_rt_
+    # declare` happens to give e.l_fail, so every function call silently
+    # jumped into the fail routine with an unrelated register as the
+    # "message pointer" instead of counting a nested call). win_rt_emit_depth
+    # (win_runtime.tg) is plain X64Asm/TargetEnv code with no OS call in it
+    # (just e.l_fail, which Linux implements), so it is reused verbatim.
+    msg_stack_off: int = linux_add_str(elf, "trap: stack overflow\n")
+    # Preserve the existing runtime diagnostic for unsupported Windows paths.
+    ffi_failure: str = "trap: native DLL calls (@extern) are not supported on Linux\n"
+    if macos:
+        ffi_failure = "trap: Windows in-memory execution is unavailable on macOS\n"
+    msg_native_ffi_off: int = linux_add_str(elf, ffi_failure)
+    msg_true_off: int = linux_add_str(elf, "True")
+    msg_false_off: int = linux_add_str(elf, "False")
+    globals_off: int = elf_add_bss(elf, 8 * len(p.globals), 8)
+    object_arena_cursor: int = elf_add_bss(elf, 8, 8)
+    object_arena_limit: int = elf_add_bss(elf, 8, 8)
+    raw_pool: int = elf_add_bss(elf, LINUX_RAW_POOL_HEAD_BYTES, 8)
+    argc_off: int = elf_add_bss(elf, 8, 8)
+    argv_off: int = elf_add_bss(elf, 8, 8)
+    depth_off: int = elf_add_bss(elf, 8, 8)
+    # --- LINUX-GC (ONO-0495, ONO-0504 M6): the class table + the str
+    # code-point cache's bss region (win_gc.tg's `win_gc_invalidate_cache`
+    # unconditionally writes into it for every destroyed, non-ASCII-tagged
+    # `str` -- see the file-header-level comment below, near win_gc_emit's
+    # own call site, for why Linux strings always take that path) + a
+    # scratch g_exc slot (only ever read/written if some class defines
+    # `__del__`, which linux_gc_prepare's win_resolve lookup would have
+    # to find -- none do yet on this target, but the instructions touching
+    # it are unconditional in win_gc.tg's `finalize`, so the address itself
+    # must still be valid bss, same as Windows). Sized exactly like
+    # win_pe.tg's own gc_bss/cache_bss (win_gc_bss_size(gc), 24 *
+    # WIN_STR_CACHE_SLOTS) -- same table shapes, same object layout. ---
+    gc: WinGc = WinGc()
+    linux_gc_prepare(p, gc)
+    gc_bss_off: int = elf_add_bss(elf, win_gc_bss_size(gc), 8)
+    cache_bss_off: int = elf_add_bss(elf, 24 * WIN_STR_CACHE_SLOTS, 8)
+    gexc_bss_off: int = elf_add_bss(elf, 8, 8)
+    # --- end LINUX-GC (bss) ---
+
+    imports: ElfImports = ElfImports()
+    write_executable: bool = "call __rt_host_write_executable 2" in lines
+    macho_imports: list[str] = macos_x64_posix_imports(write_executable) if macos else []
+    runtime_import_count: int = len(macho_imports)
+    if macos:
+        for symbol in macos_x64_worker_imports(needs_worker_spawn, needs_worker_wait):
+            macho_imports.append(symbol)
+        for line in lines:
+            if win_op(line) == "call":
+                symbol: str = macos_x64_host_symbol(win_op(win_arg(line)))
+                if symbol != "" and win_ffi_find(macho_imports, symbol) < 0:
+                    macho_imports.append(symbol)
+                    if symbol == "_rename":
+                        macho_imports.append("_unlink")
+    imported_names: list[str] = []
+    imported_indices: list[int] = []
+    for entry in range(len(calls.names)):
+        if calls.used[entry]:
+            imported_names.append(calls.names[entry])
+            if macos:
+                symbol: str = "_" + calls.symbols[entry]
+                index: int = win_ffi_find(macho_imports, symbol)
+                if index < 0:
+                    index = len(macho_imports)
+                    macho_imports.append(symbol)
+                imported_indices.append(index)
+            else:
+                imported_indices.append(elf_dyn_import(elf, imports, calls.libraries[entry], calls.symbols[entry]))
+    if elf.shared:
+        result.error = linux_library_exports(p, imports)
+        if result.error != "":
+            return image
+        for name in imports.exports:
+            index: int = win_ffi_find(p.fn_names, name)
+            if index < 0:
+                result.error = "ELF export has no generated function: " + name
+                return image
+            if native_ffi[index]:
+                result.error = "ELF export uses an unsupported foreign call: " + name
+                return image
+    if not macos and (len(imported_names) > 0 or elf.shared):
+        elf_dyn_prepare(elf, imports)
+    capacity: int = 16384 + 256 * len(lines)  # same formula as win_build_image's, win_pe.tg:338
+    macho: MachoLayout = MachoLayout(MACHO_X64, capacity, macho_imports)
+    if macos:
+        macho.set_rodata(elf.rdata)
+        if macho.error != "":
+            result.error = macho.error
+            return []
+        # Reuse the same scanned offsets and alignment for constants and globals.
+        elf.laid_out = True
+        elf.text_rva = macho.text_address()
+        elf.rdata_rva = macho.rodata_address()
+        elf.data_rva = macho.data_address()
+    else:
+        elf_layout(elf, capacity)
+    if not macos and len(imported_names) > 0 and not elf.shared:
+        elf_dyn_finish(elf, imports)
+    if elf.error != "":
+        result.error = elf.error
+        return image
+
+    p.globals_rva = elf_bss_rva(elf, globals_off)
+    s = 0
+    while s < len(string_offs):
+        p.string_rvas.append(elf_rdata_rva(elf, string_offs[s]))
+        s += 1
+
+    e: TargetEnv = TargetEnv()
+    e.host_platform = HOST_MACOS_X64 if macos else HOST_LINUX_X64
+    e.msg_true = elf_rdata_rva(elf, msg_true_off)
+    e.msg_false = elf_rdata_rva(elf, msg_false_off)
+    e.g_argc = elf_bss_rva(elf, argc_off)
+    e.g_argv = elf_bss_rva(elf, argv_off)
+    for offset in sized_message_offsets:
+        e.sx_msgs.append(elf_rdata_rva(elf, offset))
+    e.msg_index = elf_rdata_rva(elf, msg_index_off)
+    e.msg_div = elf_rdata_rva(elf, msg_div_off)
+    e.msg_mod = elf_rdata_rva(elf, msg_mod_off)
+    e.msg_ord = elf_rdata_rva(elf, msg_ord_off)
+    if chars_off >= 0:
+        e.rf.chars = elf_rdata_rva(elf, chars_off) + WIN_OBJ_HEADER
+    e.msg_chr = elf_rdata_rva(elf, msg_chr_off)
+    e.msg_type = elf_rdata_rva(elf, msg_type_off)
+    e.msg_method = elf_rdata_rva(elf, msg_method_off)
+    e.msg_none = elf_rdata_rva(elf, msg_none_off)
+    e.msg_shift = elf_rdata_rva(elf, msg_shift_off)
+    e.msg_shl = elf_rdata_rva(elf, msg_shl_off)
+    e.msg_u32 = elf_rdata_rva(elf, msg_u32_off)
+    e.msg_u64 = elf_rdata_rva(elf, msg_u64_off)
+    e.msg_to_int = elf_rdata_rva(elf, msg_to_int_off)
+    e.rf.msg_stack = elf_rdata_rva(elf, msg_stack_off)
+    e.rf.g_depth = elf_bss_rva(elf, depth_off)
+    msg_native_ffi_rva: int = elf_rdata_rva(elf, msg_native_ffi_off)  # LINUXSSA-FP
+    # --- LINUX-GC: wire `gc`'s table addresses into `e.gc`, same shape as
+    # win_pe.tg's own gc.g_head/g_class_tab/g_class_del assignment ---
+    gc_del_off: int = gc_bss_off + win_gc_del_offset(gc)
+    e.gc = gc  # moves `gc` into e.gc; every later read goes through e.gc
+    e.gc.g_head = elf_bss_rva(elf, gc_bss_off)
+    e.gc.g_class_tab = elf_bss_rva(elf, gc_bss_off + 8)
+    e.gc.g_class_del = elf_bss_rva(elf, gc_del_off)
+    e.rf.g_cache = elf_bss_rva(elf, cache_bss_off)
+    e.g_exc = elf_bss_rva(elf, gexc_bss_off)
+    # --- end LINUX-GC (wiring) ---
+
+    a: X64Asm = X64Asm(elf_text_rva(elf))
+    ssa: SsaBackend = result.ssa
+    ssa.enabled = 1
+    if len(imported_names) > 0:
+        ssa.ffi_linux = True
+        ssa.ffi_ext_names = imported_names
+        for index in imported_indices:
+            if macos:
+                ssa.ffi_ext_iat.append(macho.import_address(index))
+            else:
+                ssa.ffi_ext_iat.append(elf_dyn_slot(elf, imports, index))
+
+    linux_rt_declare(a, e)
+    if needs_worker_spawn:
+        e.l_worker_spawn = a.new_label()
+    if needs_worker_wait:
+        e.l_worker_wait = a.new_label()
+    if "call __rt_host_cwd 0" in lines:
+        e.l_host_cwd = a.new_label()
+    if "call __rt_host_stdout_ansi 0" in lines:
+        e.l_host_stdout_ansi = a.new_label()
+    linux_tcp_declare(a, e, lines)
+    if sized_message_count > 4:
+        m = 0
+        while m < sized_message_count:
+            e.sx_stubs.append(a.new_label())
+            m += 1
+    win_gc_declare(a, e.gc)  # LINUX-GC (ONO-0495)
+    l_gc_free_managed: int = a.new_label()
+    l_gc_free_slots: int = a.new_label()
+    f: int = 0
+    while f < len(p.fn_names):
+        p.fn_labels.append(a.new_label())
+        f += 1
+    toplevel: int = a.new_label()
+    p.l_none = a.new_label()
+    e.rf.l_depth_trap = a.new_label()
+    e.rf.l_depth_enter = a.new_label()
+    e.rf.l_depth_leave = a.new_label()
+    if elf.shared:
+        detach: int = win_ffi_find(p.fn_names, "__library_detach")
+        if detach < 0:
+            result.error = "ELF library cleanup routine is missing"
+            return image
+        init_label: int = a.new_label()
+        fini_label: int = a.new_label()
+        imports.init = elf.text_rva + len(a.code)
+        linux_library_lifecycle(a, init_label, toplevel)
+        imports.fini = elf.text_rva + len(a.code)
+        linux_library_lifecycle(a, fini_label, p.fn_labels[detach])
+    else:
+        if macos:
+            macos_x64_entry(a, e.g_argc, e.g_argv, toplevel)
+            slots: list[int] = []
+            for i in range(runtime_import_count):
+                slots.append(macho.import_address(i))
+            e.posix = macos_x64_posix_emit(a, slots)
+        else:
+            linux_rt_emit_entry(a, e, toplevel)
+
+    if write_executable:
+        e.l_fs_write_executable = a.new_label()
+
+    # --- ONO-0431-equivalent wiring: hand the SSA back end the scan's tables,
+    # exactly as win_cg_ssa_begin does (win_codegen.tg:2121-2133) ---
+    ssa_backend_functions(ssa, p.fn_names, p.fn_arity, p.fn_labels, p.l_none)
+    ssa.inl_file_only = True
+    ssa_inline_tables(ssa, p.fn_first, p.fn_last, p.fn_params)
+    ssa_backend_data(ssa, p.globals, p.globals_rva, p.strings, p.string_rvas)
+    ssa_backend_classes(ssa, p.class_names, p.class_pidx, p.class_size, p.class_id, p.class_end, p.field_names, p.field_slots, p.instance_methods)
+    if p.has_mi:
+        ssa_backend_mro(ssa, p.mro_at, p.mro_n, p.mro_flat, p.rng_at, p.rng_n, p.rng_lo, p.rng_len)
+
+    a.bind(toplevel)
+    win_gc_emit_class_table(a, e.gc, p.fn_labels)  # LINUX-GC: before any module-level statement runs (ONO-0495, ONO-0504 M6)
+    top_lines: list[str] = []
+    t: int = 0
+    while t < len(p.top):
+        top_lines.append(lines[p.top[t]])
+        t += 1
+    if not ssa_backend_toplevel(ssa, a, e, top_lines):
+        # linux_ssa_program_ok already screened every instruction, so this
+        # should not happen; if the SSA pipeline rejects for some other
+        # internal reason, report it rather than emit a half-built image.
+        result.error = "linux: the SSA back end rejected the module-level code for an internal reason past linux_ssa_program_ok's screening"
+        return []
+
+    f = 0
+    while f < len(p.fn_names):
+        a.bind(p.fn_labels[f])
+        if native_ffi[f]:
+            # LINUXSSA-FP: a function with a Windows DLL call, indirect
+            # external call, or C callback cannot run through this Linux ABI.
+            # It is only ever reached if the running program actually asks
+            # for a native-FFI feature this Linux image cannot provide
+            # (`tigrc run --native`), which fails cleanly here instead of
+            # either rejecting the whole build or emitting a wrong image.
+            win_rt_fail_with(a, e, msg_native_ffi_rva)
+        else:
+            if p.fn_first[f] < p.fn_last[f] and lines[p.fn_first[f]] == "label __native_str_count":
+                win_rt_emit_ascii_pattern_count(a)
+            if not ssa_backend_function(ssa, a, e, lines, p.fn_first[f], p.fn_last[f], p.fn_names[f], p.fn_params[f]):
+                result.error = "linux: the SSA back end rejected function " + p.fn_names[f] + " for an internal reason past linux_ssa_program_ok's screening"
+                return []
+        f += 1
+
+    a.bind(p.l_none)
+    win_rt_fail_with(a, e, e.msg_none)
+    win_rt_emit_depth(a, e)
+    # The shared destructor releases children and cached offsets before
+    # recycling the parent. The raw slot callback uses its owner's capacity.
+    linux_rt_emit_free_managed(a, e, l_gc_free_managed)
+    linux_rt_emit_free_slots(a, e, l_gc_free_slots)
+    win_gc_emit(a, e.gc, e.rf.g_cache, l_gc_free_managed, l_gc_free_slots, e.l_fail, e.msg_index, e.ms, e.g_exc)
+    # --- end LINUX-GC (emit) ---
+    m = 0
+    while m < len(e.sx_stubs):
+        a.bind(e.sx_stubs[m])
+        if win_sx_is_exception(m):
+            win_rt_raise_with(a, e, e.sx_msgs[m])
+        else:
+            win_rt_fail_with(a, e, e.sx_msgs[m])
+        m += 1
+    if e.l_linux_tcp_connect != 0:
+        linux_socket_emit_connect(a, e, False)
+    if e.l_linux_unix_connect != 0:
+        linux_socket_emit_connect(a, e, True)
+    if e.l_linux_tcp_read_into != 0:
+        linux_tcp_emit_transfer(a, e, False)
+    if e.l_linux_tcp_write_from != 0:
+        linux_tcp_emit_transfer(a, e, True)
+    if e.l_linux_file_read_into != 0:
+        linux_tcp_emit_transfer(a, e, False, True)
+    if e.l_linux_file_write_from != 0:
+        linux_tcp_emit_transfer(a, e, True, True)
+    if e.l_linux_file_path_op != 0:
+        linux_file_emit_path_op(a, e)
+    if e.l_linux_file_publish != 0:
+        linux_file_emit_publish(a, e.l_linux_file_publish, False)
+    if e.l_linux_file_handle_op != 0:
+        linux_file_emit_handle_op(a, e)
+    if e.l_linux_tcp_close != 0:
+        linux_tcp_emit_close(a, e)
+    if e.l_linux_poll_read != 0:
+        linux_socket_emit_poll_read(a, e)
+    if e.l_linux_monotonic_ms != 0 and not macos:
+        linux_emit_monotonic_ms(a, e)
+    if macos:
+        macos_x64_host_emit(a, e, macho)
+        worker_name: int = elf_rdata_rva(elf, worker_name_off) if needs_worker_spawn else 0
+        macos_x64_worker_emit(a, e, macho, worker_name)
+    else:
+        linux_emit_lock_io(a, e)
+        worker_executable: int = 0
+        worker_name: int = 0
+        worker_curl: int = 0
+        if worker_executable_off >= 0:
+            worker_executable = elf_rdata_rva(elf, worker_executable_off)
+            worker_name = elf_rdata_rva(elf, worker_name_off)
+            worker_curl = elf_rdata_rva(elf, worker_curl_off)
+        linux_worker_emit(a, e, worker_executable, worker_name, worker_curl)
+        linux_host_environment_emit(a, e)
+    linux_rt_emit_all(a, e, elf_bss_rva(elf, object_arena_cursor), elf_bss_rva(elf, object_arena_limit), elf_bss_rva(elf, raw_pool), macos)
+    if elf.shared:
+        result.error = linux_library_emit_exports(a, p, imports, elf.text_rva)
+        if result.error != "":
+            return image
+        elf_dyn_finish(elf, imports)
+    if ssa.emit_error != "":
+        result.error = ssa.emit_error
+        return []
+    a.resolve()
+    if a.error != "":
+        result.error = a.error
+        return []
+
+    if macos:
+        image = macho_emit(macho, a.code, 0, [0] * elf.bss_size)
+        result.error = macho.error
+        return image
+    image = elf_emit(elf, a.code, 0)
+    if elf.error != "":
+        result.error = elf.error
+        return []
+    return image

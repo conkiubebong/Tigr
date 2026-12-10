@@ -1,0 +1,608 @@
+# compiler/native/win_memstats.tg  (ONO-0467, step M0 of MEMORY.md)
+#
+# `tigrc --mem-stats` / `--mem-stats-table`: allocation counters in the image.
+#
+# An image built without the option is the image of before: every hook below emits
+# nothing when `WinMemStats.on` is False, and win_pe.tg adds no import, no .bss and no
+# .rdata for it. With the option the run time counts, per allocation of `alloc` (and of
+# `mem.alloc` of the C boundary): the kind of the block, the bytes requested, the bytes
+# the process heap is believed to use for it (request + 8 rounded up to 16, MEMORY.md
+# 1.4), a histogram of request sizes, the class of every object, and the blocks freed
+# (today only the slot blocks of growing lists / dicts, the buffer of fs.write_bytes and
+# mem.free). At normal exit, at sys.exit (status other than 70) and when an exception
+# nobody catches ends the program (status 1), one line goes to standard error:
+#
+#   mem: alloc=N free=N live=N peak=B bytes=B
+#
+# (alloc / free = blocks allocated / freed, live = alloc - free, peak = the highest sum of
+# requested bytes live at once, bytes = all bytes requested). `--mem-stats-table` adds the
+# table: `mem: heap-model ...`, `mem: realloc ...`, one `mem: kind ...` line per kind,
+# one `mem: size ...` line per size class and one `mem: class ...` line per class that
+# was allocated. A trap (status 70) and a hardware fault print nothing.
+#
+# How the kind reaches the counter: a call site of `alloc` that knows what it allocates
+# stores a kind code into the first word of the counter block just before the call
+# (`win_mem_kind`, one `mov qword [rip+d], imm32`); `alloc` reads and clears it. A call
+# that stores nothing counts as kind "unknown". (ONO-0481: the SSA back end stores the kind too:
+# ssa_build.tg names its allocations `rt.alloc#<kind>`, x64_emit.tg calls win_mem_kind.)
+# Codes below WIN_MK_COUNT are kinds; 16 + 2 * class id + (1 for an exception class)
+# is an object of that class.
+#
+# This file imports nothing but the encoder, so win_runtime.tg can import it.
+# Nothing runs at import time. Top-level names start with `win_mem` / `WinMem`.
+
+from win_x64 import X64Asm
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RBX, X64_RSP, X64_RBP, X64_RSI, X64_RDI
+from win_x64 import X64_R8, X64_R9, X64_R10, X64_R11, X64_R12
+from win_x64 import X64_ADD, X64_SUB, X64_OR, X64_TEST, X64_CMP, X64_CC_AE
+from win_x64 import X64_CMP_RM, X64_I_ADD, X64_I_AND, X64_I_SUB, X64_I_CMP, X64_U_DIV
+from win_x64 import X64_S_SHL, X64_S_SHR, X64_CC_E, X64_CC_NE, X64_CC_NS, X64_CC_LE, X64_CC_A, X64_CC_BE, X64_CC_B
+from win_x64 import X64_XOR
+
+WIN_MK_UNKNOWN: int = 0
+WIN_MK_STR: int = 1
+WIN_MK_BYTES: int = 2
+WIN_MK_LIST: int = 3
+WIN_MK_LIST_SLOTS: int = 4
+WIN_MK_LIST_GROW: int = 5
+WIN_MK_DICT: int = 6
+WIN_MK_DICT_ENTRIES: int = 7
+WIN_MK_OBJECT: int = 8
+WIN_MK_EXCEPTION: int = 9
+WIN_MK_TUPLE: int = 10
+WIN_MK_CLOSURE: int = 11
+WIN_MK_BUFFER: int = 12
+WIN_MK_MEM_ALLOC: int = 13
+WIN_MK_DICT_GROW: int = 14
+WIN_MK_COUNT: int = 16
+
+# The counter block in .bss (offsets from WinMemStats.base).
+WIN_MEM_NEXT_KIND: int = 0
+WIN_MEM_ALLOCS: int = 8
+WIN_MEM_FREES: int = 16
+WIN_MEM_BYTES: int = 24
+WIN_MEM_FREED: int = 32
+WIN_MEM_LIVE: int = 40
+WIN_MEM_PEAK: int = 48
+WIN_MEM_HEAP: int = 56
+WIN_MEM_LIVE_HEAP: int = 64
+WIN_MEM_PEAK_HEAP: int = 72
+WIN_MEM_POS: int = 80
+# 64 bytes per kind: allocs, bytes, heap bytes, frees, bytes freed, heap bytes freed.
+WIN_MEM_KINDS: int = 128
+# 16 bytes per size class: allocs, bytes.
+WIN_MEM_HIST: int = 1152
+WIN_MEM_BUCKETS: int = 48
+WIN_MEM_BUF: int = 1920
+WIN_MEM_BUF_SIZE: int = 4096
+# 16 bytes per class id: allocs, bytes.
+WIN_MEM_CLASSES: int = 6016
+
+class WinMemStats:
+    """Options and addresses of the counters. `on` = --mem-stats, `table` =
+    --mem-stats-table. `collecting`: the report is being emitted only to learn its
+    texts (`texts`), which win_pe.tg then puts into .rdata (`text_rvas`)."""
+
+    on: bool
+    table: bool
+    base: int
+    g_heap: int
+    iat_getstd: int
+    iat_write: int
+    iat_heapsize: int
+    l_note: int
+    l_free_note: int
+    l_report: int
+    l_put: int
+    l_put_int: int
+    l_flush: int
+    class_names: list[str]
+    collecting: bool
+    texts: list[str]
+    text_rvas: list[int]
+
+    def __init__(self) -> None:
+        self.on = False
+        self.table = False
+        self.base = 0
+        self.g_heap = 0
+        self.iat_getstd = 0
+        self.iat_write = 0
+        self.iat_heapsize = 0
+        self.l_note = 0
+        self.l_free_note = 0
+        self.l_report = 0
+        self.l_put = 0
+        self.l_put_int = 0
+        self.l_flush = 0
+        self.class_names = []
+        self.collecting = False
+        self.texts = []
+        self.text_rvas = []
+
+def win_mem_bss_size(ms: WinMemStats) -> int:
+    return WIN_MEM_CLASSES + 16 * len(ms.class_names)
+
+def win_mem_kind_names() -> list[str]:
+    return ["unknown", "str", "bytes", "list", "list.slots", "list.slots.grow", "dict.rt",
+            "dict.rt.entries", "object", "exception", "tuple", "closure", "buffer", "mem.alloc",
+            "dict.rt.entries.grow", "spare"]
+
+def win_mem_coll_kind(tag: int, slots: bool) -> int:
+    """Kind of the header (slots False) or the first slot block of a collection made by
+    win_rt_collection_new with this tag (2 list, 3 run-time dict)."""
+    if tag == 3:
+        if slots:
+            return WIN_MK_DICT_ENTRIES
+        return WIN_MK_DICT
+    if slots:
+        return WIN_MK_LIST_SLOTS
+    return WIN_MK_LIST
+
+def win_mem_grow_kind(shift: int) -> int:
+    """Kind of the slot block that win_rt_grow allocates and frees (shift 3: list,
+    4: run-time dict)."""
+    if shift == 4:
+        return WIN_MK_DICT_GROW
+    return WIN_MK_LIST_GROW
+
+# ------------------------------------------------------------------ encoding
+
+def win_mem_store_imm_rip(a: X64Asm, rva: int, v: int) -> None:
+    """mov qword [rip + rva], imm32 (sign-extended)."""
+    a.b(0x48)
+    a.b(0xC7)
+    a.b(0x05)
+    a.rip_disp(rva, 4)
+    a.imm32(v)
+
+def win_mem_bsr(a: X64Asm, dst: int, src: int) -> None:
+    """bsr dst, src: index of the highest set bit (src != 0)."""
+    a.rex(1, dst, 0, src)
+    a.b(0x0F)
+    a.b(0xBD)
+    a.modrm_rr(dst, src)
+
+# ------------------------------------------------------------ hooks (call sites)
+
+def win_mem_kind(a: X64Asm, ms: WinMemStats, code: int) -> None:
+    """Before a call of `alloc` / `free`: the kind of the block. Nothing without the option."""
+    if ms.on:
+        win_mem_store_imm_rip(a, ms.base + WIN_MEM_NEXT_KIND, code)
+
+def win_mem_alloc_enter(a: X64Asm, ms: WinMemStats) -> None:
+    """In `alloc` after its frame is set up: keep the size (rcx) in rbx."""
+    if ms.on:
+        a.mov_rr(X64_RBX, X64_RCX)
+
+def win_mem_alloc_ok(a: X64Asm, ms: WinMemStats) -> None:
+    """In `alloc` once HeapAlloc succeeded (block in rax): count it with the kind the
+    caller stored, and clear that kind."""
+    if ms.on:
+        a.mov_rr(X64_R12, X64_RAX)
+        a.mov_rr(X64_RCX, X64_RBX)
+        a.load_rip(X64_RDX, ms.base + WIN_MEM_NEXT_KIND)
+        win_mem_store_imm_rip(a, ms.base + WIN_MEM_NEXT_KIND, 0)
+        a.call(ms.l_note)
+        a.mov_rr(X64_RAX, X64_R12)
+
+def win_mem_free_enter(a: X64Asm, ms: WinMemStats) -> None:
+    """In `free` after its frame is set up (block in rcx): count the block with the kind
+    the caller stored; rcx is kept."""
+    if ms.on:
+        a.mov_rr(X64_RBX, X64_RCX)
+        a.load_rip(X64_RDX, ms.base + WIN_MEM_NEXT_KIND)
+        win_mem_store_imm_rip(a, ms.base + WIN_MEM_NEXT_KIND, 0)
+        a.call(ms.l_free_note)
+        a.mov_rr(X64_RCX, X64_RBX)
+
+def win_mem_save_size(a: X64Asm, ms: WinMemStats) -> None:
+    """In a framed routine that calls HeapAlloc itself (mem.alloc): rbx = rcx (the size)."""
+    if ms.on:
+        a.mov_rr(X64_RBX, X64_RCX)
+
+def win_mem_note_fixed(a: X64Asm, ms: WinMemStats, code: int) -> None:
+    """After such a HeapAlloc succeeded (block in rax, size in rbx): count it as `code`."""
+    if ms.on:
+        a.mov_rr(X64_R12, X64_RAX)
+        a.mov_rr(X64_RCX, X64_RBX)
+        a.mov_ri(X64_RDX, code)
+        a.call(ms.l_note)
+        a.mov_rr(X64_RAX, X64_R12)
+
+def win_mem_free_fixed(a: X64Asm, ms: WinMemStats, code: int) -> None:
+    """In a framed routine, before its own HeapFree of the block in rcx (not 0): count
+    it as `code`; rcx is kept."""
+    if ms.on:
+        a.mov_rr(X64_RBX, X64_RCX)
+        a.mov_ri(X64_RDX, code)
+        a.call(ms.l_free_note)
+        a.mov_rr(X64_RCX, X64_RBX)
+
+def win_mem_at_exit(a: X64Asm, ms: WinMemStats) -> None:
+    """Before the ExitProcess(0) of the entry point (stack aligned): the report."""
+    if ms.on:
+        a.call(ms.l_report)
+
+def win_mem_at_sys_exit(a: X64Asm, ms: WinMemStats) -> None:
+    """In sys_exit after `sub rsp, 40` (stack aligned, status in rcx): the report, except
+    for status 70: the front end lowers a trap of its own (`assert`) as a message and
+    `sys.exit(70)` (pipeline_v2.tg, exc_die), and a trap reports nothing."""
+    if ms.on:
+        skip: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RCX, 70)
+        a.jcc(X64_CC_E, skip)
+        a.store(X64_RSP, 32, X64_RCX)
+        a.call(ms.l_report)
+        a.load(X64_RCX, X64_RSP, 32)
+        a.bind(skip)
+
+def win_mem_at_fail(a: X64Asm, ms: WinMemStats) -> None:
+    """In the common tail of fail / fail1 (stack aligned, status in rdi): the report when
+    the status is 1 (an exception nobody catches), nothing for a trap (70)."""
+    if ms.on:
+        skip: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RDI, 1)
+        a.jcc(X64_CC_NE, skip)
+        a.call(ms.l_report)
+        a.bind(skip)
+
+# ---------------------------------------------------------------- routines
+
+def win_mem_declare(a: X64Asm, ms: WinMemStats) -> None:
+    if ms.on:
+        ms.l_note = a.new_label()
+        ms.l_free_note = a.new_label()
+        ms.l_report = a.new_label()
+        ms.l_put = a.new_label()
+        ms.l_put_int = a.new_label()
+        ms.l_flush = a.new_label()
+
+def win_mem_emit(a: X64Asm, ms: WinMemStats) -> None:
+    """The routines of the counters (only with the option)."""
+    if not ms.on:
+        return
+    win_mem_emit_note(a, ms)
+    win_mem_emit_free_note(a, ms)
+    win_mem_emit_output(a, ms)
+    win_mem_emit_report(a, ms)
+
+def win_mem_emit_note(a: X64Asm, ms: WinMemStats) -> None:
+    # note(rcx = size, rdx = code). Leaf; clobbers rax, rcx?, rdx, r8-r11 (rcx kept).
+    plain: int = a.new_label()
+    peak_ok: int = a.new_label()
+    heap_ok: int = a.new_label()
+    big: int = a.new_label()
+    have: int = a.new_label()
+    a.bind(ms.l_note)
+    a.lea_rip(X64_R9, ms.base)
+    a.alu_ri(X64_I_CMP, X64_RDX, WIN_MK_COUNT)
+    a.jcc(X64_CC_B, plain)
+    a.mov_rr(X64_R10, X64_RDX)
+    a.alu_ri(X64_I_SUB, X64_R10, WIN_MK_COUNT)
+    a.mov_rr(X64_R11, X64_R10)
+    a.alu_ri(X64_I_AND, X64_R11, 1)
+    a.mov_ri(X64_RDX, WIN_MK_OBJECT)
+    a.alu_rr(X64_ADD, X64_RDX, X64_R11)
+    a.shift_ri(X64_S_SHR, X64_R10, 1)
+    a.alu_ri(X64_I_CMP, X64_R10, len(ms.class_names))
+    a.jcc(X64_CC_AE, plain)
+    a.shift_ri(X64_S_SHL, X64_R10, 4)
+    a.alu_rr(X64_ADD, X64_R10, X64_R9)
+    a.alu_mi(X64_I_ADD, X64_R10, WIN_MEM_CLASSES, 1)
+    a.op_mr(X64_ADD, X64_R10, WIN_MEM_CLASSES + 8, X64_RCX)
+    a.bind(plain)
+    a.mov_rr(X64_R10, X64_RDX)
+    a.shift_ri(X64_S_SHL, X64_R10, 6)
+    a.alu_rr(X64_ADD, X64_R10, X64_R9)
+    a.alu_mi(X64_I_ADD, X64_R10, WIN_MEM_KINDS, 1)
+    a.op_mr(X64_ADD, X64_R10, WIN_MEM_KINDS + 8, X64_RCX)
+    a.lea(X64_R11, X64_RCX, 23)
+    a.alu_ri(X64_I_AND, X64_R11, -16)
+    a.op_mr(X64_ADD, X64_R10, WIN_MEM_KINDS + 16, X64_R11)
+    a.alu_mi(X64_I_ADD, X64_R9, WIN_MEM_ALLOCS, 1)
+    a.op_mr(X64_ADD, X64_R9, WIN_MEM_BYTES, X64_RCX)
+    a.op_mr(X64_ADD, X64_R9, WIN_MEM_HEAP, X64_R11)
+    a.load(X64_RAX, X64_R9, WIN_MEM_LIVE)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RCX)
+    a.store(X64_R9, WIN_MEM_LIVE, X64_RAX)
+    a.op_rm(X64_CMP_RM, X64_RAX, X64_R9, WIN_MEM_PEAK)
+    a.jcc(X64_CC_LE, peak_ok)
+    a.store(X64_R9, WIN_MEM_PEAK, X64_RAX)
+    a.bind(peak_ok)
+    a.load(X64_RAX, X64_R9, WIN_MEM_LIVE_HEAP)
+    a.alu_rr(X64_ADD, X64_RAX, X64_R11)
+    a.store(X64_R9, WIN_MEM_LIVE_HEAP, X64_RAX)
+    a.op_rm(X64_CMP_RM, X64_RAX, X64_R9, WIN_MEM_PEAK_HEAP)
+    a.jcc(X64_CC_LE, heap_ok)
+    a.store(X64_R9, WIN_MEM_PEAK_HEAP, X64_RAX)
+    a.bind(heap_ok)
+    # Size class: 0..16 -> 0, 17..24 -> 1, .. 57..64 -> 6; above 64, k for 2**(k-1) < size <= 2**k.
+    a.alu_ri(X64_I_CMP, X64_RCX, 64)
+    a.jcc(X64_CC_A, big)
+    a.lea(X64_RAX, X64_RCX, 7)
+    a.shift_ri(X64_S_SHR, X64_RAX, 3)
+    a.alu_ri(X64_I_SUB, X64_RAX, 2)
+    a.jcc(X64_CC_NS, have)
+    a.mov_ri(X64_RAX, 0)
+    a.jmp(have)
+    a.bind(big)
+    a.lea(X64_RAX, X64_RCX, -1)
+    win_mem_bsr(a, X64_RAX, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.alu_ri(X64_I_CMP, X64_RAX, WIN_MEM_BUCKETS - 1)
+    a.jcc(X64_CC_BE, have)
+    a.mov_ri(X64_RAX, WIN_MEM_BUCKETS - 1)
+    a.bind(have)
+    a.shift_ri(X64_S_SHL, X64_RAX, 4)
+    a.alu_rr(X64_ADD, X64_RAX, X64_R9)
+    a.alu_mi(X64_I_ADD, X64_RAX, WIN_MEM_HIST, 1)
+    a.op_mr(X64_ADD, X64_RAX, WIN_MEM_HIST + 8, X64_RCX)
+    a.ret()
+
+def win_mem_emit_free_note(a: X64Asm, ms: WinMemStats) -> None:
+    # free_note(rcx = block, rdx = code): the size from HeapSize. Framed; keeps rbx.
+    done: int = a.new_label()
+    restore: int = a.new_label()
+    a.bind(ms.l_free_note)
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.alu_ri(X64_I_SUB, X64_RSP, 48)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, done)
+    a.store(X64_RBP, -8, X64_RBX)
+    a.mov_rr(X64_RBX, X64_RDX)
+    a.mov_rr(X64_R8, X64_RCX)
+    a.mov_ri(X64_RDX, 0)
+    a.load_rip(X64_RCX, ms.g_heap)
+    a.call_rip(ms.iat_heapsize)
+    a.alu_ri(X64_I_CMP, X64_RAX, -1)
+    a.jcc(X64_CC_E, restore)
+    a.lea_rip(X64_R9, ms.base)
+    a.mov_rr(X64_R10, X64_RBX)
+    a.alu_ri(X64_I_AND, X64_R10, WIN_MK_COUNT - 1)
+    a.shift_ri(X64_S_SHL, X64_R10, 6)
+    a.alu_rr(X64_ADD, X64_R10, X64_R9)
+    a.alu_mi(X64_I_ADD, X64_R10, WIN_MEM_KINDS + 24, 1)
+    a.op_mr(X64_ADD, X64_R10, WIN_MEM_KINDS + 32, X64_RAX)
+    a.lea(X64_R11, X64_RAX, 23)
+    a.alu_ri(X64_I_AND, X64_R11, -16)
+    a.op_mr(X64_ADD, X64_R10, WIN_MEM_KINDS + 40, X64_R11)
+    a.alu_mi(X64_I_ADD, X64_R9, WIN_MEM_FREES, 1)
+    a.op_mr(X64_ADD, X64_R9, WIN_MEM_FREED, X64_RAX)
+    a.op_mr(X64_SUB, X64_R9, WIN_MEM_LIVE, X64_RAX)
+    a.op_mr(X64_SUB, X64_R9, WIN_MEM_LIVE_HEAP, X64_R11)
+    a.bind(restore)
+    a.load(X64_RBX, X64_RBP, -8)
+    a.bind(done)
+    a.leave()
+    a.ret()
+
+def win_mem_emit_output(a: X64Asm, ms: WinMemStats) -> None:
+    # put(rcx = str object): append its bytes to the line buffer (dropped when the buffer
+    # is full). Leaf; keeps rsi and rdi.
+    p_full: int = a.new_label()
+    a.bind(ms.l_put)
+    a.mov_rr(X64_R10, X64_RSI)
+    a.mov_rr(X64_R11, X64_RDI)
+    a.lea(X64_RSI, X64_RCX, 16)
+    a.load(X64_RCX, X64_RCX, 8)
+    a.load_rip(X64_RAX, ms.base + WIN_MEM_POS)
+    a.lea_rip(X64_RDI, ms.base + WIN_MEM_BUF)
+    a.alu_rr(X64_ADD, X64_RDI, X64_RAX)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RCX)
+    a.alu_ri(X64_I_CMP, X64_RAX, WIN_MEM_BUF_SIZE)
+    a.jcc(X64_CC_A, p_full)
+    a.store_rip(ms.base + WIN_MEM_POS, X64_RAX)
+    a.rep_movsb()
+    a.bind(p_full)
+    a.mov_rr(X64_RSI, X64_R10)
+    a.mov_rr(X64_RDI, X64_R11)
+    a.ret()
+
+    # put_int(rcx = value >= 0): its decimal digits into the line buffer. Framed.
+    digit: int = a.new_label()
+    copy: int = a.new_label()
+    copied: int = a.new_label()
+    a.bind(ms.l_put_int)
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.alu_ri(X64_I_SUB, X64_RSP, 48)
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.mov_rr(X64_R8, X64_RBP)
+    a.mov_rr(X64_R9, X64_RBP)
+    a.mov_ri(X64_RCX, 10)
+    a.bind(digit)
+    a.alu_rr(X64_XOR, X64_RDX, X64_RDX)
+    a.unary(X64_U_DIV, X64_RCX)
+    a.alu_ri(X64_I_ADD, X64_RDX, 48)
+    a.alu_ri(X64_I_SUB, X64_R9, 1)
+    a.store_byte(X64_R9, 0, X64_RDX)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, digit)
+    a.lea_rip(X64_R10, ms.base + WIN_MEM_BUF)
+    a.load_rip(X64_R11, ms.base + WIN_MEM_POS)
+    a.bind(copy)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, copied)
+    a.alu_ri(X64_I_CMP, X64_R11, WIN_MEM_BUF_SIZE)
+    a.jcc(X64_CC_AE, copied)
+    a.load_byte(X64_RAX, X64_R9, 0)
+    a.leax(X64_RDX, X64_R10, X64_R11, 0, 0)
+    a.store_byte(X64_RDX, 0, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_R11, 1)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(copy)
+    a.bind(copied)
+    a.store_rip(ms.base + WIN_MEM_POS, X64_R11)
+    a.leave()
+    a.ret()
+
+    # flush(): the line buffer to standard error. Framed.
+    a.bind(ms.l_flush)
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.alu_ri(X64_I_SUB, X64_RSP, 64)
+    a.mov_ri(X64_RCX, -12)
+    a.call_rip(ms.iat_getstd)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.lea_rip(X64_RDX, ms.base + WIN_MEM_BUF)
+    a.load_rip(X64_R8, ms.base + WIN_MEM_POS)
+    a.lea(X64_R9, X64_RBP, -8)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(ms.iat_write)
+    a.mov_ri(X64_RAX, 0)
+    a.store_rip(ms.base + WIN_MEM_POS, X64_RAX)
+    a.leave()
+    a.ret()
+
+# ------------------------------------------------------------------ report
+
+def win_mem_text_rva(ms: WinMemStats, text: str) -> int:
+    i: int = 0
+    while i < len(ms.texts):
+        if ms.texts[i] == text:
+            if i < len(ms.text_rvas):
+                return ms.text_rvas[i]
+            return 0
+        i += 1
+    if ms.collecting:
+        ms.texts.append(text)
+    return 0
+
+def win_mem_lit(a: X64Asm, ms: WinMemStats, text: str) -> None:
+    a.lea_rip(X64_RCX, win_mem_text_rva(ms, text))
+    a.call(ms.l_put)
+
+def win_mem_word(a: X64Asm, ms: WinMemStats, off: int) -> None:
+    a.load_rip(X64_RCX, ms.base + off)
+    a.call(ms.l_put_int)
+
+def win_mem_end_line(a: X64Asm, ms: WinMemStats) -> None:
+    win_mem_lit(a, ms, "\n")
+    a.call(ms.l_flush)
+
+def win_mem_skip_zero(a: X64Asm, ms: WinMemStats, off1: int, off2: int, skip: int) -> None:
+    """Jump to `skip` when the words at off1 and off2 are both 0."""
+    a.load_rip(X64_RAX, ms.base + off1)
+    a.load_rip(X64_RCX, ms.base + off2)
+    a.alu_rr(X64_OR, X64_RAX, X64_RCX)
+    a.jcc(X64_CC_E, skip)
+
+def win_mem_bucket_name(k: int) -> str:
+    if k < 7:
+        return "<=" + win_mem_itoa(16 + 8 * k)
+    v: int = 1
+    i: int = 0
+    while i < k:
+        v = v * 2
+        i += 1
+    if k == WIN_MEM_BUCKETS - 1:
+        return ">" + win_mem_itoa(v // 2)
+    return "<=" + win_mem_itoa(v)
+
+def win_mem_itoa(v: int) -> str:
+    if v == 0:
+        return "0"
+    digits: str = ""
+    rest: int = v
+    while rest > 0:
+        digits = "0123456789"[rest % 10:rest % 10 + 1] + digits
+        rest = rest // 10
+    return digits
+
+def win_mem_emit_report(a: X64Asm, ms: WinMemStats) -> None:
+    """report(): the summary line and, with --mem-stats-table, the table. Framed; keeps
+    every register a framed run-time routine keeps."""
+    a.bind(ms.l_report)
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.alu_ri(X64_I_SUB, X64_RSP, 32)
+    win_mem_lit(a, ms, "mem: alloc=")
+    win_mem_word(a, ms, WIN_MEM_ALLOCS)
+    win_mem_lit(a, ms, " free=")
+    win_mem_word(a, ms, WIN_MEM_FREES)
+    win_mem_lit(a, ms, " live=")
+    a.load_rip(X64_RCX, ms.base + WIN_MEM_ALLOCS)
+    a.load_rip(X64_RAX, ms.base + WIN_MEM_FREES)
+    a.alu_rr(X64_SUB, X64_RCX, X64_RAX)
+    a.call(ms.l_put_int)
+    win_mem_lit(a, ms, " peak=")
+    win_mem_word(a, ms, WIN_MEM_PEAK)
+    win_mem_lit(a, ms, " bytes=")
+    win_mem_word(a, ms, WIN_MEM_BYTES)
+    win_mem_end_line(a, ms)
+    if ms.table:
+        win_mem_emit_table(a, ms)
+    a.leave()
+    a.ret()
+
+def win_mem_emit_table(a: X64Asm, ms: WinMemStats) -> None:
+    win_mem_lit(a, ms, "mem: heap-model request+8 rounded up to 16: bytes=")
+    win_mem_word(a, ms, WIN_MEM_HEAP)
+    win_mem_lit(a, ms, " live=")
+    win_mem_word(a, ms, WIN_MEM_LIVE_HEAP)
+    win_mem_lit(a, ms, " peak=")
+    win_mem_word(a, ms, WIN_MEM_PEAK_HEAP)
+    win_mem_lit(a, ms, " live-requested=")
+    win_mem_word(a, ms, WIN_MEM_LIVE)
+    win_mem_lit(a, ms, " freed=")
+    win_mem_word(a, ms, WIN_MEM_FREED)
+    win_mem_end_line(a, ms)
+    # Slot-block reallocations: the blocks freed by a growing list or run-time dict.
+    lg: int = WIN_MEM_KINDS + 64 * WIN_MK_LIST_GROW
+    dg: int = WIN_MEM_KINDS + 64 * WIN_MK_DICT_GROW
+    win_mem_lit(a, ms, "mem: realloc=")
+    a.load_rip(X64_RCX, ms.base + lg + 24)
+    a.load_rip(X64_RAX, ms.base + dg + 24)
+    a.alu_rr(X64_ADD, X64_RCX, X64_RAX)
+    a.call(ms.l_put_int)
+    win_mem_lit(a, ms, " freed=")
+    a.load_rip(X64_RCX, ms.base + lg + 32)
+    a.load_rip(X64_RAX, ms.base + dg + 32)
+    a.alu_rr(X64_ADD, X64_RCX, X64_RAX)
+    a.call(ms.l_put_int)
+    win_mem_end_line(a, ms)
+    names: list[str] = win_mem_kind_names()
+    k: int = 0
+    while k < WIN_MK_COUNT:
+        off: int = WIN_MEM_KINDS + 64 * k
+        skip: int = a.new_label()
+        win_mem_skip_zero(a, ms, off, off + 24, skip)
+        win_mem_lit(a, ms, "mem: kind " + names[k] + " alloc=")
+        win_mem_word(a, ms, off)
+        win_mem_lit(a, ms, " bytes=")
+        win_mem_word(a, ms, off + 8)
+        win_mem_lit(a, ms, " heap=")
+        win_mem_word(a, ms, off + 16)
+        win_mem_lit(a, ms, " free=")
+        win_mem_word(a, ms, off + 24)
+        win_mem_lit(a, ms, " freed=")
+        win_mem_word(a, ms, off + 32)
+        win_mem_end_line(a, ms)
+        a.bind(skip)
+        k += 1
+    b: int = 0
+    while b < WIN_MEM_BUCKETS:
+        hoff: int = WIN_MEM_HIST + 16 * b
+        hskip: int = a.new_label()
+        win_mem_skip_zero(a, ms, hoff, hoff, hskip)
+        win_mem_lit(a, ms, "mem: size " + win_mem_bucket_name(b) + " alloc=")
+        win_mem_word(a, ms, hoff)
+        win_mem_lit(a, ms, " bytes=")
+        win_mem_word(a, ms, hoff + 8)
+        win_mem_end_line(a, ms)
+        a.bind(hskip)
+        b += 1
+    c: int = 0
+    while c < len(ms.class_names):
+        coff: int = WIN_MEM_CLASSES + 16 * c
+        cskip: int = a.new_label()
+        win_mem_skip_zero(a, ms, coff, coff, cskip)
+        win_mem_lit(a, ms, "mem: class " + ms.class_names[c] + " alloc=")
+        win_mem_word(a, ms, coff)
+        win_mem_lit(a, ms, " bytes=")
+        win_mem_word(a, ms, coff + 8)
+        win_mem_end_line(a, ms)
+        a.bind(cskip)
+        c += 1

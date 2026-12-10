@@ -1,0 +1,283 @@
+# compiler/native/ssa_sccp.tg
+#
+# Sparse conditional constant propagation (ONO-0441, `--ssa-no-sccp`
+# switches it off).
+#
+# Every value is "not seen yet", one constant, or "varies"; every block is
+# executable or not. Starting from the entry block alone, the function is
+# swept until nothing changes: a block parameter is the meet of the arguments
+# that arrive from executable blocks only, an operation on constants is its
+# result, and a `br` on a constant makes only the side it takes executable.
+# This finds constants the plain folding of ssa_opt.tg cannot: a variable
+# that keeps its value around a loop, or that differs only on a path that is
+# never taken.
+#
+# Afterwards: a value that is one constant becomes a `const`, a `br` on a
+# constant becomes a `jump`, and the blocks that were never executable leave
+# the layout (their jumps no longer count as predecessors).
+#
+# Only the instructions listed in ssa_sccp_eval are evaluated; the result of
+# any other instruction "varies". An operation whose result would leave the
+# range of int is not folded: it stays and traps when the program reaches it.
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `Ssa`.
+
+from ssa_ir import SsaFn
+from ssa_ir import SSA_NOP, SSA_CONST, SSA_PARAM, SSA_JUMP, SSA_BR, SSA_T_I64
+from ssa_ir import SSA_ADD, SSA_SUB, SSA_MUL, SSA_AND, SSA_OR, SSA_XOR, SSA_NEG, SSA_NOT, SSA_BNOT
+from ssa_ir import SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE
+from ssa_cfg import ssa_new_ins, ssa_link_after
+from ssa_opt import SsaOpt, ssa_opt_new, ssa_opt_grow, ssa_opt_rewrite
+
+SSA_CP_TOP: int = 0
+SSA_CP_CONST: int = 1
+SSA_CP_VARIES: int = 2
+SSA_CP_MAX: int = 9223372036854775807
+
+class SsaSccp:
+    lat: list[int]
+    val: list[int]
+    exe: list[int]
+    changed: bool
+    ok: bool
+    res: int
+
+    def __init__(self) -> None:
+        self.lat = []
+        self.val = []
+        self.exe = []
+        self.changed = False
+        self.ok = False
+        self.res = 0
+
+def ssa_sccp_set(s: SsaSccp, v: int, lat: int, val: int) -> None:
+    """Lowers value `v` to (lat, val); a value never rises again."""
+    old: int = s.lat[v]
+    if old == SSA_CP_VARIES:
+        return
+    if lat == SSA_CP_TOP:
+        return
+    if old == SSA_CP_CONST:
+        if lat == SSA_CP_CONST and val == s.val[v]:
+            return
+        s.lat[v] = SSA_CP_VARIES
+        s.changed = True
+        return
+    s.lat[v] = lat
+    s.val[v] = val
+    s.changed = True
+
+def ssa_sccp_flag(value: bool) -> int:
+    if value:
+        return 1
+    return 0
+
+def ssa_sccp_small(v: int) -> bool:
+    return v > -1073741824 and v < 1073741824
+
+def ssa_sccp_fold(s: SsaSccp, op: int, a: int, b: int) -> None:
+    """s.ok / s.res: the result of `a op b`, when it can be computed here
+    without leaving the range of int."""
+    s.ok = True
+    if op == SSA_ADD:
+        if (b >= 0 and a <= SSA_CP_MAX - b) or (b < 0 and a >= (0 - SSA_CP_MAX) - 1 - b):
+            s.res = a + b
+        else:
+            s.ok = False
+    elif op == SSA_SUB:
+        if (b >= 0 and a >= (0 - SSA_CP_MAX) - 1 + b) or (b < 0 and a <= SSA_CP_MAX + b):
+            s.res = a - b
+        else:
+            s.ok = False
+    elif op == SSA_MUL:
+        if ssa_sccp_small(a) and ssa_sccp_small(b):
+            s.res = a * b
+        else:
+            s.ok = False
+    elif op == SSA_AND:
+        s.res = a & b
+    elif op == SSA_OR:
+        s.res = a | b
+    elif op == SSA_XOR:
+        s.res = a ^ b
+    elif op == SSA_EQ:
+        s.res = ssa_sccp_flag(a == b)
+    elif op == SSA_NE:
+        s.res = ssa_sccp_flag(a != b)
+    elif op == SSA_LT:
+        s.res = ssa_sccp_flag(a < b)
+    elif op == SSA_LE:
+        s.res = ssa_sccp_flag(a <= b)
+    elif op == SSA_GT:
+        s.res = ssa_sccp_flag(a > b)
+    elif op == SSA_GE:
+        s.res = ssa_sccp_flag(a >= b)
+    else:
+        s.ok = False
+
+def ssa_sccp_eval(f: SsaFn, s: SsaSccp, i: int) -> None:
+    """Lowers the value of instruction `i` from its operands."""
+    op: int = f.op[i]
+    at: int = f.arg_at[i]
+    if op == SSA_CONST:
+        ssa_sccp_set(s, i, SSA_CP_CONST, f.imm[i])
+    elif (op >= SSA_ADD and op <= SSA_XOR) or (op >= SSA_EQ and op <= SSA_GE):
+        x: int = f.pool[at]
+        y: int = f.pool[at + 1]
+        lx: int = s.lat[x]
+        ly: int = s.lat[y]
+        if lx == SSA_CP_VARIES or ly == SSA_CP_VARIES:
+            ssa_sccp_set(s, i, SSA_CP_VARIES, 0)
+        elif lx == SSA_CP_CONST and ly == SSA_CP_CONST:
+            ssa_sccp_fold(s, op, s.val[x], s.val[y])
+            if s.ok:
+                ssa_sccp_set(s, i, SSA_CP_CONST, s.res)
+            else:
+                ssa_sccp_set(s, i, SSA_CP_VARIES, 0)
+    elif op == SSA_NEG or op == SSA_NOT or op == SSA_BNOT:
+        u: int = f.pool[at]
+        if s.lat[u] == SSA_CP_VARIES:
+            ssa_sccp_set(s, i, SSA_CP_VARIES, 0)
+        elif s.lat[u] == SSA_CP_CONST:
+            a: int = s.val[u]
+            if op == SSA_NOT:
+                ssa_sccp_set(s, i, SSA_CP_CONST, (0 - 1) - a)
+            elif op == SSA_BNOT:
+                ssa_sccp_set(s, i, SSA_CP_CONST, ssa_sccp_flag(a == 0))
+            elif a > 0 - SSA_CP_MAX:
+                ssa_sccp_set(s, i, SSA_CP_CONST, 0 - a)
+            else:
+                ssa_sccp_set(s, i, SSA_CP_VARIES, 0)
+    else:
+        ssa_sccp_set(s, i, SSA_CP_VARIES, 0)
+
+def ssa_sccp_exec(s: SsaSccp, b: int) -> None:
+    if s.exe[b] == 0:
+        s.exe[b] = 1
+        s.changed = True
+
+def ssa_sccp(f: SsaFn) -> bool:
+    """Runs the pass; True when it changed the function (the caller then runs
+    the clean-ups of ssa_opt.tg)."""
+    s: SsaSccp = SsaSccp()
+    o: SsaOpt = ssa_opt_new(f)
+    n: int = len(f.op)
+    k: int = 0
+    while k < n:
+        s.lat.append(SSA_CP_TOP)
+        s.val.append(0)
+        k += 1
+    k = 0
+    while k < len(f.b_head):
+        s.exe.append(0)
+        k += 1
+    s.exe[f.order[0]] = 1
+    s.changed = True
+    rounds: int = 0
+    while s.changed and rounds < 50:
+        s.changed = False
+        rounds += 1
+        bi: int = 0
+        while bi < len(f.order):
+            b: int = f.order[bi]
+            if s.exe[b] != 0:
+                np: int = f.b_np[b]
+                pat: int = f.b_pat[b]
+                k = 0
+                while k < np:
+                    p: int = f.bparams[pat + k]
+                    if p >= 0 and s.lat[p] != SSA_CP_VARIES:
+                        j: int = 0
+                        while j < o.pred_n[b]:
+                            jump: int = o.preds[o.pred_at[b] + j]
+                            if s.exe[f.blk[jump]] != 0:
+                                x: int = f.pool[f.arg_at[jump] + k]
+                                if x != p:
+                                    ssa_sccp_set(s, p, s.lat[x], s.val[x])
+                            j += 1
+                    k += 1
+                i: int = f.b_head[b]
+                while i >= 0:
+                    op: int = f.op[i]
+                    if op == SSA_JUMP:
+                        ssa_sccp_exec(s, f.imm[i])
+                    elif op == SSA_BR:
+                        cond: int = f.pool[f.arg_at[i]]
+                        if s.lat[cond] == SSA_CP_VARIES:
+                            ssa_sccp_exec(s, f.imm[i])
+                            ssa_sccp_exec(s, f.aux[i])
+                        elif s.lat[cond] == SSA_CP_CONST:
+                            if s.val[cond] != 0:
+                                ssa_sccp_exec(s, f.imm[i])
+                            else:
+                                ssa_sccp_exec(s, f.aux[i])
+                    elif op != SSA_NOP and s.lat[i] != SSA_CP_VARIES:
+                        ssa_sccp_eval(f, s, i)
+                    i = f.nxt[i]
+            bi += 1
+    if s.changed:
+        # No fixed point within the limit: nothing is known.
+        return False
+    # A branch whose condition was never lowered would lose both its sides: leave
+    # such a function alone (not expected: every operand is defined on the way).
+    bi0: int = 0
+    while bi0 < len(f.order):
+        t0: int = f.b_tail[f.order[bi0]]
+        if s.exe[f.order[bi0]] != 0 and t0 >= 0 and f.op[t0] == SSA_BR and s.lat[f.pool[f.arg_at[t0]]] == SSA_CP_TOP:
+            return False
+        bi0 += 1
+    # Rewrite.
+    did: bool = False
+    kept: list[int] = []
+    bi2: int = 0
+    while bi2 < len(f.order):
+        b2: int = f.order[bi2]
+        if s.exe[b2] == 0:
+            did = True
+        else:
+            kept.append(b2)
+            k = 0
+            while k < f.b_np[b2]:
+                p2: int = f.bparams[f.b_pat[b2] + k]
+                if p2 >= 0 and s.lat[p2] == SSA_CP_CONST:
+                    c: int = ssa_new_ins(f, b2, SSA_CONST, f.ty[p2], s.val[p2], -1, -1)
+                    ssa_link_after(f, b2, -1, c)
+                    ssa_opt_grow(f, o)
+                    o.repl[p2] = c
+                    f.bparams[f.b_pat[b2] + k] = -1
+                    f.op[p2] = SSA_NOP
+                    did = True
+                k += 1
+            i2: int = f.b_head[b2]
+            while i2 >= 0:
+                op2: int = f.op[i2]
+                if op2 == SSA_BR:
+                    cond2: int = f.pool[f.arg_at[i2]]
+                    if cond2 < n and s.lat[cond2] == SSA_CP_CONST:
+                        taken: int = f.aux[i2]
+                        if s.val[cond2] != 0:
+                            taken = f.imm[i2]
+                        f.op[i2] = SSA_JUMP
+                        f.imm[i2] = taken
+                        f.aux[i2] = 0
+                        f.arg_n[i2] = 0
+                        did = True
+                elif i2 < n and op2 != SSA_CONST and op2 != SSA_NOP and s.lat[i2] == SSA_CP_CONST:
+                    f.op[i2] = SSA_CONST
+                    f.imm[i2] = s.val[i2]
+                    f.aux[i2] = 0
+                    f.arg_n[i2] = 0
+                    did = True
+                i2 = f.nxt[i2]
+        bi2 += 1
+    if not did:
+        return False
+    if len(kept) != len(f.order):
+        while len(f.order) > 0:
+            f.order.pop()
+        k = 0
+        while k < len(kept):
+            f.order.append(kept[k])
+            k += 1
+    ssa_opt_rewrite(f, o)
+    return True

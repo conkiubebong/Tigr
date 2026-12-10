@@ -1,0 +1,718 @@
+"""Tigr lexer — stage 0 self-hosting (task ONO-0102).
+
+Reads an Tigr source file and writes one token per line to stdout in the
+format:
+
+    <kind> <offset> <text>
+
+For example:
+
+    Kw 0 def
+    Ident 4 add
+    Op 7 (
+    Ident 8 x
+    Op 9 )
+    Op 10 :
+    Newline 11
+
+    Indent 12
+    Kw 12 return
+    Ident 19 x
+    Newline 25
+
+    Dedent 26
+    Eof 26
+
+For zero-width tokens (Indent, Dedent, Eof, synthesised Newline at EOF) the
+text field is empty; the tab that separates offset from text is still present
+so that every line has exactly three tab-separated fields.
+
+On a lex error the lexer also writes:
+
+    ERROR <offset> <message>
+
+and exits with status 1.  Lexing continues after any error (recovery).
+
+Token kinds mirror the Rust bootstrap's TokenKind::name():
+    Ident Kw Int Float Str FStr Op Newline Indent Dedent Eof
+
+Usage:
+    tigr-lexer <source-file>
+    tigr-lexer           # reads from stdin
+
+This file is stage 0 of the Tigr self-hosting plan (compiler/README.md).
+It faithfully ports crates/tigr_lexer/src/ to idiomatic Tigr.
+
+SPEC-QUESTION(ONO-0102): The Rust lexer uses byte offsets; Tigr str is
+Unicode-indexed.  This port tracks byte offsets by counting UTF-8 byte lengths
+per character.  When this program is compiled with a future bootstrap that
+makes str[i] return a char, the byte-offset tracking must be revisited.
+"""
+
+import sys
+from io import read_text
+
+# ---------------------------------------------------------------------------
+# Token-kind name constants  (must match Rust TokenKind::name())
+# ---------------------------------------------------------------------------
+
+KIND_IDENT   = "Ident"
+KIND_KW      = "Kw"
+KIND_INT     = "Int"
+KIND_FLOAT   = "Float"
+KIND_STR     = "Str"
+KIND_FSTR    = "FStr"
+KIND_OP      = "Op"
+KIND_NEWLINE = "Newline"
+KIND_INDENT  = "Indent"
+KIND_DEDENT  = "Dedent"
+KIND_EOF     = "Eof"
+
+# ---------------------------------------------------------------------------
+# Keyword table — 35 hard keywords (lexical-grammar §2, Python 3.12 baseline)
+# ---------------------------------------------------------------------------
+
+KEYWORDS: list[str] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await",
+    "break", "class", "continue", "def", "del", "elif", "else", "except",
+    "finally", "for", "from", "global", "if", "import", "in", "is",
+    "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+    "try", "while", "with", "yield",
+]
+
+# ---------------------------------------------------------------------------
+# Operator table — longest spellings first (lexical-grammar §3)
+# ---------------------------------------------------------------------------
+
+OPERATORS: list[str] = [
+    "**=", "//=", "<<=", ">>=", "...",
+    "**", "//", "<<", ">>", "==", "!=", "<=", ">=", ":=",
+    "+=", "-=", "*=", "/=", "%=", "@=", "&=", "|=", "^=", "->",
+    "+", "-", "*", "/", "%", "@", "&", "|", "^", "~",
+    "<", ">", "=",
+    "(", ")", "[", "]", "{", "}", ",", ":", ".", ";",
+]
+
+# Valid string prefix words (lowercase, no duplicates).
+STRING_PREFIXES: list[str] = ["r", "b", "f", "rb", "br", "rf", "fr"]
+
+# ---------------------------------------------------------------------------
+# Character predicates
+# ---------------------------------------------------------------------------
+
+def is_ident_start(ch: str) -> bool:
+    """True when the single character ch may start an identifier."""
+    return ch == "_" or (ch.isalpha() and ch.isascii())
+
+
+def is_ident_continue(ch: str) -> bool:
+    """True when the single character ch may continue an identifier."""
+    return ch == "_" or (ch.isalnum() and ch.isascii())
+
+
+def is_dec_digit(ch: str) -> bool:
+    """True for ASCII decimal digits 0-9."""
+    return "0" <= ch <= "9"
+
+
+def is_hex_digit(ch: str) -> bool:
+    """True for ASCII hexadecimal digits 0-9, a-f, A-F."""
+    lo = ch.lower()
+    return ("0" <= ch <= "9") or ("a" <= lo <= "f")
+
+
+def is_oct_digit(ch: str) -> bool:
+    """True for ASCII octal digits 0-7."""
+    return "0" <= ch <= "7"
+
+
+def is_bin_digit(ch: str) -> bool:
+    """True for binary digits 0 and 1."""
+    return ch == "0" or ch == "1"
+
+
+# ---------------------------------------------------------------------------
+# Output token and error records
+# ---------------------------------------------------------------------------
+
+class Token:
+    """One output token."""
+
+    kind: str
+    start: int   # byte offset of first byte
+    text: str    # source slice (empty for zero-width tokens)
+
+    def __init__(self, kind: str, start: int, text: str) -> None:
+        self.kind = kind
+        self.start = start
+        self.text = text
+
+
+class LexError:
+    """One recoverable lex error."""
+
+    start: int      # byte offset of the error
+    message: str
+
+    def __init__(self, start: int, message: str) -> None:
+        self.start = start
+        self.message = message
+
+
+# ---------------------------------------------------------------------------
+# Lexer state
+# ---------------------------------------------------------------------------
+
+class Lexer:
+    """Tokenizer for one Tigr source string.
+
+    Call run() to tokenize; results are in tokens and errors.
+    """
+
+    source: str          # the whole source text
+    n: int               # len(source) in characters
+    pos: int             # current position in source (character index)
+    byte_pos: int        # current position as a byte offset
+    tokens: list[Token]
+    errors: list[LexError]
+    indents: list[int]       # indentation stack (bottom entry is always 0)
+    bracket_chars: list[str]    # open bracket characters
+    bracket_bytes: list[int]    # byte offsets of open brackets
+
+    line_start: bool     # True when pos is at the start of a logical line
+    in_progress: bool    # True when at least one token was produced this line
+
+    # Pending indentation of the current logical line; -1 means absent.
+    pending_width: int
+    pending_ws_start: int   # byte offset of indentation whitespace start
+    pending_ws_end: int     # byte offset of indentation whitespace end
+
+    def __init__(self, source: str) -> None:
+        self.source = source
+        self.n = len(source)
+        self.pos = 0
+        self.byte_pos = 0
+        self.tokens = []
+        self.errors = []
+        self.indents = [0]
+        self.bracket_chars = []
+        self.bracket_bytes = []
+        self.line_start = True
+        self.in_progress = False
+        self.pending_width = -1
+        self.pending_ws_start = 0
+        self.pending_ws_end = 0
+
+    # ---- low-level helpers ------------------------------------------------
+
+    def ch_at(self, pos: int) -> str:
+        """Return source[pos] as a str, or '' when out of range."""
+        if pos < self.n:
+            return self.source[pos]
+        return ""
+
+    def char_byte_len(self, pos: int) -> int:
+        """Return the UTF-8 byte length of the character at pos."""
+        if pos >= self.n:
+            return 0
+        ch = self.source[pos]
+        cp = ord(ch)
+        if cp < 0x80:
+            return 1
+        if cp < 0x800:
+            return 2
+        if cp < 0x10000:
+            return 3
+        return 4
+
+    def advance(self, count: int) -> None:
+        """Advance pos by count characters, updating byte_pos."""
+        for _i in range(count):
+            if self.pos < self.n:
+                self.byte_pos += self.char_byte_len(self.pos)
+                self.pos += 1
+
+    def byte_offset(self, char_pos: int) -> int:
+        """Return the byte offset of character position char_pos from byte_pos=0.
+
+        Note: This is O(n) in the worst case.  For the typical case of ASCII
+        source it is O(1) per character because byte_pos advances with pos.
+        SPEC-QUESTION(ONO-0102): revisit when str is a byte view.
+        """
+        offset = 0
+        for i in range(char_pos):
+            if i < self.n:
+                offset += self.char_byte_len(i)
+        return offset
+
+    def terminator_len(self, pos: int) -> int:
+        """Return 1 for LF at pos, 2 for CRLF, 0 for neither."""
+        ch = self.ch_at(pos)
+        if ch == "\n":
+            return 1
+        if ch == "\r" and self.ch_at(pos + 1) == "\n":
+            return 2
+        return 0
+
+    def byte_at(self, pos: int) -> int:
+        """Return the byte offset corresponding to character position pos."""
+        return self.byte_offset(pos)
+
+    # ---- token emission ---------------------------------------------------
+
+    def push_raw(self, kind: str, char_start: int, char_end: int) -> None:
+        """Append a token without indentation bookkeeping."""
+        byte_start = self.byte_offset(char_start)
+        self.tokens.append(Token(kind, byte_start, self.source[char_start:char_end]))
+
+    def push(self, kind: str, char_start: int, char_end: int) -> None:
+        """Append a real token; apply pending indentation first."""
+        if self.pending_width >= 0:
+            w = self.pending_width
+            ws_s = self.pending_ws_start
+            ws_e = self.pending_ws_end
+            self.pending_width = -1
+            self.apply_indent(w, ws_s, ws_e, char_start)
+        self.in_progress = True
+        byte_start = self.byte_offset(char_start)
+        self.tokens.append(Token(kind, byte_start, self.source[char_start:char_end]))
+
+    def apply_indent(self, width: int, ws_start: int, ws_end: int, at: int) -> None:
+        """Compare width with the indent stack; emit Indent or Dedent tokens."""
+        at_byte = self.byte_offset(at)
+        ws_start_byte = self.byte_offset(ws_start)
+        ws_end_byte = self.byte_offset(ws_end)
+        top = self.indents[-1]
+        if width > top:
+            self.indents.append(width)
+            self.tokens.append(Token(KIND_INDENT, at_byte, ""))
+        elif width < top:
+            while len(self.indents) > 1 and self.indents[-1] > width:
+                self.indents.pop()
+                self.tokens.append(Token(KIND_DEDENT, at_byte, ""))
+            if self.indents[-1] != width:
+                self.errors.append(LexError(ws_start_byte,
+                    "inconsistent dedent: unindent does not match any outer "
+                    "indentation level"))
+
+    # ---- indentation measurement ------------------------------------------
+
+    def begin_line(self) -> None:
+        """Measure indentation at the start of a new logical line."""
+        ws_start = self.pos
+        at = self.pos
+        first_tab = -1
+        while at < self.n and (self.source[at] == " " or self.source[at] == "\t"):
+            if self.source[at] == "\t" and first_tab < 0:
+                first_tab = at
+            at += 1
+        # Is this line blank or a comment?
+        blank = at >= self.n or self.source[at] == "#"
+        if not blank:
+            blank = self.terminator_len(at) > 0
+        if blank:
+            self.pending_width = -1
+            return
+        if first_tab >= 0:
+            self.errors.append(LexError(self.byte_offset(first_tab),
+                "tab character in indentation"))
+        self.pending_width = at - ws_start
+        self.pending_ws_start = ws_start
+        self.pending_ws_end = at
+
+    # ---- digit scan -------------------------------------------------------
+
+    def digit_part(self, at: int, radix: str) -> int:
+        """Scan `digit { ["_"] digit }` from character position at.
+
+        radix selects the digit predicate: "d" = decimal, "h" = hex,
+        "o" = octal, "b" = binary.
+        Returns the character position after the last consumed digit.
+        """
+        def is_ok(ch: str) -> bool:
+            if radix == "h":
+                return is_hex_digit(ch)
+            if radix == "o":
+                return is_oct_digit(ch)
+            if radix == "b":
+                return is_bin_digit(ch)
+            return is_dec_digit(ch)
+
+        if at >= self.n or not is_ok(self.source[at]):
+            return at
+        while True:
+            while at < self.n and is_ok(self.source[at]):
+                at += 1
+            if (at < self.n and self.source[at] == "_"
+                    and at + 1 < self.n and is_ok(self.source[at + 1])):
+                at += 1
+            else:
+                return at
+
+    # ---- number -----------------------------------------------------------
+
+    def scan_number(self) -> None:
+        """Lex a numeric literal starting at self.pos."""
+        start = self.pos
+        at = start
+        is_float = False
+        problem = ""
+
+        radix_ch = self.ch_at(start + 1).lower()
+        if self.source[start] == "0" and radix_ch in ("x", "o", "b"):
+            radix = "h" if radix_ch == "x" else ("o" if radix_ch == "o" else "b")
+            at = start + 2
+            # Optional leading underscore after radix prefix.
+            if (at < self.n and self.source[at] == "_"
+                    and at + 1 < self.n):
+                ok = False
+                if radix == "h":
+                    ok = is_hex_digit(self.source[at + 1])
+                elif radix == "o":
+                    ok = is_oct_digit(self.source[at + 1])
+                else:
+                    ok = is_bin_digit(self.source[at + 1])
+                if ok:
+                    at += 1
+            digits_end = self.digit_part(at, radix)
+            if digits_end == at:
+                problem = "missing digits after the radix prefix"
+            at = digits_end
+        else:
+            if self.source[at] != ".":
+                at = self.digit_part(at, "d")
+            if at < self.n and self.source[at] == ".":
+                is_float = True
+                at += 1
+                at = self.digit_part(at, "d")
+            if at < self.n and self.source[at].lower() in ("e",):
+                exp = at + 1
+                if exp < self.n and self.source[exp] in ("+", "-"):
+                    exp += 1
+                if exp < self.n and is_dec_digit(self.source[exp]):
+                    is_float = True
+                    at = self.digit_part(exp, "d")
+            if not is_float and problem == "":
+                digits = self.source[start:at]
+                nonzero = False
+                for d in digits:
+                    if d != "0" and d != "_":
+                        nonzero = True
+                        break
+                if len(digits) > 1 and digits[0] == "0" and nonzero:
+                    problem = "leading zeros in a non-zero decimal integer are not allowed"
+
+        if problem == "" and at < self.n and is_ident_continue(self.source[at]):
+            problem = "invalid character in numeric literal"
+
+        if problem != "":
+            while at < self.n and (is_ident_continue(self.source[at])
+                                    or self.source[at] == "."):
+                at += 1
+            self.errors.append(LexError(self.byte_offset(start),
+                "malformed numeric literal: " + problem))
+            self.pos = at
+            self.byte_pos = self.byte_offset(at)
+            return
+
+        kind = KIND_FLOAT if is_float else KIND_INT
+        self.push(kind, start, at)
+        self.pos = at
+        self.byte_pos = self.byte_offset(at)
+
+    # ---- string -----------------------------------------------------------
+
+    def scan_string(self, start: int, quote_at: int) -> None:
+        """Lex a string/bytes/fstring literal.
+
+        start: character position of the first byte (the prefix, or the quote).
+        quote_at: character position of the opening quote character.
+        Always produces one token (possibly malformed on unterminated input).
+        """
+        prefix = self.source[start:quote_at].lower()
+        raw = "r" in prefix
+        is_fstr = "f" in prefix
+        quote = self.source[quote_at]
+        triple = (self.ch_at(quote_at + 1) == quote
+                  and self.ch_at(quote_at + 2) == quote)
+        at = quote_at + (3 if triple else 1)
+        terminated = False
+
+        while at < self.n:
+            ch = self.source[at]
+
+            if ch == quote:
+                if not triple:
+                    at += 1
+                    terminated = True
+                    break
+                if (self.ch_at(at + 1) == quote and self.ch_at(at + 2) == quote):
+                    at += 3
+                    terminated = True
+                    break
+                at += 1
+                continue
+
+            tlen = self.terminator_len(at)
+            if tlen > 0:
+                if not triple:
+                    break  # unterminated
+                at += tlen
+                continue
+
+            if ch == "\\" and not raw:
+                if at + 1 >= self.n:
+                    at += 1
+                    continue
+                nxt = self.source[at + 1]
+                # Backslash + line terminator: continuation (raw or not).
+                tlen2 = self.terminator_len(at + 1)
+                if tlen2 > 0:
+                    at += 1 + tlen2
+                    continue
+                # For fstrings, escape validation is deferred to the parser.
+                if is_fstr:
+                    at += 1
+                    if nxt == "\\" or nxt == '"' or nxt == "'":
+                        at += 1
+                    continue
+                # Simple escape: skip the two-character sequence.
+                at += 2
+                continue
+
+            at += 1
+
+        if not terminated:
+            if triple:
+                msg = "unterminated triple-quoted string literal"
+            else:
+                msg = "unterminated string literal"
+            self.errors.append(LexError(self.byte_offset(start), msg))
+
+        kind = KIND_FSTR if is_fstr else KIND_STR
+        self.push(kind, start, at)
+        self.pos = at
+        self.byte_pos = self.byte_offset(at)
+
+    # ---- identifier / keyword / prefixed string ---------------------------
+
+    def scan_ident_or_prefixed_string(self) -> None:
+        """Lex an identifier, hard keyword, or string-prefix + literal."""
+        start = self.pos
+        at = start
+        while at < self.n and is_ident_continue(self.source[at]):
+            at += 1
+        word = self.source[start:at]
+        # String prefix immediately followed by a quote?
+        if at < self.n and self.source[at] in ('"', "'"):
+            if word.lower() in STRING_PREFIXES:
+                self.scan_string(start, at)
+                return
+        kind = KIND_KW if word in KEYWORDS else KIND_IDENT
+        self.push(kind, start, at)
+        self.pos = at
+        self.byte_pos = self.byte_offset(at)
+
+    # ---- operator / unexpected --------------------------------------------
+
+    def scan_operator_or_unexpected(self) -> None:
+        """Lex an operator (longest match) or report an unexpected character."""
+        start = self.pos
+        rest = self.source[start:]
+        for op in OPERATORS:
+            if rest.startswith(op):
+                end = start + len(op)
+                # Maintain bracket stack.
+                if op == "(":
+                    self.bracket_chars.append("(")
+                    self.bracket_bytes.append(self.byte_offset(start))
+                elif op == "[":
+                    self.bracket_chars.append("[")
+                    self.bracket_bytes.append(self.byte_offset(start))
+                elif op == "{":
+                    self.bracket_chars.append("{")
+                    self.bracket_bytes.append(self.byte_offset(start))
+                elif op == ")":
+                    if len(self.bracket_chars) == 0:
+                        self.errors.append(LexError(self.byte_offset(start),
+                            "unmatched closing delimiter `)`"))
+                    elif self.bracket_chars[-1] != "(":
+                        self.errors.append(LexError(self.byte_offset(start),
+                            "mismatched closing delimiter `)`: "
+                            "innermost open delimiter is `"
+                            + self.bracket_chars[-1] + "`"))
+                        self.bracket_chars.pop()
+                        self.bracket_bytes.pop()
+                    else:
+                        self.bracket_chars.pop()
+                        self.bracket_bytes.pop()
+                elif op == "]":
+                    if len(self.bracket_chars) == 0:
+                        self.errors.append(LexError(self.byte_offset(start),
+                            "unmatched closing delimiter `]`"))
+                    elif self.bracket_chars[-1] != "[":
+                        self.errors.append(LexError(self.byte_offset(start),
+                            "mismatched closing delimiter `]`"))
+                        self.bracket_chars.pop()
+                        self.bracket_bytes.pop()
+                    else:
+                        self.bracket_chars.pop()
+                        self.bracket_bytes.pop()
+                elif op == "}":
+                    if len(self.bracket_chars) == 0:
+                        self.errors.append(LexError(self.byte_offset(start),
+                            "unmatched closing delimiter `}`"))
+                    elif self.bracket_chars[-1] != "{":
+                        self.errors.append(LexError(self.byte_offset(start),
+                            "mismatched closing delimiter `}`"))
+                        self.bracket_chars.pop()
+                        self.bracket_bytes.pop()
+                    else:
+                        self.bracket_chars.pop()
+                        self.bracket_bytes.pop()
+                self.push(KIND_OP, start, end)
+                self.pos = end
+                self.byte_pos = self.byte_offset(end)
+                return
+        # Unexpected character.
+        ch = self.source[start]
+        self.errors.append(LexError(self.byte_offset(start),
+            "unexpected character `" + ch + "`"))
+        self.pos = start + 1
+        self.byte_pos = self.byte_offset(start + 1)
+
+    # ---- main tokenizer loop ----------------------------------------------
+
+    def run(self) -> None:
+        """Tokenize self.source; results go into self.tokens and self.errors."""
+        # Strip BOM (U+FEFF at the start of the file).
+        # Use chr(0xFEFF) to avoid embedding the BOM character in a string literal
+        # (lexical-grammar §1 forbids BOM inside string literals: E0002).
+        bom = chr(0xFEFF)
+        if self.source.startswith(bom):
+            self.pos = 1
+            self.byte_pos = 3  # UTF-8 BOM is 3 bytes
+
+        while self.pos < self.n:
+            # Measure indentation at the start of each logical line.
+            if self.line_start:
+                self.begin_line()
+                self.line_start = False
+
+            # Skip horizontal whitespace.
+            while self.pos < self.n and self.source[self.pos] in (" ", "\t"):
+                self.byte_pos += 1  # space and tab are both 1 byte
+                self.pos += 1
+
+            if self.pos >= self.n:
+                break
+
+            ch = self.source[self.pos]
+
+            # Line terminator.
+            tlen = self.terminator_len(self.pos)
+            if tlen > 0:
+                if len(self.bracket_chars) == 0:
+                    # Emit Newline only when there is a token on this line.
+                    if self.in_progress:
+                        end_pos = self.pos + tlen
+                        self.push_raw(KIND_NEWLINE, self.pos, end_pos)
+                        self.in_progress = False
+                    self.line_start = True
+                self.pos += tlen
+                self.byte_pos = self.byte_offset(self.pos)
+                continue
+
+            # Line comment: skip to end of physical line.
+            if ch == "#":
+                while self.pos < self.n and self.terminator_len(self.pos) == 0:
+                    self.byte_pos += self.char_byte_len(self.pos)
+                    self.pos += 1
+                continue
+
+            # Explicit line join: backslash + line terminator.
+            if ch == "\\":
+                tlen2 = self.terminator_len(self.pos + 1)
+                if tlen2 > 0:
+                    self.pos += 1 + tlen2
+                    self.byte_pos = self.byte_offset(self.pos)
+                    continue
+                self.errors.append(LexError(self.byte_pos,
+                    "stray line-continuation backslash: `\\` must be "
+                    "immediately followed by a line terminator"))
+                self.pos += 1
+                self.byte_pos = self.byte_offset(self.pos)
+                continue
+
+            # Numeric literal: starts with a digit, or '.' followed by a digit.
+            nxt = self.ch_at(self.pos + 1)
+            if is_dec_digit(ch) or (ch == "." and is_dec_digit(nxt)):
+                self.scan_number()
+                continue
+
+            # String literal: starts with a quote.
+            if ch == '"' or ch == "'":
+                self.scan_string(self.pos, self.pos)
+                continue
+
+            # Identifier, keyword, or prefixed string.
+            if is_ident_start(ch):
+                self.scan_ident_or_prefixed_string()
+                continue
+
+            # Operator or unexpected character.
+            self.scan_operator_or_unexpected()
+
+        self.finish()
+
+    def finish(self) -> None:
+        """Emit trailing tokens at the end of the input."""
+        # Report unclosed brackets.
+        for i in range(len(self.bracket_chars)):
+            self.errors.append(LexError(self.bracket_bytes[i],
+                "unclosed delimiter `" + self.bracket_chars[i] + "`"))
+
+        end_byte = self.byte_offset(self.n)
+
+        # Trailing Newline for the last logical line (if it had tokens).
+        if self.in_progress:
+            self.tokens.append(Token(KIND_NEWLINE, end_byte, ""))
+            self.in_progress = False
+
+        # Drain the indentation stack.
+        while len(self.indents) > 1:
+            self.indents.pop()
+            self.tokens.append(Token(KIND_DEDENT, end_byte, ""))
+
+        # Terminal Eof token.
+        self.tokens.append(Token(KIND_EOF, end_byte, ""))
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    """Read source, lex it, and print one token per line."""
+    args = sys.argv
+    if len(args) >= 2:
+        source = read_text(args[1])
+    else:
+        source = sys.stdin.read()
+
+    lexer = Lexer(source)
+    lexer.run()
+
+    had_error = False
+    for err in lexer.errors:
+        print("ERROR\t" + str(err.start) + "\t" + err.message)
+        had_error = True
+
+    for tok in lexer.tokens:
+        print(tok.kind + "\t" + str(tok.start) + "\t" + tok.text)
+
+    if had_error:
+        sys.exit(1)
+
+
+main()

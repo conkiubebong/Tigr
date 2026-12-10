@@ -1,0 +1,907 @@
+# compiler/rt/tigr_db_btree.tg  (TDB-2)
+#
+# tigr-db read-only B+tree engine (planning/design/tigr-db-design-2026-12-06.md, TDB-2 of the
+# TASKS.jsonl TIGR-DB-DESIGN breakdown): open an existing tigr-db file, recover the newest
+# valid meta page, walk the catalog tree to find a named table, point-lookup and range/prefix
+# cursor-scan a table's B+tree, read overflow values, `verify` the read-only invariants, and a
+# `dump` helper. NO write/commit/transaction logic here -- that is TDB-3+ (page cache, COW
+# writes, two-phase commit, the free tree) and is blocked on the memory epic's MEM-M10 per the
+# design doc's gate (section 9). The one write-shaped piece in this file is the **bulk
+# builder** (`rt_tigr_db_bulk_build_file`): a one-shot, COW-free "sorted pairs -> tree, written
+# once" tool for building test fixtures, explicitly carved out as in-scope for TDB-2 by the
+# design doc (section 9: "TDB-2 can be written cache-less ... Its fixtures come from the TDB-2
+# bulk builder, which needs no COW or free tree").
+#
+# Cache-less by design (same section): a cursor is two parallel stacks of plain `int`s
+# (`frame_pages`, `frame_idx`), not a shared page cache -- each page buffer this file reads is
+# freshly decoded and uniquely owned by the call that read it, never stashed in a long-lived
+# shared structure. That is what lets this land before MEM-M10 (dicts/tuples/closures counted;
+# the "leak gate"), which TDB-3+'s real page cache needs.
+#
+# Corruption hardening (explicit TDB-2 scope item): every page id is bounds-checked against the
+# meta's `page_high_water` before it is read (`rt_tigr_db_read_page`), every tree descent is
+# depth-capped (`RT_TIGR_DB_MAX_DEPTH`) so a corrupt cyclic child pointer raises instead of
+# looping forever, and every page's CRC32C is checked before its header/cells are trusted. A
+# hard structural problem raises an `Exception` (`rt_tigr_db_fail`) -- STANDARDS.md's "raise
+# exceptions, never sentinels"; a dedicated `tigr_db.Corrupt`-style exception type (design doc
+# section 6.3) is TDB-6's job, one layer up, once the public `tigr_db` module exists. `verify`
+# is the one exception to "raise on trouble": by purpose it reports every problem it finds and
+# returns a plain `bool`, it never raises on a corrupt file.
+#
+# No tuple with a non-scalar element: this oracle rejects `tuple[..., list[...]]` ("a list as a
+# tuple element is not supported yet (planned for G2)") and rejects unpacking-assigning a tuple
+# with an owned (list/class) element ("moving an owned element out of a tuple is not supported
+# yet"). Plain `tuple[int, int]` is fine and used below; everywhere a result needs to carry a
+# `list[u8]`/class value alongside other fields, this file uses a small dedicated class instead
+# (`TigrDbGet`, `TigrDbCatalogLookup`, `TigrDbKV`, `TigrDbFirstLast`, `TigrDbLevel`,
+# `TigrDbPage`) and plain field access, never tuple unpacking, to read the result.
+#
+# Builds on `tigr_db_os.tg` (TDB-0) for all file I/O and `tigr_db_format.tg` (TDB-1) for every
+# byte-level encode/decode; this file adds no new on-disk layout, only the tree algorithm and
+# the meta-page recovery rule ("read both meta pages, newest valid txn_id wins") on top of them.
+
+from tigr_db_os import rt_tigr_db_os_open_readonly, rt_tigr_db_os_open, rt_tigr_db_os_close, rt_tigr_db_os_pread, rt_tigr_db_os_pwrite, rt_tigr_db_os_set_size, rt_tigr_db_os_sync, rt_tigr_db_os_lock, rt_tigr_db_os_unlock, rt_tigr_db_os_exists, rt_tigr_db_os_delete
+from tigr_db_format import (
+    crc32c_table, meta_valid, meta_decode, meta_encode, MetaPage, node_header_read, node_page_verify,
+    leaf_page_decode, leaf_page_encode, branch_page_decode, slotted_page_encode, LeafCell, BranchCell,
+    bytes_equal, bytes_lt, bytes_le, overflow_pages_decode, overflow_pages_encode, overflow_page_count_for,
+    leaf_cell_encode, branch_cell_encode_parts, codec_str_encode, codec_str_decode, codec_bytes_encode,
+    codec_int_encode, codec_int_decode, put_u32_le, get_u32_le, varint_write, varint_read,
+    NODE_HEADER_SIZE, NODE_LEAF, NODE_BRANCH, NODE_OVERFLOW, PAGE_SIZE_DEFAULT, FORMAT_VERSION, PAGE_ID_WIDTH, ENDIAN_LE,
+)
+
+RT_TIGR_DB_MAX_DEPTH: int = 64
+
+def rt_tigr_db_fail(msg: str) -> None:
+    raise Exception("tigr_db: " + msg)
+
+# --- small convenience wrappers so a caller OUTSIDE rt/ (a win_test_*.tg program, which the
+# generic module loader resolves by "next to the importing file" and cannot reach a sibling
+# rt/*.tg file across directories without an explicit search path -- see this file's and
+# tigr_db_os.tg's own `from ... import` lines, which work because both live in rt/) can reach
+# the handful of OS/format primitives its fixtures and corruption tests need without a second,
+# duplicate `from tigr_db_os import ...` / `from tigr_db_format import ...` at the call site. ---
+
+def rt_tigr_db_exists(path: str) -> bool:
+    return rt_tigr_db_os_exists(path)
+
+def rt_tigr_db_delete(path: str) -> None:
+    rt_tigr_db_os_delete(path)
+
+def rt_tigr_db_encode_str(s: str) -> list[u8]:
+    return codec_str_encode(s)
+
+def rt_tigr_db_decode_str(b: list[u8]) -> str:
+    return codec_str_decode(b)
+
+def rt_tigr_db_test_corrupt_byte(path: str, offset: int) -> None:
+    """XORs the byte at `offset` with 0xFF. Test/fixture-only helper (so a corruption test can
+    stay at the `tigr_db_btree` level instead of reaching into `tigr_db_os` directly)."""
+    handle: int = rt_tigr_db_os_open(path)
+    b: list[u8] = rt_tigr_db_os_pread(handle, offset, 1)
+    flipped: list[u8] = [u8(int(b[0]) ^ 0xFF)]
+    rt_tigr_db_os_pwrite(handle, offset, flipped)
+    rt_tigr_db_os_close(handle)
+
+def rt_tigr_db_alloc_page_id(next_page_ref: list[int], free_pool: list[int]) -> int:
+    """One page id for a SINGLE freshly-written page (never a multi-page overflow run -- those
+    stay monotonic-only below, see the comment at their one allocation site): popped from
+    `free_pool` (LIFO) if it is non-empty, else bumped from the monotonic `next_page_ref`
+    high-water counter exactly as before this existed. `free_pool`'s caller-side contract (TDB-3,
+    `tigr_db_write.tg`'s header "Free-list design") is that every id in it has already been
+    proven safe to physically overwrite right now; this function has no opinion of its own on
+    that, it only pops. `rt_tigr_db_bulk_build_file`'s call site always passes an empty pool, so
+    its own behaviour is bit-for-bit unchanged by this parameter's addition."""
+    n: int = len(free_pool)
+    if n > 0:
+        return free_pool.pop()
+    pid: int = next_page_ref[0]
+    next_page_ref[0] = pid + 1
+    return pid
+
+def varint_size(v: int) -> int:
+    n: int = 1
+    vv: int = v >> 7
+    while vv != 0:
+        n += 1
+        vv = vv >> 7
+    return n
+
+# =========================================================================================
+# Small result classes (see the header comment: no tuple with a list/class element).
+# =========================================================================================
+
+class TigrDbKV:
+    key: list[u8]
+    value: list[u8]
+
+    def __init__(self, key: list[u8], value: list[u8]) -> None:
+        self.key = key
+        self.value = value
+
+class TigrDbGet:
+    found: bool
+    value: list[u8]
+
+    def __init__(self, found: bool, value: list[u8]) -> None:
+        self.found = found
+        self.value = value
+
+class TigrDbFirstLast:
+    found: bool
+    key: list[u8]
+    value: list[u8]
+
+    def __init__(self, found: bool, key: list[u8], value: list[u8]) -> None:
+        self.found = found
+        self.key = key
+        self.value = value
+
+class TigrDbLevel:
+    """One level of a tree being bulk-built: the page ids produced and, for each, the
+    separator key its parent should use (see `rt_tigr_db_bulk_pack_leaves`/`_branches`)."""
+    ids: list[int]
+    keys: list[list[u8]]
+
+    def __init__(self, ids: list[int], keys: list[list[u8]]) -> None:
+        self.ids = ids
+        self.keys = keys
+
+class TigrDbPage:
+    page_id: int
+    data: list[u8]
+
+    def __init__(self, page_id: int, data: list[u8]) -> None:
+        self.page_id = page_id
+        self.data = data
+
+# =========================================================================================
+# Open / close / meta recovery (design 2, 3.1: "read both meta pages, newest valid wins").
+# =========================================================================================
+
+class TigrDb:
+    handle: int
+    page_size: int
+    txn_id: int
+    catalog_root: int
+    catalog_height: int
+    page_high_water: int
+    crc_table: list[u32]
+
+    def __init__(self, handle: int, page_size: int, txn_id: int, catalog_root: int,
+                 catalog_height: int, page_high_water: int, crc_table: list[u32]) -> None:
+        self.handle = handle
+        self.page_size = page_size
+        self.txn_id = txn_id
+        self.catalog_root = catalog_root
+        self.catalog_height = catalog_height
+        self.page_high_water = page_high_water
+        self.crc_table = crc_table
+
+RT_TIGR_DB_PAGE_SIZE_CANDIDATES: list[int] = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+
+def rt_tigr_db_open_readonly(path: str) -> TigrDb:
+    """Page size is not known up front, and (LMDB/this format's own convention, section 3.1)
+    one of the two meta pages may legitimately be all-zero/invalid (a freshly bulk-built file
+    leaves page 0 that way -- see `rt_tigr_db_bulk_build_file`). So this does not just probe
+    page 0's page-size field (which would read as 0 in exactly that case): it tries every
+    supported page size in turn and keeps the first where page 0 OR page 1, read at that
+    stride, has a valid magic+checksum. A wrong stride reads the wrong bytes, which makes
+    both the magic and the two independent CRC32C words fail essentially always, so this is
+    robust, not a coincidence of the fixture layout."""
+    if not rt_tigr_db_os_exists(path):
+        rt_tigr_db_fail("open '" + path + "': file does not exist")
+    handle: int = rt_tigr_db_os_open_readonly(path)
+    rt_tigr_db_os_lock(handle, False, True)
+    table: list[u32] = crc32c_table()
+    page_size: int = -1
+    page0: list[u8] = []
+    page1: list[u8] = []
+    valid0: bool = False
+    valid1: bool = False
+    ci: int = 0
+    while ci < len(RT_TIGR_DB_PAGE_SIZE_CANDIDATES) and page_size < 0:
+        ps: int = RT_TIGR_DB_PAGE_SIZE_CANDIDATES[ci]
+        cand0: list[u8] = rt_tigr_db_os_pread(handle, 0, ps)
+        cand1: list[u8] = rt_tigr_db_os_pread(handle, ps, ps)
+        cand0_valid: bool = len(cand0) == ps and meta_valid(table, cand0)
+        cand1_valid: bool = len(cand1) == ps and meta_valid(table, cand1)
+        if cand0_valid or cand1_valid:
+            page_size = ps
+            page0 = cand0
+            page1 = cand1
+            valid0 = cand0_valid
+            valid1 = cand1_valid
+        ci += 1
+    if page_size < 0:
+        rt_tigr_db_os_unlock(handle)
+        rt_tigr_db_os_close(handle)
+        rt_tigr_db_fail("'" + path + "': both meta pages are invalid (bad magic or checksum) -- not a tigr-db file or corrupt")
+    winner: MetaPage
+    if valid0 and valid1:
+        m0: MetaPage = meta_decode(page0)
+        m1: MetaPage = meta_decode(page1)
+        if m0.txn_id >= m1.txn_id:
+            winner = m0
+        else:
+            winner = m1
+    elif valid0:
+        winner = meta_decode(page0)
+    else:
+        winner = meta_decode(page1)
+    return TigrDb(handle, winner.page_size, winner.txn_id, winner.catalog_root, winner.catalog_height,
+                  winner.page_high_water, table)
+
+def rt_tigr_db_close(db: TigrDb) -> None:
+    rt_tigr_db_os_unlock(db.handle)
+    rt_tigr_db_os_close(db.handle)
+
+def rt_tigr_db_read_page(db: TigrDb, page_id: int) -> list[u8]:
+    if page_id < 2 or page_id >= db.page_high_water:
+        rt_tigr_db_fail("page id " + str(page_id) + " out of bounds (high water " + str(db.page_high_water) + ")")
+    buf: list[u8] = rt_tigr_db_os_pread(db.handle, page_id * db.page_size, db.page_size)
+    if len(buf) != db.page_size:
+        rt_tigr_db_fail("page " + str(page_id) + ": short read (file truncated?)")
+    return buf
+
+def rt_tigr_db_read_checked_page(db: TigrDb, page_id: int) -> list[u8]:
+    buf: list[u8] = rt_tigr_db_read_page(db, page_id)
+    if not node_page_verify(db.crc_table, buf):
+        rt_tigr_db_fail("page " + str(page_id) + ": CRC32C checksum mismatch")
+    return buf
+
+# =========================================================================================
+# Generic read-only B+tree search (design 4.2's descent, read-only half).
+# =========================================================================================
+
+def rt_tigr_db_tree_find_leaf(db: TigrDb, root: int, key: list[u8]) -> list[u8]:
+    page_id: int = root
+    depth: int = 0
+    while True:
+        if depth > RT_TIGR_DB_MAX_DEPTH:
+            rt_tigr_db_fail("tree descent exceeded max depth " + str(RT_TIGR_DB_MAX_DEPTH) + " -- corrupt/cyclic tree")
+        buf: list[u8] = rt_tigr_db_read_checked_page(db, page_id)
+        h = node_header_read(buf)
+        if h.ptype == NODE_LEAF:
+            return buf
+        if h.ptype != NODE_BRANCH:
+            rt_tigr_db_fail("page " + str(page_id) + ": unexpected page type " + str(h.ptype) + " while descending")
+        cells: list[BranchCell] = branch_page_decode(buf)
+        chosen: int = cells[0].child
+        i: int = 1
+        while i < len(cells):
+            if bytes_le(cells[i].key, key):
+                chosen = cells[i].child
+                i += 1
+            else:
+                i = len(cells)
+        page_id = chosen
+        depth += 1
+
+def rt_tigr_db_read_value(db: TigrDb, cell: LeafCell) -> list[u8]:
+    if not cell.is_overflow:
+        return cell.value
+    pages: list[list[u8]] = []
+    pid: int = cell.first_overflow_page
+    i: int = 0
+    while i < cell.overflow_page_count:
+        pages.append(rt_tigr_db_read_page(db, pid + i))
+        i += 1
+    return overflow_pages_decode(pages, cell.value_len)
+
+def rt_tigr_db_tree_get(db: TigrDb, root: int, key: list[u8]) -> TigrDbGet:
+    empty: list[u8] = []
+    if root == 0:
+        return TigrDbGet(False, empty)
+    leaf: list[u8] = rt_tigr_db_tree_find_leaf(db, root, key)
+    cells: list[LeafCell] = leaf_page_decode(leaf)
+    i: int = 0
+    while i < len(cells):
+        if bytes_equal(cells[i].key, key):
+            return TigrDbGet(True, rt_tigr_db_read_value(db, cells[i]))
+        i += 1
+    return TigrDbGet(False, empty)
+
+# =========================================================================================
+# Catalog (design 4.5): a B+tree, key = table name (UTF-8), value = a small fixed entry.
+# TDB-2's own choice of exact entry byte layout (not pinned by the design doc beyond the
+# conceptual {root, height, entries, key_codec, value_codec} fields): u32 root (LE), u8
+# height, varint entries, u8 key_codec, u8 value_codec. TDB-6 owns the public API/codec
+# table and may evolve this; this is the minimum needed to open a named table read-only.
+# =========================================================================================
+
+CATALOG_CODEC_BYTES: int = 0
+CATALOG_CODEC_STR: int = 1
+CATALOG_CODEC_INT: int = 2
+
+class CatalogEntry:
+    root: int
+    height: int
+    entries: int
+    key_codec: int
+    value_codec: int
+
+    def __init__(self, root: int, height: int, entries: int, key_codec: int, value_codec: int) -> None:
+        self.root = root
+        self.height = height
+        self.entries = entries
+        self.key_codec = key_codec
+        self.value_codec = value_codec
+
+class TigrDbCatalogLookup:
+    found: bool
+    entry: CatalogEntry
+
+    def __init__(self, found: bool, entry: CatalogEntry) -> None:
+        self.found = found
+        self.entry = entry
+
+def catalog_entry_encode(e: CatalogEntry) -> list[u8]:
+    out: list[u8] = []
+    out.append(u8(e.root & 0xFF))
+    out.append(u8((e.root >> 8) & 0xFF))
+    out.append(u8((e.root >> 16) & 0xFF))
+    out.append(u8((e.root >> 24) & 0xFF))
+    out.append(u8(e.height))
+    varint_write(out, e.entries)
+    out.append(u8(e.key_codec))
+    out.append(u8(e.value_codec))
+    return out
+
+def catalog_entry_decode(buf: list[u8]) -> CatalogEntry:
+    root: int = int(buf[0]) | (int(buf[1]) << 8) | (int(buf[2]) << 16) | (int(buf[3]) << 24)
+    height: int = int(buf[4])
+    er: tuple[int, int] = varint_read(buf, 5)
+    entries: int = er[0]
+    pos: int = 5 + er[1]
+    key_codec: int = int(buf[pos])
+    value_codec: int = int(buf[pos + 1])
+    return CatalogEntry(root, height, entries, key_codec, value_codec)
+
+def rt_tigr_db_catalog_lookup(db: TigrDb, table_name: str) -> TigrDbCatalogLookup:
+    key: list[u8] = codec_str_encode(table_name)
+    got: TigrDbGet = rt_tigr_db_tree_get(db, db.catalog_root, key)
+    if not got.found:
+        return TigrDbCatalogLookup(False, CatalogEntry(0, 0, 0, 0, 0))
+    return TigrDbCatalogLookup(True, catalog_entry_decode(got.value))
+
+def rt_tigr_db_table_get(db: TigrDb, table_name: str, key: list[u8]) -> TigrDbGet:
+    lookup: TigrDbCatalogLookup = rt_tigr_db_catalog_lookup(db, table_name)
+    if not lookup.found:
+        rt_tigr_db_fail("no such table: '" + table_name + "'")
+    return rt_tigr_db_tree_get(db, lookup.entry.root, key)
+
+# =========================================================================================
+# Cursor: two parallel int stacks, cache-less (design section 9's exact recipe).
+# frame_pages[i] / frame_idx[i] record, at tree level i (0 = root), the page visited and
+# which child (branch level) or cell (leaf level, always the last frame) is current.
+# =========================================================================================
+
+class TigrDbCursor:
+    frame_pages: list[int]
+    frame_idx: list[int]
+
+    def __init__(self) -> None:
+        self.frame_pages = []
+        self.frame_idx = []
+
+def rt_tigr_db_cursor_descend_leftmost(db: TigrDb, page_id: int, frame_pages: list[int], frame_idx: list[int]) -> None:
+    pid: int = page_id
+    depth: int = 0
+    while True:
+        if depth > RT_TIGR_DB_MAX_DEPTH:
+            rt_tigr_db_fail("cursor descent exceeded max depth " + str(RT_TIGR_DB_MAX_DEPTH))
+        buf: list[u8] = rt_tigr_db_read_checked_page(db, pid)
+        h = node_header_read(buf)
+        if h.ptype == NODE_LEAF:
+            frame_pages.append(pid)
+            frame_idx.append(0)
+            return
+        if h.ptype != NODE_BRANCH:
+            rt_tigr_db_fail("page " + str(pid) + ": unexpected page type " + str(h.ptype))
+        cells: list[BranchCell] = branch_page_decode(buf)
+        frame_pages.append(pid)
+        frame_idx.append(0)
+        pid = cells[0].child
+        depth += 1
+
+def rt_tigr_db_cursor_descend_rightmost(db: TigrDb, page_id: int, frame_pages: list[int], frame_idx: list[int]) -> None:
+    pid: int = page_id
+    depth: int = 0
+    while True:
+        if depth > RT_TIGR_DB_MAX_DEPTH:
+            rt_tigr_db_fail("cursor descent exceeded max depth " + str(RT_TIGR_DB_MAX_DEPTH))
+        buf: list[u8] = rt_tigr_db_read_checked_page(db, pid)
+        h = node_header_read(buf)
+        if h.ptype == NODE_LEAF:
+            cells_l: list[LeafCell] = leaf_page_decode(buf)
+            frame_pages.append(pid)
+            frame_idx.append(len(cells_l) - 1)
+            return
+        if h.ptype != NODE_BRANCH:
+            rt_tigr_db_fail("page " + str(pid) + ": unexpected page type " + str(h.ptype))
+        cells: list[BranchCell] = branch_page_decode(buf)
+        last_i: int = len(cells) - 1
+        frame_pages.append(pid)
+        frame_idx.append(last_i)
+        pid = cells[last_i].child
+        depth += 1
+
+def rt_tigr_db_cursor_first(db: TigrDb, root: int) -> TigrDbCursor:
+    cur: TigrDbCursor = TigrDbCursor()
+    if root != 0:
+        rt_tigr_db_cursor_descend_leftmost(db, root, cur.frame_pages, cur.frame_idx)
+    return cur
+
+def rt_tigr_db_cursor_last(db: TigrDb, root: int) -> TigrDbCursor:
+    cur: TigrDbCursor = TigrDbCursor()
+    if root != 0:
+        rt_tigr_db_cursor_descend_rightmost(db, root, cur.frame_pages, cur.frame_idx)
+    return cur
+
+def rt_tigr_db_cursor_valid(db: TigrDb, cur: TigrDbCursor) -> bool:
+    n: int = len(cur.frame_pages)
+    if n == 0:
+        return False
+    leaf_idx: int = cur.frame_idx[n - 1]
+    if leaf_idx < 0:
+        return False
+    buf: list[u8] = rt_tigr_db_read_checked_page(db, cur.frame_pages[n - 1])
+    cells: list[LeafCell] = leaf_page_decode(buf)
+    return leaf_idx < len(cells)
+
+def rt_tigr_db_cursor_leaf_cell(db: TigrDb, cur: TigrDbCursor) -> LeafCell:
+    n: int = len(cur.frame_pages)
+    buf: list[u8] = rt_tigr_db_read_checked_page(db, cur.frame_pages[n - 1])
+    cells: list[LeafCell] = leaf_page_decode(buf)
+    return cells[cur.frame_idx[n - 1]]
+
+def rt_tigr_db_cursor_key(db: TigrDb, cur: TigrDbCursor) -> list[u8]:
+    return rt_tigr_db_cursor_leaf_cell(db, cur).key
+
+def rt_tigr_db_cursor_value(db: TigrDb, cur: TigrDbCursor) -> list[u8]:
+    return rt_tigr_db_read_value(db, rt_tigr_db_cursor_leaf_cell(db, cur))
+
+def rt_tigr_db_cursor_advance_from_leaf_end(db: TigrDb, cur: TigrDbCursor) -> bool:
+    """Pops the (exhausted or past-end) leaf frame and walks up looking for a parent with a
+    next sibling to descend leftmost into. Shared by `next()` and `seek()`'s past-end fixup."""
+    cur.frame_pages.pop()
+    cur.frame_idx.pop()
+    while len(cur.frame_pages) > 0:
+        top: int = len(cur.frame_pages) - 1
+        ppid: int = cur.frame_pages[top]
+        pidx: int = cur.frame_idx[top]
+        pbuf: list[u8] = rt_tigr_db_read_checked_page(db, ppid)
+        pcells: list[BranchCell] = branch_page_decode(pbuf)
+        if pidx + 1 < len(pcells):
+            cur.frame_idx[top] = pidx + 1
+            child: int = pcells[pidx + 1].child
+            rt_tigr_db_cursor_descend_leftmost(db, child, cur.frame_pages, cur.frame_idx)
+            return True
+        cur.frame_pages.pop()
+        cur.frame_idx.pop()
+    return False
+
+def rt_tigr_db_cursor_next(db: TigrDb, cur: TigrDbCursor) -> bool:
+    n: int = len(cur.frame_pages)
+    if n == 0:
+        return False
+    leaf_pid: int = cur.frame_pages[n - 1]
+    leaf_idx: int = cur.frame_idx[n - 1]
+    buf: list[u8] = rt_tigr_db_read_checked_page(db, leaf_pid)
+    cells: list[LeafCell] = leaf_page_decode(buf)
+    if leaf_idx + 1 < len(cells):
+        cur.frame_idx[n - 1] = leaf_idx + 1
+        return True
+    return rt_tigr_db_cursor_advance_from_leaf_end(db, cur)
+
+def rt_tigr_db_cursor_prev(db: TigrDb, cur: TigrDbCursor) -> bool:
+    n: int = len(cur.frame_pages)
+    if n == 0:
+        return False
+    leaf_idx: int = cur.frame_idx[n - 1]
+    if leaf_idx - 1 >= 0:
+        cur.frame_idx[n - 1] = leaf_idx - 1
+        return True
+    cur.frame_pages.pop()
+    cur.frame_idx.pop()
+    while len(cur.frame_pages) > 0:
+        top: int = len(cur.frame_pages) - 1
+        ppid: int = cur.frame_pages[top]
+        pidx: int = cur.frame_idx[top]
+        if pidx - 1 >= 0:
+            cur.frame_idx[top] = pidx - 1
+            pbuf: list[u8] = rt_tigr_db_read_checked_page(db, ppid)
+            pcells: list[BranchCell] = branch_page_decode(pbuf)
+            child: int = pcells[pidx - 1].child
+            rt_tigr_db_cursor_descend_rightmost(db, child, cur.frame_pages, cur.frame_idx)
+            return True
+        cur.frame_pages.pop()
+        cur.frame_idx.pop()
+    return False
+
+def rt_tigr_db_cursor_seek(db: TigrDb, root: int, key: list[u8]) -> TigrDbCursor:
+    """Lower bound: lands on the first entry with key' >= `key`, or an exhausted (invalid)
+    cursor if every key in the tree is smaller."""
+    cur: TigrDbCursor = TigrDbCursor()
+    if root == 0:
+        return cur
+    pid: int = root
+    depth: int = 0
+    while True:
+        if depth > RT_TIGR_DB_MAX_DEPTH:
+            rt_tigr_db_fail("cursor seek exceeded max depth " + str(RT_TIGR_DB_MAX_DEPTH))
+        buf: list[u8] = rt_tigr_db_read_checked_page(db, pid)
+        h = node_header_read(buf)
+        if h.ptype == NODE_LEAF:
+            cells: list[LeafCell] = leaf_page_decode(buf)
+            idx: int = 0
+            while idx < len(cells) and bytes_lt(cells[idx].key, key):
+                idx += 1
+            cur.frame_pages.append(pid)
+            cur.frame_idx.append(idx)
+            if idx >= len(cells):
+                rt_tigr_db_cursor_advance_from_leaf_end(db, cur)
+            return cur
+        if h.ptype != NODE_BRANCH:
+            rt_tigr_db_fail("page " + str(pid) + ": unexpected page type " + str(h.ptype))
+        bcells: list[BranchCell] = branch_page_decode(buf)
+        chosen_i: int = 0
+        i: int = 1
+        while i < len(bcells):
+            if bytes_le(bcells[i].key, key):
+                chosen_i = i
+                i += 1
+            else:
+                i = len(bcells)
+        cur.frame_pages.append(pid)
+        cur.frame_idx.append(chosen_i)
+        pid = bcells[chosen_i].child
+        depth += 1
+
+def rt_tigr_db_bytes_has_prefix(k: list[u8], p: list[u8]) -> bool:
+    if len(k) < len(p):
+        return False
+    i: int = 0
+    while i < len(p):
+        if k[i] != p[i]:
+            return False
+        i += 1
+    return True
+
+def rt_tigr_db_range_items(db: TigrDb, root: int, start: list[u8], has_start: bool,
+                            stop: list[u8], has_stop: bool, limit: int) -> list[TigrDbKV]:
+    """[start, stop) if both given; `limit < 0` means unbounded. Materialised (design 6.3:
+    "works today")."""
+    out: list[TigrDbKV] = []
+    if root == 0:
+        return out
+    cur: TigrDbCursor
+    if has_start:
+        cur = rt_tigr_db_cursor_seek(db, root, start)
+    else:
+        cur = rt_tigr_db_cursor_first(db, root)
+    count: int = 0
+    while rt_tigr_db_cursor_valid(db, cur):
+        if limit >= 0 and count >= limit:
+            return out
+        k: list[u8] = rt_tigr_db_cursor_key(db, cur)
+        if has_stop and not bytes_lt(k, stop):
+            return out
+        v: list[u8] = rt_tigr_db_cursor_value(db, cur)
+        out.append(TigrDbKV(k, v))
+        count += 1
+        if not rt_tigr_db_cursor_next(db, cur):
+            return out
+    return out
+
+def rt_tigr_db_prefix_items(db: TigrDb, root: int, prefix: list[u8], limit: int) -> list[TigrDbKV]:
+    out: list[TigrDbKV] = []
+    if root == 0:
+        return out
+    cur: TigrDbCursor = rt_tigr_db_cursor_seek(db, root, prefix)
+    count: int = 0
+    while rt_tigr_db_cursor_valid(db, cur):
+        if limit >= 0 and count >= limit:
+            return out
+        k: list[u8] = rt_tigr_db_cursor_key(db, cur)
+        if not rt_tigr_db_bytes_has_prefix(k, prefix):
+            return out
+        v: list[u8] = rt_tigr_db_cursor_value(db, cur)
+        out.append(TigrDbKV(k, v))
+        count += 1
+        if not rt_tigr_db_cursor_next(db, cur):
+            return out
+    return out
+
+def rt_tigr_db_first(db: TigrDb, root: int) -> TigrDbFirstLast:
+    empty: list[u8] = []
+    if root == 0:
+        return TigrDbFirstLast(False, empty, empty)
+    cur: TigrDbCursor = rt_tigr_db_cursor_first(db, root)
+    if not rt_tigr_db_cursor_valid(db, cur):
+        return TigrDbFirstLast(False, empty, empty)
+    return TigrDbFirstLast(True, rt_tigr_db_cursor_key(db, cur), rt_tigr_db_cursor_value(db, cur))
+
+def rt_tigr_db_last(db: TigrDb, root: int) -> TigrDbFirstLast:
+    empty: list[u8] = []
+    if root == 0:
+        return TigrDbFirstLast(False, empty, empty)
+    cur: TigrDbCursor = rt_tigr_db_cursor_last(db, root)
+    if not rt_tigr_db_cursor_valid(db, cur):
+        return TigrDbFirstLast(False, empty, empty)
+    return TigrDbFirstLast(True, rt_tigr_db_cursor_key(db, cur), rt_tigr_db_cursor_value(db, cur))
+
+# =========================================================================================
+# verify (design 4.4's invariant note, read-only subset for TDB-2): every page reachable from
+# the catalog and every table's tree has a valid checksum, a sane type, a depth not exceeding
+# its recorded height by more than one level, and is within [2, page_high_water); a repeated
+# page id in one tree's reachable set is reported as a cycle. The free-tree/allocator-wide
+# set-equality invariant (design 4.4's full statement) is TDB-5's job once the free tree
+# exists; this is its read-only, no-writer-yet subset.
+# =========================================================================================
+
+def rt_tigr_db_verify_seen(visited: list[int], page_id: int) -> bool:
+    i: int = 0
+    while i < len(visited):
+        if visited[i] == page_id:
+            return True
+        i += 1
+    return False
+
+def rt_tigr_db_verify_node(db: TigrDb, page_id: int, depth: int, max_height: int, label: str, visited: list[int]) -> bool:
+    if depth > max_height + 1 or depth > RT_TIGR_DB_MAX_DEPTH:
+        print("tigr_db.verify: " + label + ": depth " + str(depth) + " exceeds recorded height " + str(max_height) + " at page " + str(page_id))
+        return False
+    if rt_tigr_db_verify_seen(visited, page_id):
+        print("tigr_db.verify: " + label + ": cycle detected at page " + str(page_id))
+        return False
+    visited.append(page_id)
+    if page_id < 2 or page_id >= db.page_high_water:
+        print("tigr_db.verify: " + label + ": page " + str(page_id) + " out of bounds (high water " + str(db.page_high_water) + ")")
+        return False
+    buf: list[u8] = rt_tigr_db_read_page(db, page_id)
+    if not node_page_verify(db.crc_table, buf):
+        print("tigr_db.verify: " + label + ": page " + str(page_id) + ": CRC32C checksum mismatch")
+        return False
+    h = node_header_read(buf)
+    if h.ptype == NODE_LEAF:
+        return True
+    if h.ptype != NODE_BRANCH:
+        print("tigr_db.verify: " + label + ": page " + str(page_id) + ": unexpected page type " + str(h.ptype))
+        return False
+    cells: list[BranchCell] = branch_page_decode(buf)
+    ok: bool = True
+    i: int = 0
+    while i < len(cells):
+        if not rt_tigr_db_verify_node(db, cells[i].child, depth + 1, max_height, label, visited):
+            ok = False
+        i += 1
+    return ok
+
+def rt_tigr_db_verify_tree(db: TigrDb, root: int, height: int, label: str) -> bool:
+    if root == 0:
+        return True
+    visited: list[int] = []
+    return rt_tigr_db_verify_node(db, root, 0, height, label, visited)
+
+def rt_tigr_db_verify(path: str) -> bool:
+    if not rt_tigr_db_os_exists(path):
+        print("tigr_db.verify: '" + path + "': does not exist")
+        return False
+    db: TigrDb = rt_tigr_db_open_readonly(path)
+    ok: bool = rt_tigr_db_verify_tree(db, db.catalog_root, db.catalog_height, "<catalog>")
+    if db.catalog_root != 0:
+        empty: list[u8] = []
+        items: list[TigrDbKV] = rt_tigr_db_range_items(db, db.catalog_root, empty, False, empty, False, -1)
+        i: int = 0
+        while i < len(items):
+            name: str = codec_str_decode(items[i].key)
+            entry: CatalogEntry = catalog_entry_decode(items[i].value)
+            if entry.root != 0:
+                if not rt_tigr_db_verify_tree(db, entry.root, entry.height, name):
+                    ok = False
+            i += 1
+    rt_tigr_db_close(db)
+    return ok
+
+# =========================================================================================
+# dump: a small `tigr-db dump`-style text report (design 6.4).
+# =========================================================================================
+
+def rt_tigr_db_hex(b: list[u8]) -> str:
+    hex_chars: str = "0123456789abcdef"
+    out: str = ""
+    i: int = 0
+    while i < len(b):
+        v: int = int(b[i])
+        out = out + hex_chars[v // 16] + hex_chars[v % 16]
+        i += 1
+    return out
+
+def rt_tigr_db_dump(path: str) -> str:
+    db: TigrDb = rt_tigr_db_open_readonly(path)
+    out: str = "tigr-db dump: " + path + "\n"
+    out = out + "  format_version=" + str(FORMAT_VERSION) + " page_size=" + str(db.page_size) + " txn_id=" + str(db.txn_id) + " high_water=" + str(db.page_high_water) + "\n"
+    if db.catalog_root == 0:
+        out = out + "  (no tables)\n"
+    else:
+        empty: list[u8] = []
+        tables: list[TigrDbKV] = rt_tigr_db_range_items(db, db.catalog_root, empty, False, empty, False, -1)
+        i: int = 0
+        while i < len(tables):
+            name: str = codec_str_decode(tables[i].key)
+            entry: CatalogEntry = catalog_entry_decode(tables[i].value)
+            out = out + "  table '" + name + "': root=" + str(entry.root) + " height=" + str(entry.height) + " entries=" + str(entry.entries) + "\n"
+            rows: list[TigrDbKV] = []
+            if entry.root != 0:
+                rows = rt_tigr_db_range_items(db, entry.root, empty, False, empty, False, -1)
+            j: int = 0
+            while j < len(rows):
+                out = out + "    " + rt_tigr_db_hex(rows[j].key) + " -> " + rt_tigr_db_hex(rows[j].value) + "\n"
+                j += 1
+            i += 1
+    rt_tigr_db_close(db)
+    return out
+
+# =========================================================================================
+# Bulk builder (design section 9: explicitly in TDB-2's scope, "needs no COW or free tree").
+# One table per call for TDB-2's own fixture needs; the generic tree builder underneath
+# supports an arbitrary already-sorted, unique-key `TigrDbKV` list, so a future multi-table
+# bulk tool is a thin wrapper, not a rewrite.
+# =========================================================================================
+
+def rt_tigr_db_bulk_pack_leaves(table: list[u32], page_size: int, pairs: list[TigrDbKV],
+                                 txn_id: int, next_page_ref: list[int], free_pool: list[int],
+                                 pages_out: list[TigrDbPage]) -> TigrDbLevel:
+    leaf_ids: list[int] = []
+    leaf_first_keys: list[list[u8]] = []
+    cells: list[LeafCell] = []
+    cells_size: int = 0
+    budget: int = page_size - NODE_HEADER_SIZE
+    i: int = 0
+    n: int = len(pairs)
+    while i < n:
+        key: list[u8] = pairs[i].key
+        value: list[u8] = pairs[i].value
+        is_overflow: bool = len(value) > page_size // 4
+        cost: int = varint_size(len(key)) + varint_size(len(value)) + 1 + len(key)
+        if is_overflow:
+            cost = cost + 8
+        else:
+            cost = cost + len(value)
+        projected: int = cells_size + cost + (len(cells) + 1) * 2
+        if len(cells) > 0 and projected > budget:
+            pid: int = rt_tigr_db_alloc_page_id(next_page_ref, free_pool)
+            page: list[u8] = leaf_page_encode(table, page_size, txn_id, cells)
+            pages_out.append(TigrDbPage(pid, page))
+            leaf_ids.append(pid)
+            leaf_first_keys.append(cells[0].key)
+            cells = []
+            cells_size = 0
+        cell: LeafCell
+        if is_overflow:
+            pc: int = overflow_page_count_for(page_size, len(value))
+            first_pid: int = next_page_ref[0]
+            next_page_ref[0] = first_pid + pc
+            ovpages: list[list[u8]] = overflow_pages_encode(table, page_size, txn_id, value)
+            j: int = 0
+            while j < len(ovpages):
+                pages_out.append(TigrDbPage(first_pid + j, ovpages[j]))
+                j += 1
+            empty_val: list[u8] = []
+            cell = LeafCell(key, empty_val, True, len(value), first_pid, pc)
+        else:
+            cell = LeafCell(key, value, False, len(value), 0, 0)
+        cells.append(cell)
+        cells_size += cost
+        i += 1
+    pid2: int = rt_tigr_db_alloc_page_id(next_page_ref, free_pool)
+    page2: list[u8] = leaf_page_encode(table, page_size, txn_id, cells)
+    pages_out.append(TigrDbPage(pid2, page2))
+    leaf_ids.append(pid2)
+    if len(cells) > 0:
+        leaf_first_keys.append(cells[0].key)
+    else:
+        empty_key2: list[u8] = []
+        leaf_first_keys.append(empty_key2)
+    return TigrDbLevel(leaf_ids, leaf_first_keys)
+
+def rt_tigr_db_bulk_pack_branches(table: list[u32], page_size: int, level: TigrDbLevel,
+                                   txn_id: int, next_page_ref: list[int], free_pool: list[int],
+                                   pages_out: list[TigrDbPage]) -> TigrDbLevel:
+    child_ids: list[int] = level.ids
+    child_keys: list[list[u8]] = level.keys
+    node_ids: list[int] = []
+    node_keys: list[list[u8]] = []
+    cells: list[list[u8]] = []
+    cells_size: int = 0
+    group_first_key: list[u8] = []
+    budget: int = page_size - NODE_HEADER_SIZE
+    i: int = 0
+    n: int = len(child_ids)
+    while i < n:
+        raw_key: list[u8] = child_keys[i]
+        cost: int = 4 + varint_size(len(raw_key)) + len(raw_key)
+        projected: int = cells_size + cost + (len(cells) + 1) * 2
+        if len(cells) > 0 and projected > budget:
+            pid: int = rt_tigr_db_alloc_page_id(next_page_ref, free_pool)
+            page: list[u8] = slotted_page_encode(table, page_size, NODE_BRANCH, txn_id, cells)
+            pages_out.append(TigrDbPage(pid, page))
+            node_ids.append(pid)
+            node_keys.append(group_first_key)
+            cells = []
+            cells_size = 0
+        encoded: list[u8]
+        if len(cells) == 0:
+            group_first_key = raw_key
+            empty_key: list[u8] = []
+            encoded = branch_cell_encode_parts(child_ids[i], empty_key)
+        else:
+            # raw_key still belongs to the child level.
+            encoded = branch_cell_encode_parts(child_ids[i], raw_key)
+        cells_size += len(encoded)
+        cells.append(encoded)
+        i += 1
+    pid2: int = rt_tigr_db_alloc_page_id(next_page_ref, free_pool)
+    page2: list[u8] = slotted_page_encode(table, page_size, NODE_BRANCH, txn_id, cells)
+    pages_out.append(TigrDbPage(pid2, page2))
+    node_ids.append(pid2)
+    node_keys.append(group_first_key)
+    return TigrDbLevel(node_ids, node_keys)
+
+def rt_tigr_db_bulk_build_tree(table: list[u32], page_size: int, pairs: list[TigrDbKV],
+                                txn_id: int, next_page_ref: list[int], free_pool: list[int],
+                                pages_out: list[TigrDbPage]) -> tuple[int, int]:
+    """Sorted, unique-keyed `pairs` -> a tree, bottom-up, in one pass. Returns (root, height)
+    (a plain `tuple[int, int]`, fine: both elements are scalars). `pairs` may be empty
+    (produces a single empty leaf page as the whole tree, root height 0). `free_pool` (TDB-5):
+    a mutable LIFO of page ids already proven safe to reuse right now (see tigr_db_write.tg's
+    header); every single leaf/branch page allocated here prefers popping from it over bumping
+    `next_page_ref`. A multi-page overflow run always stays monotonic-only (see
+    `rt_tigr_db_bulk_pack_leaves`'s one overflow allocation site) -- reuse there would need
+    tracking contiguous free runs, deferred."""
+    level: TigrDbLevel = rt_tigr_db_bulk_pack_leaves(table, page_size, pairs, txn_id, next_page_ref, free_pool, pages_out)
+    height: int = 0
+    while len(level.ids) > 1:
+        level = rt_tigr_db_bulk_pack_branches(table, page_size, level, txn_id, next_page_ref, free_pool, pages_out)
+        height += 1
+    return level.ids[0], height
+
+def rt_tigr_db_bulk_build_file(path: str, page_size: int, table_name: str, pairs: list[TigrDbKV]) -> None:
+    """Writes a brand-new tigr-db file at `path` containing exactly one table, `table_name`,
+    with `pairs` (already sorted ascending by key, unique keys -- the caller's job, same as
+    any bulk-load tool). txn_id = 1; meta page 0 is left all-zero (invalid magic/checksum, so
+    recovery unambiguously picks page 1) and meta page 1 carries the real, valid commit."""
+    crc_table: list[u32] = crc32c_table()
+    next_page_ref: list[int] = [2]
+    no_reuse: list[int] = []
+    pages_out: list[TigrDbPage] = []
+    txn_id: int = 1
+    built: tuple[int, int] = rt_tigr_db_bulk_build_tree(crc_table, page_size, pairs, txn_id, next_page_ref, no_reuse, pages_out)
+    table_root: int = built[0]
+    table_height: int = built[1]
+    entry: CatalogEntry = CatalogEntry(table_root, table_height, len(pairs), CATALOG_CODEC_BYTES, CATALOG_CODEC_BYTES)
+    entry_key: list[u8] = codec_str_encode(table_name)
+    entry_value: list[u8] = catalog_entry_encode(entry)
+    catalog_pairs: list[TigrDbKV] = [TigrDbKV(entry_key, entry_value)]
+    built2: tuple[int, int] = rt_tigr_db_bulk_build_tree(crc_table, page_size, catalog_pairs, txn_id, next_page_ref, no_reuse, pages_out)
+    catalog_root: int = built2[0]
+    catalog_height: int = built2[1]
+    high_water: int = next_page_ref[0]
+    meta: MetaPage = MetaPage(FORMAT_VERSION, page_size, PAGE_ID_WIDTH, ENDIAN_LE, txn_id, catalog_root, catalog_height, 0, 0, high_water, 0)
+    meta_bytes: list[u8] = meta_encode(crc_table, meta)
+    if rt_tigr_db_os_exists(path):
+        rt_tigr_db_os_delete(path)
+    handle: int = rt_tigr_db_os_open(path)
+    rt_tigr_db_os_set_size(handle, high_water * page_size)
+    zero_page: list[u8] = bytearray(page_size)
+    rt_tigr_db_os_pwrite(handle, 0, zero_page)
+    rt_tigr_db_os_pwrite(handle, page_size, meta_bytes)
+    i: int = 0
+    while i < len(pages_out):
+        page_item: TigrDbPage = pages_out[i]
+        rt_tigr_db_os_pwrite(handle, page_item.page_id * page_size, page_item.data)
+        i += 1
+    rt_tigr_db_os_sync(handle)
+    rt_tigr_db_os_close(handle)

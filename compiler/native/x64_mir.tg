@@ -1,0 +1,1024 @@
+# compiler/native/x64_mir.tg
+#
+# The x86-64 machine IR of the optimising back end and the instruction
+# selection that produces it from SSA (ONO-0431).
+#
+# An `XmFn` is one function as a list of machine instructions over virtual
+# registers, blocks being consecutive ranges of that list in layout order:
+#
+#   instruction i   op[i], the virtual register it defines d[i] (-1 = none),
+#                   its operands a[i], b[i], c[i], a temporary t[i] that the
+#                   instruction needs in a register, imm[i] / aux[i], and for
+#                   calls and moves the list pool[arg_at[i] .. + arg_n[i]]
+#   operand         >= 0   a virtual register
+#                   -1     none
+#                   -2     undefined (a local that was never assigned)
+#                   <= -3  the constant consts[-3 - operand], which always
+#                          fits a sign-extended 32-bit immediate
+#   block k         instructions b_first[k] .. b_last[k]; successors b_s0[k]
+#                   (the jump target, or where a conditional branch goes when
+#                   its condition holds) and b_s1[k] (-1 = none)
+#
+# Register constraints are properties of the opcode, not extra instructions:
+# x64_regalloc.tg knows which registers an opcode destroys (a call: all
+# volatile registers; a division: rax and rdx; a variable shift: rcx, and
+# rax / rdx for the checked left shift) and keeps values that live across
+# it out of them; x64_emit.tg moves the operands into the fixed registers.
+# Block arguments become one parallel move (XM_PARMOVE) at the end of the
+# predecessor, which is always a block that ends in an unconditional jump.
+#
+# Selection is deliberately plain: a compare whose only use is the branch
+# of its own block becomes cmp + jcc; a zero test becomes test + jcc; small
+# constants are immediates; everything else is one machine instruction per
+# SSA instruction.
+#
+# Nothing runs at import time. Top-level names start with `xm_` / `XM_` / `Xm`.
+
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_R8, X64_R9
+from win_x64 import X64_CC_E, X64_CC_NE, X64_CC_L, X64_CC_GE, X64_CC_LE, X64_CC_G
+from ssa_ir import SSA_WADD64, SSA_WMUL64
+from ssa_ir import SsaFn, SSA_SO_READ, SSA_SO_WRITE
+from ssa_ir import SSA_NOP, SSA_CONST, SSA_SCONST, SSA_ARG, SSA_UNDEF, SSA_PARAM, SSA_GLOAD, SSA_GSTORE
+from ssa_ir import SSA_ADD, SSA_SUB, SSA_MUL, SSA_AND, SSA_OR, SSA_XOR, SSA_DIV, SSA_MOD, SSA_SHL, SSA_SHR
+from ssa_ir import SSA_NEG, SSA_NOT, SSA_BNOT, SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE
+from ssa_ir import SSA_LOAD, SSA_STORE, SSA_LOADB, SSA_NULLCHK, SSA_CALL, SSA_LISTGET, SSA_LISTSET
+from ssa_ir import SSA_FAIL, SSA_CHKU32, SSA_CHKSIGN, SSA_FNADDR, SSA_CALLI, SSA_JUMP, SSA_BR, SSA_RET
+from ssa_ir import SSA_INSTOF
+# --- ONO-0441: coverage ---
+from ssa_ir import SSA_WSHIFT, SSA_RLOAD, SSA_RSTORE, SSA_STACKOP, SSA_FBITS, SSA_FWORD
+from ssa_ir import SSA_FADD, SSA_FSUB, SSA_FMUL, SSA_FDIV, SSA_FCMP, SSA_ITOF, SSA_FCALL, SSA_T_F64
+# --- end ONO-0441 ---
+from ssa_ir import SSA_MULHI, SSA_BOUNDCHK, SSA_LOADX, SSA_STOREX, SSA_IDXFIX  # ONO-0441 (opt)
+
+XM_ENTRY: int = 1       # pool: pairs (register, parameter index): the incoming arguments
+XM_MOVI: int = 2        # d = imm (a constant that does not fit 32 bits)
+XM_LEASTR: int = 3      # d = address of string literal imm
+XM_LEAFN: int = 4       # d = address of the code at assembler label imm
+XM_GLOAD: int = 5       # d = global imm
+XM_GSTORE: int = 6      # global imm = a
+XM_ADD: int = 7         # d = a + b     traps on signed overflow (as XM_SUB, XM_IMUL, XM_NEG)
+XM_SUB: int = 8
+XM_IMUL: int = 9
+XM_AND: int = 10
+XM_OR: int = 11
+XM_XOR: int = 12
+XM_NEG: int = 13        # d = -a
+XM_NOT: int = 14        # d = ~a
+XM_BOOLNOT: int = 15    # d = (a == 0)
+XM_SETCC: int = 16      # d = (a cc b); imm = condition code
+XM_DIV: int = 17        # d = a // b    destroys rax, rdx; INT_MIN // -1 traps
+XM_MOD: int = 18        # d = a % b     destroys rax, rdx; INT_MIN % -1 is 0
+XM_SHL: int = 19        # d = a << b    checked; destroys rax, rcx, rdx unless b is a constant 0..63
+XM_SHR: int = 20        # d = a >> b    destroys rcx unless b is a constant >= 0
+XM_LOAD: int = 21       # d = [a + imm]
+XM_STORE: int = 22      # [a + imm] = b
+XM_LOADB: int = 23      # d = byte [a + b + imm]
+XM_NULLCHK: int = 24    # trap when a == 0
+XM_CALL: int = 25       # d = call label imm (pool: the arguments); destroys the volatile registers
+XM_CALLI: int = 26      # d = call the address a (pool: the arguments)
+XM_LISTGET: int = 27    # d = a[b], bounds-checked; t = temporary
+XM_LISTSET: int = 28    # a[b] = c, bounds-checked; t = temporary
+XM_FAIL: int = 29       # the run-time error with message a; does not return
+XM_CHKU32: int = 30     # trap unless 0 <= a < 2**32
+XM_CHKSIGN: int = 31    # trap when a < 0; imm = which message
+XM_INSTOF: int = 32     # d = a is not None and imm <= class id of a < imm + aux
+XM_PARMOVE: int = 33    # pool: pairs (destination register, source operand), all at once
+XM_JMP: int = 34        # to b_s0
+XM_CMPBR: int = 35      # cmp a, b; to b_s0 when cc imm holds, else to b_s1
+XM_TESTBR: int = 36     # to b_s0 when a != 0 (imm = X64_CC_NE) or a == 0 (X64_CC_E), else to b_s1
+XM_RET: int = 37        # return a
+# --- ONO-0441: coverage (38..79). A virtual register has a class (v_cls): 0 = a general
+# register, 1 = an XMM register (machine register numbers 16 + k for xmm k). Only the XM_F*
+# instructions define or read class-1 registers. ---
+XM_RLOAD: int = 38      # d = the word at RVA imm
+XM_RSTORE: int = 39     # the word at RVA imm = a
+XM_STACKOP: int = 40    # d = stack-code instruction imm of SsaBackend.so_* (pool: its operands); destroys what a call destroys
+XM_WSHIFT: int = 41     # d = a wrapping-shifted by b; imm = 0 u32 <<, 1 u32 >>, 2 u64 <<, 3 u64 >>; destroys rcx
+XM_FBITS: int = 42      # d (xmm) = the bits a
+XM_FWORD: int = 43      # d = the bits of a (xmm)
+XM_FADD: int = 44       # d = a + b (xmm)
+XM_FSUB: int = 45
+XM_FMUL: int = 46
+XM_FDIV: int = 47       # traps when b is +0.0 or -0.0
+XM_FCMP: int = 48       # d = a pred b (xmm operands, bool result); imm = 0 eq, 1 ne, 2 lt, 3 le, 4 gt, 5 ge
+XM_ITOF: int = 49       # d (xmm) = the int a as a double
+XM_FCALL: int = 50      # d (xmm) = C function slot imm of TargetEnv.fl (a in xmm0); destroys what a call destroys
+# Checked raw-memory access. `a` is the address, `b` is the value for a write,
+# and `imm` indexes the width and trap message in SsaBackend.so_*.
+XM_MEM_ACCESS: int = 51
+# --- end ONO-0441 ---
+# --- ONO-0441 (opt): machine instructions of the optimisation passes (numbers from 80) ---
+XM_MULHI: int = 80      # d = high 64 bits of a * b (signed); destroys rax, rdx
+XM_BOUNDCHK: int = 81   # trap ("index out of range") unless 0 <= a < b, one unsigned compare
+XM_LOADX: int = 82      # d = [a + 8 * b]
+XM_STOREX: int = 83     # [a + 8 * b] = c; t = temporary
+XM_IDXFIX: int = 84     # d = a when a >= 0, else a + b
+# aux = 1 on XM_ADD / XM_SUB / XM_IMUL / XM_NEG / XM_SHL: no overflow test (proven by ssa_range.tg)
+# --- end ONO-0441 (opt) ---
+
+XM_NONE: int = -1
+XM_UNDEF: int = -2
+
+class XmFn:
+    """One function in machine IR, and (filled by x64_regalloc.tg) where
+    every virtual register lives."""
+
+    name: str
+    arity: int
+    op: list[int]
+    d: list[int]
+    a: list[int]
+    b: list[int]
+    c: list[int]
+    t: list[int]
+    imm: list[int]
+    aux: list[int]
+    arg_at: list[int]
+    arg_n: list[int]
+    pool: list[int]
+    consts: list[int]
+    b_first: list[int]
+    b_last: list[int]
+    b_s0: list[int]
+    b_s1: list[int]
+    b_ssa: list[int]
+    b_hot: list[int]      # ONO-0441 (opt): loops around the block (SsaFn.b_hot); empty = the allocator counts backward jumps
+    # Per virtual register.
+    v_must: list[int]     # 1 = lives inside one instruction and needs a register
+    v_hint: list[int]     # preferred machine register, or -1
+    v_like: list[int]     # a virtual register whose register it would like to share, or -1
+    v_home: list[int]     # parameter index when the register is an incoming argument, else -1
+    v_reg: list[int]      # allocation: machine register, or -1 = in memory
+    v_disp: list[int]     # allocation: rbp displacement of its slot when in memory
+    v_start: list[int]
+    v_end: list[int]
+    v_weight: list[int]
+    v_cls: list[int]      # ONO-0441: 0 = general register, 1 = XMM register
+    # --- ONO-0441 (alloc): what x64_regalloc.tg did besides the scan ---
+    v_split: list[int]    # the virtual register this one was split from (it is that value inside one loop), or -1
+    alloc_off: int        # switches: 1 = no splitting, 2 = no coalescing, 4 = no shared frame slots, 8 = no refill
+    n_refill: int         # values that got a register after the scan (one nobody held during their life)
+    n_coal: int           # pairs of parallel moves whose two sides became one virtual register
+    n_remat: int          # ONO-OPT-REMAT: values recomputed at each use instead of a spill slot
+    sp_new: list[int]     # the splits: new register, the register it was split from, head block of the loop
+    sp_old: list[int]
+    sp_blk: list[int]
+    # --- end ONO-0441 (alloc) ---
+    saved: list[int]      # callee-saved registers the function uses, in save order
+    slots: int
+    max_args: int
+    has_call: int
+    is_top: int           # ONO-0466: 1 = the module-level code (no depth counter, as in win_cg_body)
+    error: str
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.arity = 0
+        self.op = []
+        self.d = []
+        self.a = []
+        self.b = []
+        self.c = []
+        self.t = []
+        self.imm = []
+        self.aux = []
+        self.arg_at = []
+        self.arg_n = []
+        self.pool = []
+        self.consts = []
+        self.b_first = []
+        self.b_last = []
+        self.b_s0 = []
+        self.b_s1 = []
+        self.b_ssa = []
+        self.b_hot = []  # ONO-0441 (opt)
+        self.v_must = []
+        self.v_hint = []
+        self.v_like = []
+        self.v_home = []
+        self.v_reg = []
+        self.v_disp = []
+        self.v_start = []
+        self.v_end = []
+        self.v_weight = []
+        self.v_cls = []
+        # --- ONO-0441 (alloc) ---
+        self.v_split = []
+        self.alloc_off = 0
+        self.n_coal = 0
+        self.n_refill = 0
+        self.n_remat = 0
+        self.sp_new = []
+        self.sp_old = []
+        self.sp_blk = []
+        # --- end ONO-0441 (alloc) ---
+        self.saved = []
+        self.slots = 0
+        self.max_args = 0
+        self.has_call = 0
+        self.is_top = 0  # ONO-0466
+        self.error = ""
+
+def xm_new_vreg(m: XmFn) -> int:
+    m.v_must.append(0)
+    m.v_hint.append(-1)
+    m.v_like.append(-1)
+    m.v_home.append(-1)
+    m.v_reg.append(-1)
+    m.v_disp.append(0)
+    m.v_start.append(0)
+    m.v_end.append(-1)
+    m.v_weight.append(0)
+    m.v_cls.append(0)
+    m.v_split.append(-1)  # ONO-0441 (alloc)
+    return len(m.v_must) - 1
+
+def xm_const(m: XmFn, value: int) -> int:
+    """The operand for the 32-bit constant `value`."""
+    m.consts.append(value)
+    return -2 - len(m.consts)
+
+def xm_const_value(m: XmFn, opnd: int) -> int:
+    """Value of a constant operand (0 for the undefined operand)."""
+    if opnd == XM_UNDEF:
+        return 0
+    return m.consts[-3 - opnd]
+
+def xm_ins(m: XmFn, op: int, d: int, a: int, b: int, c: int, imm: int) -> int:
+    m.op.append(op)
+    m.d.append(d)
+    m.a.append(a)
+    m.b.append(b)
+    m.c.append(c)
+    m.t.append(-1)
+    m.imm.append(imm)
+    m.aux.append(0)
+    m.arg_at.append(len(m.pool))
+    m.arg_n.append(0)
+    return len(m.op) - 1
+
+def xm_add_arg(m: XmFn, i: int, v: int) -> None:
+    m.pool.append(v)
+    m.arg_n[i] = m.arg_n[i] + 1
+
+def xm_arg_reg(j: int) -> int:
+    """Machine register of argument `j` (0..3) in the Windows x64 convention."""
+    if j == 0:
+        return X64_RCX
+    if j == 1:
+        return X64_RDX
+    if j == 2:
+        return X64_R8
+    return X64_R9
+
+def xm_fits32(v: int) -> bool:
+    return v >= -2147483648 and v <= 2147483647
+
+def xm_shift_is_plain(m: XmFn, i: int) -> bool:
+    """True when shift `i` (XM_SHL / XM_SHR) has a constant count that
+    needs no fixed register: `>>` by a count >= 0, `<<` of a register or
+    slot by 0..63. The register allocator and the emitter both ask here."""
+    y: int = m.b[i]
+    if y > -3:
+        return False
+    count: int = xm_const_value(m, y)
+    if m.op[i] == XM_SHR:
+        return count >= 0
+    return count >= 0 and count <= 63 and m.a[i] >= 0
+
+# --------------------------------------------------------------- selection
+
+class XmSel:
+    """Selection state: SSA value -> virtual register, use counts, SSA
+    block -> machine block, and the compares fused into their branch."""
+
+    vmap: list[int]
+    uses: list[int]
+    bmap: list[int]
+    fused: list[int]
+
+    def __init__(self) -> None:
+        self.vmap = []
+        self.uses = []
+        self.bmap = []
+        self.fused = []
+
+def xm_vreg(m: XmFn, s: XmSel, v: int) -> int:
+    """The virtual register of SSA value `v`."""
+    if s.vmap[v] < 0:
+        s.vmap[v] = xm_new_vreg(m)
+    return s.vmap[v]
+
+def xm_opnd(m: XmFn, s: XmSel, f: SsaFn, v: int) -> int:
+    """The machine operand for a use of SSA value `v`."""
+    o: int = f.op[v]
+    if o == SSA_CONST:
+        if xm_fits32(f.imm[v]):
+            return xm_const(m, f.imm[v])
+    elif o == SSA_UNDEF:
+        return XM_UNDEF
+    if f.ty[v] == SSA_T_F64 and m.error == "":
+        # ONO-0441: cannot happen (ssa_build.tg turns a float into its bits first).
+        m.error = "an f64 value where a word is expected"
+    return xm_vreg(m, s, v)
+
+# --- ONO-0441: floats ---
+def xm_fopnd(m: XmFn, s: XmSel, f: SsaFn, v: int) -> int:
+    """The machine operand for a use of the f64 value `v`: always a class-1 register."""
+    if f.ty[v] != SSA_T_F64 and m.error == "":
+        m.error = "a word where an f64 value is expected"
+    r: int = xm_vreg(m, s, v)
+    m.v_cls[r] = 1
+    return r
+
+def xm_sel_cover(m: XmFn, s: XmSel, f: SsaFn, i: int, so_kind: list[int]) -> bool:
+    """Machine code for the SSA instructions 44..79 (and SSA_WSHIFT). False for another."""
+    op: int = f.op[i]
+    at: int = f.arg_at[i]
+    if op == SSA_RLOAD:
+        xm_ins(m, XM_RLOAD, xm_vreg(m, s, i), -1, -1, -1, f.imm[i])
+    elif op == SSA_RSTORE:
+        xm_ins(m, XM_RSTORE, -1, xm_opnd(m, s, f, f.pool[at]), -1, -1, f.imm[i])
+    elif op == SSA_STACKOP:
+        d: int = -1
+        if s.uses[i] > 0:
+            d = xm_vreg(m, s, i)
+        slot: int = f.imm[i]
+        kind: int = so_kind[slot]
+        if kind == SSA_SO_READ or kind == SSA_SO_WRITE:
+            addr: int = xm_opnd(m, s, f, f.pool[at])
+            value: int = XM_NONE
+            if kind == SSA_SO_WRITE:
+                value = xm_opnd(m, s, f, f.pool[at + 1])
+            access: int = xm_ins(m, XM_MEM_ACCESS, d, addr, value, -1, slot)
+            if kind == SSA_SO_WRITE:
+                # Needed when neither operand is in a register.
+                m.t[access] = xm_new_vreg(m)
+                m.v_must[m.t[access]] = 1
+        else:
+            so: int = xm_ins(m, XM_STACKOP, d, -1, -1, -1, slot)
+            k: int = 0
+            while k < f.arg_n[i]:
+                xm_add_arg(m, so, xm_opnd(m, s, f, f.pool[at + k]))
+                k += 1
+            m.has_call = 1
+    elif op == SSA_WSHIFT:
+        wx: int = xm_opnd(m, s, f, f.pool[at])
+        wy: int = xm_opnd(m, s, f, f.pool[at + 1])
+        xm_ins(m, XM_WSHIFT, xm_vreg(m, s, i), wx, wy, -1, f.imm[i])
+        xm_hint(m, wy, X64_RCX)
+    elif op == SSA_FBITS:
+        bx: int = xm_opnd(m, s, f, f.pool[at])
+        xm_ins(m, XM_FBITS, xm_fopnd(m, s, f, i), bx, -1, -1, 0)
+    elif op == SSA_FWORD:
+        fw: int = xm_fopnd(m, s, f, f.pool[at])
+        xm_ins(m, XM_FWORD, xm_vreg(m, s, i), fw, -1, -1, 0)
+    elif op >= SSA_FADD and op <= SSA_FDIV:
+        fx: int = xm_fopnd(m, s, f, f.pool[at])
+        fy: int = xm_fopnd(m, s, f, f.pool[at + 1])
+        fd: int = xm_fopnd(m, s, f, i)
+        xm_ins(m, XM_FADD + (op - SSA_FADD), fd, fx, fy, -1, 0)
+        xm_like(m, fd, fx)
+    elif op == SSA_FCMP:
+        cx: int = xm_fopnd(m, s, f, f.pool[at])
+        cy: int = xm_fopnd(m, s, f, f.pool[at + 1])
+        xm_ins(m, XM_FCMP, xm_vreg(m, s, i), cx, cy, -1, f.imm[i])
+    elif op == SSA_ITOF:
+        ix: int = xm_opnd(m, s, f, f.pool[at])
+        xm_ins(m, XM_ITOF, xm_fopnd(m, s, f, i), ix, -1, -1, 0)
+    elif op == SSA_FCALL:
+        ax: int = xm_fopnd(m, s, f, f.pool[at])
+        ad: int = xm_fopnd(m, s, f, i)
+        xm_ins(m, XM_FCALL, ad, ax, -1, -1, f.imm[i])
+        xm_hint(m, ax, 16)
+        xm_hint(m, ad, 16)
+        m.has_call = 1
+    else:
+        return False
+    return True
+# --- end ONO-0441 ---
+
+def xm_hint(m: XmFn, opnd: int, reg: int) -> None:
+    if opnd >= 0 and m.v_hint[opnd] < 0:
+        m.v_hint[opnd] = reg
+
+def xm_like(m: XmFn, opnd: int, other: int) -> None:
+    if opnd >= 0 and other >= 0 and m.v_like[opnd] < 0:
+        m.v_like[opnd] = other
+
+def xm_cc(op: int) -> int:
+    if op == SSA_EQ:
+        return X64_CC_E
+    if op == SSA_NE:
+        return X64_CC_NE
+    if op == SSA_LT:
+        return X64_CC_L
+    if op == SSA_LE:
+        return X64_CC_LE
+    if op == SSA_GT:
+        return X64_CC_G
+    return X64_CC_GE
+
+def xm_cc_swapped(cc: int) -> int:
+    """The condition for the operands in the other order."""
+    if cc == X64_CC_L:
+        return X64_CC_G
+    if cc == X64_CC_G:
+        return X64_CC_L
+    if cc == X64_CC_LE:
+        return X64_CC_GE
+    if cc == X64_CC_GE:
+        return X64_CC_LE
+    return cc
+
+def xm_sel_compare(m: XmFn, s: XmSel, f: SsaFn, i: int, op: int, d: int) -> int:
+    """cmp a, b for SSA compare `i` as XM_SETCC (d >= 0) or XM_CMPBR; a
+    constant goes to the right-hand side."""
+    x: int = xm_opnd(m, s, f, f.pool[f.arg_at[i]])
+    y: int = xm_opnd(m, s, f, f.pool[f.arg_at[i] + 1])
+    cc: int = xm_cc(f.op[i])
+    if x < 0 and y >= 0:
+        swap: int = x
+        x = y
+        y = swap
+        cc = xm_cc_swapped(cc)
+    return xm_ins(m, op, d, x, y, -1, cc)
+
+def xm_sel_binary(m: XmFn, s: XmSel, f: SsaFn, i: int, op: int, commutative: bool) -> None:
+    x: int = xm_opnd(m, s, f, f.pool[f.arg_at[i]])
+    y: int = xm_opnd(m, s, f, f.pool[f.arg_at[i] + 1])
+    if commutative and x < 0 and y >= 0:
+        swap: int = x
+        x = y
+        y = swap
+    d: int = xm_vreg(m, s, i)
+    made: int = xm_ins(m, op, d, x, y, -1, 0)
+    m.aux[made] = f.aux[i]  # ONO-0441 (opt): 1 = no overflow test
+    if f.op[i] == SSA_WADD64 or f.op[i] == SSA_WMUL64:
+        m.aux[made] = 1
+    xm_like(m, d, x)
+
+def xm_parse_kind(callee: str) -> int:
+    """K of `rt.alloc#K` (ONO-0481)."""
+    v: int = 0
+    k: int = 9
+    while k < len(callee):
+        v = v * 10 + (ord(callee[k]) - 48)
+        k += 1
+    return v
+
+def xm_sel_call(m: XmFn, s: XmSel, f: SsaFn, i: int, op: int, first: int) -> None:
+    """A call whose arguments are operands first.. of SSA instruction `i`."""
+    d: int = -1
+    if s.uses[i] > 0:
+        d = xm_vreg(m, s, i)
+        xm_hint(m, d, X64_RAX)
+    target: int = -1
+    if op == XM_CALLI:
+        target = xm_opnd(m, s, f, f.pool[f.arg_at[i]])
+    c: int = xm_ins(m, op, d, target, -1, -1, f.imm[i])
+    # --- ONO-0481: the --mem-stats kind of an allocation (ssa_b_alloc names it `rt.alloc#K`) ---
+    if op == XM_CALL and f.aux[i] >= 0 and f.aux[i] < len(f.names):
+        callee: str = f.names[f.aux[i]]
+        if len(callee) > 9 and callee[0:9] == "rt.alloc#":
+            m.aux[c] = xm_parse_kind(callee) + 1
+    # --- end ONO-0481 ---
+    n: int = f.arg_n[i]
+    k: int = first
+    while k < n:
+        x: int = xm_opnd(m, s, f, f.pool[f.arg_at[i] + k])
+        xm_add_arg(m, c, x)
+        if k - first < 4:
+            xm_hint(m, x, xm_arg_reg(k - first))
+        k += 1
+    if n - first > m.max_args:
+        m.max_args = n - first
+    m.has_call = 1
+
+def xm_sel_jump(m: XmFn, s: XmSel, f: SsaFn, i: int, bi: int) -> None:
+    """`jump b(args)`: the parallel move of the arguments, then the jump."""
+    target: int = f.imm[i]
+    np: int = f.b_np[target]
+    pat: int = f.b_pat[target]
+    pm: int = -1
+    k: int = 0
+    while k < np:
+        p: int = f.bparams[pat + k]
+        if p >= 0:
+            src: int = XM_UNDEF
+            if f.ty[p] == SSA_T_F64:
+                # ONO-0441: an f64 parameter (ssa_float.tg): XMM register to XMM register.
+                src = xm_fopnd(m, s, f, f.pool[f.arg_at[i] + k])
+                xm_fopnd(m, s, f, p)
+            else:
+                src = xm_opnd(m, s, f, f.pool[f.arg_at[i] + k])
+            if src != XM_UNDEF:
+                dst: int = xm_vreg(m, s, p)
+                if pm < 0:
+                    pm = xm_ins(m, XM_PARMOVE, -1, -1, -1, -1, 0)
+                xm_add_arg(m, pm, dst)
+                xm_add_arg(m, pm, src)
+                xm_like(m, dst, src)
+                xm_like(m, src, dst)
+        k += 1
+    xm_ins(m, XM_JMP, -1, -1, -1, -1, 0)
+    m.b_s0[bi] = s.bmap[target]
+
+def xm_sel_branch(m: XmFn, s: XmSel, f: SsaFn, i: int, bi: int) -> None:
+    """`br cond, yes, no`."""
+    cond: int = f.pool[f.arg_at[i]]
+    yes: int = s.bmap[f.imm[i]]
+    no: int = s.bmap[f.aux[i]]
+    co: int = f.op[cond]
+    if co == SSA_CONST:
+        xm_ins(m, XM_JMP, -1, -1, -1, -1, 0)
+        if f.imm[cond] != 0:
+            m.b_s0[bi] = yes
+        else:
+            m.b_s0[bi] = no
+        return
+    m.b_s0[bi] = yes
+    m.b_s1[bi] = no
+    if s.fused[cond] != 0:
+        xm_sel_compare(m, s, f, cond, XM_CMPBR, -1)
+        return
+    xm_ins(m, XM_TESTBR, -1, xm_opnd(m, s, f, cond), -1, -1, X64_CC_NE)
+
+def xm_sel_ins(m: XmFn, s: XmSel, f: SsaFn, i: int, bi: int, so_kind: list[int]) -> None:
+    """Machine code for SSA instruction `i` of machine block `bi`."""
+    op: int = f.op[i]
+    at: int = f.arg_at[i]
+    if op == SSA_NOP or op == SSA_PARAM or op == SSA_ARG or op == SSA_UNDEF:
+        return
+    if op == SSA_CONST:
+        if not xm_fits32(f.imm[i]):
+            xm_ins(m, XM_MOVI, xm_vreg(m, s, i), -1, -1, -1, f.imm[i])
+    elif op == SSA_LOAD:
+        base: int = xm_opnd(m, s, f, f.pool[at])
+        xm_ins(m, XM_LOAD, xm_vreg(m, s, i), base, -1, -1, f.imm[i])
+    elif op == SSA_NULLCHK:
+        xm_ins(m, XM_NULLCHK, -1, xm_opnd(m, s, f, f.pool[at]), -1, -1, 0)
+    elif op == SSA_CALL:
+        xm_sel_call(m, s, f, i, XM_CALL, 0)
+    elif op == SSA_SCONST:
+        xm_ins(m, XM_LEASTR, xm_vreg(m, s, i), -1, -1, -1, f.imm[i])
+    elif op == SSA_JUMP:
+        xm_sel_jump(m, s, f, i, bi)
+    elif op == SSA_BR:
+        xm_sel_branch(m, s, f, i, bi)
+    elif op == SSA_RET:
+        r: int = xm_opnd(m, s, f, f.pool[at])
+        xm_ins(m, XM_RET, -1, r, -1, -1, 0)
+        xm_hint(m, r, X64_RAX)
+    elif op == SSA_GLOAD:
+        xm_ins(m, XM_GLOAD, xm_vreg(m, s, i), -1, -1, -1, f.imm[i])
+    elif op == SSA_STORE:
+        sb: int = xm_opnd(m, s, f, f.pool[at])
+        sv: int = xm_opnd(m, s, f, f.pool[at + 1])
+        xm_ins(m, XM_STORE, -1, sb, sv, -1, f.imm[i])
+    elif op == SSA_LISTGET:
+        lg: int = xm_ins(m, XM_LISTGET, -1, xm_opnd(m, s, f, f.pool[at]), xm_opnd(m, s, f, f.pool[at + 1]), -1, 0)
+        m.d[lg] = xm_vreg(m, s, i)
+        m.t[lg] = xm_new_vreg(m)
+        m.v_must[m.t[lg]] = 1
+    elif op == SSA_LISTSET:
+        ls: int = xm_ins(m, XM_LISTSET, -1, xm_opnd(m, s, f, f.pool[at]), xm_opnd(m, s, f, f.pool[at + 1]), xm_opnd(m, s, f, f.pool[at + 2]), 0)
+        m.t[ls] = xm_new_vreg(m)
+        m.v_must[m.t[ls]] = 1
+    elif op >= SSA_EQ and op <= SSA_GE:
+        if s.fused[i] == 0:
+            xm_sel_compare(m, s, f, i, XM_SETCC, xm_vreg(m, s, i))
+    elif op == SSA_ADD or op == SSA_WADD64:
+        xm_sel_binary(m, s, f, i, XM_ADD, True)
+    elif op == SSA_SUB:
+        xm_sel_binary(m, s, f, i, XM_SUB, False)
+    elif op == SSA_MUL or op == SSA_WMUL64:
+        xm_sel_binary(m, s, f, i, XM_IMUL, True)
+    elif op == SSA_AND:
+        xm_sel_binary(m, s, f, i, XM_AND, True)
+    elif op == SSA_OR:
+        xm_sel_binary(m, s, f, i, XM_OR, True)
+    elif op == SSA_XOR:
+        xm_sel_binary(m, s, f, i, XM_XOR, True)
+    elif op == SSA_DIV or op == SSA_MOD:
+        dx: int = xm_opnd(m, s, f, f.pool[at])
+        dy: int = xm_opnd(m, s, f, f.pool[at + 1])
+        dd: int = xm_vreg(m, s, i)
+        if op == SSA_DIV:
+            xm_ins(m, XM_DIV, dd, dx, dy, -1, 0)
+            xm_hint(m, dd, X64_RAX)
+        else:
+            xm_ins(m, XM_MOD, dd, dx, dy, -1, 0)
+            xm_hint(m, dd, X64_RDX)
+        m.aux[len(m.op) - 1] = f.aux[i]  # ONO-0441 (opt): 1 = try the 32-bit division first (ssa_div.tg);
+        # 2 = both operands range-proven safe for it already, skip that check (ONO-OPT-DIV32, ssa_range.tg)
+        xm_hint(m, dx, X64_RAX)
+    elif op == SSA_SHL or op == SSA_SHR:
+        hx: int = xm_opnd(m, s, f, f.pool[at])
+        hy: int = xm_opnd(m, s, f, f.pool[at + 1])
+        hd: int = xm_vreg(m, s, i)
+        if op == SSA_SHL:
+            shl: int = xm_ins(m, XM_SHL, hd, hx, hy, -1, 0)
+            m.aux[shl] = f.aux[i]  # ONO-0441 (opt)
+        else:
+            xm_ins(m, XM_SHR, hd, hx, hy, -1, 0)
+            xm_like(m, hd, hx)
+        xm_hint(m, hy, X64_RCX)
+    elif op == SSA_NEG or op == SSA_NOT or op == SSA_BNOT:
+        ux: int = xm_opnd(m, s, f, f.pool[at])
+        ud: int = xm_vreg(m, s, i)
+        if op == SSA_NEG:
+            neg: int = xm_ins(m, XM_NEG, ud, ux, -1, -1, 0)
+            m.aux[neg] = f.aux[i]  # ONO-0441 (opt)
+        elif op == SSA_NOT:
+            xm_ins(m, XM_NOT, ud, ux, -1, -1, 0)
+        else:
+            xm_ins(m, XM_BOOLNOT, ud, ux, -1, -1, 0)
+        xm_like(m, ud, ux)
+    elif op == SSA_GSTORE:
+        xm_ins(m, XM_GSTORE, -1, xm_opnd(m, s, f, f.pool[at]), -1, -1, f.imm[i])
+    elif op == SSA_LOADB:
+        bx: int = xm_opnd(m, s, f, f.pool[at])
+        by: int = xm_opnd(m, s, f, f.pool[at + 1])
+        xm_ins(m, XM_LOADB, xm_vreg(m, s, i), bx, by, -1, f.imm[i])
+    elif op == SSA_FAIL:
+        xm_ins(m, XM_FAIL, -1, xm_opnd(m, s, f, f.pool[at]), -1, -1, 0)
+    elif op == SSA_CHKU32:
+        xm_ins(m, XM_CHKU32, -1, xm_opnd(m, s, f, f.pool[at]), -1, -1, 0)
+    elif op == SSA_CHKSIGN:
+        xm_ins(m, XM_CHKSIGN, -1, xm_opnd(m, s, f, f.pool[at]), -1, -1, f.imm[i])
+    elif op == SSA_FNADDR:
+        xm_ins(m, XM_LEAFN, xm_vreg(m, s, i), -1, -1, -1, f.imm[i])
+    elif op == SSA_CALLI:
+        xm_sel_call(m, s, f, i, XM_CALLI, 1)
+    elif op == SSA_INSTOF:
+        io: int = xm_ins(m, XM_INSTOF, xm_vreg(m, s, i), xm_opnd(m, s, f, f.pool[at]), -1, -1, f.imm[i])
+        m.aux[io] = f.aux[i]
+    elif xm_sel_cover(m, s, f, i, so_kind):  # ONO-0441
+        pass
+    elif xm_sel_opt(m, s, f, i):  # ONO-0441 (opt)
+        pass
+    else:
+        if m.error == "":
+            m.error = "no machine instruction for SSA opcode " + str(op)
+
+# --- ONO-0441 (opt): selection of the instructions the optimisation passes make ---
+def xm_sel_opt(m: XmFn, s: XmSel, f: SsaFn, i: int) -> bool:
+    op: int = f.op[i]
+    at: int = f.arg_at[i]
+    if op == SSA_MULHI:
+        x: int = xm_opnd(m, s, f, f.pool[at])
+        y: int = xm_opnd(m, s, f, f.pool[at + 1])
+        d: int = xm_vreg(m, s, i)
+        xm_ins(m, XM_MULHI, d, x, y, -1, 0)
+        xm_hint(m, d, X64_RDX)
+        xm_hint(m, x, X64_RAX)
+    elif op == SSA_BOUNDCHK:
+        xm_ins(m, XM_BOUNDCHK, -1, xm_opnd(m, s, f, f.pool[at]), xm_opnd(m, s, f, f.pool[at + 1]), -1, 0)
+    elif op == SSA_LOADX:
+        xm_ins(m, XM_LOADX, xm_vreg(m, s, i), xm_opnd(m, s, f, f.pool[at]), xm_opnd(m, s, f, f.pool[at + 1]), -1, 0)
+    elif op == SSA_STOREX:
+        sx: int = xm_ins(m, XM_STOREX, -1, xm_opnd(m, s, f, f.pool[at]), xm_opnd(m, s, f, f.pool[at + 1]), xm_opnd(m, s, f, f.pool[at + 2]), 0)
+        m.t[sx] = xm_new_vreg(m)
+        m.v_must[m.t[sx]] = 1
+    elif op == SSA_IDXFIX:
+        fx: int = xm_opnd(m, s, f, f.pool[at])
+        fd: int = xm_vreg(m, s, i)
+        xm_ins(m, XM_IDXFIX, fd, fx, xm_opnd(m, s, f, f.pool[at + 1]), -1, 0)
+        xm_like(m, fd, fx)
+    else:
+        return False
+    return True
+# --- end ONO-0441 (opt) ---
+
+def xm_select(m: XmFn, f: SsaFn, so_kind: list[int]) -> None:
+    """Fills `m` from optimised SSA function `f`, using `so_kind` to classify embedded operations."""
+    m.name = f.name
+    m.arity = f.arity
+    s: XmSel = XmSel()
+    n: int = len(f.op)
+    k: int = 0
+    while k < n:
+        s.vmap.append(-1)
+        s.uses.append(0)
+        s.fused.append(0)
+        k += 1
+    k = 0
+    while k < len(f.b_head):
+        s.bmap.append(-1)
+        k += 1
+    nb: int = len(f.order)
+    bi: int = 0
+    while bi < nb:
+        s.bmap[f.order[bi]] = bi
+        bi += 1
+    # Use counts. An argument of a jump counts when its parameter is alive.
+    bi = 0
+    while bi < nb:
+        i: int = f.b_head[f.order[bi]]
+        while i >= 0:
+            op: int = f.op[i]
+            if op == SSA_JUMP:
+                target: int = f.imm[i]
+                j: int = 0
+                while j < f.b_np[target]:
+                    if f.bparams[f.b_pat[target] + j] >= 0:
+                        v: int = f.pool[f.arg_at[i] + j]
+                        s.uses[v] = s.uses[v] + 1
+                    j += 1
+            elif op != SSA_NOP:
+                j2: int = 0
+                while j2 < f.arg_n[i]:
+                    v2: int = f.pool[f.arg_at[i] + j2]
+                    s.uses[v2] = s.uses[v2] + 1
+                    j2 += 1
+            i = f.nxt[i]
+        bi += 1
+    # A compare used only by the branch that ends its own block is fused.
+    bi = 0
+    while bi < nb:
+        b: int = f.order[bi]
+        t: int = f.b_tail[b]
+        if t >= 0 and f.op[t] == SSA_BR:
+            cond: int = f.pool[f.arg_at[t]]
+            if f.op[cond] >= SSA_EQ and f.op[cond] <= SSA_GE and s.uses[cond] == 1 and f.blk[cond] == b:
+                s.fused[cond] = 1
+        bi += 1
+
+    bi = 0
+    while bi < nb:
+        b2: int = f.order[bi]
+        m.b_first.append(len(m.op))
+        m.b_last.append(-1)
+        m.b_s0.append(-1)
+        m.b_s1.append(-1)
+        m.b_ssa.append(b2)
+        if bi == 0:
+            # The incoming arguments that are used, as one parallel definition.
+            entry: int = xm_ins(m, XM_ENTRY, -1, -1, -1, -1, 0)
+            a: int = f.b_head[b2]
+            while a >= 0:
+                if f.op[a] == SSA_ARG and s.uses[a] > 0:
+                    r: int = xm_vreg(m, s, a)
+                    xm_add_arg(m, entry, r)
+                    xm_add_arg(m, entry, f.imm[a])
+                    m.v_home[r] = f.imm[a]
+                    if f.imm[a] < 4:
+                        xm_hint(m, r, xm_arg_reg(f.imm[a]))
+                a = f.nxt[a]
+        i2: int = f.b_head[b2]
+        while i2 >= 0:
+            xm_sel_ins(m, s, f, i2, bi, so_kind)
+            i2 = f.nxt[i2]
+        m.b_last[bi] = len(m.op) - 1
+        bi += 1
+
+# ------------------------------------------------------------------- dump
+
+def xm_op_name(op: int) -> str:
+    if op == XM_ENTRY:
+        return "entry"
+    if op == XM_MOVI:
+        return "movi"
+    if op == XM_LEASTR:
+        return "lea_str"
+    if op == XM_LEAFN:
+        return "lea_fn"
+    if op == XM_GLOAD:
+        return "gload"
+    if op == XM_GSTORE:
+        return "gstore"
+    if op == XM_ADD:
+        return "add"
+    if op == XM_SUB:
+        return "sub"
+    if op == XM_IMUL:
+        return "imul"
+    if op == XM_AND:
+        return "and"
+    if op == XM_OR:
+        return "or"
+    if op == XM_XOR:
+        return "xor"
+    if op == XM_NEG:
+        return "neg"
+    if op == XM_NOT:
+        return "not"
+    if op == XM_BOOLNOT:
+        return "sete0"
+    if op == XM_SETCC:
+        return "setcc"
+    if op == XM_DIV:
+        return "floordiv"
+    if op == XM_MOD:
+        return "mod"
+    if op == XM_SHL:
+        return "shl"
+    if op == XM_SHR:
+        return "sar"
+    if op == XM_LOAD:
+        return "load"
+    if op == XM_STORE:
+        return "store"
+    if op == XM_LOADB:
+        return "loadb"
+    if op == XM_NULLCHK:
+        return "nullchk"
+    if op == XM_CALL:
+        return "call"
+    if op == XM_CALLI:
+        return "call_r"
+    if op == XM_LISTGET:
+        return "list_get"
+    if op == XM_LISTSET:
+        return "list_set"
+    if op == XM_FAIL:
+        return "fail"
+    if op == XM_CHKU32:
+        return "chk_u32"
+    if op == XM_CHKSIGN:
+        return "chk_sign"
+    if op == XM_INSTOF:
+        return "instance_of"
+    if op == XM_PARMOVE:
+        return "parmove"
+    if op == XM_JMP:
+        return "jmp"
+    if op == XM_CMPBR:
+        return "cmp_jcc"
+    if op == XM_TESTBR:
+        return "test_jcc"
+    if op == XM_RET:
+        return "ret"
+    # ONO-0441
+    if op == XM_RLOAD:
+        return "rload"
+    if op == XM_RSTORE:
+        return "rstore"
+    if op == XM_STACKOP:
+        return "stackop"
+    if op == XM_MEM_ACCESS:
+        return "mem_access"
+    if op == XM_WSHIFT:
+        return "wshift"
+    if op == XM_FBITS:
+        return "fbits"
+    if op == XM_FWORD:
+        return "fword"
+    if op == XM_FADD:
+        return "addsd"
+    if op == XM_FSUB:
+        return "subsd"
+    if op == XM_FMUL:
+        return "mulsd"
+    if op == XM_FDIV:
+        return "divsd"
+    if op == XM_FCMP:
+        return "cmpsd"
+    if op == XM_ITOF:
+        return "cvtsi2sd"
+    if op == XM_FCALL:
+        return "fcall"
+    # --- ONO-0441 (opt) ---
+    if op == XM_MULHI:
+        return "mulhi"
+    if op == XM_BOUNDCHK:
+        return "bound_chk"
+    if op == XM_LOADX:
+        return "loadx"
+    if op == XM_STOREX:
+        return "storex"
+    if op == XM_IDXFIX:
+        return "idx_fix"
+    # --- end ONO-0441 (opt) ---
+    return "op" + str(op)
+
+def xm_reg_name(r: int) -> str:
+    if r >= 16:
+        return "xmm" + str(r - 16)
+    if r == 0:
+        return "rax"
+    if r == 1:
+        return "rcx"
+    if r == 2:
+        return "rdx"
+    if r == 3:
+        return "rbx"
+    if r == 4:
+        return "rsp"
+    if r == 5:
+        return "rbp"
+    if r == 6:
+        return "rsi"
+    if r == 7:
+        return "rdi"
+    return "r" + str(r)
+
+def xm_cc_name(cc: int) -> str:
+    if cc == X64_CC_E:
+        return "e"
+    if cc == X64_CC_NE:
+        return "ne"
+    if cc == X64_CC_L:
+        return "l"
+    if cc == X64_CC_LE:
+        return "le"
+    if cc == X64_CC_G:
+        return "g"
+    if cc == X64_CC_GE:
+        return "ge"
+    return "cc" + str(cc)
+
+def xm_dump_opnd(m: XmFn, o: int, allocated: bool) -> str:
+    if o == XM_NONE:
+        return "_"
+    if o == XM_UNDEF:
+        return "undef"
+    if o < 0:
+        return "#" + str(xm_const_value(m, o))
+    text: str = "r" + str(o)
+    if allocated:
+        if m.v_reg[o] >= 0:
+            text = text + "@" + xm_reg_name(m.v_reg[o])
+        elif m.v_disp[o] >= 0:
+            text = text + "@[rbp+" + str(m.v_disp[o]) + "]"
+        else:
+            text = text + "@[rbp" + str(m.v_disp[o]) + "]"
+    return text
+
+def xm_dump(m: XmFn, allocated: bool) -> None:
+    """Prints the machine IR; with `allocated` every virtual register is
+    followed by where it lives, and the intervals are listed."""
+    title: str = "machine IR "
+    if allocated:
+        title = "allocation "
+    print(title + m.name + ": " + str(len(m.b_first)) + " blocks, " + str(len(m.op)) + " instructions, " + str(len(m.v_must)) + " virtual registers")
+    bi: int = 0
+    while bi < len(m.b_first):
+        head: str = "B" + str(bi) + ":    ; b" + str(m.b_ssa[bi])
+        if m.b_s0[bi] >= 0:
+            head = head + " -> B" + str(m.b_s0[bi])
+        if m.b_s1[bi] >= 0:
+            head = head + ", B" + str(m.b_s1[bi])
+        print(head)
+        i: int = m.b_first[bi]
+        while i <= m.b_last[bi]:
+            op: int = m.op[i]
+            text: str = "  " + str(i) + ": "
+            if m.d[i] >= 0:
+                text = text + xm_dump_opnd(m, m.d[i], allocated) + " = "
+            text = text + xm_op_name(op)
+            if op == XM_SETCC or op == XM_CMPBR or op == XM_TESTBR:
+                text = text + "." + xm_cc_name(m.imm[i])
+            if m.a[i] != XM_NONE:
+                text = text + " " + xm_dump_opnd(m, m.a[i], allocated)
+            if m.b[i] != XM_NONE:
+                text = text + ", " + xm_dump_opnd(m, m.b[i], allocated)
+            if m.c[i] != XM_NONE:
+                text = text + ", " + xm_dump_opnd(m, m.c[i], allocated)
+            if op == XM_MOVI or op == XM_LEASTR or op == XM_LEAFN or op == XM_GLOAD or op == XM_GSTORE or op == XM_LOAD or op == XM_STORE or op == XM_LOADB or op == XM_CALL or op == XM_INSTOF or (op >= XM_RLOAD and op <= XM_WSHIFT) or op == XM_FCMP or op == XM_FCALL:
+                text = text + " [" + str(m.imm[i]) + "]"
+            if m.arg_n[i] > 0:
+                text = text + " ("
+                k: int = 0
+                while k < m.arg_n[i]:
+                    if k > 0:
+                        text = text + ", "
+                    if op == XM_ENTRY and k % 2 == 1:
+                        text = text + "arg" + str(m.pool[m.arg_at[i] + k])
+                    else:
+                        text = text + xm_dump_opnd(m, m.pool[m.arg_at[i] + k], allocated)
+                    k += 1
+                text = text + ")"
+            if m.t[i] >= 0:
+                text = text + " tmp " + xm_dump_opnd(m, m.t[i], allocated)
+            print(text)
+            i += 1
+        bi += 1
+    if allocated:
+        saved: str = ""
+        k2: int = 0
+        while k2 < len(m.saved):
+            saved = saved + " " + xm_reg_name(m.saved[k2])
+            k2 += 1
+        print("frame: " + str(m.slots) + " spill slot(s), saved:" + saved + ", outgoing arguments " + str(m.max_args))
+        # --- ONO-0441 (alloc): what the allocator changed in the machine IR above ---
+        if m.n_coal > 0:
+            print("coalesced: " + str(m.n_coal) + " pair(s) of parallel moves became one virtual register each")
+        if m.n_refill > 0:
+            print("refilled: " + str(m.n_refill) + " value(s) left in memory by the scan got a register nobody held meanwhile")
+        if m.n_remat > 0:
+            print("rematerialized: " + str(m.n_remat) + " value(s) recomputed at each use instead of a spill slot")
+        sp: int = 0
+        while sp < len(m.sp_new):
+            was: str = "r" + str(m.sp_old[sp])
+            if m.v_end[m.sp_old[sp]] >= 0:
+                was = xm_dump_opnd(m, m.sp_old[sp], True)
+            print("split: " + xm_dump_opnd(m, m.sp_new[sp], True) + " is " + was + " inside the loop at B" + str(m.sp_blk[sp]))
+            sp += 1
+        # --- end ONO-0441 (alloc) ---
+        v: int = 0
+        while v < len(m.v_must):
+            if m.v_end[v] >= 0:
+                print("  " + xm_dump_opnd(m, v, True) + "  [" + str(m.v_start[v]) + ", " + str(m.v_end[v]) + "]  weight " + str(m.v_weight[v]))
+            v += 1

@@ -1,0 +1,865 @@
+# tigr-pe / pe_writer.tg
+#
+# PE32+ (x86-64 Windows .exe) image writer in pure Tigr (ONO-0386).
+#
+# Input: machine-code bytes, read-only data, read/write data, a zero-filled
+# size, a list of DLL imports and (optionally) the RVAs of absolute 64-bit
+# address slots. Output: the bytes of a runnable .exe as a `list[int]`.
+#
+# Two-phase use, because code needs the addresses the writer chooses:
+#
+#   pe = pe_new(PE_SUBSYSTEM_CONSOLE)
+#   f = pe_add_import(pe, "KERNEL32.dll", "ExitProcess")
+#   pe_layout(pe, 64)                       # 64 = upper bound of the code size
+#   ... build `code`, using pe_text_rva(pe), pe_iat_rva(pe, f),
+#       pe_rdata_rva(pe, off), pe_data_rva(pe, off), pe_bss_rva(pe, off) ...
+#   image = pe_emit(pe, code, 0)            # 0 = offset of the entry point in code
+#   if pe.error != "": ...
+#
+# The layout mirrors the Rust writer this replaces
+# (repos/tigr/crates/tigr_imagewriter/src/link.rs); README.md maps one to the
+# other. Nothing here runs at import time. Every top-level name starts with
+# `pe_` / `PE_` / `Pe` (IMPORT_HYGIENE.md rule 2).
+
+from byteints import append_u32le, u16le_at, u32le_at
+from hexcodec import hex_char_to_nibble
+
+PE_SUBSYSTEM_GUI: int = 2
+PE_SUBSYSTEM_CONSOLE: int = 3
+
+PE_SECTION_ALIGNMENT: int = 0x1000
+PE_FILE_ALIGNMENT: int = 0x200
+PE_DEFAULT_IMAGE_BASE: int = 0x140000000
+PE_OPTIONAL_HEADER_SIZE: int = 240
+PE_MAX_IMAGE_SIZE: int = 0x40000000
+
+PE_SCN_TEXT: int = 0x60000020
+PE_SCN_RDATA: int = 0x40000040
+PE_SCN_DATA: int = 0xC0000040
+PE_SCN_BSS: int = 0xC0000080
+PE_SCN_RELOC: int = 0x42000040
+
+PE_DLL_HIGH_ENTROPY_VA: int = 0x0020
+PE_DLL_DYNAMIC_BASE: int = 0x0040
+PE_DLL_NX_COMPAT: int = 0x0100
+
+class PeImage:
+    # ---- options (set after pe_new, before pe_layout) ----
+    subsystem: int
+    image_base: int
+    dynamic_base: bool
+    dos_stub: bool
+    stack_reserve: int
+    stack_commit: int
+    heap_reserve: int
+    heap_commit: int
+    # ---- inputs ----
+    dll_names: list[str]
+    fn_names: list[str]
+    fn_dll: list[int]
+    rdata: list[int]
+    data: list[int]
+    bss_size: int
+    reloc_rvas: list[int]
+    # ---- results of pe_layout ----
+    laid_out: bool
+    text_reserved: int
+    text_rva: int
+    rdata_rva: int
+    rdata_size: int
+    import_rva: int
+    import_size: int
+    import_dir_size: int
+    iat_rva: int
+    iat_size: int
+    data_rva: int
+    data_size: int
+    bss_offset: int
+    reloc_rva: int
+    dll_ilt_off: list[int]
+    dll_iat_off: list[int]
+    dll_name_off: list[int]
+    fn_hint_off: list[int]
+    fn_slot_rva: list[int]
+    # ---- status ----
+    error: str
+
+    def __init__(self, subsystem: int):
+        self.subsystem = subsystem
+        self.image_base = 0x140000000
+        self.dynamic_base = True
+        self.dos_stub = True
+        self.stack_reserve = 0x200000
+        self.stack_commit = 0x1000
+        self.heap_reserve = 0x100000
+        self.heap_commit = 0x1000
+        self.dll_names = []
+        self.fn_names = []
+        self.fn_dll = []
+        self.rdata = []
+        self.data = []
+        self.bss_size = 0
+        self.reloc_rvas = []
+        self.laid_out = False
+        self.text_reserved = 0
+        self.text_rva = 0
+        self.rdata_rva = 0
+        self.rdata_size = 0
+        self.import_rva = 0
+        self.import_size = 0
+        self.import_dir_size = 0
+        self.iat_rva = 0
+        self.iat_size = 0
+        self.data_rva = 0
+        self.data_size = 0
+        self.bss_offset = 0
+        self.reloc_rva = 0
+        self.dll_ilt_off = []
+        self.dll_iat_off = []
+        self.dll_name_off = []
+        self.fn_hint_off = []
+        self.fn_slot_rva = []
+        self.error = ""
+
+# ---------------------------------------------------------------- helpers
+
+def pe_align(value: int, alignment: int) -> int:
+    """Round `value` up to a multiple of `alignment`."""
+    return ((value + alignment - 1) // alignment) * alignment
+
+def pe_append_u16le(v: int, out: list[int]) -> None:
+    out.append(v % 256)
+    out.append((v // 256) % 256)
+
+def pe_append_u64le(v: int, out: list[int]) -> None:
+    """Append the 8 bytes of a non-negative int, little-endian."""
+    append_u32le(v % 4294967296, out)
+    append_u32le(v // 4294967296, out)
+
+def pe_append_zeros(out: list[int], count: int) -> None:
+    i = 0
+    while i < count:
+        out.append(0)
+        i = i + 1
+
+def pe_pad_to(out: list[int], length: int) -> None:
+    """Zero-fill `out` up to `length` bytes."""
+    while len(out) < length:
+        out.append(0)
+
+def pe_append_ascii(out: list[int], s: str) -> None:
+    """Append one byte per character (callers pass printable ASCII)."""
+    i = 0
+    n = len(s)
+    while i < n:
+        out.append(ord(s[i]) % 256)
+        i = i + 1
+
+def pe_is_plain_name(s: str) -> bool:
+    """True for a non-empty printable-ASCII name without spaces (the rule
+    the Rust writer applies to DLL and function names)."""
+    n = len(s)
+    if n == 0 or n > 255:
+        return False
+    i = 0
+    while i < n:
+        c = ord(s[i])
+        if c < 33 or c > 126:
+            return False
+        i = i + 1
+    return True
+
+def pe_fail(pe: PeImage, message: str) -> None:
+    """Record the first error; later ones are dropped."""
+    if pe.error == "":
+        pe.error = message
+
+# --------------------------------------------- code-building conveniences
+
+def pe_code_hex(code: list[int], hex_text: str) -> None:
+    """Append machine code written as lowercase hex; spaces are ignored.
+    `pe_code_hex(code, "48 83 ec 28")  # sub rsp, 0x28`"""
+    n = len(hex_text)
+    i = 0
+    have_high = False
+    high = 0
+    while i < n:
+        c = hex_text[i]
+        if c != " ":
+            v = hex_char_to_nibble(c)
+            if have_high:
+                code.append(high * 16 + v)
+                have_high = False
+            else:
+                high = v
+                have_high = True
+        i = i + 1
+
+def pe_append_i32le(v: int, out: list[int]) -> None:
+    """Append a signed 32-bit value (two's complement), little-endian."""
+    append_u32le((v + 4294967296) % 4294967296, out)
+
+def pe_code_rel32(code: list[int], text_rva: int, target_rva: int, trailing: int) -> None:
+    """Append the disp32 of a RIP-relative operand that refers to
+    `target_rva`. `code` holds the instruction up to (not including) the
+    displacement; `trailing` is the number of immediate bytes that follow
+    the displacement in the same instruction (0 for call/lea/mov reg).
+    RIP is the address of the NEXT instruction: text_rva + len(code) + 4 +
+    trailing."""
+    next_rva = text_rva + len(code) + 4 + trailing
+    pe_append_i32le(target_rva - next_rva, code)
+
+# ------------------------------------------------------------------ inputs
+
+def pe_new(subsystem: int) -> PeImage:
+    """A new image description. `subsystem` is PE_SUBSYSTEM_CONSOLE or
+    PE_SUBSYSTEM_GUI. Options (image_base, dynamic_base, dos_stub, stack and
+    heap sizes) are plain fields; change them before pe_layout."""
+    return PeImage(subsystem)
+
+def pe_add_import(pe: PeImage, dll: str, name: str) -> int:
+    """Declare an import of function `name` from `dll`; returns the import's
+    index (the handle for pe_iat_rva). DLLs keep first-use order, functions
+    keep declaration order inside their DLL. The same (dll, name) twice
+    returns the first index."""
+    if pe.laid_out:
+        pe_fail(pe, "pe_add_import after pe_layout")
+        return -1
+    if not pe_is_plain_name(dll) or not pe_is_plain_name(name):
+        pe_fail(pe, "an import DLL or function name is empty or not printable ASCII")
+        return -1
+    d = -1
+    i = 0
+    while i < len(pe.dll_names):
+        if pe.dll_names[i] == dll:
+            d = i
+        i = i + 1
+    if d < 0:
+        pe.dll_names.append(dll)
+        d = len(pe.dll_names) - 1
+    i = 0
+    while i < len(pe.fn_names):
+        if pe.fn_dll[i] == d and pe.fn_names[i] == name:
+            return i
+        i = i + 1
+    pe.fn_names.append(name)
+    pe.fn_dll.append(d)
+    return len(pe.fn_names) - 1
+
+def pe_add_rdata(pe: PeImage, content: list[int], alignment: int) -> int:
+    """Place read-only bytes in .rdata at a multiple of `alignment`; returns
+    their offset (see pe_rdata_rva)."""
+    if pe.laid_out:
+        pe_fail(pe, "pe_add_rdata after pe_layout")
+        return -1
+    while len(pe.rdata) % alignment != 0:
+        pe.rdata.append(0)
+    offset = len(pe.rdata)
+    for b in content:
+        pe.rdata.append(b % 256)
+    return offset
+
+def pe_add_rdata_ascii(pe: PeImage, text: str) -> int:
+    """Place the characters of `text` (one byte each, no terminator) in
+    .rdata; returns their offset."""
+    if pe.laid_out:
+        pe_fail(pe, "pe_add_rdata_ascii after pe_layout")
+        return -1
+    offset = len(pe.rdata)
+    i = 0
+    n = len(text)
+    while i < n:
+        pe.rdata.append(ord(text[i]) % 256)
+        i = i + 1
+    return offset
+
+def pe_add_data(pe: PeImage, content: list[int], alignment: int) -> int:
+    """Place initialised read/write bytes in .data at a multiple of
+    `alignment`; returns their offset (see pe_data_rva)."""
+    if pe.laid_out:
+        pe_fail(pe, "pe_add_data after pe_layout")
+        return -1
+    while len(pe.data) % alignment != 0:
+        pe.data.append(0)
+    offset = len(pe.data)
+    for b in content:
+        pe.data.append(b % 256)
+    return offset
+
+def pe_add_bss(pe: PeImage, size: int, alignment: int) -> int:
+    """Reserve `size` zero-filled read/write bytes (they take no file
+    space); returns their offset in the zero-filled area (see pe_bss_rva)."""
+    if pe.laid_out:
+        pe_fail(pe, "pe_add_bss after pe_layout")
+        return -1
+    offset = pe_align(pe.bss_size, alignment)
+    pe.bss_size = offset + size
+    return offset
+
+# ------------------------------------------------------------------ layout
+
+def pe_layout(pe: PeImage, code_capacity: int) -> None:
+    """Fix every RVA. `code_capacity` is an upper bound of the code size in
+    bytes: .text reserves that many bytes rounded up to a page, and pe_emit
+    accepts any code that fits the reservation. After this call no input can
+    be added except base relocations (pe_add_reloc64) and the patch
+    functions (pe_patch_data_u64)."""
+    if pe.laid_out:
+        pe_fail(pe, "pe_layout called twice")
+        return
+    if code_capacity < 1:
+        pe_fail(pe, "the code capacity must be at least 1 byte")
+        return
+    if pe.subsystem != 2 and pe.subsystem != 3:
+        pe_fail(pe, "the subsystem must be PE_SUBSYSTEM_GUI (2) or PE_SUBSYSTEM_CONSOLE (3)")
+        return
+    if pe.image_base % 0x10000 != 0 or pe.image_base < 0x10000 or pe.image_base > 0x7FF000000000:
+        pe_fail(pe, "the image base is not a 64 KiB multiple in the user address range")
+        return
+    if pe.stack_commit > pe.stack_reserve or pe.heap_commit > pe.heap_reserve:
+        pe_fail(pe, "a commit size exceeds its reserve size")
+        return
+
+    # ---- import blob (same order as the Rust writer's plan_imports):
+    # descriptors, pad to 8, every lookup table, every address table,
+    # hint/name entries, DLL names. Offsets are relative to the blob.
+    ndll = len(pe.dll_names)
+    nfn = len(pe.fn_names)
+    ilt_off: list[int] = []
+    iat_off: list[int] = []
+    name_off: list[int] = []
+    hint_off: list[int] = []
+    slot_off: list[int] = []
+    counts: list[int] = []
+    import_size = 0
+    dir_size = 0
+    iat_start = 0
+    iat_size = 0
+    if nfn > 0:
+        d = 0
+        while d < ndll:
+            c = 0
+            i = 0
+            while i < nfn:
+                if pe.fn_dll[i] == d:
+                    c = c + 1
+                i = i + 1
+            counts.append(c)
+            d = d + 1
+        dir_size = 20 * (ndll + 1)
+        cursor = pe_align(dir_size, 8)
+        d = 0
+        while d < ndll:
+            ilt_off.append(cursor)
+            cursor = cursor + 8 * (counts[d] + 1)
+            d = d + 1
+        iat_start = cursor
+        d = 0
+        while d < ndll:
+            iat_off.append(cursor)
+            cursor = cursor + 8 * (counts[d] + 1)
+            d = d + 1
+        iat_size = cursor - iat_start
+        i = 0
+        while i < nfn:
+            hint_off.append(0)
+            slot_off.append(0)
+            i = i + 1
+        d = 0
+        while d < ndll:
+            slot = 0
+            i = 0
+            while i < nfn:
+                if pe.fn_dll[i] == d:
+                    hint_off[i] = cursor
+                    slot_off[i] = iat_off[d] + 8 * slot
+                    slot = slot + 1
+                    # hint (2 bytes), name, NUL; entries start at even offsets
+                    cursor = pe_align(cursor + len(pe.fn_names[i]) + 3, 2)
+                i = i + 1
+            d = d + 1
+        d = 0
+        while d < ndll:
+            name_off.append(cursor)
+            cursor = cursor + len(pe.dll_names[d]) + 1
+            d = d + 1
+        import_size = cursor
+
+    # ---- section sizes
+    text_reserved = pe_align(code_capacity, 0x1000)
+    user_rdata = len(pe.rdata)
+    import_off = user_rdata
+    if import_size > 0:
+        import_off = pe_align(user_rdata, 8)
+    rdata_size = import_off + import_size
+    data_init = len(pe.data)
+    bss_offset = data_init
+    if pe.bss_size > 0:
+        bss_offset = pe_align(data_init, 16)
+    data_size = data_init
+    if pe.bss_size > 0:
+        data_size = bss_offset + pe.bss_size
+
+    # ---- addresses: .text, .rdata, .data, .reloc, one page apart at least
+    next_rva = 0x1000
+    pe.text_rva = next_rva
+    next_rva = next_rva + text_reserved
+    pe.rdata_rva = next_rva
+    next_rva = next_rva + pe_align(rdata_size, 0x1000)
+    pe.data_rva = next_rva
+    next_rva = next_rva + pe_align(data_size, 0x1000)
+    pe.reloc_rva = next_rva
+    if next_rva + 0x1000 > 0x40000000:
+        pe_fail(pe, "the image is larger than 1 GiB")
+        return
+
+    pe.text_reserved = text_reserved
+    pe.rdata_size = rdata_size
+    pe.import_rva = pe.rdata_rva + import_off
+    pe.import_size = import_size
+    pe.import_dir_size = dir_size
+    pe.iat_rva = pe.import_rva + iat_start
+    pe.iat_size = iat_size
+    pe.data_size = data_size
+    pe.bss_offset = bss_offset
+    slot_rva: list[int] = []
+    i = 0
+    while i < nfn:
+        slot_rva.append(pe.import_rva + slot_off[i])
+        i = i + 1
+    pe.dll_ilt_off = ilt_off
+    pe.dll_iat_off = iat_off
+    pe.dll_name_off = name_off
+    pe.fn_hint_off = hint_off
+    pe.fn_slot_rva = slot_rva
+    pe.laid_out = True
+
+def pe_text_rva(pe: PeImage) -> int:
+    """RVA of the first code byte."""
+    return pe.text_rva
+
+def pe_iat_rva(pe: PeImage, import_index: int) -> int:
+    """RVA of the 8-byte import address table slot of an import: the
+    operand of `call qword ptr [rip+disp32]`."""
+    if not pe.laid_out or import_index < 0 or import_index >= len(pe.fn_slot_rva):
+        pe_fail(pe, "pe_iat_rva: not laid out yet, or no such import")
+        return 0
+    return pe.fn_slot_rva[import_index]
+
+def pe_rdata_rva(pe: PeImage, offset: int) -> int:
+    """RVA of an offset returned by pe_add_rdata / pe_add_rdata_ascii."""
+    if not pe.laid_out or offset < 0 or offset > len(pe.rdata):
+        pe_fail(pe, "pe_rdata_rva: not laid out yet, or offset out of range")
+        return 0
+    return pe.rdata_rva + offset
+
+def pe_data_rva(pe: PeImage, offset: int) -> int:
+    """RVA of an offset returned by pe_add_data."""
+    if not pe.laid_out or offset < 0 or offset > len(pe.data):
+        pe_fail(pe, "pe_data_rva: not laid out yet, or offset out of range")
+        return 0
+    return pe.data_rva + offset
+
+def pe_bss_rva(pe: PeImage, offset: int) -> int:
+    """RVA of an offset returned by pe_add_bss."""
+    if not pe.laid_out or offset < 0 or offset > pe.bss_size:
+        pe_fail(pe, "pe_bss_rva: not laid out yet, or offset out of range")
+        return 0
+    return pe.data_rva + pe.bss_offset + offset
+
+def pe_va(pe: PeImage, rva: int) -> int:
+    """Absolute address of an RVA at the preferred image base: the value to
+    store in a 64-bit address slot that is also given to pe_add_reloc64."""
+    return pe.image_base + rva
+
+def pe_add_reloc64(pe: PeImage, slot_rva: int) -> None:
+    """Declare that the 8 bytes at `slot_rva` hold an absolute address
+    (pe_va of something). With dynamic_base the loader adjusts them when the
+    image is not loaded at its preferred base. May be called after
+    pe_layout, and must be for RVAs that come from it."""
+    if not pe.dynamic_base:
+        # A fixed-base image is always loaded at image_base: nothing to fix.
+        return
+    pe.reloc_rvas.append(slot_rva)
+
+def pe_patch_data_u64(pe: PeImage, offset: int, value: int) -> None:
+    """Overwrite 8 bytes of already-added .data (offset from pe_add_data)
+    with `value`, little-endian. Used after pe_layout to store addresses
+    that were not known when the data was added."""
+    if offset < 0 or offset + 8 > len(pe.data):
+        pe_fail(pe, "pe_patch_data_u64: offset out of range")
+        return
+    v = value
+    i = 0
+    while i < 8:
+        pe.data[offset + i] = v % 256
+        v = v // 256
+        i = i + 1
+
+# -------------------------------------------------------------------- emit
+
+def pe_encode_relocs(sorted_rvas: list[int]) -> list[int]:
+    """IMAGE_REL_BASED_DIR64 blocks for sorted, distinct slot RVAs. With no
+    slot, one block with two padding entries is written (as the Rust writer
+    does), so the image still has a base relocation directory and the
+    loader may move it."""
+    table: list[int] = []
+    n = len(sorted_rvas)
+    if n == 0:
+        append_u32le(0, table)
+        append_u32le(12, table)
+        append_u32le(0, table)
+        return table
+    index = 0
+    while index < n:
+        page = (sorted_rvas[index] // 0x1000) * 0x1000
+        count = 0
+        j = index
+        while j < n and (sorted_rvas[j] // 0x1000) * 0x1000 == page:
+            count = count + 1
+            j = j + 1
+        padded = count
+        if padded % 2 != 0:
+            padded = padded + 1
+        append_u32le(page, table)
+        append_u32le(8 + 2 * padded, table)
+        j = index
+        while j < index + count:
+            # type 10 (DIR64) in the top 4 bits, page offset in the low 12
+            pe_append_u16le(0xA000 + (sorted_rvas[j] % 0x1000), table)
+            j = j + 1
+        if padded != count:
+            pe_append_u16le(0, table)
+        index = index + count
+    return table
+
+def pe_checksum(image: list[int]) -> int:
+    """The PE checksum (16-bit one's-complement sum of the file with the
+    checksum field taken as zero, plus the file length)."""
+    field = u32le_at(image, 0x3C) + 24 + 64
+    total = 0
+    n = len(image)
+    offset = 0
+    while offset < n:
+        word = image[offset]
+        if offset + 1 < n:
+            word = word + image[offset + 1] * 256
+        if offset == field or offset == field + 2:
+            word = 0
+        total = total + word
+        total = (total % 65536) + (total // 65536)
+        offset = offset + 2
+    total = (total % 65536) + (total // 65536)
+    return (total + n) % 4294967296
+
+def pe_append_section_header(out: list[int], name: str, vsize: int, rva: int, raw_size: int, raw_ptr: int, flags: int) -> None:
+    start = len(out)
+    pe_append_ascii(out, name)
+    pe_pad_to(out, start + 8)
+    append_u32le(vsize, out)
+    append_u32le(rva, out)
+    append_u32le(raw_size, out)
+    append_u32le(raw_ptr, out)
+    append_u32le(0, out)
+    append_u32le(0, out)
+    append_u32le(0, out)
+    append_u32le(flags, out)
+
+def pe_emit(pe: PeImage, code: list[int], entry_offset: int) -> list[int]:
+    """The bytes of the .exe. `code` is the final machine code (it must fit
+    the capacity given to pe_layout) and `entry_offset` the offset in it of
+    the first instruction to run. On failure `pe.error` says why and the
+    result must not be used: always check `pe.error == ""`."""
+    image: list[int] = []
+    if pe.error != "":
+        return image
+    if not pe.laid_out:
+        pe_fail(pe, "pe_emit before pe_layout")
+        return image
+    code_size = len(code)
+    if code_size < 1 or code_size > pe.text_reserved:
+        pe_fail(pe, "the code is empty or larger than the capacity given to pe_layout")
+        return image
+    if entry_offset < 0 or entry_offset >= code_size:
+        pe_fail(pe, "the entry offset is outside the code")
+        return image
+
+    # ---- base relocations: sort, drop duplicates, check they are in a section
+    sorted_rvas: list[int] = []
+    image_end = pe.reloc_rva
+    for r in pe.reloc_rvas:
+        if r < pe.rdata_rva or r + 8 > image_end:
+            pe_fail(pe, "a base relocation slot is outside .rdata/.data")
+        pos = len(sorted_rvas)
+        sorted_rvas.append(r)
+        while pos > 0 and sorted_rvas[pos - 1] > r:
+            sorted_rvas[pos] = sorted_rvas[pos - 1]
+            pos = pos - 1
+        sorted_rvas[pos] = r
+    distinct: list[int] = []
+    for r in sorted_rvas:
+        if len(distinct) == 0 or distinct[len(distinct) - 1] != r:
+            distinct.append(r)
+    reloc: list[int] = []
+    if pe.dynamic_base:
+        reloc = pe_encode_relocs(distinct)
+    reloc_size = len(reloc)
+    if pe.error != "":
+        return image
+
+    # ---- section table (parallel lists)
+    sec_name: list[str] = []
+    sec_vsize: list[int] = []
+    sec_rva: list[int] = []
+    sec_raw: list[int] = []
+    sec_flags: list[int] = []
+    sec_name.append(".text")
+    # The loader requires each section to start exactly where the previous
+    # one ends (rounded up to a page). When the code uses fewer pages than
+    # were reserved, .text's virtual size covers the whole reservation; the
+    # tail is zero-filled by the loader.
+    text_vsize = code_size
+    if pe_align(code_size, 0x1000) < pe.text_reserved:
+        text_vsize = pe.text_reserved
+    sec_vsize.append(text_vsize)
+    sec_rva.append(pe.text_rva)
+    sec_raw.append(pe_align(code_size, 0x200))
+    sec_flags.append(0x60000020)
+    if pe.rdata_size != 0:
+        sec_name.append(".rdata")
+        sec_vsize.append(pe.rdata_size)
+        sec_rva.append(pe.rdata_rva)
+        sec_raw.append(pe_align(pe.rdata_size, 0x200))
+        sec_flags.append(0x40000040)
+    data_init = len(pe.data)
+    if pe.data_size != 0:
+        if data_init != 0:
+            sec_name.append(".data")
+            sec_flags.append(0xC0000040)
+        else:
+            sec_name.append(".bss")
+            sec_flags.append(0xC0000080)
+        sec_vsize.append(pe.data_size)
+        sec_rva.append(pe.data_rva)
+        sec_raw.append(pe_align(data_init, 0x200))
+    if pe.dynamic_base:
+        sec_name.append(".reloc")
+        sec_vsize.append(reloc_size)
+        sec_rva.append(pe.reloc_rva)
+        sec_raw.append(pe_align(reloc_size, 0x200))
+        sec_flags.append(0x42000040)
+    nsec = len(sec_name)
+
+    pe_offset = 0x40
+    if pe.dos_stub:
+        pe_offset = 0x80
+    table_offset = pe_offset + 24 + 240
+    headers_size = pe_align(table_offset + 40 * nsec, 0x200)
+    size_of_code = sec_raw[0]
+    size_of_data = 0
+    i = 1
+    while i < nsec:
+        size_of_data = size_of_data + sec_raw[i]
+        i = i + 1
+    image_size = pe_align(pe.reloc_rva + reloc_size, 0x1000)
+    if not pe.dynamic_base:
+        image_size = pe.reloc_rva
+
+    # ---- DOS header (and stub)
+    pe_code_hex(image, "4d 5a")
+    if pe.dos_stub:
+        # The header fields a DOS loader needs to run the stub at 0x40.
+        pe_code_hex(image, "90 00 03 00 00 00 04 00 00 00 ff ff 00 00 b8 00")
+        pe_code_hex(image, "00 00 00 00 00 00 40 00")
+    pe_pad_to(image, 0x3C)
+    append_u32le(pe_offset, image)
+    if pe.dos_stub:
+        # push cs; pop ds; mov dx, 0x0e; mov ah, 9; int 0x21; mov ax, 0x4c01; int 0x21
+        pe_code_hex(image, "0e 1f ba 0e 00 b4 09 cd 21 b8 01 4c cd 21")
+        pe_append_ascii(image, "This program cannot be run in DOS mode.")
+        pe_code_hex(image, "0d 0d 0a 24")
+        pe_pad_to(image, 0x80)
+
+    # ---- PE signature and COFF header
+    pe_code_hex(image, "50 45 00 00")
+    pe_append_u16le(0x8664, image)                  # Machine: AMD64
+    pe_append_u16le(nsec, image)                    # NumberOfSections
+    append_u32le(0, image)                          # TimeDateStamp (0: deterministic)
+    append_u32le(0, image)                          # PointerToSymbolTable
+    append_u32le(0, image)                          # NumberOfSymbols
+    pe_append_u16le(240, image)                     # SizeOfOptionalHeader
+    file_flags = 0x0022                             # EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    if not pe.dynamic_base:
+        file_flags = 0x0023                         # ... | RELOCS_STRIPPED
+    pe_append_u16le(file_flags, image)
+
+    # ---- optional header (PE32+)
+    pe_append_u16le(0x020B, image)                  # 0   Magic
+    pe_append_u16le(0, image)                       # 2   linker version
+    append_u32le(size_of_code, image)               # 4   SizeOfCode
+    append_u32le(size_of_data, image)               # 8   SizeOfInitializedData
+    append_u32le(pe.data_size - data_init, image)   # 12  SizeOfUninitializedData
+    append_u32le(pe.text_rva + entry_offset, image) # 16  AddressOfEntryPoint
+    append_u32le(pe.text_rva, image)                # 20  BaseOfCode
+    pe_append_u64le(pe.image_base, image)           # 24  ImageBase
+    append_u32le(0x1000, image)                     # 32  SectionAlignment
+    append_u32le(0x200, image)                      # 36  FileAlignment
+    pe_append_u16le(6, image)                       # 40  OS version 6.0
+    pe_append_u16le(0, image)
+    pe_append_u16le(0, image)                       # 44  image version
+    pe_append_u16le(0, image)
+    pe_append_u16le(6, image)                       # 48  subsystem version 6.0
+    pe_append_u16le(0, image)
+    append_u32le(0, image)                          # 52  Win32VersionValue
+    append_u32le(image_size, image)                 # 56  SizeOfImage
+    append_u32le(headers_size, image)               # 60  SizeOfHeaders
+    append_u32le(0, image)                          # 64  CheckSum (patched below)
+    pe_append_u16le(pe.subsystem, image)            # 68  Subsystem
+    dll_flags = 0x0100                              # NX_COMPAT
+    if pe.dynamic_base:
+        dll_flags = 0x0160                          # HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+    pe_append_u16le(dll_flags, image)               # 70  DllCharacteristics
+    pe_append_u64le(pe.stack_reserve, image)        # 72
+    pe_append_u64le(pe.stack_commit, image)         # 80
+    pe_append_u64le(pe.heap_reserve, image)         # 88
+    pe_append_u64le(pe.heap_commit, image)          # 96
+    append_u32le(0, image)                          # 104 LoaderFlags
+    append_u32le(16, image)                         # 108 NumberOfRvaAndSizes
+    d = 0
+    while d < 16:                                   # 112 data directories
+        dir_rva = 0
+        dir_len = 0
+        if d == 1 and pe.import_size != 0:          # import directory
+            dir_rva = pe.import_rva
+            dir_len = pe.import_dir_size
+        if d == 5 and pe.dynamic_base:              # base relocation table
+            dir_rva = pe.reloc_rva
+            dir_len = reloc_size
+        if d == 12 and pe.import_size != 0:         # import address table
+            dir_rva = pe.iat_rva
+            dir_len = pe.iat_size
+        append_u32le(dir_rva, image)
+        append_u32le(dir_len, image)
+        d = d + 1
+
+    # ---- section headers
+    raw_ptr = headers_size
+    i = 0
+    while i < nsec:
+        ptr = raw_ptr
+        if sec_raw[i] == 0:
+            ptr = 0
+        pe_append_section_header(image, sec_name[i], sec_vsize[i], sec_rva[i], sec_raw[i], ptr, sec_flags[i])
+        raw_ptr = raw_ptr + sec_raw[i]
+        i = i + 1
+    if len(image) != table_offset + 40 * nsec:
+        pe_fail(pe, "internal: the headers have an unexpected size")
+        return image
+    pe_pad_to(image, headers_size)
+
+    # ---- .text
+    section_end = len(image) + sec_raw[0]
+    for b in code:
+        image.append(b % 256)
+    pe_pad_to(image, section_end)
+
+    # ---- .rdata: caller's bytes, then the import blob
+    if pe.rdata_size != 0:
+        start = len(image)
+        section_end = start + pe_align(pe.rdata_size, 0x200)
+        i = 0
+        n = len(pe.rdata)
+        while i < n:
+            image.append(pe.rdata[i])
+            i = i + 1
+        if pe.import_size != 0:
+            blob = start + (pe.import_rva - pe.rdata_rva)
+            pe_pad_to(image, blob)
+            ndll = len(pe.dll_names)
+            nfn = len(pe.fn_names)
+            # import directory: one 20-byte descriptor per DLL, then a zero one
+            d = 0
+            while d < ndll:
+                append_u32le(pe.import_rva + pe.dll_ilt_off[d], image)   # OriginalFirstThunk
+                append_u32le(0, image)                                   # TimeDateStamp
+                append_u32le(0, image)                                   # ForwarderChain
+                append_u32le(pe.import_rva + pe.dll_name_off[d], image)  # Name
+                append_u32le(pe.import_rva + pe.dll_iat_off[d], image)   # FirstThunk
+                d = d + 1
+            pe_append_zeros(image, 20)
+            # import lookup tables, then import address tables (same content
+            # on disk: the RVA of each hint/name entry, zero-terminated)
+            round = 0
+            while round < 2:
+                d = 0
+                while d < ndll:
+                    expected = pe.dll_ilt_off[d]
+                    if round == 1:
+                        expected = pe.dll_iat_off[d]
+                    pe_pad_to(image, blob + expected)
+                    if len(image) != blob + expected:
+                        pe_fail(pe, "internal: import table offset mismatch")
+                    i = 0
+                    while i < nfn:
+                        if pe.fn_dll[i] == d:
+                            pe_append_u64le(pe.import_rva + pe.fn_hint_off[i], image)
+                        i = i + 1
+                    pe_append_u64le(0, image)
+                    d = d + 1
+                round = round + 1
+            # hint/name entries. Hint 0: the loader falls back to a binary
+            # search of the DLL's export names.
+            d = 0
+            while d < ndll:
+                i = 0
+                while i < nfn:
+                    if pe.fn_dll[i] == d:
+                        pe_pad_to(image, blob + pe.fn_hint_off[i])
+                        if len(image) != blob + pe.fn_hint_off[i]:
+                            pe_fail(pe, "internal: hint/name offset mismatch")
+                        pe_append_u16le(0, image)
+                        pe_append_ascii(image, pe.fn_names[i])
+                        image.append(0)
+                    i = i + 1
+                d = d + 1
+            d = 0
+            while d < ndll:
+                pe_pad_to(image, blob + pe.dll_name_off[d])
+                if len(image) != blob + pe.dll_name_off[d]:
+                    pe_fail(pe, "internal: DLL name offset mismatch")
+                pe_append_ascii(image, pe.dll_names[d])
+                image.append(0)
+                d = d + 1
+            if len(image) != blob + pe.import_size:
+                pe_fail(pe, "internal: import blob size mismatch")
+        pe_pad_to(image, section_end)
+
+    # ---- .data (initialised part only; the zero-filled tail is virtual)
+    if data_init != 0:
+        section_end = len(image) + pe_align(data_init, 0x200)
+        i = 0
+        while i < data_init:
+            image.append(pe.data[i])
+            i = i + 1
+        pe_pad_to(image, section_end)
+
+    # ---- .reloc
+    if pe.dynamic_base:
+        section_end = len(image) + pe_align(reloc_size, 0x200)
+        for b in reloc:
+            image.append(b)
+        pe_pad_to(image, section_end)
+
+    if len(image) != raw_ptr:
+        pe_fail(pe, "internal: the file has an unexpected size")
+        return image
+
+    # ---- checksum
+    total = pe_checksum(image)
+    field = pe_offset + 24 + 64
+    i = 0
+    while i < 4:
+        image[field + i] = total % 256
+        total = total // 256
+        i = i + 1
+    return image

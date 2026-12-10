@@ -1,0 +1,769 @@
+# compiler/native/win_ffi.tg
+#
+# The foreign function interface of the Windows x64 back end (ONO-0422): the
+# code for the MIR instructions of compiler/MIR.md, "Added by ONO-0422".
+#
+#   extern_c NAME DLL SYMBOL ABI  maps a Tigr name to a DLL export and declared C types
+#   call_c NAME N RET             call it with N machine words (Win64 convention)
+#   call_c_indirect NAME N RET    the same through a code address on the stack
+#   callback_c F RET P1,P2,..     F gets an entry thunk that C code can call
+#   callback_addr F               the address of that thunk
+#   call mem.<name> N             raw memory (read_* / write_* inline, the rest
+#                                 as four runtime routines)
+#
+# The Win64 C convention is the convention generated code already uses: the
+# first four words in rcx, rdx, r8, r9, the rest on the stack above 32 bytes
+# of shadow space, rsp 16-byte aligned at the call, the result in rax. What
+# this file adds is the indirection through the import address table, the
+# widths of C results (a C function defines only as many bits of rax as its
+# result type has) and, for the way back, an entry thunk per callback that
+# saves every callee-saved general register and brings narrow parameters to
+# the form generated code keeps them in.
+#
+# This file does not import win_codegen.tg (which imports it): everything
+# here works on the assembler, the environment and plain numbers; the glue
+# that knows the operand stack is the ONO-0422 block of win_codegen.tg.
+#
+# Nothing runs at import time. Top-level names start with `win_ffi_` / `WinFfi`.
+
+from win_x64 import X64Asm
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RBX, X64_RSP, X64_RBP, X64_RSI, X64_RDI
+from win_x64 import X64_R8, X64_R9, X64_R12, X64_R13, X64_R14, X64_R15
+from win_x64 import X64_SUB, X64_CMP, X64_TEST
+from win_x64 import X64_I_ADD, X64_I_AND, X64_I_SUB
+from win_x64 import X64_CC_AE, X64_CC_A, X64_CC_E, X64_CC_NE, X64_CC_BE, X64_CC_NS
+from win_runtime import TargetEnv, win_rt_enter, win_rt_leave, win_rt_fail_with, win_rt_format_int, win_rt_zx32
+from pe_writer import PeImage, pe_add_import, pe_iat_rva
+from win_memstats import win_mem_save_size, win_mem_note_fixed, win_mem_free_fixed, WIN_MK_MEM_ALLOC  # ONO-0467
+
+class WinFfi:
+    """What the program asks of the C boundary, collected by win_ffi_scan."""
+
+    # `extern_c`: Tigr name, library, export, import index and the RVA of
+    # its import address table slot.
+    ext_names: list[str]
+    ext_dlls: list[str]
+    ext_symbols: list[str]
+    ext_abi: list[str]
+    ext_import: list[int]
+    ext_iat: list[int]
+    # `callback_c`: function, result width, parameter widths ("a,b,..") and
+    # the label of the entry thunk.
+    cb_names: list[str]
+    cb_rets: list[str]
+    cb_params: list[str]
+    cb_labels: list[int]
+    # True when mem.alloc / free / copy / fill is called: the four routines
+    # (and the failure routine that prints a number) are emitted.
+    uses_rt: bool
+    l_alloc: int
+    l_free: int
+    l_copy: int
+    l_fill: int
+    l_fail_num: int
+    bulk_names: list[str]
+    bulk_labels: list[int]
+    error: str
+
+    def __init__(self) -> None:
+        self.ext_names = []
+        self.ext_dlls = []
+        self.ext_symbols = []
+        self.ext_abi = []
+        self.ext_import = []
+        self.ext_iat = []
+        self.cb_names = []
+        self.cb_rets = []
+        self.cb_params = []
+        self.cb_labels = []
+        self.uses_rt = False
+        self.l_alloc = 0
+        self.l_free = 0
+        self.l_copy = 0
+        self.l_fill = 0
+        self.l_fail_num = 0
+        self.bulk_names = []
+        self.bulk_labels = []
+        self.error = ""
+
+# ------------------------------------------------------------ text helpers
+
+def win_ffi_find(names: list[str], name: str) -> int:
+    """Index of `name` in `names`, or -1."""
+    i: int = 0
+    n: int = len(names)
+    while i < n:
+        if names[i] == name:
+            return i
+        i += 1
+    return -1
+
+def win_ffi_split(text: str, sep: str, parts: list[str]) -> None:
+    """Append the `sep`-separated pieces of `text` to `parts`."""
+    n: int = len(text)
+    start: int = 0
+    i: int = 0
+    while i < n:
+        if text[i] == sep:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    parts.append(text[start:n])
+
+def win_ffi_has_double(f: WinFfi) -> bool:
+    """Check direct declarations for a C double parameter or result."""
+    for signature in f.ext_abi:
+        parts: list[str] = []
+        win_ffi_split(signature, ",", parts)
+        if "f64" in parts:
+            return True
+    return False
+
+
+def win_ffi_lower(text: str) -> str:
+    """`text` with A..Z replaced by a..z (DLL names are compared without case)."""
+    out: str = ""
+    n: int = len(text)
+    i: int = 0
+    while i < n:
+        c: int = ord(text[i])
+        if c >= 65 and c <= 90:
+            out = out + chr(c + 32)
+        else:
+            out = out + text[i]
+        i += 1
+    return out
+
+def win_ffi_is_mem(callee: str) -> bool:
+    return len(callee) > 4 and callee[0:4] == "mem."
+
+def win_ffi_width(callee: str, prefix: str) -> str:
+    """The width part of `mem.read_<w>` / `mem.write_<w>` for the given prefix
+    ("mem.read_" / "mem.write_"); "" when `callee` is not of that form."""
+    n: int = len(callee)
+    m: int = len(prefix)
+    if n <= m or callee[0:m] != prefix:
+        return ""
+    w: str = callee[m:n]
+    if w == "u8" or w == "u16" or w == "u32" or w == "u64" or w == "i8" or w == "i16" or w == "i32" or w == "i64":
+        return w
+    return ""
+
+def win_ffi_bulk_width(name: str) -> str:
+    """Return the unsigned element width of a bulk memory operation, or an empty string."""
+    if name == "mem.write_u8s" or name == "mem.write_u16s" or name == "mem.write_u32s" or name == "mem.write_u64s":
+        return name[10:len(name) - 1]
+    if name == "mem.read_u8s" or name == "mem.read_u16s" or name == "mem.read_u32s" or name == "mem.read_u64s":
+        return name[9:len(name) - 1]
+    return ""
+
+def win_ffi_msg_bulk_neg(name: str) -> str:
+    """Return the negative length diagnostic prefix for the named bulk memory operation."""
+    return "trap: " + name + ": negative length "
+
+# The texts of the run-time errors (str objects in .rdata, added through the
+# program's string table so that only the ones a program can raise exist).
+
+def win_ffi_msg_null(callee: str) -> str:
+    return "trap: " + callee + ": null address\n"
+
+def win_ffi_msg_code(name: str) -> str:
+    return "trap: call of '" + name + "' through a null code address\n"
+
+def win_ffi_msg_copy_neg() -> str:
+    return "trap: mem.copy: negative length "
+
+def win_ffi_msg_fill_neg() -> str:
+    return "trap: mem.fill: negative length "
+
+def win_ffi_msg_alloc_neg() -> str:
+    return "trap: mem.alloc: negative size "
+
+def win_ffi_msg_alloc_oom() -> str:
+    return "trap: mem.alloc: out of memory\n"
+
+def win_ffi_msg_free() -> str:
+    return "trap: mem.free: the address is not a live block of mem.alloc\n"
+
+def win_ffi_note(strings: list[str], text: str) -> None:
+    if win_ffi_find(strings, text) < 0:
+        strings.append(text)
+
+def win_ffi_msg_rva(strings: list[str], rvas: list[int], text: str) -> int:
+    """RVA of the str object of a message noted by win_ffi_scan (0 if absent)."""
+    at: int = win_ffi_find(strings, text)
+    if at < 0 or at >= len(rvas):
+        return 0
+    return rvas[at]
+
+# -------------------------------------------------------------------- scan
+
+def win_ffi_fail(f: WinFfi, message: str) -> None:
+    if f.error == "":
+        f.error = message
+
+def win_ffi_scan(f: WinFfi, strings: list[str], op: str, arg: str) -> None:
+    """First pass over one MIR line: declarations, and the messages of the
+    run-time errors the line can raise."""
+    if op == "extern_c":
+        words: list[str] = []
+        win_ffi_split(arg, " ", words)
+        if len(words) < 2 or len(words) > 4 or words[0] == "" or words[1] == "":
+            win_ffi_fail(f, "malformed extern_c: " + arg)
+            return
+        if win_ffi_find(f.ext_names, words[0]) >= 0:
+            win_ffi_fail(f, "extern_c declared twice: " + words[0])
+            return
+        # One spelling per library: the first one seen, and the runtime's own
+        # for kernel32, so that every import of a DLL is in one table.
+        dll: str = words[1]
+        folded: str = win_ffi_lower(dll)
+        if folded == "kernel32.dll":
+            dll = "KERNEL32.dll"
+        else:
+            k: int = 0
+            while k < len(f.ext_dlls):
+                if win_ffi_lower(f.ext_dlls[k]) == folded:
+                    dll = f.ext_dlls[k]
+                k += 1
+        f.ext_names.append(words[0])
+        f.ext_dlls.append(dll)
+        symbol: str = words[0]
+        if len(words) >= 3:
+            symbol = words[2]
+        f.ext_symbols.append(symbol)
+        f.ext_abi.append(words[3] if len(words) == 4 else "")
+    elif op == "callback_c":
+        pieces: list[str] = []
+        win_ffi_split(arg, " ", pieces)
+        if len(pieces) != 3 or pieces[0] == "":
+            win_ffi_fail(f, "malformed callback_c: " + arg)
+            return
+        if win_ffi_find(f.cb_names, pieces[0]) >= 0:
+            win_ffi_fail(f, "callback_c declared twice: " + pieces[0])
+            return
+        f.cb_names.append(pieces[0])
+        f.cb_rets.append(pieces[1])
+        f.cb_params.append(pieces[2])
+    elif op == "call_c_indirect":
+        parts: list[str] = []
+        win_ffi_split(arg, " ", parts)
+        win_ffi_note(strings, win_ffi_msg_code(parts[0]))
+    elif op == "call":
+        callee: list[str] = []
+        win_ffi_split(arg, " ", callee)
+        name: str = callee[0]
+        if not win_ffi_is_mem(name):
+            return
+        if win_ffi_width(name, "mem.read_") != "" or win_ffi_width(name, "mem.write_") != "":
+            win_ffi_note(strings, win_ffi_msg_null(name))
+        elif win_ffi_bulk_width(name) != "":
+            f.uses_rt = True
+            if win_ffi_find(f.bulk_names, name) < 0:
+                f.bulk_names.append(name)
+            win_ffi_note(strings, win_ffi_msg_null(name))
+            win_ffi_note(strings, win_ffi_msg_bulk_neg(name))
+        elif name == "mem.copy":
+            f.uses_rt = True
+            win_ffi_note(strings, win_ffi_msg_null(name))
+            win_ffi_note(strings, win_ffi_msg_copy_neg())
+        elif name == "mem.fill":
+            f.uses_rt = True
+            win_ffi_note(strings, win_ffi_msg_null(name))
+            win_ffi_note(strings, win_ffi_msg_fill_neg())
+        elif name == "mem.alloc":
+            f.uses_rt = True
+            win_ffi_note(strings, win_ffi_msg_alloc_neg())
+            win_ffi_note(strings, win_ffi_msg_alloc_oom())
+        elif name == "mem.free":
+            f.uses_rt = True
+            win_ffi_note(strings, win_ffi_msg_free())
+
+# ----------------------------------------------------------------- imports
+
+def win_ffi_add_imports(pe: PeImage, f: WinFfi) -> None:
+    """Before PE layout, maps each declaration to its DLL export's shared IAT slot."""
+    k: int = 0
+    while k < len(f.ext_names):
+        f.ext_import.append(pe_add_import(pe, f.ext_dlls[k], f.ext_symbols[k]))
+        k += 1
+
+def win_ffi_resolve_imports(pe: PeImage, f: WinFfi) -> None:
+    """After pe_layout: the RVA of every import's address-table slot."""
+    k: int = 0
+    while k < len(f.ext_import):
+        f.ext_iat.append(pe_iat_rva(pe, f.ext_import[k]))
+        k += 1
+
+# ---------------------------------------------------------------- encoders
+#
+# The few instruction forms only the C boundary needs; everything else goes
+# through the methods of X64Asm.
+
+def win_ffi_arg_reg(j: int) -> int:
+    if j == 0:
+        return X64_RCX
+    if j == 1:
+        return X64_RDX
+    if j == 2:
+        return X64_R8
+    return X64_R9
+
+def win_ffi_call_reg(a: X64Asm, r: int) -> None:
+    """call r."""
+    if r >= 8:
+        a.b(0x41)
+    a.b(0xFF)
+    a.b(0xD0 + (r % 8))
+
+def win_ffi_lea_label(a: X64Asm, dst: int, label: int) -> None:
+    """lea dst, [rip + label]: the run-time address of a place in the code."""
+    a.rex(1, dst, 0, 0)
+    a.b(0x8D)
+    a.b((dst % 8) * 8 + 5)
+    a.rel32_to(label)
+
+def win_ffi_extend(a: X64Asm, r: int, width: str) -> None:
+    """Bring the low bits of `r` that C defines for a value of `width` to the
+    64-bit form generated code uses: zero-extended for `u8` `u16` `u32`,
+    sign-extended for `i8` `i16` `i32`, 0 or 1 for `bool` (C's one-byte bool).
+    `i64` `u64` use the whole register."""
+    if width == "u32":
+        a.rex(0, r, 0, r)
+        a.b(0x89)
+        a.modrm_rr(r, r)
+    elif width == "i32":
+        a.rex(1, r, 0, r)
+        a.b(0x63)
+        a.modrm_rr(r, r)
+    elif width == "u16" or width == "i16" or width == "u8" or width == "i8":
+        w: int = 0
+        if width == "i16" or width == "i8":
+            w = 1
+        op: int = 0xB6
+        if width == "u16":
+            op = 0xB7
+        elif width == "i16":
+            op = 0xBF
+        elif width == "i8":
+            op = 0xBE
+        a.rex(w, r, 0, r)
+        a.b(0x0F)
+        a.b(op)
+        a.modrm_rr(r, r)
+    elif width == "bool":
+        a.rex(0, r, 0, r)
+        a.b(0x84)
+        a.modrm_rr(r, r)
+        a.setcc(X64_CC_NE, r)
+
+def win_ffi_load(a: X64Asm, dst: int, base: int, width: str) -> None:
+    """dst = the integer of `width` at [base], extended to 64 bits."""
+    if width == "u64" or width == "i64":
+        a.load(dst, base, 0)
+    elif width == "u32":
+        a.rex(0, dst, 0, base)
+        a.b(0x8B)
+        a.mem(dst, base, 0)
+    elif width == "i32":
+        a.rex(1, dst, 0, base)
+        a.b(0x63)
+        a.mem(dst, base, 0)
+    elif width == "u8":
+        a.load_byte(dst, base, 0)
+    else:
+        op: int = 0xB7
+        w: int = 0
+        if width == "i16":
+            op = 0xBF
+            w = 1
+        elif width == "i8":
+            op = 0xBE
+            w = 1
+        a.rex(w, dst, 0, base)
+        a.b(0x0F)
+        a.b(op)
+        a.mem(dst, base, 0)
+
+def win_ffi_store(a: X64Asm, base: int, src: int, width: str) -> None:
+    """[base] = the low bits of `src` that `width` has."""
+    if width == "u64" or width == "i64":
+        a.store(base, 0, src)
+    elif width == "u32" or width == "i32":
+        a.rex(0, src, 0, base)
+        a.b(0x89)
+        a.mem(src, base, 0)
+    elif width == "u16" or width == "i16":
+        a.b(0x66)
+        a.rex(0, src, 0, base)
+        a.b(0x89)
+        a.mem(src, base, 0)
+    else:
+        a.store_byte(base, 0, src)
+
+# ------------------------------------------------------------------- calls
+
+def win_ffi_emit_call(a: X64Asm, e: TargetEnv, iat_rva: int, null_msg_rva: int, argc: int, ret: str, indirect: bool, depth: int) -> None:
+    """`call_c` / `call_c_indirect`. The top `argc` operands are the machine
+    words of the arguments, first argument deepest; for an indirect call the
+    code address lies below them. `depth` is the operand-stack depth before
+    the instruction. The operands are replaced by one result word."""
+    total: int = argc
+    if indirect:
+        total = argc + 1
+    rest: int = depth - total
+    slots: int = 4
+    if argc > 4:
+        slots = argc
+    area: int = slots * 8
+    if (rest + total + slots) % 2 == 1:
+        area += 8
+    a.alu_ri(X64_I_SUB, X64_RSP, area)
+    j: int = 0
+    while j < argc:
+        off: int = area + 8 * (argc - 1 - j)
+        if j < 4:
+            a.load(win_ffi_arg_reg(j), X64_RSP, off)
+        else:
+            a.load(X64_RAX, X64_RSP, off)
+            a.store(X64_RSP, 8 * j, X64_RAX)
+        j += 1
+    if indirect:
+        callable: int = a.new_label()
+        a.load(X64_RAX, X64_RSP, area + 8 * argc)
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        a.jcc(X64_CC_NE, callable)
+        win_rt_fail_with(a, e, null_msg_rva)
+        a.bind(callable)
+        win_ffi_call_reg(a, X64_RAX)
+    else:
+        a.call_rip(iat_rva)
+    if ret == "void":
+        a.mov_ri(X64_RAX, 0)
+    else:
+        win_ffi_extend(a, X64_RAX, ret)
+    a.alu_ri(X64_I_ADD, X64_RSP, area + 8 * total)
+    a.push(X64_RAX)
+
+def win_ffi_emit_read(a: X64Asm, e: TargetEnv, null_msg_rva: int, width: str) -> None:
+    """`call mem.read_<width> 1`: address -> value."""
+    valid: int = a.new_label()
+    a.pop(X64_RAX)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, valid)
+    win_rt_fail_with(a, e, null_msg_rva)
+    a.bind(valid)
+    win_ffi_load(a, X64_RAX, X64_RAX, width)
+    a.push(X64_RAX)
+
+def win_ffi_emit_write(a: X64Asm, e: TargetEnv, null_msg_rva: int, width: str) -> None:
+    """`call mem.write_<width> 2`: address, value -> None."""
+    valid: int = a.new_label()
+    a.pop(X64_RCX)
+    a.pop(X64_RAX)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, valid)
+    win_rt_fail_with(a, e, null_msg_rva)
+    a.bind(valid)
+    win_ffi_store(a, X64_RAX, X64_RCX, width)
+    a.push_i(0)
+
+# ------------------------------------------------- routines and thunks
+
+def win_ffi_declare(a: X64Asm, f: WinFfi) -> None:
+    """Create the labels (before any code refers to them)."""
+    f.l_alloc = a.new_label()
+    f.l_free = a.new_label()
+    f.l_copy = a.new_label()
+    f.l_fill = a.new_label()
+    f.l_fail_num = a.new_label()
+    j: int = 0
+    while j < len(f.bulk_names):
+        f.bulk_labels.append(a.new_label())
+        j += 1
+    k: int = 0
+    while k < len(f.cb_names):
+        f.cb_labels.append(a.new_label())
+        k += 1
+
+def win_ffi_fail_num(a: X64Asm, f: WinFfi, msg_rva: int, value_reg: int) -> None:
+    """Never returns: report the message followed by the number in
+    `value_reg` and exit with status 70."""
+    if value_reg != X64_RDX:
+        a.mov_rr(X64_RDX, value_reg)
+    a.lea_rip(X64_RCX, msg_rva)
+    a.jmp(f.l_fail_num)
+
+def win_ffi_emit_mem(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int]) -> None:
+    # fail_num(rcx = message str, rdx = number): the message, the number and
+    # a newline to stderr, ExitProcess(70). Reached by jmp, so it aligns the
+    # stack itself (to the state right after a call) before making its frame.
+    a.bind(f.l_fail_num)
+    a.alu_ri(X64_I_AND, X64_RSP, -16)
+    a.alu_ri(X64_I_SUB, X64_RSP, 8)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_ri(X64_RCX, -12)
+    a.call_rip(e.iat_getstd)
+    a.mov_rr(X64_R13, X64_RAX)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.lea(X64_RDX, X64_RBX, 16)
+    a.load(X64_R8, X64_RBX, 8)
+    a.lea(X64_R9, X64_RBP, -56)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+    a.mov_rr(X64_RCX, X64_R12)
+    win_rt_format_int(a)
+    a.store_byte_imm(X64_RBP, -64, 10)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.mov_rr(X64_RDX, X64_RSI)
+    a.lea(X64_R8, X64_RBP, -63)
+    a.alu_rr(X64_SUB, X64_R8, X64_RSI)
+    a.lea(X64_R9, X64_RBP, -56)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+    a.mov_ri(X64_RCX, 70)
+    a.call_rip(e.iat_exit)
+    a.int3()
+
+    # mem_alloc(rcx = size) -> a zero-filled block of max(size, 1) bytes on
+    # the process heap (16-byte aligned, as HeapAlloc gives it on x64).
+    a_nonneg: int = a.new_label()
+    a_sized: int = a.new_label()
+    a_ok: int = a.new_label()
+    a.bind(f.l_alloc)
+    win_rt_enter(a)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_NS, a_nonneg)
+    win_ffi_fail_num(a, f, win_ffi_msg_rva(strings, rvas, win_ffi_msg_alloc_neg()), X64_RCX)
+    a.bind(a_nonneg)
+    a.jcc(X64_CC_NE, a_sized)
+    a.mov_ri(X64_RCX, 1)
+    a.bind(a_sized)
+    win_mem_save_size(a, e.ms)  # ONO-0467
+    a.mov_rr(X64_R8, X64_RCX)
+    a.mov_ri(X64_RDX, 8)
+    a.load_rip(X64_RCX, e.g_heap)
+    a.call_rip(e.iat_alloc)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, a_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_alloc_oom()))
+    a.bind(a_ok)
+    win_mem_note_fixed(a, e.ms, WIN_MK_MEM_ALLOC)  # ONO-0467
+    win_rt_leave(a)
+
+    # mem_free(rcx = address of a block of mem_alloc, or 0). Returns None.
+    f_done: int = a.new_label()
+    a.bind(f.l_free)
+    win_rt_enter(a)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, f_done)
+    win_mem_free_fixed(a, e.ms, WIN_MK_MEM_ALLOC)  # ONO-0467
+    a.mov_rr(X64_R8, X64_RCX)
+    a.mov_ri(X64_RDX, 0)
+    a.load_rip(X64_RCX, e.g_heap)
+    a.call_rip(e.iat_free)
+    win_rt_zx32(a, X64_RAX)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, f_done)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_free()))
+    a.bind(f_done)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # mem_copy(rcx = destination, rdx = source, r8 = byte count). Returns
+    # None. The ranges may overlap: the bytes are copied from the end when
+    # the destination starts inside the source range.
+    c_nonneg: int = a.new_label()
+    c_null: int = a.new_label()
+    c_go: int = a.new_label()
+    c_forward: int = a.new_label()
+    c_done: int = a.new_label()
+    a.bind(f.l_copy)
+    win_rt_enter(a)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_NS, c_nonneg)
+    win_ffi_fail_num(a, f, win_ffi_msg_rva(strings, rvas, win_ffi_msg_copy_neg()), X64_R8)
+    a.bind(c_nonneg)
+    a.jcc(X64_CC_E, c_done)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, c_null)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_NE, c_go)
+    a.bind(c_null)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null("mem.copy")))
+    a.bind(c_go)
+    a.mov_rr(X64_RDI, X64_RCX)
+    a.mov_rr(X64_RSI, X64_RDX)
+    a.mov_rr(X64_RCX, X64_R8)
+    a.alu_rr(X64_CMP, X64_RDI, X64_RSI)
+    a.jcc(X64_CC_BE, c_forward)
+    a.leax(X64_RAX, X64_RSI, X64_RCX, 0, 0)
+    a.alu_rr(X64_CMP, X64_RDI, X64_RAX)
+    a.jcc(X64_CC_AE, c_forward)
+    a.leax(X64_RSI, X64_RSI, X64_RCX, 0, -1)
+    a.leax(X64_RDI, X64_RDI, X64_RCX, 0, -1)
+    a.b(0xFD)
+    a.rep_movsb()
+    a.b(0xFC)
+    a.jmp(c_done)
+    a.bind(c_forward)
+    a.rep_movsb()
+    a.bind(c_done)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # mem_fill(rcx = address, rdx = byte, r8 = byte count). Returns None.
+    s_nonneg: int = a.new_label()
+    s_go: int = a.new_label()
+    s_done: int = a.new_label()
+    a.bind(f.l_fill)
+    win_rt_enter(a)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_NS, s_nonneg)
+    win_ffi_fail_num(a, f, win_ffi_msg_rva(strings, rvas, win_ffi_msg_fill_neg()), X64_R8)
+    a.bind(s_nonneg)
+    a.jcc(X64_CC_E, s_done)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_NE, s_go)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null("mem.fill")))
+    a.bind(s_go)
+    a.mov_rr(X64_RDI, X64_RCX)
+    a.mov_rr(X64_RAX, X64_RDX)
+    a.mov_rr(X64_RCX, X64_R8)
+    a.b(0xF3)
+    a.b(0xAA)
+    a.bind(s_done)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+def win_ffi_emit_bulk(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int], k: int) -> None:
+    """Emit a leaf bulk memory copy for the operation at index k in f.bulk_names.
+    Win64 arguments are the raw address, list object, start index and count.
+    Return None. Invalid arguments terminate using the existing FFI and list traps."""
+    name: str = f.bulk_names[k]
+    width: str = win_ffi_bulk_width(name)
+    step: int = 1
+    if width != "u8":
+        step = int(width[1:len(width)]) // 8
+
+    valid_addr: int = a.new_label()
+    nonneg: int = a.new_label()
+    bad_range: int = a.new_label()
+    loop: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(f.bulk_labels[k])
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_NE, valid_addr)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null(name)))
+    a.bind(valid_addr)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_NS, nonneg)
+    win_ffi_fail_num(a, f, win_ffi_msg_rva(strings, rvas, win_ffi_msg_bulk_neg(name)), X64_R9)
+    a.bind(nonneg)
+    a.load(X64_RAX, X64_RDX, 8)
+    # Unsigned comparison also rejects negative starts. Subtract only after
+    # validating the start so an overflowing start + count cannot pass.
+    a.alu_rr(X64_CMP, X64_R8, X64_RAX)
+    a.jcc(X64_CC_A, bad_range)
+    a.alu_rr(X64_SUB, X64_RAX, X64_R8)
+    a.alu_rr(X64_CMP, X64_R9, X64_RAX)
+    a.jcc(X64_CC_A, bad_range)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, done)
+    a.load(X64_RDX, X64_RDX, 24)
+    a.leax(X64_RDX, X64_RDX, X64_R8, 3, 0)
+    a.bind(loop)
+    if name.startswith("mem.read_"):
+        win_ffi_load(a, X64_RAX, X64_RCX, width)
+        a.store(X64_RDX, 0, X64_RAX)
+    else:
+        a.load(X64_RAX, X64_RDX, 0)
+        win_ffi_store(a, X64_RCX, X64_RAX, width)
+    a.alu_ri(X64_I_ADD, X64_RCX, step)
+    a.alu_ri(X64_I_ADD, X64_RDX, 8)
+    a.alu_ri(X64_I_SUB, X64_R9, 1)
+    a.jcc(X64_CC_NE, loop)
+    a.bind(done)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+    a.bind(bad_range)
+    win_rt_fail_with(a, e, e.msg_index)
+
+def win_ffi_emit_thunk(a: X64Asm, label: int, target: int, widths: list[str]) -> None:
+    """The C entry point of a callback: a Win64 function that calls the Tigr
+    function at `target` with the same arguments.
+
+        push rbp ; mov rbp, rsp ; push rbx, rsi, rdi, r12, r13, r14, r15
+        sub rsp, <outgoing area>          rsp is 16-byte aligned again
+        <arguments: registers stay, stack words are copied, narrow ones extended>
+        call target
+        lea rsp, [rbp - 56] ; pop r15 .. rbx ; pop rbp ; ret
+
+    Generated code and the runtime keep rbx, rsi, rdi and r12-r14 intact
+    already; saving all seven callee-saved general registers here keeps the
+    promise to the C caller independent of what the code generator uses.
+    The runtime state generated code relies on (heap and stdout handles) is
+    in the image's data, set up before the program's first statement, so
+    there is nothing to load. The result is returned as it is: the 64-bit
+    form of a narrow value has the bits C reads."""
+    count: int = len(widths)
+    slots: int = 4
+    if count > 4:
+        slots = count
+    area: int = slots * 8
+    if slots % 2 == 0:
+        area += 8
+    a.bind(label)
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.push(X64_RBX)
+    a.push(X64_RSI)
+    a.push(X64_RDI)
+    a.push(X64_R12)
+    a.push(X64_R13)
+    a.push(X64_R14)
+    a.push(X64_R15)
+    a.alu_ri(X64_I_SUB, X64_RSP, area)
+    j: int = 0
+    while j < count:
+        if j < 4:
+            win_ffi_extend(a, win_ffi_arg_reg(j), widths[j])
+        else:
+            a.load(X64_RAX, X64_RBP, 16 + 8 * j)
+            win_ffi_extend(a, X64_RAX, widths[j])
+            a.store(X64_RSP, 8 * j, X64_RAX)
+        j += 1
+    a.call(target)
+    a.lea(X64_RSP, X64_RBP, -56)
+    a.pop(X64_R15)
+    a.pop(X64_R14)
+    a.pop(X64_R13)
+    a.pop(X64_R12)
+    a.pop(X64_RDI)
+    a.pop(X64_RSI)
+    a.pop(X64_RBX)
+    a.pop(X64_RBP)
+    a.ret()
+
+def win_ffi_emit(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int], fn_names: list[str], fn_labels: list[int]) -> None:
+    """Append the memory routines (when the program uses them) and one entry
+    thunk per callback."""
+    if f.uses_rt:
+        win_ffi_emit_mem(a, e, f, strings, rvas)
+    j: int = 0
+    while j < len(f.bulk_names):
+        win_ffi_emit_bulk(a, e, f, strings, rvas, j)
+        j += 1
+    k: int = 0
+    while k < len(f.cb_names):
+        at: int = win_ffi_find(fn_names, f.cb_names[k])
+        if at < 0:
+            win_ffi_fail(f, "callback_c names an unknown function: " + f.cb_names[k])
+        else:
+            widths: list[str] = []
+            if f.cb_params[k] != "":
+                win_ffi_split(f.cb_params[k], ",", widths)
+            win_ffi_emit_thunk(a, f.cb_labels[k], fn_labels[at], widths)
+        k += 1

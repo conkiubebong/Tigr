@@ -1,0 +1,432 @@
+# tigr-pe / test_pe_writer.tg
+#
+# Structural tests of pe_writer.tg, then writes the demo executables to
+# out\*.exe (byte-exact, read back and compared). Nothing here runs the
+# executables: run_tests.ps1 does that.
+#
+#   cd <this directory>
+#   $env:TIGR_PATH = "<new-repos>\tigr-bytesutil"
+#   tigr run test_pe_writer.tg
+#
+# Prints one line per check group and `RESULT: passed=N failed=M`. Read that
+# line, not the exit code: sys.exit(1) is called on failure but is currently
+# ignored under `tigr run` (repro/gap_sys_exit_ignored.tg).
+
+import sys
+from byteints import u16le_at, u32le_at
+from pe_writer import PeImage, pe_new, pe_add_import, pe_add_rdata_ascii, pe_add_data, pe_add_bss
+from pe_writer import pe_layout, pe_text_rva, pe_iat_rva, pe_rdata_rva, pe_data_rva, pe_bss_rva
+from pe_writer import pe_add_reloc64, pe_emit, pe_code_hex, pe_code_rel32, pe_align
+from pe_writer import pe_encode_relocs, pe_checksum, PE_SUBSYSTEM_CONSOLE
+from pe_inspect import pe_verify, pe_list_imports, pe_list_sections, pe_count_relocs
+from pe_inspect import pe_headers_ok, pe_section_count, pe_section_name, pe_section_header_offset
+from pe_inspect import pe_dir_rva, pe_dir_size, pe_entry_rva, pe_rva_to_offset, pe_u64le_at
+from pe_fileio import pe_write_binary
+from pe_demos import pe_demo_exit42, pe_demo_hello, pe_demo_multi_dll, pe_demo_data
+from pe_demos import pe_demo_reloc, pe_demo_gui_fixed, pe_demo_no_import
+
+class PeTally:
+    passed: int
+    failed: int
+    def __init__(self):
+        self.passed = 0
+        self.failed = 0
+
+def check(t: PeTally, ok: bool, label: str) -> None:
+    if ok:
+        t.passed = t.passed + 1
+    else:
+        t.failed = t.failed + 1
+        print("  FAIL " + label)
+
+def check_eq(t: PeTally, actual: int, expected: int, label: str) -> None:
+    if actual == expected:
+        t.passed = t.passed + 1
+    else:
+        t.failed = t.failed + 1
+        print("  FAIL " + label + ": got " + str(actual) + ", expected " + str(expected))
+
+def check_text(t: PeTally, actual: str, expected: str, label: str) -> None:
+    if actual == expected:
+        t.passed = t.passed + 1
+    else:
+        t.failed = t.failed + 1
+        print("  FAIL " + label + ": got [" + actual + "], expected [" + expected + "]")
+
+def group(t: PeTally, name: str, failed_before: int) -> None:
+    if t.failed == failed_before:
+        print("ok   " + name)
+    else:
+        print("FAIL " + name)
+
+def joined(items: list[str]) -> str:
+    out = ""
+    for s in items:
+        if out != "":
+            out = out + ","
+        out = out + s
+    return out
+
+def section_names(image: list[int]) -> str:
+    out = ""
+    i = 0
+    n = pe_section_count(image)
+    while i < n:
+        if i != 0:
+            out = out + ","
+        out = out + pe_section_name(image, i)
+        i = i + 1
+    return out
+
+def copy_bytes(image: list[int]) -> list[int]:
+    out: list[int] = []
+    for b in image:
+        out.append(b)
+    return out
+
+def opt_offset(image: list[int]) -> int:
+    return u32le_at(image, 0x3C) + 24
+
+# ------------------------------------------------------------ unit checks
+
+def test_helpers(t: PeTally) -> None:
+    before = t.failed
+    check_eq(t, pe_align(0, 0x200), 0, "align 0")
+    check_eq(t, pe_align(1, 0x200), 0x200, "align 1")
+    check_eq(t, pe_align(0x200, 0x200), 0x200, "align exact")
+    check_eq(t, pe_align(0x1001, 0x1000), 0x2000, "align page")
+    code: list[int] = []
+    pe_code_hex(code, "48 83 ec 28 ff15")
+    check_eq(t, len(code), 6, "code_hex length")
+    check_eq(t, code[0] * 256 + code[3], 0x4828, "code_hex bytes")
+    check_eq(t, code[4] * 256 + code[5], 0xFF15, "code_hex without spaces")
+    # forward reference: next instruction at 0x1000 + 6 + 4 = 0x100a
+    pe_code_rel32(code, 0x1000, 0x2038, 0)
+    check_eq(t, u32le_at(code, 6), 0x2038 - 0x100A, "rel32 forward")
+    # backward reference with one trailing immediate byte: next = 0x1000 + 10 + 4 + 1
+    pe_code_rel32(code, 0x1000, 0x1000, 1)
+    check_eq(t, u32le_at(code, 10), 4294967296 - 15, "rel32 backward (two's complement)")
+    group(t, "helpers (align, code_hex, rel32)", before)
+
+def test_reloc_encoding(t: PeTally) -> None:
+    before = t.failed
+    no_slots: list[int] = []
+    empty = pe_encode_relocs(no_slots)
+    check_eq(t, len(empty), 12, "empty table is one 12-byte block")
+    check_eq(t, u32le_at(empty, 4), 12, "empty block size")
+    slots: list[int] = [0x3000, 0x3008, 0x3FF8, 0x5010]
+    table = pe_encode_relocs(slots)
+    # page 0x3000: 3 entries + 1 padding = 16 bytes; page 0x5000: 1 + 1 padding = 12 bytes
+    check_eq(t, len(table), 28, "two blocks")
+    check_eq(t, u32le_at(table, 0), 0x3000, "block 1 page")
+    check_eq(t, u32le_at(table, 4), 16, "block 1 size")
+    check_eq(t, u16le_at(table, 8), 0xA000, "entry 1")
+    check_eq(t, u16le_at(table, 10), 0xA008, "entry 2")
+    check_eq(t, u16le_at(table, 12), 0xAFF8, "entry 3")
+    check_eq(t, u16le_at(table, 14), 0, "padding entry")
+    check_eq(t, u32le_at(table, 16), 0x5000, "block 2 page")
+    check_eq(t, u32le_at(table, 20), 12, "block 2 size")
+    check_eq(t, u16le_at(table, 24), 0xA010, "entry 4")
+    group(t, "base relocation encoding", before)
+
+# ---------------------------------------------------- whole-image checks
+
+def check_image(t: PeTally, name: str, image: list[int], sections: str, imports: str, relocs: int) -> None:
+    """Checks every demo shares: the verifier finds nothing, the section and
+    import lists are the expected ones, sizes are aligned."""
+    check(t, len(image) > 0, name + ": the writer reported an error")
+    if len(image) == 0:
+        return
+    problems: list[str] = pe_verify(image)
+    for p in problems:
+        print("  PROBLEM " + name + ": " + p)
+    check_eq(t, len(problems), 0, name + ": pe_verify problems")
+    check_eq(t, len(image) % 0x200, 0, name + ": file size is a FileAlignment multiple")
+    check_text(t, section_names(image), sections, name + ": sections")
+    found: list[str] = pe_list_imports(image)
+    check_text(t, joined(found), imports, name + ": imports")
+    check_eq(t, pe_count_relocs(image), relocs, name + ": DIR64 relocations")
+    check_eq(t, pe_entry_rva(image), 0x1000, name + ": entry point")
+
+def test_exit42(t: PeTally, image: list[int]) -> None:
+    before = t.failed
+    check_image(t, "exit42", image, ".text,.rdata,.reloc", "KERNEL32.dll!ExitProcess", 0)
+    opt = opt_offset(image)
+    check_eq(t, image[0] * 256 + image[1], 0x4D5A, "MZ")
+    check_eq(t, u32le_at(image, 0x3C), 0x80, "e_lfanew (after the DOS stub)")
+    check_eq(t, image[0x4E], 0x54, "DOS stub message starts with 'T'")
+    check_eq(t, u32le_at(image, 0x80), 0x4550, "PE signature")
+    check_eq(t, u16le_at(image, 0x84), 0x8664, "Machine")
+    check_eq(t, u16le_at(image, 0x86), 3, "NumberOfSections")
+    check_eq(t, u32le_at(image, 0x88), 0, "TimeDateStamp is 0 (deterministic)")
+    check_eq(t, u16le_at(image, 0x94), 240, "SizeOfOptionalHeader")
+    check_eq(t, u16le_at(image, 0x96), 0x22, "Characteristics")
+    check_eq(t, u16le_at(image, opt), 0x20B, "Magic")
+    check_eq(t, u32le_at(image, opt + 4), 0x200, "SizeOfCode")
+    check_eq(t, u32le_at(image, opt + 8), 0x400, "SizeOfInitializedData")
+    check_eq(t, u32le_at(image, opt + 12), 0, "SizeOfUninitializedData")
+    check_eq(t, pe_u64le_at(image, opt + 24), 0x140000000, "ImageBase")
+    check_eq(t, u32le_at(image, opt + 32), 0x1000, "SectionAlignment")
+    check_eq(t, u32le_at(image, opt + 36), 0x200, "FileAlignment")
+    check_eq(t, u32le_at(image, opt + 56), 0x4000, "SizeOfImage")
+    check_eq(t, u32le_at(image, opt + 60), 0x200, "SizeOfHeaders")
+    check_eq(t, u32le_at(image, opt + 64), pe_checksum(image), "CheckSum")
+    check(t, u32le_at(image, opt + 64) != 0, "CheckSum is not zero")
+    check_eq(t, u16le_at(image, opt + 68), 3, "Subsystem console")
+    check_eq(t, u16le_at(image, opt + 70), 0x160, "DllCharacteristics")
+    check_eq(t, pe_u64le_at(image, opt + 72), 0x200000, "stack reserve")
+    check_eq(t, pe_dir_rva(image, 1), 0x2000, "import directory RVA")
+    check_eq(t, pe_dir_size(image, 1), 40, "import directory size (1 DLL + terminator)")
+    check_eq(t, pe_dir_rva(image, 12), 0x2038, "IAT directory RVA")
+    check_eq(t, pe_dir_size(image, 12), 16, "IAT directory size (1 slot + terminator)")
+    check_eq(t, pe_dir_rva(image, 5), 0x3000, "base relocation directory RVA")
+    check_eq(t, pe_dir_size(image, 5), 12, "base relocation directory size")
+    check_eq(t, len(image), 0x800, "file size")
+    # code: 48 83 ec 28 / b9 2a 00 00 00 / ff 15 disp32 / cc
+    check_eq(t, u32le_at(image, 0x200), 0x28EC8348, "sub rsp, 0x28 at the start of .text")
+    check_eq(t, u32le_at(image, 0x205), 42, "exit code immediate")
+    # call at RVA 0x1009, next instruction 0x100f, target IAT slot 0x2038
+    check_eq(t, u32le_at(image, 0x20B), 0x2038 - 0x100F, "call displacement reaches the IAT slot")
+    slot = pe_rva_to_offset(image, 0x2038, 8)
+    hint_name = pe_u64le_at(image, slot)
+    check_eq(t, hint_name, 0x2048, "IAT slot holds the RVA of the hint/name entry")
+    name_at = pe_rva_to_offset(image, hint_name + 2, 1)
+    check_eq(t, image[name_at], 0x45, "hint/name entry: 'E' of ExitProcess after a 2-byte hint")
+    group(t, "exit42 image (headers, directories, code bytes)", before)
+
+def test_hello(t: PeTally, image: list[int]) -> None:
+    before = t.failed
+    check_image(t, "hello", image, ".text,.rdata,.reloc", "KERNEL32.dll!ExitProcess,KERNEL32.dll!GetStdHandle,KERNEL32.dll!WriteFile", 0)
+    # the message is the first thing in .rdata; imports follow, 8-byte aligned
+    at = pe_rva_to_offset(image, 0x2000, 5)
+    check_eq(t, image[at], 0x48, "message starts with 'H' at the start of .rdata")
+    check_eq(t, pe_dir_rva(image, 1), 0x2028, "import directory follows the 39-byte message, aligned to 8")
+    check_eq(t, pe_dir_size(image, 12), 32, "IAT: 3 slots + terminator")
+    group(t, "hello image (one DLL, three functions, .rdata string)", before)
+
+def test_multi_dll(t: PeTally, image: list[int]) -> None:
+    before = t.failed
+    expected = "KERNEL32.dll!ExitProcess,KERNEL32.dll!GetStdHandle,KERNEL32.dll!WriteFile,"
+    expected = expected + "USER32.dll!GetSystemMetrics,USER32.dll!GetDesktopWindow,msvcrt.dll!abs,msvcrt.dll!strlen"
+    check_image(t, "multi_dll", image, ".text,.rdata,.reloc", expected, 0)
+    check_eq(t, pe_dir_size(image, 1), 80, "import directory: 3 DLLs + terminator")
+    check_eq(t, pe_dir_size(image, 12), 80, "IAT: 7 slots + 3 terminators")
+    h = pe_section_header_offset(image, 0)
+    check_eq(t, u32le_at(image, h + 8), 0x3000, ".text VirtualSize covers the reserved capacity")
+    check_eq(t, u32le_at(image, pe_section_header_offset(image, 1) + 12), 0x4000, ".rdata follows the reservation")
+    group(t, "multi_dll image (three DLLs, reserved code capacity)", before)
+
+def test_data(t: PeTally, image: list[int]) -> None:
+    before = t.failed
+    check_image(t, "data", image, ".text,.rdata,.data,.reloc", "KERNEL32.dll!ExitProcess", 0)
+    opt = opt_offset(image)
+    h = pe_section_header_offset(image, 2)
+    check_eq(t, u32le_at(image, h + 8), 0x2024, ".data VirtualSize = 12 initialised, pad to 16, 0x2014 zero-filled")
+    check_eq(t, u32le_at(image, h + 16), 0x200, ".data SizeOfRawData holds only the initialised bytes")
+    check_eq(t, u32le_at(image, opt + 12), 0x2024 - 12, "SizeOfUninitializedData")
+    check_eq(t, u32le_at(image, opt + 56), 0x7000, "SizeOfImage")
+    at = pe_rva_to_offset(image, 0x3008, 4)
+    check_eq(t, u32le_at(image, at), 100, "initial value of the counter")
+    check_eq(t, pe_rva_to_offset(image, 0x5020, 4), -1, "the zero-filled area has no file bytes")
+    group(t, "data image (.data plus zero-filled tail)", before)
+
+def test_reloc(t: PeTally, image: list[int]) -> None:
+    before = t.failed
+    check_image(t, "reloc", image, ".text,.rdata,.data,.reloc", "KERNEL32.dll!ExitProcess,KERNEL32.dll!GetStdHandle,KERNEL32.dll!WriteFile", 1)
+    slot = pe_rva_to_offset(image, 0x3000, 8)
+    check_eq(t, pe_u64le_at(image, slot), 0x140002000, "the slot holds the preferred address of the message")
+    table = pe_rva_to_offset(image, pe_dir_rva(image, 5), 12)
+    check_eq(t, u32le_at(image, table), 0x3000, "relocation block page")
+    check_eq(t, u32le_at(image, table + 4), 12, "relocation block size (1 entry + padding)")
+    check_eq(t, u16le_at(image, table + 8), 0xA000, "DIR64 entry for offset 0")
+    group(t, "reloc image (one DIR64 base relocation)", before)
+
+def test_gui_fixed(t: PeTally, image: list[int]) -> None:
+    before = t.failed
+    check_image(t, "gui_fixed", image, ".text,.rdata", "KERNEL32.dll!ExitProcess", 0)
+    opt = opt_offset(image)
+    check_eq(t, u32le_at(image, 0x3C), 0x40, "e_lfanew without a DOS stub")
+    check_eq(t, u16le_at(image, 0x40 + 4 + 18), 0x23, "Characteristics with RELOCS_STRIPPED")
+    check_eq(t, u16le_at(image, opt + 68), 2, "Subsystem GUI")
+    check_eq(t, u16le_at(image, opt + 70), 0x100, "DllCharacteristics: NX only")
+    check_eq(t, pe_dir_size(image, 5), 0, "no base relocation directory")
+    check_eq(t, u32le_at(image, opt + 56), 0x3000, "SizeOfImage")
+    group(t, "gui_fixed image (GUI subsystem, fixed base, no DOS stub)", before)
+
+def test_no_import(t: PeTally, image: list[int]) -> None:
+    before = t.failed
+    check_image(t, "no_import", image, ".text,.reloc", "", 0)
+    check_eq(t, pe_dir_size(image, 1), 0, "no import directory")
+    check_eq(t, pe_dir_size(image, 12), 0, "no IAT directory")
+    group(t, "no_import image (.text and .reloc only)", before)
+
+# --------------------------------- the verifier must notice broken images
+
+def expect_rejected(t: PeTally, good: list[int], offset: int, value: int, label: str) -> None:
+    broken = copy_bytes(good)
+    broken[offset] = value
+    problems: list[str] = pe_verify(broken)
+    check(t, len(problems) > 0, "verifier accepted an image with " + label)
+
+def test_mutations(t: PeTally, good: list[int]) -> None:
+    before = t.failed
+    opt = opt_offset(good)
+    sec1 = pe_section_header_offset(good, 1)
+    expect_rejected(t, good, 0, 0x4E, "a wrong DOS magic")
+    expect_rejected(t, good, 0x84, 0x4C, "a wrong machine")
+    expect_rejected(t, good, opt, 0x0C, "a wrong optional header magic")
+    expect_rejected(t, good, opt + 17, 0x30, "an entry point outside .text")
+    expect_rejected(t, good, opt + 33, 0x20, "a wrong SectionAlignment")
+    expect_rejected(t, good, opt + 57, 0x50, "a wrong SizeOfImage")
+    expect_rejected(t, good, opt + 61, 0x04, "a wrong SizeOfHeaders")
+    expect_rejected(t, good, opt + 64, (good[opt + 64] + 1) % 256, "a wrong CheckSum")
+    expect_rejected(t, good, opt + 68, 9, "an unknown subsystem")
+    expect_rejected(t, good, sec1 + 13, 0x30, "a gap between two sections")
+    expect_rejected(t, good, sec1 + 21, 0x06, "a wrong PointerToRawData")
+    expect_rejected(t, good, sec1 + 39, 0x00, "a section without the read flag")
+    slot = pe_rva_to_offset(good, 0x2038, 8)
+    expect_rejected(t, good, slot, good[slot] + 2, "an IAT slot that differs from its lookup entry")
+    name_rva_field = pe_rva_to_offset(good, 0x2000 + 12, 4)
+    expect_rejected(t, good, name_rva_field + 1, 0x70, "a DLL name RVA outside the image")
+    reloc = pe_rva_to_offset(good, 0x3000, 12)
+    expect_rejected(t, good, reloc + 4, 13, "a base relocation block of a bad size")
+    truncated: list[int] = []
+    i = 0
+    while i < len(good) - 0x200:
+        truncated.append(good[i])
+        i = i + 1
+    cut: list[str] = pe_verify(truncated)
+    check(t, len(cut) > 0, "verifier accepted a truncated file")
+    group(t, "verifier rejects 16 corrupted images", before)
+
+# ------------------------------------------------ the writer's own errors
+
+def test_api_errors(t: PeTally) -> None:
+    before = t.failed
+    code: list[int] = []
+    pe_code_hex(code, "c3")
+
+    a = pe_new(PE_SUBSYSTEM_CONSOLE)
+    ra = pe_emit(a, code, 0)
+    check(t, a.error != "" and len(ra) == 0, "pe_emit before pe_layout must fail")
+
+    b = pe_new(PE_SUBSYSTEM_CONSOLE)
+    pe_layout(b, 0x1000)
+    big: list[int] = []
+    i = 0
+    while i < 0x1001:
+        big.append(0x90)
+        i = i + 1
+    rb = pe_emit(b, big, 0)
+    check(t, b.error != "" and len(rb) == 0, "code larger than the capacity must fail")
+
+    c = pe_new(PE_SUBSYSTEM_CONSOLE)
+    pe_layout(c, 16)
+    rc = pe_emit(c, code, 1)
+    check(t, c.error != "" and len(rc) == 0, "an entry offset outside the code must fail")
+
+    d = pe_new(PE_SUBSYSTEM_CONSOLE)
+    pe_layout(d, 16)
+    late = pe_add_import(d, "KERNEL32.dll", "ExitProcess")
+    check(t, d.error != "" and late == -1, "pe_add_import after pe_layout must fail")
+
+    e = pe_new(7)
+    pe_layout(e, 16)
+    check(t, e.error != "" and not e.laid_out, "an unknown subsystem must fail")
+
+    f = pe_new(PE_SUBSYSTEM_CONSOLE)
+    bad_name = pe_add_import(f, "KERNEL32.dll", "Exit Process")
+    check(t, f.error != "" and bad_name == -1, "a function name with a space must fail")
+
+    g = pe_new(PE_SUBSYSTEM_CONSOLE)
+    eight: list[int] = [0, 0, 0, 0, 0, 0, 0, 0]
+    off = pe_add_data(g, eight, 8)
+    pe_layout(g, 16)
+    pe_add_reloc64(g, pe_text_rva(g) + off)
+    rg = pe_emit(g, code, 0)
+    check(t, g.error != "", "a relocation slot inside .text must fail")
+    check(t, len(rg) == 0, "a failed pe_emit returns no bytes")
+
+    h = pe_new(PE_SUBSYSTEM_CONSOLE)
+    h.image_base = 0x140001000
+    pe_layout(h, 16)
+    check(t, h.error != "", "an image base that is not a 64 KiB multiple must fail")
+
+    # accessors: a custom image base and the RVA accessors agree with the image
+    k = pe_new(PE_SUBSYSTEM_CONSOLE)
+    k.image_base = 0x400000
+    f0 = pe_add_import(k, "KERNEL32.dll", "ExitProcess")
+    f1 = pe_add_import(k, "KERNEL32.dll", "Sleep")
+    f2 = pe_add_import(k, "USER32.dll", "MessageBeep")
+    text_off = pe_add_rdata_ascii(k, "abc")
+    four: list[int] = [1, 2, 3, 4]
+    data_off = pe_add_data(k, four, 4)
+    bss_off = pe_add_bss(k, 64, 16)
+    pe_layout(k, 16)
+    check_eq(t, pe_text_rva(k), 0x1000, "text RVA")
+    check_eq(t, pe_rdata_rva(k, text_off), 0x2000, "rdata RVA")
+    check_eq(t, pe_data_rva(k, data_off), 0x3000, "data RVA")
+    check_eq(t, pe_bss_rva(k, bss_off), 0x3010, "zero-filled RVA (after the data, aligned to 16)")
+    # import blob at 0x2008: 60 bytes of descriptors, pad to 64, lookup tables
+    # 24 + 16 bytes, then the address tables: KERNEL32 at +104, USER32 at +128
+    check_eq(t, pe_iat_rva(k, f0), 0x2008 + 104, "IAT slot of import 0")
+    check_eq(t, pe_iat_rva(k, f1), 0x2008 + 112, "IAT slot of import 1")
+    check_eq(t, pe_iat_rva(k, f2), 0x2008 + 128, "IAT slot of import 2 (second DLL)")
+    rk = pe_emit(k, code, 0)
+    check_text(t, k.error, "", "custom image base emits")
+    pk: list[str] = pe_verify(rk)
+    check_eq(t, len(pk), 0, "custom image base verifies")
+    check_eq(t, pe_u64le_at(rk, opt_offset(rk) + 24), 0x400000, "custom ImageBase")
+    slot = pe_rva_to_offset(rk, pe_iat_rva(k, f2), 8)
+    name_at = pe_rva_to_offset(rk, pe_u64le_at(rk, slot) + 2, 1)
+    check_eq(t, rk[name_at], 0x4D, "the slot of import 2 names MessageBeep")
+    group(t, "writer errors and RVA accessors", before)
+
+# ------------------------------------------------------------------ files
+
+def write_exe(t: PeTally, name: str, image: list[int]) -> None:
+    path = "out/" + name + ".exe"
+    ok = pe_write_binary(path, image)
+    check(t, ok, "writing " + path + " and reading it back")
+    if ok:
+        print("wrote " + path + " (" + str(len(image)) + " bytes, read back identical)")
+
+t = PeTally()
+test_helpers(t)
+test_reloc_encoding(t)
+exit42 = pe_demo_exit42()
+test_exit42(t, exit42)
+test_mutations(t, exit42)
+hello = pe_demo_hello()
+test_hello(t, hello)
+multi_dll = pe_demo_multi_dll()
+test_multi_dll(t, multi_dll)
+data_image = pe_demo_data()
+test_data(t, data_image)
+reloc_image = pe_demo_reloc()
+test_reloc(t, reloc_image)
+gui_fixed = pe_demo_gui_fixed()
+test_gui_fixed(t, gui_fixed)
+no_import = pe_demo_no_import()
+test_no_import(t, no_import)
+test_api_errors(t)
+# all 256 byte values through the file writer
+every: list[int] = []
+v = 0
+while v < 256:
+    every.append(v)
+    v = v + 1
+all_ok = pe_write_binary("out/all_bytes.bin", every)
+check(t, all_ok, "all 256 byte values round-trip through pe_write_binary")
+if all_ok:
+    print("ok   binary file output (256 distinct byte values read back identical)")
+write_exe(t, "exit42", exit42)
+write_exe(t, "hello", hello)
+write_exe(t, "multi_dll", multi_dll)
+write_exe(t, "data", data_image)
+write_exe(t, "reloc", reloc_image)
+write_exe(t, "gui_fixed", gui_fixed)
+write_exe(t, "no_import", no_import)
+print("RESULT: passed=" + str(t.passed) + " failed=" + str(t.failed))
+if t.failed != 0:
+    sys.exit(1)

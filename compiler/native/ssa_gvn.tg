@@ -1,0 +1,210 @@
+# compiler/native/ssa_gvn.tg
+#
+# Common-subexpression elimination over the dominator tree (ONO-0441,
+# `--ssa-no-cse` switches it off). The range analysis and the loop passes need
+# it: `len(xs)` in a loop test and the length the bounds check of `xs[i]`
+# reads must be one value before the check can be proven away.
+#
+# An instruction is replaced by an earlier one with the same opcode, operands,
+# immediate and flags when the block of the earlier one dominates it and
+#   - it is a pure operation (also a checked one: the first already trapped
+#     or did not), or a check without a result (None check, bounds check,
+#     range check): the second is simply removed; or
+#   - it reads memory and nothing that may write that memory lies between the
+#     two. "Between" is decided with epochs: a block with one predecessor
+#     starts in the epoch its predecessor ended in, any other block starts a
+#     new one, and a writing instruction starts a new one. Two epochs are
+#     kept: one for object fields, list headers, globals and string bytes
+#     (ended by `store`, `gstore`, a call and any instruction this file does
+#     not know), one for list elements (ended by those and by `storex` /
+#     `list_set`).
+#
+# Compares are not merged (a compare is fused into the branch of its own
+# block by x64_mir.tg; a shared one would become setcc + test), nor are
+# constants above 32 bits (they are rematerialised where needed, and
+# ssa_loop.tg moves them out of loops).
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `Ssa`.
+
+from ssa_ir import SSA_WADD64, SSA_WMUL64
+from ssa_ir import SsaFn
+from ssa_ir import SSA_NOP, SSA_CONST, SSA_SCONST, SSA_GLOAD
+from ssa_ir import SSA_ADD, SSA_MUL, SSA_AND, SSA_OR, SSA_XOR, SSA_BNOT
+from ssa_ir import SSA_LOAD, SSA_LOADB, SSA_NULLCHK, SSA_LISTGET, SSA_LISTSET
+from ssa_ir import SSA_FAIL, SSA_CHKU32, SSA_CHKSIGN, SSA_FNADDR, SSA_JUMP, SSA_BR, SSA_RET
+from ssa_ir import SSA_INSTOF, SSA_WSHIFT
+from ssa_ir import SSA_MULHI, SSA_BOUNDCHK, SSA_LOADX, SSA_STOREX, SSA_IDXFIX
+from ssa_cfg import SsaCfg, ssa_cfg_dom
+from ssa_opt import SsaOpt, ssa_opt_new, ssa_opt_resolve, ssa_opt_rewrite
+
+SSA_GVN_NONE: int = 0
+SSA_GVN_PURE: int = 1
+SSA_GVN_FIELD: int = 2     # reads a field, a list header, a global or a string byte
+SSA_GVN_ELEM: int = 3      # reads a list element
+SSA_GVN_CHECK: int = 4
+
+# What an instruction may write.
+SSA_W_NONE: int = 0
+SSA_W_ELEM: int = 1        # list elements only
+SSA_W_ALL: int = 2
+
+def ssa_gvn_kind(f: SsaFn, i: int) -> int:
+    op: int = f.op[i]
+    if op == SSA_CONST:
+        if f.imm[i] >= -2147483648 and f.imm[i] <= 2147483647:
+            return SSA_GVN_PURE
+        return SSA_GVN_NONE
+    if op == SSA_SCONST or op == SSA_FNADDR or op == SSA_INSTOF or op == SSA_MULHI or op == SSA_IDXFIX:
+        return SSA_GVN_PURE
+    if op == SSA_WADD64 or op == SSA_WMUL64 or (op >= SSA_ADD and op <= SSA_BNOT):
+        return SSA_GVN_PURE
+    if op == SSA_LOAD or op == SSA_LOADB or op == SSA_GLOAD:
+        return SSA_GVN_FIELD
+    if op == SSA_LOADX:
+        return SSA_GVN_ELEM
+    if op == SSA_NULLCHK or op == SSA_BOUNDCHK or op == SSA_CHKU32 or op == SSA_CHKSIGN:
+        return SSA_GVN_CHECK
+    return SSA_GVN_NONE
+
+def ssa_writes(f: SsaFn, i: int) -> int:
+    """What instruction `i` may write: nothing, list elements, or anything. An
+    instruction that is not listed here may write anything."""
+    op: int = f.op[i]
+    if op <= SSA_GLOAD:
+        return SSA_W_NONE
+    if op == SSA_WADD64 or op == SSA_WMUL64 or (op >= SSA_ADD and op <= SSA_LOAD):
+        return SSA_W_NONE
+    if op == SSA_LOADB or op == SSA_NULLCHK or op == SSA_LISTGET or op == SSA_FAIL or op == SSA_CHKU32 or op == SSA_CHKSIGN:
+        return SSA_W_NONE
+    if op == SSA_FNADDR or op == SSA_JUMP or op == SSA_BR or op == SSA_RET or op == SSA_INSTOF or op == SSA_WSHIFT:
+        return SSA_W_NONE
+    if op == SSA_MULHI or op == SSA_BOUNDCHK or op == SSA_LOADX or op == SSA_IDXFIX:
+        return SSA_W_NONE
+    if op == SSA_STOREX or op == SSA_LISTSET:
+        return SSA_W_ELEM
+    return SSA_W_ALL
+
+class SsaGvn:
+    size: int
+    head: list[int]
+    e_next: list[int]
+    e_ins: list[int]
+    e_epoch: list[int]
+    end_field: list[int]
+    end_elem: list[int]
+    counter: int
+
+    def __init__(self) -> None:
+        self.size = 64
+        self.head = []
+        self.e_next = []
+        self.e_ins = []
+        self.e_epoch = []
+        self.end_field = []
+        self.end_elem = []
+        self.counter = 0
+
+def ssa_gvn(f: SsaFn, c: SsaCfg) -> bool:
+    """Runs the pass over the blocks of `c` (which must describe `f` as it is
+    now); True when something was replaced."""
+    g: SsaGvn = SsaGvn()
+    o: SsaOpt = ssa_opt_new(f)
+    n: int = len(f.op)
+    while g.size < 2 * n:
+        g.size = g.size * 2
+    k: int = 0
+    while k < g.size:
+        g.head.append(-1)
+        k += 1
+    k = 0
+    while k < c.nb:
+        g.end_field.append(0)
+        g.end_elem.append(0)
+        k += 1
+    did: bool = False
+    r: int = 0
+    while r < len(c.rpo):
+        b: int = c.rpo[r]
+        ep_field: int = 0
+        ep_elem: int = 0
+        if c.pr_n[b] == 1 and c.rpo_ix[c.prs[c.pr_at[b]]] < r:
+            ep_field = g.end_field[c.prs[c.pr_at[b]]]
+            ep_elem = g.end_elem[c.prs[c.pr_at[b]]]
+        else:
+            g.counter += 1
+            ep_field = g.counter
+            g.counter += 1
+            ep_elem = g.counter
+        i: int = f.b_head[b]
+        while i >= 0:
+            op: int = f.op[i]
+            if op != SSA_NOP:
+                at: int = f.arg_at[i]
+                na: int = f.arg_n[i]
+                k = 0
+                while k < na:
+                    v: int = f.pool[at + k]
+                    if o.repl[v] >= 0:
+                        f.pool[at + k] = ssa_opt_resolve(o, v)
+                    k += 1
+                kind: int = ssa_gvn_kind(f, i)
+                if kind != SSA_GVN_NONE and na <= 2:
+                    x: int = -1
+                    y: int = -1
+                    if na >= 1:
+                        x = f.pool[at]
+                    if na >= 2:
+                        y = f.pool[at + 1]
+                    if y >= 0 and y < x and (op == SSA_ADD or op == SSA_MUL or op == SSA_AND or op == SSA_OR or op == SSA_XOR):
+                        swap: int = x
+                        x = y
+                        y = swap
+                    epoch: int = 0
+                    if kind == SSA_GVN_FIELD:
+                        epoch = ep_field
+                    elif kind == SSA_GVN_ELEM:
+                        epoch = ep_elem
+                    h: int = (op * 7919 + (x + 2) * 31 + (y + 2) * 131 + f.imm[i] % 65521) % g.size
+                    found: int = -1
+                    e: int = g.head[h]
+                    steps: int = 0
+                    while e >= 0 and found < 0 and steps < 16:
+                        j: int = g.e_ins[e]
+                        if f.op[j] == op and f.imm[j] == f.imm[i] and f.aux[j] == f.aux[i] and f.arg_n[j] == na and g.e_epoch[e] == epoch:
+                            jx: int = -1
+                            jy: int = -1
+                            if na >= 1:
+                                jx = f.pool[f.arg_at[j]]
+                            if na >= 2:
+                                jy = f.pool[f.arg_at[j] + 1]
+                            if (jx == x and jy == y) or (jx == y and jy == x and x != y and (op == SSA_ADD or op == SSA_MUL or op == SSA_AND or op == SSA_OR or op == SSA_XOR)):
+                                if ssa_cfg_dom(c, f.blk[j], b):
+                                    found = j
+                        e = g.e_next[e]
+                        steps += 1
+                    if found >= 0:
+                        if kind != SSA_GVN_CHECK:
+                            o.repl[i] = found
+                        f.op[i] = SSA_NOP
+                        did = True
+                    else:
+                        g.e_ins.append(i)
+                        g.e_epoch.append(epoch)
+                        g.e_next.append(g.head[h])
+                        g.head[h] = len(g.e_ins) - 1
+                w: int = ssa_writes(f, i)
+                if f.op[i] == SSA_NOP:
+                    w = SSA_W_NONE
+                if w == SSA_W_ALL:
+                    g.counter += 1
+                    ep_field = g.counter
+                if w != SSA_W_NONE:
+                    g.counter += 1
+                    ep_elem = g.counter
+            i = f.nxt[i]
+        g.end_field[b] = ep_field
+        g.end_elem[b] = ep_elem
+        r += 1
+    if did:
+        ssa_opt_rewrite(f, o)
+    return did

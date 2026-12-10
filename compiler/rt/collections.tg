@@ -1,0 +1,1373 @@
+# compiler/rt/collections.tg  (ONO-0423)
+#
+# Run-time routines of lists, dicts, range and the collection built-ins, written in
+# Tigr. The self-hosted compiler loads this file into a program that uses one of
+# them (TypeChecker.require_rt("collections"); see "How to add an rt file" in
+# native/README_WIN.md); only the routines the program reaches are kept.
+#
+# One routine serves every element type. All values are one 64-bit word at run time
+# (compiler/MIR.md), so the routines take every element as an `int` and every
+# list as a `list[int]`; the front end passes lists of any element type to them. Where
+# the meaning depends on the element type (equality, order, truth, text), the caller
+# passes a kind code computed from the static type (pipeline_v2.tg, KC_*):
+#   kind % 8:  0 int   1 str   2 list   3 bool   4 None / object (identity)   5 dict
+#   list:      kind // 8 is the kind of the elements
+#   dict:      (kind // 8) % 2 is 1 for str keys; kind // 16 is the kind of the values
+#   6 set (ONO-0440): kind // 8 is the kind of the elements
+#
+# Besides the primitives of rt/str.tg (`__rt_trap(message)`: the message on stderr, exit
+# status 70) this file uses the ones below. Only rt files can call them
+# (TypeChecker.rt_primitive); they produce no code except `__rt_dict_key` /
+# `__rt_dict_value` (`dict_key_at` / `dict_value_at`):
+#   __rt_as_str(w)           the word as a str
+#   __rt_as_list(w)          the word as a list[int]
+#   __rt_as_dict(w)          the word as a dict[int, int]
+#   __rt_as_sdict(d)         a dict[int, int] as a dict[str, int]
+#   __rt_dict_key(d, i)      the key of entry i (insertion order)
+#   __rt_dict_value(d, i)    the value of entry i
+#   __rt_word(v)             any value as the int that is its run-time word
+#   __rt_as_hd(w)            ONO-0440: a dict or set as the RtCollDict it is
+#
+# This file is never run by the Rust-hosted interpreter.
+
+# ---------------------------------------------------------------- elements
+
+# --- ONO-0489: kind 7, a float (its 64 bits in the word). Compared here in integer
+# arithmetic, so that this file does not load rt/float.tg: a NaN is unordered and unequal
+# to everything, the two zeros are equal. ---
+
+def rt_coll_fkey(w: int) -> int:
+    """The order key of a float that is not a NaN: -0.0 and 0.0 both give 0."""
+    if w >= 0:
+        return w
+    return 0 - (w & 0x7FFFFFFFFFFFFFFF)
+
+def rt_coll_fnan(w: int) -> bool:
+    return (w & 0x7FFFFFFFFFFFFFFF) > 0x7FF0000000000000
+
+def rt_coll_flt(a: int, b: int) -> bool:
+    if rt_coll_fnan(a) or rt_coll_fnan(b):
+        return False
+    return rt_coll_fkey(a) < rt_coll_fkey(b)
+
+def rt_coll_feq(a: int, b: int) -> bool:
+    if rt_coll_fnan(a) or rt_coll_fnan(b):
+        return False
+    return rt_coll_fkey(a) == rt_coll_fkey(b)
+
+# --- end ONO-0489 ---
+
+def rt_coll_eq(a: int, b: int, kind: int) -> bool:
+    """Equality of two elements of kind `kind`."""
+    tag: int = kind % 8
+    if tag == 7:
+        return rt_coll_feq(a, b)  # ONO-0489
+    if tag == 1:
+        return __rt_as_str(a) == __rt_as_str(b)
+    if tag == 2:
+        return rt_coll_list_eq(__rt_as_list(a), __rt_as_list(b), kind // 8)
+    if tag == 5:
+        return rt_coll_dict_eq(a, b, kind // 8)
+    if tag == 6:
+        return rt_coll_set_eq(a, b, kind)  # ONO-0440
+    return a == b
+
+def rt_coll_lt(a: int, b: int, kind: int) -> bool:
+    """`a < b` for ints, bools (kinds 0, 3), strs (kind 1) and floats (kind 7)."""
+    if kind % 8 == 1:
+        return __rt_as_str(a) < __rt_as_str(b)
+    if kind % 8 == 7:
+        return rt_coll_flt(a, b)  # ONO-0489
+    return a < b
+
+def rt_coll_truth(w: int, kind: int) -> bool:
+    tag: int = kind % 8
+    if tag == 7:
+        return (w & 0x7FFFFFFFFFFFFFFF) != 0  # ONO-0489: a float; -0.0 is false
+    if tag == 1:
+        return len(__rt_as_str(w)) > 0
+    if tag == 2:
+        return len(__rt_as_list(w)) > 0
+    if tag == 5 or tag == 6:  # ONO-0440: 6, a set
+        return len(__rt_as_dict(w)) > 0
+    return w != 0
+
+# --- ONO-0470: print of a list is rt_coll_pyrepr (CPython's form: a str element quoted); the
+# Rust-hosted compiler's form without quotes (rt_coll_repr, rt_coll_list_repr) is gone. ---
+
+# ---------------------------------------------------------------- range
+
+# --- ONO-0440: rt_coll_range_check and rt_coll_range_list (they raise ValueError) moved
+# to rt/range.tg, so that a program with a dict does not load rt/exc.tg. ---
+
+def rt_coll_range_more(i: int, stop: int, step: int) -> bool:
+    """Whether a range with this step goes on from `i`."""
+    if step > 0:
+        return i < stop
+    return i > stop
+
+# ---------------------------------------------------------------- lists
+
+def rt_coll_list_eq(xs: list[int], ys: list[int], kind: int) -> bool:
+    n: int = len(xs)
+    if n != len(ys):
+        return False
+    i: int = 0
+    while i < n:
+        if not rt_coll_eq(xs[i], ys[i], kind):
+            return False
+        i += 1
+    return True
+
+def rt_coll_list_find(xs: list[int], v: int, kind: int) -> int:
+    """Index of the first element equal to `v`, or -1."""
+    i: int = 0
+    n: int = len(xs)
+    while i < n:
+        if rt_coll_eq(xs[i], v, kind):
+            return i
+        i += 1
+    return -1
+
+def rt_coll_list_contains(v: int, xs: list[int], kind: int) -> bool:
+    return rt_coll_list_find(xs, v, kind) >= 0
+
+def rt_coll_list_index(xs: list[int], v: int, kind: int) -> int:
+    i: int = rt_coll_list_find(xs, v, kind)
+    if i < 0:
+        __rt_trap("trap: ValueError: list.index(x): x not in list\n")
+    return i
+
+def rt_coll_list_count(xs: list[int], v: int, kind: int) -> int:
+    count: int = 0
+    i: int = 0
+    n: int = len(xs)
+    while i < n:
+        if rt_coll_eq(xs[i], v, kind):
+            count += 1
+        i += 1
+    return count
+
+def rt_coll_list_remove_at(xs: list[int], at: int) -> int:
+    """Removes element `at` (0 <= at < len) and returns it."""
+    v: int = xs[at]
+    n: int = len(xs)
+    i: int = at
+    while i + 1 < n:
+        xs[i] = xs[i + 1]
+        i += 1
+    xs.pop()
+    return v
+
+def rt_coll_list_remove(xs: list[int], v: int, kind: int) -> None:
+    i: int = rt_coll_list_find(xs, v, kind)
+    if i < 0:
+        __rt_trap("trap: ValueError: list.remove(x): x not in list\n")
+    rt_coll_list_remove_at(xs, i)
+
+def rt_coll_list_insert(xs: list[int], at: int, v: int) -> None:
+    """`xs.insert(at, v)`: a position outside the list is clamped (Python)."""
+    n: int = len(xs)
+    if at < 0:
+        at += n
+        if at < 0:
+            at = 0
+    if at > n:
+        at = n
+    xs.append(v)
+    i: int = n
+    while i > at:
+        xs[i] = xs[i - 1]
+        i -= 1
+    xs[at] = v
+
+def rt_coll_list_pop_at(xs: list[int], at: int) -> int:
+    n: int = len(xs)
+    if n == 0:
+        __rt_trap("trap: IndexError: pop from empty list\n")
+    if at < 0:
+        at += n
+    if at < 0 or at >= n:
+        __rt_trap("trap: IndexError: pop index out of range\n")
+    return rt_coll_list_remove_at(xs, at)
+
+def rt_coll_list_del(xs: list[int], at: int) -> None:
+    n: int = len(xs)
+    if at < 0:
+        at += n
+    if at < 0 or at >= n:
+        __rt_trap("trap: IndexError: list assignment index out of range\n")
+    rt_coll_list_remove_at(xs, at)
+
+def rt_coll_clamp(i: int, n: int) -> int:
+    """A slice bound of a step-1 slice: negative counts from the end, then 0..n."""
+    if i < 0:
+        i += n
+        if i < 0:
+            return 0
+    if i > n:
+        return n
+    return i
+
+def rt_coll_list_del_slice(xs: list[int], lo: int, hi: int, flags: int) -> None:
+    """`del xs[lo:hi]` (flags: 1 = lo given, 2 = hi given)."""
+    n: int = len(xs)
+    a: int = 0
+    b: int = n
+    if flags % 2 == 1:
+        a = rt_coll_clamp(lo, n)
+    if flags // 2 == 1:
+        b = rt_coll_clamp(hi, n)
+    if b <= a:
+        return
+    gone: int = b - a
+    i: int = a
+    while i + gone < n:
+        xs[i] = xs[i + gone]
+        i += 1
+    while gone > 0:
+        xs.pop()
+        gone -= 1
+
+def rt_coll_list_set_slice(ys: list[int], xs: list[int], lo: int, hi: int, flags: int) -> None:
+    """`xs[lo:hi] = ys`: the elements lo..hi are replaced by those of ys."""
+    n: int = len(xs)
+    a: int = 0
+    b: int = n
+    if flags % 2 == 1:
+        a = rt_coll_clamp(lo, n)
+    if flags // 2 == 1:
+        b = rt_coll_clamp(hi, n)
+    if b < a:
+        b = a
+    src: list[int] = []
+    k: int = 0
+    while k < len(ys):
+        src.append(ys[k])
+        k += 1
+    tail: list[int] = []
+    k = b
+    while k < n:
+        tail.append(xs[k])
+        k += 1
+    while len(xs) > a:
+        xs.pop()
+    k = 0
+    while k < len(src):
+        xs.append(src[k])
+        k += 1
+    k = 0
+    while k < len(tail):
+        xs.append(tail[k])
+        k += 1
+
+def rt_coll_list_reverse(xs: list[int]) -> None:
+    i: int = 0
+    j: int = len(xs) - 1
+    while i < j:
+        t: int = xs[i]
+        xs[i] = xs[j]
+        xs[j] = t
+        i += 1
+        j -= 1
+
+def rt_coll_reversed(xs: list[int]) -> list[int]:
+    out: list[int] = []
+    i: int = len(xs) - 1
+    while i >= 0:
+        out.append(xs[i])
+        i -= 1
+    return out
+
+# manual (ONO-0468): takes no ownership; returns None; appends the element words of ys to xs, so each element of ys gets a second owner (xs).
+def rt_coll_list_extend(xs: list[int], ys: list[int]) -> None:
+    n: int = len(ys)
+    i: int = 0
+    while i < n:
+        xs.append(ys[i])
+        i += 1
+
+# manual (ONO-0468): takes no ownership; returns None; `xs += ys`: as rt_coll_list_extend, each element of ys gets a second owner (xs).
+def rt_coll_list_iadd(xs: list[int], ys: list[int]) -> None:
+    # ONO-0468: in place, nothing given back (it returned xs, an alias of its parameter;
+    # the lowerer no longer stores the result into the target).
+    rt_coll_list_extend(xs, ys)
+
+def rt_coll_list_concat(xs: list[int], ys: list[int]) -> list[int]:
+    out: list[int] = []
+    rt_coll_list_extend(out, xs)
+    rt_coll_list_extend(out, ys)
+    return out
+
+def rt_coll_list_repeat(xs: list[int], times: int) -> list[int]:
+    out: list[int] = []
+    n: int = len(xs)
+    k: int = 0
+    while k < times:
+        i: int = 0
+        while i < n:
+            out.append(xs[i])
+            i += 1
+        k += 1
+    return out
+
+def rt_coll_list_repeat_r(times: int, xs: list[int]) -> list[int]:
+    return rt_coll_list_repeat(xs, times)
+
+# manual (ONO-0468): takes no ownership; returns None; `xs *= n`: xs holds each of its element words n times, so each element gets n - 1 more owners (or loses its owner for n <= 0).
+def rt_coll_list_imul(xs: list[int], times: int) -> None:
+    # ONO-0468: in place, nothing given back (it returned xs: see rt_coll_list_iadd).
+    copy: list[int] = rt_coll_list_repeat(xs, times)
+    xs.clear()
+    rt_coll_list_extend(xs, copy)
+
+def rt_coll_slice_start(i: int, n: int, step: int, given: bool) -> int:
+    """The first index of an extended slice (Python's rules)."""
+    if not given:
+        if step > 0:
+            return 0
+        return n - 1
+    if i < 0:
+        i += n
+        if i < 0:
+            if step > 0:
+                return 0
+            return -1
+    if i >= n:
+        if step > 0:
+            return n
+        return n - 1
+    return i
+
+def rt_coll_slice_stop(i: int, n: int, step: int, given: bool) -> int:
+    if not given:
+        if step > 0:
+            return n
+        return -1
+    if i < 0:
+        i += n
+        if i < 0:
+            if step > 0:
+                return 0
+            return -1
+    if i >= n:
+        if step > 0:
+            return n
+        return n - 1
+    return i
+
+def rt_coll_slice_check(step: int) -> None:
+    if step == 0:
+        __rt_trap("trap: ValueError: slice step cannot be zero\n")
+
+def rt_coll_list_slice_step(xs: list[int], lo: int, hi: int, step: int, flags: int) -> list[int]:
+    """`xs[lo:hi:step]` (flags: 1 = lo given, 2 = hi given): a new list."""
+    rt_coll_slice_check(step)
+    n: int = len(xs)
+    i: int = rt_coll_slice_start(lo, n, step, flags % 2 == 1)
+    stop: int = rt_coll_slice_stop(hi, n, step, flags // 2 == 1)
+    out: list[int] = []
+    while rt_coll_range_more(i, stop, step):
+        out.append(xs[i])
+        i += step
+    return out
+
+def rt_coll_str_slice_step(s: str, lo: int, hi: int, step: int, flags: int) -> str:
+    rt_coll_slice_check(step)
+    n: int = len(s)
+    i: int = rt_coll_slice_start(lo, n, step, flags % 2 == 1)
+    stop: int = rt_coll_slice_stop(hi, n, step, flags // 2 == 1)
+    out: str = ""
+    piece: str = ""
+    while rt_coll_range_more(i, stop, step):
+        piece = piece + s[i]
+        if len(piece) >= 256:
+            out = out + piece
+            piece = ""
+        i += step
+    return out + piece
+
+def rt_coll_str_list(s: str) -> list[str]:
+    """`list(s)`: the characters (one byte each in native code)."""
+    out: list[str] = []
+    i: int = 0
+    n: int = len(s)
+    while i < n:
+        out.append(s[i])
+        i += 1
+    return out
+
+def rt_coll_merge(xs: list[int], tmp: list[int], lo: int, mid: int, hi: int, kind: int) -> None:
+    """Merges the sorted runs lo..mid and mid..hi of xs; equal elements keep their order."""
+    i: int = lo
+    j: int = mid
+    k: int = lo
+    while i < mid and j < hi:
+        if rt_coll_lt(xs[j], xs[i], kind):
+            tmp[k] = xs[j]
+            j += 1
+        else:
+            tmp[k] = xs[i]
+            i += 1
+        k += 1
+    while i < mid:
+        tmp[k] = xs[i]
+        i += 1
+        k += 1
+    while j < hi:
+        tmp[k] = xs[j]
+        j += 1
+        k += 1
+    k = lo
+    while k < hi:
+        xs[k] = tmp[k]
+        k += 1
+
+# --- ONO-0489: floats are not totally ordered (a NaN compares false both ways), so the
+# result depends on the algorithm. Below 64 elements CPython 3.11's list.sort is one
+# count_run (a strictly descending run is reversed) and a binary insertion sort of the
+# rest; for floats this file does exactly that, so a NaN ends where CPython leaves it.
+# (64 elements and more: the merge sort below, CPython's merges may differ around NaNs.) ---
+
+def rt_coll_py_order(keys: list[int], kind: int, reverse: bool) -> list[int]:
+    """The positions of `keys` in CPython's order (n < 64): reverse= reverses before and
+    after the sort, as CPython does."""
+    n: int = len(keys)
+    order: list[int] = []
+    k: int = 0
+    while k < n:
+        if reverse:
+            order.append(n - 1 - k)
+        else:
+            order.append(k)
+        k += 1
+    if n >= 2:
+        run: int = 2
+        if rt_coll_lt(keys[order[1]], keys[order[0]], kind):
+            while run < n and rt_coll_lt(keys[order[run]], keys[order[run - 1]], kind):
+                run += 1
+            lo: int = 0
+            hi: int = run - 1
+            while lo < hi:
+                t: int = order[lo]
+                order[lo] = order[hi]
+                order[hi] = t
+                lo += 1
+                hi -= 1
+        else:
+            while run < n and not rt_coll_lt(keys[order[run]], keys[order[run - 1]], kind):
+                run += 1
+        i: int = run
+        while i < n:
+            pivot: int = order[i]
+            left: int = 0
+            right: int = i
+            while left < right:
+                p: int = left + ((right - left) >> 1)
+                if rt_coll_lt(keys[pivot], keys[order[p]], kind):
+                    right = p
+                else:
+                    left = p + 1
+            j: int = i
+            while j > left:
+                order[j] = order[j - 1]
+                j -= 1
+            order[left] = pivot
+            i += 1
+    if reverse:
+        a: int = 0
+        b: int = n - 1
+        while a < b:
+            s: int = order[a]
+            order[a] = order[b]
+            order[b] = s
+            a += 1
+            b -= 1
+    return order
+
+# --- end ONO-0489 ---
+
+def rt_coll_list_sort(xs: list[int], kind: int) -> None:
+    """Stable bottom-up merge sort: O(n log n)."""
+    n: int = len(xs)
+    if kind % 8 == 7 and n < 64:
+        # ONO-0489: CPython's order for a short list of floats
+        order: list[int] = rt_coll_py_order(xs, kind, False)
+        vals: list[int] = []
+        rt_coll_list_extend(vals, xs)
+        q: int = 0
+        while q < n:
+            xs[q] = vals[order[q]]
+            q += 1
+        return
+    tmp: list[int] = []
+    k: int = 0
+    while k < n:
+        tmp.append(0)
+        k += 1
+    width: int = 1
+    while width < n:
+        lo: int = 0
+        while lo < n:
+            mid: int = lo + width
+            if mid > n:
+                mid = n
+            hi: int = lo + 2 * width
+            if hi > n:
+                hi = n
+            if mid < hi:
+                rt_coll_merge(xs, tmp, lo, mid, hi, kind)
+            lo += 2 * width
+        width = width * 2
+
+def rt_coll_sorted(xs: list[int], kind: int) -> list[int]:
+    out: list[int] = []
+    rt_coll_list_extend(out, xs)
+    rt_coll_list_sort(out, kind)
+    return out
+
+def rt_coll_list_minmax(xs: list[int], kind: int, want_max: bool) -> int:
+    """min / max; the first of several equal extremes."""
+    n: int = len(xs)
+    if n == 0:
+        if want_max:
+            __rt_trap("trap: ValueError: max() arg is an empty sequence\n")
+        __rt_trap("trap: ValueError: min() arg is an empty sequence\n")
+    best: int = xs[0]
+    i: int = 1
+    while i < n:
+        if want_max:
+            if rt_coll_lt(best, xs[i], kind):
+                best = xs[i]
+        elif rt_coll_lt(xs[i], best, kind):
+            best = xs[i]
+        i += 1
+    return best
+
+# --- ONO-0429: key= (a function value, ONO-0421) and reverse= of sort / sorted / min / max ---
+
+def rt_coll_keys(xs: list[int], key: Callable[[int], int]) -> list[int]:
+    """The key of every element, in order: `key` is called once per element."""
+    out: list[int] = []
+    i: int = 0
+    while i < len(xs):
+        out.append(key(xs[i]))
+        i += 1
+    return out
+
+def rt_coll_order_merge(keys: list[int], order: list[int], tmp: list[int], lo: int, mid: int, hi: int, kind: int, reverse: bool) -> None:
+    """Merges the runs lo..mid and mid..hi of `order` (positions in `keys`). The right
+    one goes first only when its key is strictly before the left one's: equal keys keep
+    their order, ascending and descending alike (as Python's `reverse=True`)."""
+    i: int = lo
+    j: int = mid
+    k: int = lo
+    while i < mid and j < hi:
+        right_first: bool = False
+        if reverse:
+            right_first = rt_coll_lt(keys[order[i]], keys[order[j]], kind)
+        else:
+            right_first = rt_coll_lt(keys[order[j]], keys[order[i]], kind)
+        if right_first:
+            tmp[k] = order[j]
+            j += 1
+        else:
+            tmp[k] = order[i]
+            i += 1
+        k += 1
+    while i < mid:
+        tmp[k] = order[i]
+        i += 1
+        k += 1
+    while j < hi:
+        tmp[k] = order[j]
+        j += 1
+        k += 1
+    k = lo
+    while k < hi:
+        order[k] = tmp[k]
+        k += 1
+
+def rt_coll_order(keys: list[int], kind: int, reverse: bool) -> list[int]:
+    """The positions of `keys` in sorted order (descending when `reverse`): a stable
+    bottom-up merge sort, O(n log n)."""
+    n: int = len(keys)
+    if kind % 8 == 7 and n < 64:
+        return rt_coll_py_order(keys, kind, reverse)  # ONO-0489
+    order: list[int] = []
+    tmp: list[int] = []
+    k: int = 0
+    while k < n:
+        order.append(k)
+        tmp.append(0)
+        k += 1
+    width: int = 1
+    while width < n:
+        lo: int = 0
+        while lo < n:
+            mid: int = lo + width
+            if mid > n:
+                mid = n
+            hi: int = lo + 2 * width
+            if hi > n:
+                hi = n
+            if mid < hi:
+                rt_coll_order_merge(keys, order, tmp, lo, mid, hi, kind, reverse)
+            lo += 2 * width
+        width = width * 2
+    return order
+
+def rt_coll_sorted_by(xs: list[int], keys: list[int], kind: int, reverse: bool) -> list[int]:
+    """`sorted(xs, key=..., reverse=...)`: `keys[i]` is the key of `xs[i]` (`xs` itself
+    without `key=`); `kind` is the kind of the keys."""
+    order: list[int] = rt_coll_order(keys, kind, reverse)
+    out: list[int] = []
+    i: int = 0
+    while i < len(order):
+        out.append(xs[order[i]])
+        i += 1
+    return out
+
+def rt_coll_sort_by(xs: list[int], keys: list[int], kind: int, reverse: bool) -> None:
+    """`xs.sort(key=..., reverse=...)`, in place."""
+    out: list[int] = rt_coll_sorted_by(xs, keys, kind, reverse)
+    i: int = 0
+    while i < len(out):
+        xs[i] = out[i]
+        i += 1
+
+def rt_coll_minmax_by(xs: list[int], keys: list[int], kind: int, want_max: bool) -> int:
+    """`min(xs, key=...)` / `max(xs, key=...)`: the first element with the extreme key."""
+    n: int = len(xs)
+    if n == 0:
+        if want_max:
+            __rt_trap("trap: ValueError: max() arg is an empty sequence\n")
+        __rt_trap("trap: ValueError: min() arg is an empty sequence\n")
+    best: int = 0
+    i: int = 1
+    while i < n:
+        if want_max:
+            if rt_coll_lt(keys[best], keys[i], kind):
+                best = i
+        elif rt_coll_lt(keys[i], keys[best], kind):
+            best = i
+        i += 1
+    return xs[best]
+
+# --- end ONO-0429 ---
+
+def rt_coll_list_sum(xs: list[int], start: int) -> int:
+    total: int = start
+    i: int = 0
+    n: int = len(xs)
+    while i < n:
+        total += xs[i]
+        i += 1
+    return total
+
+def rt_coll_abs(x: int) -> int:
+    if x < 0:
+        return -x
+    return x
+
+def rt_coll_list_any(xs: list[int], kind: int) -> bool:
+    i: int = 0
+    n: int = len(xs)
+    while i < n:
+        if rt_coll_truth(xs[i], kind):
+            return True
+        i += 1
+    return False
+
+def rt_coll_list_all(xs: list[int], kind: int) -> bool:
+    i: int = 0
+    n: int = len(xs)
+    while i < n:
+        if not rt_coll_truth(xs[i], kind):
+            return False
+        i += 1
+    return True
+
+# ---------------------------------------------------------------- dicts
+#
+# A dict is passed as a dict[int, int]: `d[k]` on it is the instruction for word keys
+# (int, bool); for str keys the routines go through __rt_as_sdict. `str_keys` is 1 for
+# dicts with str keys.
+
+def rt_coll_dict_has(d: dict[int, int], k: int, str_keys: int) -> bool:
+    if str_keys == 1:
+        sd: dict[str, int] = __rt_as_sdict(d)
+        return __rt_as_str(k) in sd
+    return k in d
+
+def rt_coll_dict_at(d: dict[int, int], k: int, str_keys: int) -> int:
+    if str_keys == 1:
+        sd: dict[str, int] = __rt_as_sdict(d)
+        return sd[__rt_as_str(k)]
+    return d[k]
+
+def rt_coll_dict_put(d: dict[int, int], k: int, v: int, str_keys: int) -> None:
+    if str_keys == 1:
+        sd: dict[str, int] = __rt_as_sdict(d)
+        sd[__rt_as_str(k)] = v
+    else:
+        d[k] = v
+
+def rt_coll_dict_keys(d: dict[int, int]) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    n: int = len(d)
+    while i < n:
+        out.append(__rt_dict_key(d, i))
+        i += 1
+    return out
+
+def rt_coll_dict_values(d: dict[int, int]) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    n: int = len(d)
+    while i < n:
+        out.append(__rt_dict_value(d, i))
+        i += 1
+    return out
+
+def rt_coll_dict_update(d: dict[int, int], other: dict[int, int], str_keys: int) -> None:
+    i: int = 0
+    n: int = len(other)
+    while i < n:
+        rt_coll_dict_put(d, __rt_dict_key(other, i), __rt_dict_value(other, i), str_keys)
+        i += 1
+
+def rt_coll_dict_copy(d: dict[int, int], str_keys: int) -> dict[int, int]:
+    out: dict[int, int] = {}
+    rt_coll_dict_update(out, d, str_keys)
+    return out
+
+def rt_coll_dict_eq(a: int, b: int, kind: int) -> bool:
+    """Equality of two dicts; `kind` here is the dict kind without its tag: bit 0 = str
+    keys, kind // 2 = the kind of the values. The order of the entries does not count."""
+    da: dict[int, int] = __rt_as_dict(a)
+    db: dict[int, int] = __rt_as_dict(b)
+    str_keys: int = kind % 2
+    n: int = len(da)
+    if n != len(db):
+        return False
+    i: int = 0
+    while i < n:
+        k: int = __rt_dict_key(da, i)
+        if not rt_coll_dict_has(db, k, str_keys):
+            return False
+        if not rt_coll_eq(__rt_dict_value(da, i), rt_coll_dict_at(db, k, str_keys), kind // 2):
+            return False
+        i += 1
+    return True
+
+# --- ONO-0440: the dict as an insertion-ordered hash table ---
+#
+# Every dict of a program compiled by compile_program is an RtCollDict: the self-hosted
+# compiler rewrites the dict instructions of MIR.md (new_dict, dict_get, dict_set, ...)
+# into calls of the rt_coll_hd_* routines below (pipeline_v2.tg, hd_rewrite).
+#
+# Layout (the compact dict of CPython 3.6+):
+#   keys, vals, hashes   the entries, dense, in insertion order; an entry removed by
+#                        `del` / `pop` keeps its place with hash -1 (a tombstone)
+#   index                the hash table: 2^k slots, -1 = empty, else the position of an
+#                        entry; open addressing with linear probing. A slot that names a
+#                        tombstone stays occupied until the next rebuild, so a probe
+#                        sequence is never cut.
+#   live                 the number of entries that are not tombstones (= len(d))
+#   mask                 len(index) - 1, or -1 while the table is small: up to 8 entries
+#                        have no index and are found by a scan (no hashing of the key
+#                        looked up; the compiler's own dicts are mostly that small);
+#                        such a table keeps 0 in `hashes` for a live entry, and the
+#                        first rebuild hashes its keys (`strk`: 1 when they are strs)
+# The table is rebuilt (tombstones dropped, index re-made) when the entries would fill
+# more than 2/3 of the slots; the new size is the smallest power of two >= 8 that is
+# more than 3 * live, so the size doubles as the dict grows and amortised get / set /
+# in / del are O(1). The entry `i` of `dict_key_at` / `dict_value_at` (for loops,
+# items()) is the i-th live entry: a dict that holds tombstones is compacted first.
+#
+# Hashes are deterministic (no per-process seed) and lie in 0 .. 2^32 - 1: words (int,
+# bool keys) go through a 32-bit integer finalizer of the two halves, strs through
+# FNV-1a over their bytes and the same finalizer. Products stay below 2^63, so the
+# checked int arithmetic never traps.
+
+class RtCollDict:
+    live: int
+    mask: int
+    keys: list[int]
+    vals: list[int]
+    hashes: list[int]
+    index: list[int]
+    strk: int
+
+    def __init__(self) -> None:
+        self.strk = 0
+        self.live = 0
+        self.mask = -1
+        self.keys = []
+        self.vals = []
+        self.hashes = []
+        self.index = []
+
+def rt_coll_hd_new() -> RtCollDict:
+    return RtCollDict()
+
+def rt_coll_hash_mix(x: int) -> int:
+    """32-bit finalizer (x in 0 .. 2^32 - 1): every input bit reaches every output bit."""
+    x = ((x ^ (x >> 16)) * 73244475) & 4294967295
+    x = ((x ^ (x >> 16)) * 73244475) & 4294967295
+    return x ^ (x >> 16)
+
+def rt_coll_hash_w(k: int) -> int:
+    """Hash of a word key (int, bool)."""
+    # The high half is folded into the low one (|k >> 32| * 2654435 < 2^53), then the
+    # finalizer, written out (one call fewer on the hot path).
+    x: int = (k ^ ((k >> 32) * 2654435)) & 4294967295
+    x = ((x ^ (x >> 16)) * 73244475) & 4294967295
+    x = ((x ^ (x >> 16)) * 73244475) & 4294967295
+    return x ^ (x >> 16)
+
+def rt_coll_hash_s(s: str) -> int:
+    """Hash of a str key: FNV-1a over the code points (`__rt_byte` gives code points since
+    ONO-0439; before, the UTF-8 bytes), then the finalizer. A code point is below 2^21,
+    so `h ^ c` stays below 2^32 and the product below 2^57."""
+    h: int = 2166136261
+    n: int = len(s)
+    i: int = 0
+    while i < n:
+        h = ((h ^ __rt_byte(s, i)) * 16777619) & 4294967295
+        i += 1
+    return rt_coll_hash_mix(h)
+
+def rt_coll_hd_find_w(d: RtCollDict, k: int, h: int) -> int:
+    """The position of the live entry with word key `k` (hash `h`), or -1."""
+    index: list[int] = d.index
+    keys: list[int] = d.keys
+    hashes: list[int] = d.hashes
+    mask: int = d.mask
+    if mask < 0:
+        n: int = len(keys)
+        j: int = 0
+        while j < n:
+            if keys[j] == k and hashes[j] >= 0:
+                return j
+            j += 1
+        return -1
+    i: int = h & mask
+    e: int = index[i]
+    while e >= 0:
+        if keys[e] == k and hashes[e] == h:
+            return e
+        i = (i + 1) & mask
+        e = index[i]
+    return -1
+
+def rt_coll_hd_find_s(d: RtCollDict, k: str, h: int) -> int:
+    """The position of the live entry with str key `k` (hash `h`, unused while the
+    table is small), or -1."""
+    index: list[int] = d.index
+    keys: list[int] = d.keys
+    hashes: list[int] = d.hashes
+    mask: int = d.mask
+    if mask < 0:
+        n: int = len(keys)
+        j: int = 0
+        while j < n:
+            if hashes[j] >= 0:
+                if __rt_as_str(keys[j]) == k:
+                    return j
+            j += 1
+        return -1
+    i: int = h & mask
+    e: int = index[i]
+    while e >= 0:
+        if hashes[e] == h:
+            if __rt_as_str(keys[e]) == k:
+                return e
+        i = (i + 1) & mask
+        e = index[i]
+    return -1
+
+def rt_coll_hd_look_w(d: RtCollDict, k: int) -> int:
+    """The position of the live entry with word key `k`, or -1."""
+    if d.mask < 0:
+        return rt_coll_hd_find_w(d, k, 0)
+    return rt_coll_hd_find_w(d, k, rt_coll_hash_w(k))
+
+def rt_coll_hd_look_s(d: RtCollDict, k: str) -> int:
+    """The position of the live entry with str key `k`, or -1 (a small table is scanned
+    without hashing `k`)."""
+    if d.mask < 0:
+        return rt_coll_hd_find_s(d, k, 0)
+    return rt_coll_hd_find_s(d, k, rt_coll_hash_s(k))
+
+def rt_coll_hd_rebuild(d: RtCollDict) -> None:
+    """Drops the tombstones and makes a new index for 3 * live < size."""
+    if d.mask < 0:
+        rt_coll_hd_rehash(d)
+    keys: list[int] = d.keys
+    n: int = len(keys)
+    if d.live < n:
+        vals: list[int] = d.vals
+        has_vals: bool = len(vals) > 0  # a set has no values
+        hashes: list[int] = d.hashes
+        j: int = 0
+        i: int = 0
+        while i < n:
+            if hashes[i] >= 0:
+                keys[j] = keys[i]
+                if has_vals:
+                    vals[j] = vals[i]
+                hashes[j] = hashes[i]
+                j += 1
+            i += 1
+        while len(keys) > j:
+            keys.pop()
+            if has_vals:
+                vals.pop()
+            hashes.pop()
+    size: int = 8
+    while size <= 3 * d.live:
+        size = size * 2
+    index: list[int] = []
+    i2: int = 0
+    while i2 < size:
+        index.append(-1)
+        i2 += 1
+    mask: int = size - 1
+    hs: list[int] = d.hashes
+    m: int = len(hs)
+    e: int = 0
+    while e < m:
+        s: int = hs[e] & mask
+        while index[s] >= 0:
+            s = (s + 1) & mask
+        index[s] = e
+        e += 1
+    d.index = index
+    d.mask = mask
+
+def rt_coll_hd_rehash(d: RtCollDict) -> None:
+    """Fills the hash column of a small table (it holds 0 for a live entry until then)."""
+    keys: list[int] = d.keys
+    hashes: list[int] = d.hashes
+    n: int = len(keys)
+    e: int = 0
+    while e < n:
+        if hashes[e] >= 0:
+            if d.strk == 1:
+                hashes[e] = rt_coll_hash_s(__rt_as_str(keys[e]))
+            else:
+                hashes[e] = rt_coll_hash_w(keys[e])
+        e += 1
+
+def rt_coll_hd_grow(d: RtCollDict) -> None:
+    """Makes room for one more entry in a table that has an index (a small table gets one)."""
+    if d.mask < 0:
+        rt_coll_hd_rebuild(d)
+    elif (len(d.keys) + 1) * 3 > (d.mask + 1) * 2:
+        rt_coll_hd_rebuild(d)
+
+def rt_coll_hd_hash_of(d: RtCollDict, k: int) -> int:
+    if d.strk == 1:
+        return rt_coll_hash_s(__rt_as_str(k))
+    return rt_coll_hash_w(k)
+
+def rt_coll_hd_add(d: RtCollDict, k: int, v: int, h: int) -> None:
+    """Appends a new entry (the key is not in the dict). `h` is its hash, or -1 when the
+    caller did not compute it (a small table)."""
+    if d.mask < 0:
+        if len(d.keys) < 8:
+            d.keys.append(k)
+            d.vals.append(v)
+            d.hashes.append(0)
+            d.live += 1
+            return
+    rt_coll_hd_grow(d)
+    if h < 0:
+        h = rt_coll_hd_hash_of(d, k)
+    index: list[int] = d.index
+    mask: int = d.mask
+    i: int = h & mask
+    while index[i] >= 0:
+        i = (i + 1) & mask
+    index[i] = len(d.keys)
+    d.keys.append(k)
+    d.vals.append(v)
+    d.hashes.append(h)
+    d.live += 1
+
+def rt_coll_hd_kill(d: RtCollDict, e: int) -> None:
+    """Makes entry `e` a tombstone."""
+    d.hashes[e] = -1
+    d.keys[e] = 0
+    if len(d.vals) > 0:
+        d.vals[e] = 0
+    d.live -= 1
+
+def rt_coll_hd_missing_w(k: int) -> None:
+    __rt_trap("trap: KeyError: " + str(k) + "\n")
+
+def rt_coll_hd_missing_s(k: str) -> None:
+    __rt_trap("trap: KeyError: '" + k + "'\n")
+
+# The routines that replace the instructions; their parameters are in the order of the
+# instruction's operands (MIR.md), so the rewrite is one `call` (and a `pop` where the
+# instruction pushes nothing).
+
+def rt_coll_hd_len(d: RtCollDict) -> int:
+    return d.live
+
+def rt_coll_hd_get_w(d: RtCollDict, k: int) -> int:
+    e: int = rt_coll_hd_look_w(d, k)
+    if e < 0:
+        rt_coll_hd_missing_w(k)
+    return d.vals[e]
+
+def rt_coll_hd_get_s(d: RtCollDict, k: str) -> int:
+    e: int = rt_coll_hd_look_s(d, k)
+    if e < 0:
+        rt_coll_hd_missing_s(k)
+    return d.vals[e]
+
+def rt_coll_hd_set_w(v: int, d: RtCollDict, k: int) -> None:
+    h: int = -1
+    if d.mask >= 0:
+        h = rt_coll_hash_w(k)
+    e: int = rt_coll_hd_find_w(d, k, h)
+    if e >= 0:
+        d.vals[e] = v
+    else:
+        rt_coll_hd_add(d, k, v, h)
+
+def rt_coll_hd_set_s(v: int, d: RtCollDict, k: str) -> None:
+    h: int = -1
+    if d.mask >= 0:
+        h = rt_coll_hash_s(k)
+    e: int = rt_coll_hd_find_s(d, k, h)
+    if e >= 0:
+        d.vals[e] = v
+    else:
+        d.strk = 1
+        rt_coll_hd_add(d, __rt_word(k), v, h)
+
+def rt_coll_hd_has_w(k: int, d: RtCollDict) -> bool:
+    return rt_coll_hd_look_w(d, k) >= 0
+
+def rt_coll_hd_has_s(k: str, d: RtCollDict) -> bool:
+    return rt_coll_hd_look_s(d, k) >= 0
+
+def rt_coll_hd_del_w(d: RtCollDict, k: int) -> None:
+    e: int = rt_coll_hd_look_w(d, k)
+    if e < 0:
+        rt_coll_hd_missing_w(k)
+    rt_coll_hd_kill(d, e)
+
+def rt_coll_hd_del_s(d: RtCollDict, k: str) -> None:
+    e: int = rt_coll_hd_look_s(d, k)
+    if e < 0:
+        rt_coll_hd_missing_s(k)
+    rt_coll_hd_kill(d, e)
+
+def rt_coll_hd_key_at(d: RtCollDict, i: int) -> int:
+    if d.live < len(d.keys):
+        rt_coll_hd_rebuild(d)
+    return d.keys[i]
+
+def rt_coll_hd_value_at(d: RtCollDict, i: int) -> int:
+    if d.live < len(d.keys):
+        rt_coll_hd_rebuild(d)
+    return d.vals[i]
+
+def rt_coll_hd_clear(d: RtCollDict) -> None:
+    d.live = 0
+    d.mask = -1
+    d.keys = []
+    d.vals = []
+    d.hashes = []
+    d.index = []
+
+# --- end ONO-0440 ---
+
+# --- ONO-0440: sets ---
+#
+# A set is an RtCollDict whose `vals` stays empty: the same index, keys and hashes, the
+# same insertion order, tombstones and rebuilds. `str_keys` is 1 for a set of strs.
+
+def rt_coll_hs_add(s: RtCollDict, k: int, h: int) -> None:
+    """Appends a new element (not in the set); `h` as for rt_coll_hd_add."""
+    if s.mask < 0:
+        if len(s.keys) < 8:
+            s.keys.append(k)
+            s.hashes.append(0)
+            s.live += 1
+            return
+    rt_coll_hd_grow(s)
+    if h < 0:
+        h = rt_coll_hd_hash_of(s, k)
+    index: list[int] = s.index
+    mask: int = s.mask
+    i: int = h & mask
+    while index[i] >= 0:
+        i = (i + 1) & mask
+    index[i] = len(s.keys)
+    s.keys.append(k)
+    s.hashes.append(h)
+    s.live += 1
+
+def rt_coll_set_add_w(s: RtCollDict, k: int) -> None:
+    h: int = -1
+    if s.mask >= 0:
+        h = rt_coll_hash_w(k)
+    if rt_coll_hd_find_w(s, k, h) < 0:
+        rt_coll_hs_add(s, k, h)
+
+def rt_coll_set_add_s(s: RtCollDict, k: str) -> None:
+    h: int = -1
+    if s.mask >= 0:
+        h = rt_coll_hash_s(k)
+    if rt_coll_hd_find_s(s, k, h) < 0:
+        s.strk = 1
+        rt_coll_hs_add(s, __rt_word(k), h)
+
+def rt_coll_set_remove_w(s: RtCollDict, k: int, strict: bool) -> None:
+    """`remove` (strict: a missing element is a KeyError) / `discard`."""
+    e: int = rt_coll_hd_look_w(s, k)
+    if e < 0:
+        if strict:
+            rt_coll_hd_missing_w(k)
+        return
+    rt_coll_hd_kill(s, e)
+
+def rt_coll_set_remove_s(s: RtCollDict, k: str, strict: bool) -> None:
+    e: int = rt_coll_hd_look_s(s, k)
+    if e < 0:
+        if strict:
+            rt_coll_hd_missing_s(k)
+        return
+    rt_coll_hd_kill(s, e)
+
+# --- ONO-0493: set.pop() ---
+def rt_coll_set_pop(s: RtCollDict) -> int:
+    """`s.pop()`: removes and gives the first element in iteration order (CPython gives an
+    arbitrary one); an empty set is a KeyError. The tombstones that pile up in front are
+    dropped once they are more than half of the entries, so emptying a set is linear."""
+    keys: list[int] = s.keys
+    hashes: list[int] = s.hashes
+    n: int = len(keys)
+    e: int = 0
+    while e < n and hashes[e] < 0:
+        e += 1
+    if e >= n:
+        __rt_trap("trap: KeyError: 'pop from an empty set'\n")
+    k: int = keys[e]
+    rt_coll_hd_kill(s, e)
+    if s.live * 2 < n:
+        rt_coll_hd_rebuild(s)
+    return k
+# --- end ONO-0493 ---
+
+def rt_coll_set_has(s: RtCollDict, k: int, str_keys: int) -> bool:
+    if str_keys == 1:
+        sk: str = __rt_as_str(k)
+        return rt_coll_hd_look_s(s, sk) >= 0
+    return rt_coll_hd_look_w(s, k) >= 0
+
+def rt_coll_set_put(s: RtCollDict, k: int, str_keys: int) -> None:
+    if str_keys == 1:
+        rt_coll_set_add_s(s, __rt_as_str(k))
+    else:
+        rt_coll_set_add_w(s, k)
+
+def rt_coll_set_from_list(xs: list[int], str_keys: int) -> RtCollDict:
+    out: RtCollDict = RtCollDict()
+    out.strk = str_keys
+    i: int = 0
+    while i < len(xs):
+        rt_coll_set_put(out, xs[i], str_keys)
+        i += 1
+    return out
+
+def rt_coll_set_copy(s: RtCollDict, str_keys: int) -> RtCollDict:
+    out: RtCollDict = RtCollDict()
+    out.strk = str_keys
+    i: int = 0
+    while i < len(s.keys):
+        if s.hashes[i] >= 0:
+            rt_coll_hs_add(out, s.keys[i], -1)
+        i += 1
+    return out
+
+def rt_coll_set_iop(a: RtCollDict, b: RtCollDict, code: int, str_keys: int) -> None:
+    """ONO-0468: codes 4..7 of rt_coll_set_op, in place: `a` becomes that set (its elements
+    in the order rt_coll_set_op gives them); nothing is given back (it returned `a`, an alias
+    of its parameter, and moved the columns of a local set into `a`'s fields)."""
+    op: int = code % 4
+    if op == 0:
+        rt_coll_set_add_all(a, b, str_keys)
+        return
+    # The elements of `b` that `a` lacks (for ^=), taken before `a` changes.
+    extra: list[int] = []
+    if op == 3:
+        j: int = 0
+        while j < len(b.keys):
+            if b.hashes[j] >= 0 and not rt_coll_set_has(a, b.keys[j], str_keys):
+                extra.append(b.keys[j])
+            j += 1
+    # &= keeps the elements of `a` that are in `b`; -= and ^= keep those that are not.
+    i: int = 0
+    while i < len(a.keys):
+        if a.hashes[i] >= 0:
+            inside: bool = rt_coll_set_has(b, a.keys[i], str_keys)
+            if inside != (op == 1):
+                rt_coll_hd_kill(a, i)
+        i += 1
+    k: int = 0
+    while k < len(extra):
+        rt_coll_set_put(a, extra[k], str_keys)
+        k += 1
+
+def rt_coll_set_op(a: RtCollDict, b: RtCollDict, code: int, str_keys: int) -> RtCollDict:
+    """code % 4: 0 union, 1 intersection, 2 difference, 3 symmetric difference: a new set
+    (the elements of `a` first, in order, then those of `b`). ONO-0468: the in-place codes
+    4..7 are rt_coll_set_iop."""
+    op: int = code % 4
+    out: RtCollDict = RtCollDict()
+    out.strk = str_keys
+    if op == 0:
+        out = rt_coll_set_copy(a, str_keys)
+        rt_coll_set_add_all(out, b, str_keys)
+    else:
+        i: int = 0
+        while i < len(a.keys):
+            if a.hashes[i] >= 0:
+                inside: bool = rt_coll_set_has(b, a.keys[i], str_keys)
+                if inside == (op == 1):
+                    rt_coll_hs_add(out, a.keys[i], -1)
+            i += 1
+        if op == 3:
+            j: int = 0
+            while j < len(b.keys):
+                if b.hashes[j] >= 0 and not rt_coll_set_has(a, b.keys[j], str_keys):
+                    rt_coll_hs_add(out, b.keys[j], -1)
+                j += 1
+    return out
+
+def rt_coll_set_add_all(a: RtCollDict, b: RtCollDict, str_keys: int) -> None:
+    i: int = 0
+    n: int = len(b.keys)
+    while i < n:
+        if b.hashes[i] >= 0:
+            rt_coll_set_put(a, b.keys[i], str_keys)
+        i += 1
+
+def rt_coll_set_within(a: RtCollDict, b: RtCollDict, str_keys: int) -> bool:
+    """Every element of `a` is in `b`."""
+    if a.live > b.live:
+        return False
+    i: int = 0
+    while i < len(a.keys):
+        if a.hashes[i] >= 0 and not rt_coll_set_has(b, a.keys[i], str_keys):
+            return False
+        i += 1
+    return True
+
+def rt_coll_set_test(a: RtCollDict, b: RtCollDict, code: int, str_keys: int) -> bool:
+    """8 issubset, 9 issuperset, 10 isdisjoint."""
+    if code == 8:
+        return rt_coll_set_within(a, b, str_keys)
+    if code == 9:
+        return rt_coll_set_within(b, a, str_keys)
+    i: int = 0
+    while i < len(a.keys):
+        if a.hashes[i] >= 0 and rt_coll_set_has(b, a.keys[i], str_keys):
+            return False
+        i += 1
+    return True
+
+def rt_coll_set_cmp(a: RtCollDict, b: RtCollDict, code: int, str_keys: int) -> bool:
+    """`<=` 0, `<` 1, `>=` 2, `>` 3."""
+    if code == 0:
+        return rt_coll_set_within(a, b, str_keys)
+    if code == 1:
+        return a.live < b.live and rt_coll_set_within(a, b, str_keys)
+    if code == 2:
+        return rt_coll_set_within(b, a, str_keys)
+    return a.live > b.live and rt_coll_set_within(b, a, str_keys)
+
+def rt_coll_set_eq(a: int, b: int, kind: int) -> bool:
+    """`==` of two sets; `kind` is the set's kind code (6 + 8 * element kind)."""
+    str_keys: int = 0
+    if (kind // 8) % 8 == 1:
+        str_keys = 1
+    # ONO-0468: the views are passed on (borrowed by the parameters), not bound to locals
+    # that would own them.
+    return rt_coll_set_same(__rt_as_hd(a), __rt_as_hd(b), str_keys)
+
+def rt_coll_set_same(sa: RtCollDict, sb: RtCollDict, str_keys: int) -> bool:
+    return sa.live == sb.live and rt_coll_set_within(sa, sb, str_keys)
+
+# --- ONO-0440: print / str of dicts and sets, in CPython's form ---
+#
+# `kind` is the code of MirLowerer.pyrepr_code: 0 int, 1 str, 3 bool, 4 None,
+# 2 + 8 * E list, 5 + 8 * K + 64 * V dict (K: 0 int, 1 str, 3 bool), 6 + 8 * E set.
+
+# (ONO-0470: the repr of a str is rt_repr_str of rt/repr.tg, which the type checker loads with
+# this file.)
+
+def rt_coll_pyrepr(w: int, kind: int) -> str:
+    tag: int = kind % 8
+    if tag == 1:
+        return rt_repr_str(__rt_as_str(w))
+    if tag == 3:
+        if w != 0:
+            return "True"
+        return "False"
+    if tag == 4:
+        return "None"
+    # ONO-0468: the views are passed on (borrowed by the parameters), not bound to locals
+    # that would own them.
+    if tag == 2:
+        return rt_coll_pyrepr_list(__rt_as_list(w), kind)
+    if tag == 5 or tag == 6:
+        return rt_coll_pyrepr_hd(__rt_as_hd(w), kind)
+    return str(w)
+
+def rt_coll_pyrepr_list(xs: list[int], kind: int) -> str:
+    parts: list[str] = ["["]
+    i: int = 0
+    while i < len(xs):
+        if i > 0:
+            parts.append(", ")
+        parts.append(rt_coll_pyrepr(xs[i], kind // 8))
+        i += 1
+    parts.append("]")
+    return __rt_concat(parts)
+
+def rt_coll_pyrepr_hd(d: RtCollDict, kind: int) -> str:
+    """A dict (kind % 8 == 5) or a set (6)."""
+    tag: int = kind % 8
+    if tag == 6 and d.live == 0:
+        return "set()"
+    kkind: int = (kind // 8) % 8
+    vkind: int = kind // 64
+    if tag == 6:
+        kkind = kind // 8
+    dparts: list[str] = ["{"]
+    first: bool = True
+    j: int = 0
+    while j < len(d.keys):
+        if d.hashes[j] >= 0:
+            if not first:
+                dparts.append(", ")
+            first = False
+            dparts.append(rt_coll_pyrepr(d.keys[j], kkind))
+            if tag == 5:
+                dparts.append(": ")
+                dparts.append(rt_coll_pyrepr(d.vals[j], vkind))
+        j += 1
+    dparts.append("}")
+    return __rt_concat(dparts)
+
+# --- end ONO-0440 (sets) ---

@@ -1,0 +1,111 @@
+"""Core x64 I/O and memory operations shared by the Linux and macOS runtimes."""
+
+from win_x64 import X64Asm, X64_CC_E, X64_CC_NE, X64_I_ADD, X64_I_CMP, X64_I_SUB
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RDI, X64_RSI
+from win_x64 import X64_R8, X64_R9, X64_R10, X64_RSP, X64_S_SAR, X64_S_SHL, X64_U_NEG
+
+POSIX_READ: int = 0
+POSIX_WRITE: int = 1
+POSIX_OPEN: int = 2
+POSIX_CLOSE: int = 3
+POSIX_LSEEK: int = 8
+POSIX_MMAP: int = 9
+POSIX_MUNMAP: int = 11
+POSIX_MREMAP: int = 25
+POSIX_EXIT: int = 60
+POSIX_FCHMOD: int = 91
+
+
+class PosixX64:
+    """Labels for the native boundary. Empty labels select direct Linux syscalls."""
+
+    labels: list[int]
+
+    def __init__(self) -> None:
+        """Default to direct syscalls for the existing Linux runtime."""
+        self.labels = []
+
+
+def posix_x64_call(a: X64Asm, ops: PosixX64, operation: int) -> None:
+    """Emit an operation with the Linux x64 register and negative-error convention."""
+    if len(ops.labels) == 0:
+        a.mov_ri(X64_RAX, operation)
+        a.syscall()
+    else:
+        label: int = ops.labels[operation]
+        assert label >= 0
+        a.call(label)
+
+
+def macos_x64_posix_imports(executable: bool = False) -> list[str]:
+    """Return the libSystem symbols in the order expected by the adapters."""
+    symbols: list[str] = ["_read", "_write", "_open", "_close", "_lseek", "_mmap", "_munmap", "__exit", "___error"]
+    if executable:
+        symbols.append("_fchmod")
+    return symbols
+
+
+def macos_x64_posix_emit(a: X64Asm, addresses: list[int]) -> PosixX64:
+    """Emit libSystem adapters and return the labels to use at runtime call sites.
+
+    The slot array follows macos_x64_posix_imports. The open adapter supports
+    the shared runtime's read-only and create/truncate modes. The mmap adapter
+    supports private anonymous mappings. mremap selects allocation and copy.
+    """
+    assert len(addresses) == 9 or len(addresses) == 10
+    ops: PosixX64 = PosixX64()
+    ops.labels = [-1] * (POSIX_FCHMOD + 1)
+    operations: list[int] = [POSIX_READ, POSIX_WRITE, POSIX_OPEN, POSIX_CLOSE, POSIX_LSEEK,
+                             POSIX_MMAP, POSIX_MUNMAP, POSIX_EXIT]
+    for i in range(len(operations)):
+        op: int = operations[i]
+        ops.labels[op] = a.new_label()
+        a.bind(ops.labels[op])
+        if op == POSIX_EXIT:
+            a.alu_ri(X64_I_SUB, X64_RSP, 8)
+            a.call_rip(addresses[i])
+            a.int3()
+        else:
+            _macos_x64_posix_adapter(a, op, addresses[i], addresses[8])
+    ops.labels[POSIX_MREMAP] = a.new_label()
+    a.bind(ops.labels[POSIX_MREMAP])
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+    if len(addresses) == 10:
+        ops.labels[POSIX_FCHMOD] = a.new_label()
+        a.bind(ops.labels[POSIX_FCHMOD])
+        _macos_x64_posix_adapter(a, POSIX_FCHMOD, addresses[9], addresses[8])
+    return ops
+
+
+def _macos_x64_posix_adapter(a: X64Asm, operation: int, target: int, errno_slot: int) -> None:
+    # Match the syscall side's preserved integer registers. C can clobber all
+    # six of these even though the raw syscall leaves them intact.
+    saved: list[int] = [X64_RDI, X64_RSI, X64_RDX, X64_R8, X64_R9, X64_R10]
+    for reg in saved:
+        a.push(reg)
+    a.alu_ri(X64_I_SUB, X64_RSP, 8)
+    if operation == POSIX_OPEN:
+        translated: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RSI, 0)
+        a.jcc(X64_CC_E, translated)
+        a.mov_ri(X64_RSI, 0x601)  # O_WRONLY | O_CREAT | O_TRUNC
+        a.bind(translated)
+        a.mov_ri(X64_RAX, 0)  # No vector registers in the variadic call.
+    if operation == POSIX_MMAP:
+        a.mov_ri(X64_RCX, 0x1002)  # MAP_PRIVATE | MAP_ANON
+    a.call_rip(target)
+    if operation == POSIX_OPEN or operation == POSIX_CLOSE or operation == POSIX_MUNMAP or operation == POSIX_FCHMOD:
+        a.shift_ri(X64_S_SHL, X64_RAX, 32)
+        a.shift_ri(X64_S_SAR, X64_RAX, 32)
+    done: int = a.new_label()
+    a.alu_ri(X64_I_CMP, X64_RAX, -1)
+    a.jcc(X64_CC_NE, done)
+    a.call_rip(errno_slot)
+    a.load32(X64_RAX, X64_RAX, 0)
+    a.unary(X64_U_NEG, X64_RAX)
+    a.bind(done)
+    a.alu_ri(X64_I_ADD, X64_RSP, 8)
+    for i in range(len(saved) - 1, -1, -1):
+        a.pop(saved[i])
+    a.ret()

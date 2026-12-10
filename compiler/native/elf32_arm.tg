@@ -1,0 +1,170 @@
+"""Static and Bionic-linked A32 ELF writer for the Android bootstrap."""
+
+from linux_elf import elf_put_uint, elf_append
+from linux_elf2 import elf_align
+from linux_dyn import elf_dyn_name_ok, elf_dyn_string, elf_dyn_zeros
+
+ARM32_ELF_PAGE: int = 4096
+ARM32_RODATA: int = 3072
+
+
+def elf32_arm_executable(code: list[int], pie: bool = False) -> list[int]:
+    """Emit a little-endian EABI5 executable with RX code and an NX stack."""
+    image: list[int] = []
+    if len(code) == 0 or len(code) % 4 != 0 or len(code) > 16777216:
+        return image
+    base: int = 0 if pie else 65536
+    entry: int = 128
+    size: int = entry + len(code)
+    _header(image, pie, base + entry, 2)
+    _phdr(image, 1, 0, base, size, 5, ARM32_ELF_PAGE)
+    _phdr(image, 0x6474E551, 0, 0, 0, 6, 8)
+    _pad(image, entry)
+    elf_append(image, code)
+    return image
+
+
+class Elf32Bionic:
+    """Two-pass Android ELF32 executable layout for unversioned libc imports."""
+
+    symbols: list[str]
+    slots: int
+    capacity: int
+    text: int
+    error: str
+
+    def __init__(self, capacity: int, symbols: list[str], rodata_size: int = 0) -> None:
+        """Reserve address space for generated code and the relocated symbol slots."""
+        self.symbols = []
+        self.slots = 0
+        self.capacity = capacity
+        self.text = elf_align(ARM32_RODATA + max(rodata_size, 0), ARM32_ELF_PAGE)
+        self.error = ""
+        if capacity < 4 or capacity > 16777216 or rodata_size < 0 or rodata_size > 16777216 or len(symbols) == 0 or len(symbols) > 128:
+            self.error = "ELF32 Bionic layout exceeds bootstrap limits"
+            return
+        for symbol in symbols:
+            if not elf_dyn_name_ok(symbol) or "@" in symbol or symbol in self.symbols:
+                self.error = "invalid or duplicate ELF32 Bionic symbol"
+                return
+            self.symbols.append(symbol)
+        self.slots = elf_align(self.text + capacity, ARM32_ELF_PAGE)
+
+    def text_address(self) -> int:
+        """Return the load-bias-relative code address."""
+        return self.text
+
+    def import_address(self, index: int) -> int:
+        """Return the address of a valid four-byte slot in the RELRO segment."""
+        assert index >= 0 and index < len(self.symbols)
+        return self.slots + index * 4
+
+    def globals_address(self) -> int:
+        """Return the first writable address after the RELRO region."""
+        return self.slots + ARM32_ELF_PAGE
+
+
+def elf32_bionic_emit(elf: Elf32Bionic, code: list[int], rodata: list[int], globals: int) -> list[int]:
+    """Serialize the Android-interpreted ELF32 PIE or report an emission error."""
+    if elf.error != "":
+        return []
+    if len(code) == 0 or len(code) % 4 != 0 or len(code) > elf.capacity:
+        elf.error = "ELF32 Bionic code exceeds its reservation"
+        return []
+    phnum: int = 7
+    head_size: int = 52 + phnum * 32
+    suffix: list[int] = []
+    elf_dyn_string(suffix, "/system/bin/linker")
+    interp_size: int = len(suffix)
+    strings: list[int] = [0]
+    libc: int = elf_dyn_string(strings, "libc.so")
+    symbols: list[int] = elf_dyn_zeros(16)
+    for symbol in elf.symbols:
+        elf_put_uint(symbols, elf_dyn_string(strings, symbol), 4)
+        elf_put_uint(symbols, 0, 8)  # st_value and st_size
+        elf_append(symbols, [18, 0, 0, 0])  # STB_GLOBAL | STT_FUNC, SHN_UNDEF
+    strings_at: int = head_size + len(suffix)
+    elf_append(suffix, strings)
+    _pad(suffix, elf_align(len(suffix), 4))
+    symbols_at: int = head_size + len(suffix)
+    elf_append(suffix, symbols)
+    hash_at: int = head_size + len(suffix)
+    for word in [1, len(elf.symbols) + 1, 1, 0]:
+        elf_put_uint(suffix, word, 4)
+    for i in range(2, len(elf.symbols) + 1):
+        elf_put_uint(suffix, i, 4)
+    elf_put_uint(suffix, 0, 4)
+    rel_at: int = head_size + len(suffix)
+    for i in range(len(elf.symbols)):
+        elf_put_uint(suffix, elf.import_address(i), 4)
+        elf_put_uint(suffix, (i + 1) * 256 + 21, 4)  # R_ARM_GLOB_DAT
+    dyn_at: int = head_size + len(suffix)
+    for word in [1, libc, 4, hash_at, 5, strings_at, 10, len(strings), 6, symbols_at, 11, 16,
+                 17, rel_at, 18, len(elf.symbols) * 8, 19, 8, 0x6FFFFFFB, 0x08000000, 0, 0]:
+        elf_put_uint(suffix, word, 4)
+    dyn_size: int = head_size + len(suffix) - dyn_at
+    if head_size + len(suffix) > ARM32_RODATA or ARM32_RODATA + len(rodata) > elf.text_address() or globals < 0 or globals > 16777216:
+        elf.error = "ELF32 Bionic headers exceed their reservation"
+        return []
+
+    text_end: int = elf.text_address() + len(code)
+    slot_file: int = elf_align(text_end, ARM32_ELF_PAGE)
+    image: list[int] = []
+    _header(image, True, elf.text_address(), phnum)
+    _phdr(image, 6, 52, 52, phnum * 32, 4, 4)  # PT_PHDR
+    _phdr(image, 3, head_size, head_size, interp_size, 4, 1)  # PT_INTERP
+    _phdr(image, 1, 0, 0, text_end, 5, ARM32_ELF_PAGE)
+    _phdr(image, 1, slot_file, elf.slots, ARM32_ELF_PAGE + globals, 6, ARM32_ELF_PAGE)
+    _phdr(image, 0x6474E551, 0, 0, 0, 6, 8)  # PT_GNU_STACK
+    _phdr(image, 2, dyn_at, dyn_at, dyn_size, 4, 4)  # PT_DYNAMIC
+    _phdr(image, 0x6474E552, slot_file, elf.slots, ARM32_ELF_PAGE, 4, 1)  # PT_GNU_RELRO
+    elf_append(image, suffix)
+    if len(rodata) != 0:
+        _pad(image, ARM32_RODATA)
+        elf_append(image, rodata)
+    _pad(image, elf.text_address())
+    elf_append(image, code)
+    _pad(image, slot_file + ARM32_ELF_PAGE + globals)
+    return image
+
+
+def elf32_arm_static_emit(elf: Elf32Bionic, code: list[int], rodata: list[int], globals: int) -> list[int]:
+    """Emit a static Linux test image using the same code and data addresses."""
+    if elf.error != "":
+        return []
+    if len(code) == 0 or len(code) % 4 != 0 or len(code) > elf.capacity or ARM32_RODATA + len(rodata) > elf.text_address() or globals < 0 or globals > 16777216:
+        elf.error = "ELF32 static image exceeds its reservation"
+        return []
+    text_end: int = elf.text_address() + len(code)
+    data_file: int = elf_align(text_end, ARM32_ELF_PAGE)
+    image: list[int] = []
+    _header(image, True, elf.text_address(), 3)
+    _phdr(image, 1, 0, 0, text_end, 5, ARM32_ELF_PAGE)
+    _phdr(image, 1, data_file, elf.globals_address(), globals, 6, ARM32_ELF_PAGE)
+    _phdr(image, 0x6474E551, 0, 0, 0, 6, 8)
+    _pad(image, ARM32_RODATA)
+    elf_append(image, rodata)
+    _pad(image, elf.text_address())
+    elf_append(image, code)
+    _pad(image, data_file + globals)
+    return image
+
+
+def _header(out: list[int], pie: bool, entry: int, phnum: int) -> None:
+    elf_append(out, [127, 69, 76, 70, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    elf_put_uint(out, 3 if pie else 2, 2)  # ET_DYN or ET_EXEC
+    elf_put_uint(out, 40, 2)  # EM_ARM
+    for field in [1, entry, 52, 0, 0x05000200]:
+        elf_put_uint(out, field, 4)
+    for field in [52, 32, phnum, 0, 0, 0]:
+        elf_put_uint(out, field, 2)
+
+
+def _phdr(out: list[int], kind: int, file: int, address: int, size: int, flags: int, alignment: int) -> None:
+    for field in [kind, file, address, address, size, size, flags, alignment]:
+        elf_put_uint(out, field, 4)
+
+
+def _pad(out: list[int], end: int) -> None:
+    while len(out) < end:
+        out.append(0)

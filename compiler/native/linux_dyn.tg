@@ -1,0 +1,249 @@
+from linux_elf import elf_put_uint
+from linux_elf2 import ElfImage, elf_add_bss, elf_add_rdata, elf_bss_rva, elf_fail, elf_rdata_rva
+
+# ELF64 dynamic tags and external-symbol address relocations.
+DT_NULL: int = 0
+DT_NEEDED: int = 1
+DT_HASH: int = 4
+DT_STRTAB: int = 5
+DT_SYMTAB: int = 6
+DT_RELA: int = 7
+DT_RELASZ: int = 8
+DT_RELAENT: int = 9
+DT_STRSZ: int = 10
+DT_SYMENT: int = 11
+DT_INIT: int = 12
+DT_FINI: int = 13
+DT_FLAGS_1: int = 0x6FFFFFFB
+DF_1_PIE: int = 0x08000000
+R_AMD64_GLOB_DAT: int = 6
+R_AARCH64_GLOB_DAT: int = 1025
+ELF64_SYM_SIZE: int = 24
+ELF64_RELA_SIZE: int = 24
+
+
+class ElfImports:
+    """Collect unversioned function imports for one ELF image."""
+
+    libraries: list[str]
+    symbols: list[str]
+    providers: list[int]
+    library_offsets: list[int]
+    strings_off: int
+    strings_size: int
+    symbols_off: int
+    hash_off: int
+    relas_off: int
+    slots_off: int
+    exports: list[str]
+    export_values: list[int]
+    init: int
+    fini: int
+
+    def __init__(self) -> None:
+        self.libraries = []
+        self.symbols = []
+        self.providers = []
+        self.library_offsets = []
+        self.strings_off = 0
+        self.strings_size = 0
+        self.symbols_off = 0
+        self.hash_off = 0
+        self.relas_off = 0
+        self.slots_off = -1
+        self.exports = []
+        self.export_values = []
+        self.init = 0
+        self.fini = 0
+
+
+def elf_dyn_name_ok(name: str) -> bool:
+    """Accept nonempty ASCII ELF names without paths, spaces or NUL."""
+    if len(name) == 0:
+        return False
+    for c in name:
+        v: int = ord(c)
+        if v <= 32 or v >= 127 or c == "/" or c == "\\":
+            return False
+    return True
+
+
+def elf_dyn_import(elf: ElfImage, imports: ElfImports, library: str, symbol: str) -> int:
+    """Return a stable slot index for an unversioned function in a SONAME.
+
+    ELF resolves names in global dependency order. Conflicting requested
+    providers for one name fail before layout. Errors are recorded on elf.
+    """
+    if elf.laid_out or elf.interp_size > 0 or imports.slots_off >= 0:
+        elf_fail(elf, "ELF imports must be registered before preparation")
+        return -1
+    if not elf_dyn_name_ok(library) or "$" in library or not elf_dyn_name_ok(symbol) or "@" in symbol:
+        elf_fail(elf, "invalid ELF import name")
+        return -1
+    for i in range(len(imports.symbols)):
+        if imports.symbols[i] == symbol:
+            if imports.libraries[imports.providers[i]] == library:
+                return i
+            elf_fail(elf, "ELF import has conflicting providers: " + symbol)
+            return -1
+    lib: int = 0
+    while lib < len(imports.libraries) and imports.libraries[lib] != library:
+        lib += 1
+    if lib == len(imports.libraries):
+        imports.libraries.append(library)
+    result: int = len(imports.symbols)
+    imports.symbols.append(symbol)
+    imports.providers.append(lib)
+    return result
+
+
+def elf_dyn_string(out: list[int], s: str) -> int:
+    """Append an ASCII string and its NUL terminator."""
+    offset: int = len(out)
+    for c in s:
+        out.append(ord(c))
+    out.append(0)
+    return offset
+
+
+def elf_dyn_zeros(size: int) -> list[int]:
+    """Return a zero-filled placeholder of the required byte size."""
+    out: list[int] = []
+    for i in range(size):
+        out.append(0)
+    return out
+
+
+def elf_dyn_prepare(elf: ElfImage, imports: ElfImports,
+                    interpreter_path: str = "/lib64/ld-linux-x86-64.so.2") -> None:
+    """Reserve ELF tables and separate page-aligned import slots before layout."""
+    if elf.error != "":
+        return
+    if elf.machine != 62 and elf.machine != 183:
+        elf_fail(elf, "unsupported ELF64 import relocation architecture")
+        return
+    if elf.laid_out or elf.interp_size > 0 or imports.slots_off >= 0 or (len(imports.symbols) == 0 and not elf.shared):
+        elf_fail(elf, "invalid preparation of ELF imports")
+        return
+
+    if not elf.shared:
+        interpreter: list[int] = []
+        elf_dyn_string(interpreter, interpreter_path)
+        elf.interp_off = elf_add_rdata(elf, interpreter, 1)
+        elf.interp_size = len(interpreter)
+
+    strings: list[int] = [0]
+    for library in imports.libraries:
+        imports.library_offsets.append(elf_dyn_string(strings, library))
+
+    symbols: list[int] = elf_dyn_zeros(ELF64_SYM_SIZE)
+    for symbol in imports.symbols:
+        elf_put_uint(symbols, elf_dyn_string(strings, symbol), 4)
+        elf_put_uint(symbols, 18, 1)  # STB_GLOBAL | STT_FUNC
+        elf_put_uint(symbols, 0, 19)  # default visibility, SHN_UNDEF, zero value and size
+    for symbol in imports.exports:
+        elf_put_uint(symbols, elf_dyn_string(strings, symbol), 4)
+        elf_put_uint(symbols, 18, 1)  # STB_GLOBAL | STT_FUNC
+        elf_put_uint(symbols, 0, 1)   # STV_DEFAULT
+        elf_put_uint(symbols, 1, 2)   # Defined in the image
+        elf_put_uint(symbols, 0, 16)  # st_value and st_size, filled after emission
+    imports.strings_off = elf_add_rdata(elf, strings, 1)
+    imports.strings_size = len(strings)
+    imports.symbols_off = elf_add_rdata(elf, symbols, 8)
+
+    # One SysV hash bucket covers the small table of undefined imports.
+    # Symbol index zero terminates a chain.
+    count: int = len(imports.symbols) + len(imports.exports)
+    hash_table: list[int] = []
+    elf_put_uint(hash_table, 1, 4)          # buckets
+    elf_put_uint(hash_table, count + 1, 4)  # chains, including the null symbol
+    elf_put_uint(hash_table, 1, 4)          # bucket points to first symbol
+    elf_put_uint(hash_table, 0, 4)          # chain for the null symbol
+    for i in range(2, count + 1):
+        elf_put_uint(hash_table, i, 4)
+    elf_put_uint(hash_table, 0, 4)
+    imports.hash_off = elf_add_rdata(elf, hash_table, 8)
+    imports.relas_off = elf_add_rdata(elf, elf_dyn_zeros(len(imports.symbols) * ELF64_RELA_SIZE), 8)
+    elf.dynamic_size = (len(imports.libraries) + 9) * 16
+    if elf.shared:
+        elf.dynamic_size += 2 * 16
+        elf.dynamic_off = elf_add_bss(elf, elf.dynamic_size, 8)
+    else:
+        if elf.pie:
+            elf.dynamic_size += 16
+        elf.dynamic_off = elf_add_rdata(elf, elf_dyn_zeros(elf.dynamic_size), 8)
+    # glibc protects full pages only; do not share the pages with runtime BSS.
+    elf.relro_size = ((len(imports.symbols) * 8 + elf.page_size - 1) // elf.page_size) * elf.page_size
+    imports.slots_off = elf_add_bss(elf, elf.relro_size, elf.page_size)
+    elf.relro_off = imports.slots_off
+
+
+def elf_dyn_slot(elf: ElfImage, imports: ElfImports, index: int) -> int:
+    """Return the address of a relocated function pointer after image layout."""
+    if imports.slots_off < 0 or index < 0 or index >= len(imports.symbols):
+        elf_fail(elf, "invalid ELF import slot")
+        return 0
+    return elf_bss_rva(elf, imports.slots_off + index * 8)
+
+
+def elf_dyn_pair(out: list[int], tag: int, value: int) -> None:
+    """Append an Elf64_Dyn entry."""
+    elf_put_uint(out, tag, 8)
+    elf_put_uint(out, value, 8)
+
+
+def elf_dyn_patch(elf: ElfImage, offset: int, data: list[int]) -> None:
+    """Fill an already reserved byte range without changing image layout."""
+    for i in range(len(data)):
+        elf.rdata[offset + i] = data[i]
+
+
+def elf_dyn_finish(elf: ElfImage, imports: ElfImports) -> None:
+    """Fill relocation and dynamic entries after the ELF layout fixes addresses."""
+    if elf.error != "":
+        return
+    if not elf.laid_out or imports.slots_off < 0 or imports.slots_off != elf.relro_off or elf.dynamic_ready:
+        elf_fail(elf, "invalid finalization of ELF imports")
+        return
+    relas: list[int] = []
+    reloc: int = R_AARCH64_GLOB_DAT if elf.machine == 183 else R_AMD64_GLOB_DAT
+    for i in range(len(imports.symbols)):
+        elf_put_uint(relas, elf_dyn_slot(elf, imports, i), 8)
+        elf_put_uint(relas, (i + 1) * 4294967296 + reloc, 8)
+        elf_put_uint(relas, 0, 8)
+    elf_dyn_patch(elf, imports.relas_off, relas)
+    if elf.shared:
+        if len(imports.export_values) != len(imports.exports) or imports.init == 0 or imports.fini == 0:
+            elf_fail(elf, "incomplete ELF library symbols or lifecycle")
+            return
+        for i in range(len(imports.export_values)):
+            value: list[int] = []
+            elf_put_uint(value, imports.export_values[i], 8)
+            at: int = imports.symbols_off + (1 + len(imports.symbols) + i) * ELF64_SYM_SIZE + 8
+            elf_dyn_patch(elf, at, value)
+
+    table: list[int] = []
+    for name in imports.library_offsets:
+        elf_dyn_pair(table, DT_NEEDED, name)
+    elf_dyn_pair(table, DT_HASH, elf_rdata_rva(elf, imports.hash_off))
+    elf_dyn_pair(table, DT_STRTAB, elf_rdata_rva(elf, imports.strings_off))
+    elf_dyn_pair(table, DT_STRSZ, imports.strings_size)
+    elf_dyn_pair(table, DT_SYMTAB, elf_rdata_rva(elf, imports.symbols_off))
+    elf_dyn_pair(table, DT_SYMENT, ELF64_SYM_SIZE)
+    elf_dyn_pair(table, DT_RELA, elf_rdata_rva(elf, imports.relas_off))
+    elf_dyn_pair(table, DT_RELASZ, len(relas))
+    elf_dyn_pair(table, DT_RELAENT, ELF64_RELA_SIZE)
+    if elf.shared:
+        elf_dyn_pair(table, DT_INIT, imports.init)
+        elf_dyn_pair(table, DT_FINI, imports.fini)
+    if elf.pie:
+        elf_dyn_pair(table, DT_FLAGS_1, DF_1_PIE)
+    elf_dyn_pair(table, DT_NULL, 0)
+    if len(table) != elf.dynamic_size:
+        elf_fail(elf, "bad ELF dynamic table size")
+        return
+    if elf.shared:
+        elf.dynamic_data = table
+    else:
+        elf_dyn_patch(elf, elf.dynamic_off, table)
+    elf.dynamic_ready = True

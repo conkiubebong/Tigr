@@ -1,0 +1,354 @@
+"""A64 instruction encoding independent of the OS and executable format."""
+
+from linux_elf import elf_put_uint
+
+# AAPCS64 uses x0-x7 and v0-v7 for argument banks. The future allocator must
+# reserve x18 (platform), x29 (frame), x30 (link), and SP. Register 31 means
+# SP or the zero register according to the instruction, never allocatable.
+ARM64_SP: int = 31
+ARM64_XZR: int = 31
+ARM64_LR: int = 30
+ARM64_EQ: int = 0
+ARM64_NE: int = 1
+ARM64_HS: int = 2
+ARM64_LO: int = 3
+ARM64_VS: int = 6
+ARM64_HI: int = 8
+ARM64_LS: int = 9
+ARM64_GE: int = 10
+ARM64_LT: int = 11
+ARM64_GT: int = 12
+ARM64_LE: int = 13
+ARM64_AND: int = 0x8A000000
+ARM64_OR: int = 0xAA000000
+ARM64_XOR: int = 0xCA000000
+ARM64_ORN: int = 0xAA200000
+ARM64_SHIFT_LSL: int = 0
+ARM64_SHIFT_LSR: int = 1
+ARM64_SHIFT_ASR: int = 2
+ARM64_SHIFT_ROR: int = 3
+
+
+class Arm64Asm:
+    """One buffer of A64 words with byte output and checked local branches."""
+
+    words: list[int]
+    labels: list[int]
+    branch_at: list[int]
+    branch_to: list[int]
+    branch_width: list[int]
+    error: str
+
+    def __init__(self) -> None:
+        """Create an empty assembler with no bound labels."""
+        self.words = []
+        self.labels = []
+        self.branch_at = []
+        self.branch_to = []
+        self.branch_width = []
+        self.error = ""
+
+    def _fail(self, reason: str) -> None:
+        if self.error == "":
+            self.error = reason
+
+    def new_label(self) -> int:
+        """Reserve an unbound label and return its index."""
+        self.labels.append(-1)
+        return len(self.labels) - 1
+
+    def bind(self, label: int) -> None:
+        """Bind a new label to the current instruction offset."""
+        if label < 0 or label >= len(self.labels) or self.labels[label] >= 0:
+            self._fail("invalid or duplicate ARM64 label")
+            return
+        self.labels[label] = len(self.words)
+
+    def mov_u64(self, dst: int, value: u64) -> None:
+        """Materialize all 64 bits in x0-x30 using MOVZ and any needed MOVK words."""
+        if dst < 0 or dst >= 31:
+            self._fail("invalid ARM64 move destination")
+            return
+        self.words.append(0xD2800000 + int(value & u64(65535)) * 32 + dst)
+        for part in range(1, 4):
+            half: int = int(value.wrapping_shr(part * 16) & u64(65535))
+            if half != 0:
+                self.words.append(0xF2800000 + part * 2097152 + half * 32 + dst)
+
+    def move_double_bits(self, fp: int, integer: int, to_float: bool) -> None:
+        """Transfer bits between a D register and an X register without conversion."""
+        if not _register(fp) or not _register(integer):
+            self._fail("invalid ARM64 double move register")
+            return
+        if to_float:
+            self.words.append(0x9E670000 + integer * 32 + fp)
+        else:
+            self.words.append(0x9E660000 + fp * 32 + integer)
+
+    def compare_double(self, left: int, right: int) -> None:
+        """Compare two D registers and set NZCV, including unordered results."""
+        if not _register(left) or not _register(right):
+            self._fail("invalid ARM64 double compare register")
+            return
+        self.words.append(0x1E602000 + right * 65536 + left * 32)
+
+    def alu_reg(self, dst: int, left: int, right: int, subtract: bool, flags: bool) -> None:
+        """Encode ADD/SUB x registers, optionally setting NZCV. Register 31 is XZR."""
+        if not _register(dst) or not _register(left) or not _register(right):
+            self._fail("invalid ARM64 arithmetic register")
+            return
+        self.words.append(_alu_base(subtract, flags, False) + right * 65536 + left * 32 + dst)
+
+    def alu_imm(self, dst: int, left: int, imm: int, subtract: bool, flags: bool) -> None:
+        """Encode ADD/SUB with an unsigned imm12. Register 31 at the source denotes SP."""
+        if not _register(dst) or not _register(left) or imm < 0 or imm > 4095:
+            self._fail("invalid ARM64 arithmetic immediate or register")
+            return
+        self.words.append(_alu_base(subtract, flags, True) + imm * 1024 + left * 32 + dst)
+
+    def mem64(self, reg: int, base: int, offset: int, store: bool) -> None:
+        """Encode LDR/STR for an eight-byte slot at an unsigned scaled offset."""
+        if not _register(reg) or not _register(base) or offset < 0 or offset > 32760 or offset % 8 != 0:
+            self._fail("invalid ARM64 load/store offset or register")
+            return
+        opcode: int = 0xF9000000 if store else 0xF9400000
+        self.words.append(opcode + (offset // 8) * 1024 + base * 32 + reg)
+
+    def stack64(self, reg: int, offset: int, store: bool) -> None:
+        """Access a fixed stack slot, using x16 and x17 for large byte offsets."""
+        if offset <= 32760:
+            self.mem64(reg, ARM64_SP, offset, store)
+            return
+        if offset % 8 != 0 or reg == 16 or reg == 17:
+            self._fail("invalid ARM64 large stack slot")
+            return
+        self.alu_imm(17, ARM64_SP, 0, False, False)
+        self.mov_u64(16, u64(offset))
+        self.alu_reg(17, 17, 16, False, False)
+        self.mem64(reg, 17, 0, store)
+
+    def load32(self, reg: int, base: int, offset: int) -> None:
+        """Load a 32-bit slot and zero-extend it to the x register."""
+        if not _register(reg) or not _register(base) or offset < 0 or offset > 16380 or offset % 4 != 0:
+            self._fail("invalid ARM64 word load")
+            return
+        self.words.append(0xB9400000 + (offset // 4) * 1024 + base * 32 + reg)
+
+    def store8(self, reg: int, base: int, offset: int) -> None:
+        """Store the low byte to a nonnegative unscaled displacement."""
+        if not _register(reg) or not _register(base) or offset < 0 or offset > 4095:
+            self._fail("invalid ARM64 byte store")
+            return
+        self.words.append(0x39000000 + offset * 1024 + base * 32 + reg)
+
+    def load8(self, reg: int, base: int, offset: int) -> None:
+        """Load an unsigned byte and zero-extend it to the destination."""
+        if not _register(reg) or not _register(base) or offset < 0 or offset > 4095:
+            self._fail("invalid ARM64 byte load")
+            return
+        self.words.append(0x39400000 + offset * 1024 + base * 32 + reg)
+
+    def udiv(self, dst: int, left: int, right: int) -> None:
+        """Encode unsigned 64-bit division. The caller handles a zero divisor."""
+        self._divide(dst, left, right, False)
+
+    def sdiv(self, dst: int, left: int, right: int) -> None:
+        """Encode signed 64-bit division rounded toward zero."""
+        self._divide(dst, left, right, True)
+
+    def _divide(self, dst: int, left: int, right: int, signed: bool) -> None:
+        if not _register(dst) or not _register(left) or not _register(right):
+            self._fail("invalid ARM64 divide register")
+            return
+        opcode: int = 0x9AC00C00 if signed else 0x9AC00800
+        self.words.append(opcode + right * 65536 + left * 32 + dst)
+
+    def msub(self, dst: int, left: int, right: int, addend: int) -> None:
+        """Encode addend minus the low 64 bits of left times right."""
+        if not _register(dst) or not _register(left) or not _register(right) or not _register(addend):
+            self._fail("invalid ARM64 multiply-subtract register")
+            return
+        self.words.append(0x9B008000 + right * 65536 + addend * 1024 + left * 32 + dst)
+
+    def logic_reg(self, opcode: int, dst: int, left: int, right: int) -> None:
+        """Encode an unshifted 64-bit AND, ORR, EOR or ORN register operation."""
+        if opcode != ARM64_AND and opcode != ARM64_OR and opcode != ARM64_XOR and opcode != ARM64_ORN:
+            self._fail("invalid ARM64 logical opcode")
+            return
+        if not _register(dst) or not _register(left) or not _register(right):
+            self._fail("invalid ARM64 logical register")
+            return
+        self.words.append(opcode + right * 65536 + left * 32 + dst)
+
+    def mul(self, dst: int, left: int, right: int, signed_high: bool = False) -> None:
+        """Encode MUL for the low word or SMULH for the signed high word."""
+        if not _register(dst) or not _register(left) or not _register(right):
+            self._fail("invalid ARM64 multiply register")
+            return
+        opcode: int = 0x9B407C00 if signed_high else 0x9B007C00
+        self.words.append(opcode + right * 65536 + left * 32 + dst)
+
+    def asr_imm(self, dst: int, source: int, bits: int) -> None:
+        """Encode an arithmetic right shift via the signed bitfield instruction."""
+        if not _register(dst) or not _register(source) or bits < 0 or bits >= 64:
+            self._fail("invalid ARM64 arithmetic shift")
+            return
+        self.words.append(0x9340FC00 + bits * 65536 + source * 32 + dst)
+
+    def umulh(self, dst: int, left: int, right: int) -> None:
+        """Encode the high word of a 64-by-64-bit unsigned product."""
+        if not _register(dst) or not _register(left) or not _register(right):
+            self._fail("invalid ARM64 unsigned multiply register")
+            return
+        self.words.append(0x9BC07C00 + right * 65536 + left * 32 + dst)
+
+    def lsr_imm(self, dst: int, source: int, bits: int) -> None:
+        """Encode a 64-bit logical right shift by an immediate."""
+        if not _register(dst) or not _register(source) or bits < 0 or bits >= 64:
+            self._fail("invalid ARM64 logical shift")
+            return
+        self.words.append(0xD340FC00 + bits * 65536 + source * 32 + dst)
+
+    def shift_reg(self, dst: int, value: int, count: int, kind: int, wide: bool = True) -> None:
+        """Encode a register shift or rotate with the architectural modulo-width count."""
+        if not _register(dst) or not _register(value) or not _register(count) or kind < 0 or kind > ARM64_SHIFT_ROR:
+            self._fail("invalid ARM64 register shift")
+            return
+        sf: int = 2147483648 if wide else 0
+        self.words.append(sf + 0x1AC02000 + kind * 1024 + count * 65536 + value * 32 + dst)
+
+    def extend(self, reg: int, bits: int, signed: bool) -> None:
+        """Sign- or zero-extend the low 8, 16 or 32 bits in place."""
+        if not _register(reg) or (bits != 8 and bits != 16 and bits != 32):
+            self._fail("invalid ARM64 extension operands")
+            return
+        opcode: int = 0x93400000 if signed else 0xD3400000
+        self.words.append(opcode + (bits - 1) * 1024 + reg * 32 + reg)
+
+    def cset(self, dst: int, condition: int) -> None:
+        """Write the given NZCV condition as a 64-bit boolean."""
+        if not _register(dst) or condition < 0 or condition >= 14:
+            self._fail("invalid ARM64 condition")
+            return
+        self.words.append(0x9A9F07E0 + (condition ^ 1) * 4096 + dst)
+
+    def address(self, dst: int, code_base: int, target: int) -> None:
+        """Build a position-independent address with ADRP followed by ADD."""
+        if dst < 0 or dst >= 31 or code_base < 0 or target < 0:
+            self._fail("invalid ARM64 address operands")
+            return
+        pc: int = code_base + len(self.words) * 4
+        pages: int = target // 4096 - pc // 4096
+        if pages < -1048576 or pages >= 1048576:
+            self._fail("ARM64 page displacement is out of range")
+            return
+        field: int = (pages + 2097152) % 2097152
+        self.words.append(0x90000000 + (field % 4) * 536870912 + (field // 4) * 32 + dst)
+        self.alu_imm(dst, dst, target % 4096, False, False)
+
+    def branch_register(self, reg: int) -> None:
+        """Tail-branch to the address in an x register."""
+        if reg < 0 or reg >= 31:
+            self._fail("invalid ARM64 indirect branch register")
+            return
+        self.words.append(0xD61F0000 + reg * 32)
+
+    def call_register(self, reg: int) -> None:
+        """Call the destination in an x register and write the return address to x30."""
+        if reg < 0 or reg >= 31:
+            self._fail("invalid ARM64 indirect call register")
+            return
+        self.words.append(0xD63F0000 + reg * 32)
+
+    def branch(self, label: int, link: bool = False) -> None:
+        """Emit a local B or BL with a pending signed 26-bit displacement."""
+        self._branch(label, 26, 0x94000000 if link else 0x14000000)
+
+    def branch_if(self, label: int, condition: int) -> None:
+        """Emit B.cond with a pending signed 19-bit displacement."""
+        if condition < 0 or condition >= 14:
+            self._fail("invalid ARM64 branch condition")
+            return
+        self._branch(label, 19, 0x54000000 + condition)
+
+    def branch_if_far(self, label: int, condition: int) -> None:
+        """Emit a conditional branch with the full range of an unconditional B."""
+        if condition < 0 or condition >= 14:
+            self._fail("invalid ARM64 branch condition")
+            return
+        # B.<inverse> skips the following unconditional branch.
+        self.words.append(0x54000040 + (condition ^ 1))
+        self.branch(label)
+
+    def _branch(self, label: int, width: int, opcode: int) -> None:
+        if label < 0 or label >= len(self.labels):
+            self._fail("invalid ARM64 branch label")
+            return
+        self.branch_at.append(len(self.words))
+        self.branch_to.append(label)
+        self.branch_width.append(width)
+        self.words.append(opcode)
+
+    def ret(self) -> None:
+        """Return to x30 according to AAPCS64."""
+        self.words.append(0xD65F03C0)
+
+    def svc(self, imm: int) -> None:
+        """Encode the architectural SVC instruction with a 16-bit immediate."""
+        if imm < 0 or imm > 65535:
+            self._fail("invalid ARM64 supervisor immediate")
+            return
+        self.words.append(0xD4000001 + imm * 32)
+
+    def finish(self) -> list[int]:
+        """Resolve labels and return little-endian code, or empty on failure."""
+        if self.error != "":
+            return []
+        words: list[int] = self.words[:]
+        for i in range(len(self.branch_at)):
+            at: int = self.branch_at[i]
+            target: int = self.labels[self.branch_to[i]]
+            if target < 0 or target >= len(words):
+                self._fail("ARM64 branch target is outside the code")
+                return []
+            offset: int = target - at
+            width: int = self.branch_width[i]
+            limit: int = 262144 if width == 19 else 33554432
+            if offset < -limit or offset >= limit:
+                self._fail("ARM64 branch displacement is out of range")
+                return []
+            field: int = (offset + 2 * limit) % (2 * limit)
+            words[at] += field * (32 if width == 19 else 1)
+        out: list[int] = []
+        for word in words:
+            elf_put_uint(out, word, 4)
+        return out
+
+
+def arm64_clamp_slice_bound(a: Arm64Asm, bound: int, length: int) -> None:
+    """Normalize a signed slice bound in place against a nonnegative length."""
+    nonnegative: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_imm(ARM64_XZR, bound, 0, True, True)
+    a.branch_if(nonnegative, ARM64_GE)
+    a.alu_reg(bound, bound, length, False, True)
+    a.branch_if(nonnegative, ARM64_GE)
+    a.mov_u64(bound, u64(0))
+    a.bind(nonnegative)
+    a.alu_reg(ARM64_XZR, bound, length, True, True)
+    a.branch_if(done, ARM64_LE)
+    a.alu_imm(bound, length, 0, False, False)
+    a.bind(done)
+
+
+def _register(reg: int) -> bool:
+    return 0 <= reg and reg <= 31
+
+
+def _alu_base(subtract: bool, flags: bool, immediate: bool) -> int:
+    base: int = 0x91000000 if immediate else 0x8B000000
+    if subtract:
+        base += 0x40000000
+    if flags:
+        base += 0x20000000
+    return base

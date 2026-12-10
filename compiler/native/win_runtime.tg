@@ -1,0 +1,3189 @@
+# compiler/native/win_runtime.tg
+#
+# The minimal runtime of the Windows x64 back end (ONO-0389, ONO-0391), emitted as
+# machine code into every image by `win_rt_emit`. No Rust, no C: the only
+# things outside the image are fourteen kernel32 imports: ExitProcess,
+# GetStdHandle, WriteFile, GetProcessHeap, HeapAlloc, HeapFree, and for the
+# command line and files (ONO-0409) GetCommandLineW, WideCharToMultiByte,
+# MultiByteToWideChar, CreateFileW, ReadFile, CloseHandle, GetFileSizeEx,
+# GetFileAttributesW.
+#
+# Every routine follows the Windows x64 ABI: arguments in rcx, rdx, r8, r9;
+# result in rax; rbx, rsi, rdi, r12-r14 preserved; the caller provides 32
+# bytes of shadow space and a 16-byte aligned stack. Framed routines use
+# one fixed frame (see win_rt_enter); the few leaf routines touch only
+# volatile registers.
+#
+# Value model (shared with win_codegen.tg). A value is one 64-bit word:
+#   int / bool / None   the number itself (False = None = 0)
+#   str                 pointer to [1][byte length][bytes...]
+#   list                pointer to [2][length][capacity][pointer to 8-byte slots]
+#   dict                pointer to [3][length][capacity][pointer to 16-byte (key, value) entries]
+#   object              pointer to [4][class id][field slots...]
+# ONO-0494 (step M1 of MEMORY.md): every object above, and tuples, closures and
+# exceptions, has a count word at p - 8 in front of the layout shown (see the block
+# "ONO-0494" below); slot blocks and buffers do not.
+# Strings are UTF-8 byte strings: len() and indexing count bytes.
+# Memory comes from the process heap and is never returned, except the old
+# backing store of a list or dict that grows (HeapFree).
+#
+# What was adapted from the Linux back end (origin/work:
+# native/linux_runtime.tg, linux_x64.tg): the [data, length, capacity]
+# collection header, linear-scan dicts with 16-byte entries, doubling
+# growth, backwards integer formatting, and the exit statuses 70 (runtime
+# error) and 71 (out of memory). The code itself is new: that runtime is a
+# pre-assembled System V byte blob built on mmap/write syscalls.
+#
+# Nothing runs at import time. Top-level names start with `win_rt_` / `TargetEnv`.
+
+from win_x64 import X64Asm
+from posix_x64 import PosixX64
+from host_platform import HOST_WINDOWS_X64
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RBX, X64_RSP, X64_RBP, X64_RSI, X64_RDI
+from win_x64 import X64_R8, X64_R9, X64_R10, X64_R11, X64_R12, X64_R13, X64_R14
+from win_x64 import X64_ADD, X64_SUB, X64_XOR, X64_CMP, X64_TEST
+from win_x64 import X64_ADD_RM, X64_SUB_RM, X64_CMP_RM
+from win_x64 import X64_I_ADD, X64_I_ADC, X64_I_AND, X64_I_SUB, X64_I_XOR, X64_I_CMP
+from win_x64 import X64_U_NEG, X64_U_DIV, X64_S_SHL, X64_S_SHR
+from win_x64 import X64_CC_AE, X64_CC_A, X64_CC_E, X64_CC_NE, X64_CC_NS, X64_CC_L, X64_CC_GE, X64_CC_LE, X64_CC_G
+from win_x64 import X64_OR, X64_I_OR
+from win_x64 import X64_AND, X64_BSF, X64_PUNPCKLQDQ, X64_PCMPEQB
+from win_x64 import X64_CC_B, X64_CC_BE  # ONO-0439
+# --- ONO-0467: --mem-stats (native/win_memstats.tg); every hook emits nothing without the option ---
+from win_memstats import WinMemStats, win_mem_declare, win_mem_emit, win_mem_kind, win_mem_coll_kind, win_mem_grow_kind
+from win_memstats import win_mem_alloc_enter, win_mem_alloc_ok, win_mem_free_enter, win_mem_at_exit, win_mem_at_sys_exit, win_mem_at_fail
+from win_memstats import WIN_MK_STR, WIN_MK_BUFFER
+# --- end ONO-0467 ---
+# --- ONO-0495: retain / release / destroy, step M2 of MEMORY.md ---
+from win_gc import WinGc, win_gc_declare, win_gc_emit
+# --- end ONO-0495 ---
+
+WIN_TAG_STR: int = 1
+WIN_TAG_LIST: int = 2
+WIN_TAG_DICT: int = 3
+WIN_TAG_OBJECT: int = 4
+# --- ONO-0439: flags in the tag word of a str (see the block at the end of this file) ---
+WIN_STR_ASCII: int = 256
+WIN_STR_COUNTED: int = 512
+# --- end ONO-0439 ---
+# --- ONO-0494: object layout (step M1 of MEMORY.md, section 2) ---
+#
+#   p - 8   count word   0 = exactly one owner; n > 0 = n more owners; bit 63 set = immortal
+#   p       kind word    bits 0..7 kind (1 str, 2 list, 3 dict, 4 object, 5 tuple, 6 closure),
+#                        bits 8, 9 the str flags (ONO-0439), bits 10..13 the flags below,
+#                        bits 32..63 str: code points; tuple / closure: reference mask
+#   p + 8   ...          exactly as before M1: no offset from p changed
+#
+# A heap object comes from `alloc_obj(size)`: a zero-filled block of size + 8 bytes,
+# returned at block + 8, so its count word is 0 without a store. A static object in .rdata
+# (literals, run-time messages, the one-character strings, bytes constants) has the word
+# WIN_OBJ_IMMORTAL_BYTES in front of it. List slot blocks, run-time buffers and mem.alloc
+# blocks are not objects: they keep `alloc` / `free` and have no count word. Nothing reads
+# or writes the count word or the flags yet (M2 onward: retain / release / destroy).
+WIN_OBJ_HEADER: int = 8
+WIN_FLAG_REFS: int = 1024
+WIN_FLAG_FWD: int = 2048
+WIN_FLAG_FINALIZED: int = 4096
+WIN_FLAG_VISITED: int = 8192
+
+def win_obj_append_immortal(out: list[int]) -> None:
+    """The count word of a static object: 0x8000000000000000, little-endian."""
+    k: int = 0
+    while k < 7:
+        out.append(0)
+        k += 1
+    out.append(128)
+# --- end ONO-0494 ---
+
+# --- ONO-0416: floats ---
+class WinFloat:
+    """What the float instructions need from the image, present only when the program
+    has them: the message of a float division by zero, and one import address table
+    slot per C run-time function named by an `fcall` (`names[i]` at RVA `rvas[i]`)."""
+
+    msg_div: int
+    names: list[str]
+    rvas: list[int]
+
+    def __init__(self) -> None:
+        self.msg_div = 0
+        self.names = []
+        self.rvas = []
+# --- end ONO-0416 ---
+
+# --- ONO-0439: strings by code point, stack guard, hardware faults ---
+class WinRtFix:
+    """What the routines of ONO-0439 need from the image (see the block at the end of
+    this file): labels, the code-point cache in .bss, the table of the one-character
+    strings in .rdata, four kernel32 imports and the messages of the fault handler."""
+
+    l_str_len: int
+    l_str_cp_off: int
+    l_str_cp_at: int
+    l_str_ord_index_valid: int
+    l_str_ord_index_checked: int
+    ord_index_used: bool
+    l_fault_veh: int
+    l_fault_uef: int
+    g_cache: int
+    chars: int
+    iat_addveh: int
+    iat_setuef: int
+    iat_guarantee: int
+    iat_terminate: int
+    msg_stack: int
+    msg_fatal: int
+    msg_at: int
+    msg_inside: int
+    msg_outside: int
+    kind_codes: list[int]
+    kind_msgs: list[int]
+    text_end: int
+    l_depth_trap: int
+    l_depth_enter: int
+    l_depth_leave: int
+    g_depth: int
+
+    def __init__(self) -> None:
+        self.l_str_len = 0
+        self.l_str_cp_off = 0
+        self.l_str_cp_at = 0
+        self.l_str_ord_index_valid = 0
+        self.l_str_ord_index_checked = 0
+        self.ord_index_used = False
+        self.l_fault_veh = 0
+        self.l_fault_uef = 0
+        self.g_cache = 0
+        self.chars = 0
+        self.iat_addveh = 0
+        self.iat_setuef = 0
+        self.iat_guarantee = 0
+        self.iat_terminate = 0
+        self.msg_stack = 0
+        self.msg_fatal = 0
+        self.msg_at = 0
+        self.msg_inside = 0
+        self.msg_outside = 0
+        self.kind_codes = []
+        self.kind_msgs = []
+        self.text_end = 0
+        self.l_depth_trap = 0
+        self.l_depth_enter = 0
+        self.l_depth_leave = 0
+        self.g_depth = 0
+# --- end ONO-0439 ---
+
+class TargetEnv:
+    """Addresses the generated code needs: RVAs fixed by the PE layout and
+    the labels of the runtime routines."""
+
+    posix: PosixX64
+    host_platform: int
+
+    # RVAs of the import address table slots.
+    iat_exit: int
+    iat_getstd: int
+    iat_write: int
+    iat_getheap: int
+    iat_alloc: int
+    iat_free: int
+    iat_cmdline: int
+    iat_wc2mb: int
+    iat_mb2wc: int
+    iat_createfile: int
+    iat_replace: int
+    iat_lock_delete: int
+    iat_create_dir: int
+    iat_remove_dir: int
+    iat_system_dir: int
+    iat_readfile: int
+    iat_close: int
+    iat_filesize: int
+    iat_fileattrs: int
+    # RVAs of the two runtime globals (zero-filled data).
+    g_heap: int
+    g_stdout: int
+    # --- LINUXSSA-03: Linux-only RW globals, 0/unused on Windows. Filled once
+    # at process start by the Linux entry stub (linux_elf2.tg, LINUXSSA-05/06)
+    # from the initial process stack ([rsp]=argc, [rsp+8]=argv[0]), exactly as
+    # linux_x64.tg's own x64_lower_lines reads them (linux_x64.tg:969); the
+    # Linux l_argv routine (linux_runtime2.tg) reads them back.
+    g_argc: int
+    g_argv: int
+    # --- end LINUXSSA-03 ---
+    # RVAs of message strings (str objects in .rdata).
+    msg_index: int
+    msg_key: int
+    msg_div: int
+    msg_oom: int
+    msg_type: int
+    msg_method: int
+    msg_nl: int
+    msg_true: int
+    msg_false: int
+    msg_file: int
+    msg_io: int
+    msg_byte: int
+    msg_shl: int
+    msg_shift: int
+    msg_u32: int
+    msg_u64: int
+    msg_to_int: int
+    # ONO-0420: a field or method of None.
+    msg_none: int
+    # Labels of the runtime routines.
+    l_fail: int
+    l_write: int
+    l_print_int: int
+    l_print_str: int
+    l_print_bool: int
+    l_int_to_str: int
+    l_alloc: int
+    l_free: int
+    l_alloc_obj: int  # ONO-0494
+    l_str_concat: int
+    l_str_index: int
+    l_str_index_valid: int
+    l_str_slice: int
+    l_str_eq: int
+    l_str_cmp: int
+    l_str_repeat: int
+    l_str_ord: int
+    l_str_chr: int
+    l_str_contains: int
+    l_list_new: int
+    l_list_append: int
+    l_list_get: int
+    l_list_set: int
+    l_list_pop: int
+    l_list_pop_string: int
+    l_list_slice: int
+    l_list_contains: int
+    l_list_contains_str: int
+    l_dict_new: int
+    l_dict_find: int
+    l_dict_get: int
+    l_dict_set: int
+    l_dict_contains: int
+    l_fail_file: int
+    l_wide: int
+    l_file_open: int
+    l_file_write: int
+    l_fs_read_text: int
+    l_fs_read_bytes: int
+    l_fs_write_text: int
+    l_fs_write_bytes: int
+    l_fs_write_executable: int
+    l_fs_exists: int
+    l_linux_tcp_connect: int
+    l_linux_unix_connect: int
+    l_linux_tcp_read_into: int
+    l_linux_tcp_write_from: int
+    l_linux_file_read_into: int
+    l_linux_file_write_from: int
+    l_linux_file_path_op: int
+    l_linux_file_publish: int
+    l_linux_file_handle_op: int
+    l_linux_tcp_close: int
+    l_linux_poll_read: int
+    l_linux_monotonic_ms: int
+    l_host_pid: int
+    l_host_replace: int
+    l_worker_spawn: int
+    l_worker_wait: int
+    l_host_cwd: int
+    l_host_stdout_ansi: int
+    iat_host_cwd: int
+    iat_console_mode: int
+    iat_worker_module: int
+    iat_worker_create: int
+    iat_worker_wait: int
+    iat_worker_status: int
+    library: bool
+    l_sys_exit: int
+    l_argv: int
+    # --- ONO-0418: strings ---
+    msg_ord: int
+    msg_chr: int
+    l_str_concat_list: int
+    l_fail1: int
+    l_eprint_str: int
+    l_print_raw: int  # ONO-0456
+    # --- ONO-0419: exceptions ---
+    # RVA of the pending-exception slot (zero-filled data): 0, or the exception that
+    # is on its way to a handler.
+    g_exc: int
+    # Message of `%` by zero (an exception nobody catches: exit status 1, l_fail1).
+    msg_mod: int
+    # --- end ONO-0419 ---
+    # ONO-0423: dicts with int / bool keys, deletion, entry access.
+    l_dict_get_int: int
+    l_dict_set_int: int
+    l_dict_contains_int: int
+    l_dict_del: int
+    l_dict_del_int: int
+    l_dict_key_at: int
+    l_dict_value_at: int
+    # --- ONO-0424: fixed-width integers, byte buffers (win_sized.tg) ---
+    sx_msgs: list[int]
+    sx_stubs: list[int]
+    sx_labels: list[int]
+    sx_blob_keys: list[str]
+    sx_blob_rvas: list[int]
+    # ONO-0416: floats.
+    fl: WinFloat
+    # ONO-0439: strings by code point, stack guard, hardware faults.
+    rf: WinRtFix
+    ms: WinMemStats  # ONO-0467: --mem-stats
+    gc: WinGc  # ONO-0495: retain / release / destroy
+
+    def __init__(self) -> None:
+        self.posix = PosixX64()
+        self.host_platform = HOST_WINDOWS_X64
+        self.fl = WinFloat()
+        self.rf = WinRtFix()  # ONO-0439
+        self.ms = WinMemStats()  # ONO-0467
+        self.gc = WinGc()  # ONO-0495
+        self.sx_msgs = []
+        self.sx_stubs = []
+        self.sx_labels = []
+        self.sx_blob_keys = []
+        self.sx_blob_rvas = []
+        self.iat_exit = 0
+        self.iat_getstd = 0
+        self.iat_write = 0
+        self.iat_getheap = 0
+        self.iat_alloc = 0
+        self.iat_free = 0
+        self.iat_cmdline = 0
+        self.iat_wc2mb = 0
+        self.iat_mb2wc = 0
+        self.iat_createfile = 0
+        self.iat_replace = 0
+        self.iat_lock_delete = 0
+        self.iat_create_dir = 0
+        self.iat_remove_dir = 0
+        self.iat_system_dir = 0
+        self.iat_readfile = 0
+        self.iat_close = 0
+        self.iat_filesize = 0
+        self.iat_fileattrs = 0
+        self.g_heap = 0
+        self.g_stdout = 0
+        self.g_argc = 0  # LINUXSSA-03
+        self.g_argv = 0  # LINUXSSA-03
+        self.msg_index = 0
+        self.msg_key = 0
+        self.msg_div = 0
+        self.msg_oom = 0
+        self.msg_type = 0
+        self.msg_method = 0
+        self.msg_nl = 0
+        self.msg_true = 0
+        self.msg_false = 0
+        self.msg_file = 0
+        self.msg_io = 0
+        self.msg_byte = 0
+        self.msg_shl = 0
+        self.msg_shift = 0
+        self.msg_u32 = 0
+        self.msg_u64 = 0
+        self.msg_to_int = 0
+        self.msg_none = 0
+        self.l_fail = 0
+        self.l_write = 0
+        self.l_print_int = 0
+        self.l_print_str = 0
+        self.l_print_bool = 0
+        self.l_int_to_str = 0
+        self.l_alloc = 0
+        self.l_free = 0
+        self.l_alloc_obj = 0  # ONO-0494
+        self.l_str_concat = 0
+        self.l_str_index = 0
+        self.l_str_index_valid = 0
+        self.l_str_slice = 0
+        self.l_str_eq = 0
+        self.l_str_cmp = 0
+        self.l_str_repeat = 0
+        self.l_str_ord = 0
+        self.l_str_chr = 0
+        self.l_str_contains = 0
+        self.l_list_new = 0
+        self.l_list_append = 0
+        self.l_list_get = 0
+        self.l_list_set = 0
+        self.l_list_pop = 0
+        self.l_list_pop_string = 0
+        self.l_list_slice = 0
+        self.l_list_contains = 0
+        self.l_list_contains_str = 0
+        self.l_dict_new = 0
+        self.l_dict_find = 0
+        self.l_dict_get = 0
+        self.l_dict_set = 0
+        self.l_dict_contains = 0
+        self.l_fail_file = 0
+        self.l_wide = 0
+        self.l_file_open = 0
+        self.l_file_write = 0
+        self.l_fs_read_text = 0
+        self.l_fs_read_bytes = 0
+        self.l_fs_write_text = 0
+        self.l_fs_write_bytes = 0
+        self.l_fs_write_executable = 0
+        self.l_fs_exists = 0
+        self.l_linux_tcp_connect = 0
+        self.l_linux_unix_connect = 0
+        self.l_linux_tcp_read_into = 0
+        self.l_linux_tcp_write_from = 0
+        self.l_linux_file_read_into = 0
+        self.l_linux_file_write_from = 0
+        self.l_linux_file_path_op = 0
+        self.l_linux_file_publish = 0
+        self.l_linux_file_handle_op = 0
+        self.l_linux_tcp_close = 0
+        self.l_linux_poll_read = 0
+        self.l_linux_monotonic_ms = 0
+        self.l_host_pid = 0
+        self.l_host_replace = 0
+        self.l_worker_spawn = 0
+        self.l_worker_wait = 0
+        self.l_host_cwd = 0
+        self.l_host_stdout_ansi = 0
+        self.iat_host_cwd = 0
+        self.iat_console_mode = 0
+        self.iat_worker_module = 0
+        self.iat_worker_create = 0
+        self.iat_worker_wait = 0
+        self.iat_worker_status = 0
+        self.library = False
+        self.l_sys_exit = 0
+        self.l_argv = 0
+        # --- ONO-0418: strings ---
+        self.msg_ord = 0
+        self.msg_chr = 0
+        self.l_str_concat_list = 0
+        self.l_fail1 = 0
+        self.l_eprint_str = 0
+        self.l_print_raw = 0  # ONO-0456
+        # --- ONO-0419: exceptions ---
+        self.g_exc = 0
+        self.msg_mod = 0
+        # --- end ONO-0419 ---
+        self.l_dict_get_int = 0
+        self.l_dict_set_int = 0
+        self.l_dict_contains_int = 0
+        self.l_dict_del = 0
+        self.l_dict_del_int = 0
+        self.l_dict_key_at = 0
+        self.l_dict_value_at = 0
+
+def win_rt_declare(a: X64Asm, e: TargetEnv) -> None:
+    """Create the labels of all runtime routines (before any code refers
+    to them)."""
+    e.l_fail = a.new_label()
+    e.l_write = a.new_label()
+    e.l_print_int = a.new_label()
+    e.l_print_str = a.new_label()
+    e.l_print_bool = a.new_label()
+    e.l_int_to_str = a.new_label()
+    e.l_alloc = a.new_label()
+    e.l_free = a.new_label()
+    if e.iat_replace != 0:
+        e.l_host_replace = a.new_label()
+    e.l_alloc_obj = a.new_label()  # ONO-0494
+    e.l_str_concat = a.new_label()
+    e.l_str_index = a.new_label()
+    e.l_str_index_valid = a.new_label()
+    e.l_str_slice = a.new_label()
+    e.l_str_eq = a.new_label()
+    e.l_str_cmp = a.new_label()
+    e.l_str_repeat = a.new_label()
+    e.l_str_ord = a.new_label()
+    e.l_str_chr = a.new_label()
+    e.l_str_contains = a.new_label()
+    e.l_list_new = a.new_label()
+    e.l_list_append = a.new_label()
+    e.l_list_get = a.new_label()
+    e.l_list_set = a.new_label()
+    e.l_list_pop = a.new_label()
+    e.l_list_pop_string = a.new_label()
+    e.l_list_slice = a.new_label()
+    e.l_list_contains = a.new_label()
+    e.l_list_contains_str = a.new_label()
+    e.l_dict_new = a.new_label()
+    e.l_dict_find = a.new_label()
+    e.l_dict_get = a.new_label()
+    e.l_dict_set = a.new_label()
+    e.l_dict_contains = a.new_label()
+    e.l_fail_file = a.new_label()
+    e.l_wide = a.new_label()
+    e.l_file_open = a.new_label()
+    e.l_file_write = a.new_label()
+    e.l_fs_read_text = a.new_label()
+    e.l_fs_read_bytes = a.new_label()
+    e.l_fs_write_text = a.new_label()
+    e.l_fs_write_bytes = a.new_label()
+    e.l_fs_exists = a.new_label()
+    e.l_sys_exit = a.new_label()
+    e.l_argv = a.new_label()
+    # --- ONO-0418: strings ---
+    e.l_str_concat_list = a.new_label()
+    e.l_fail1 = a.new_label()
+    e.l_eprint_str = a.new_label()
+    e.l_print_raw = a.new_label()  # ONO-0456
+    e.l_dict_get_int = a.new_label()
+    e.l_dict_set_int = a.new_label()
+    e.l_dict_contains_int = a.new_label()
+    e.l_dict_del = a.new_label()
+    e.l_dict_del_int = a.new_label()
+    e.l_dict_key_at = a.new_label()
+    e.l_dict_value_at = a.new_label()
+    win_rt_declare_0439(a, e)  # ONO-0439
+    win_mem_declare(a, e.ms)  # ONO-0467
+    win_gc_declare(a, e.gc)  # ONO-0495
+
+# ------------------------------------------------------------------ frames
+#
+# Fixed frame of a framed routine (rbp-relative):
+#   -8 rbx   -16 rsi   -24 rdi   -32 r12   -40 r13   -48 r14
+#   -56      scratch qword (WriteFile's "bytes written", a file size)
+#   -64      one byte after the number buffer (print_int puts '\n' here)
+#   -96..-65 32-byte number buffer
+#   -112     fifth-argument slot (= rsp+32); the file and command-line routines,
+#            which do not format numbers, pass up to eight arguments and so
+#            use -112, -104, -96 and -88 (= rsp+32 .. rsp+56)
+#   -144..-113 shadow space for callees (= rsp..rsp+31)
+
+def win_rt_enter(a: X64Asm) -> None:
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.alu_ri(X64_I_SUB, X64_RSP, 144)
+    a.store(X64_RBP, -8, X64_RBX)
+    a.store(X64_RBP, -16, X64_RSI)
+    a.store(X64_RBP, -24, X64_RDI)
+    a.store(X64_RBP, -32, X64_R12)
+    a.store(X64_RBP, -40, X64_R13)
+    a.store(X64_RBP, -48, X64_R14)
+
+def win_rt_restore_frame(a: X64Asm) -> None:
+    """Restore the registers and stack pointer saved by win_rt_enter."""
+    a.load(X64_RBX, X64_RBP, -8)
+    a.load(X64_RSI, X64_RBP, -16)
+    a.load(X64_RDI, X64_RBP, -24)
+    a.load(X64_R12, X64_RBP, -32)
+    a.load(X64_R13, X64_RBP, -40)
+    a.load(X64_R14, X64_RBP, -48)
+    a.leave()
+
+def win_rt_leave(a: X64Asm) -> None:
+    """Restore the saved registers and return; rax is kept."""
+    win_rt_restore_frame(a)
+    a.ret()
+
+def win_rt_fail_with(a: X64Asm, e: TargetEnv, msg_rva: int) -> None:
+    """Never returns: report the message and exit with status 70."""
+    a.lea_rip(X64_RCX, msg_rva)
+    a.jmp(e.l_fail)
+
+# --- ONO-0419: exceptions ---
+def win_rt_raise_with(a: X64Asm, e: TargetEnv, msg_rva: int) -> None:
+    """Never returns: a run-time error that is an exception nobody catches. Reports
+    the message (`<Class>: <text>`) and exits with status 1, as the interpreter does
+    (the routine `fail1` of ONO-0418)."""
+    a.lea_rip(X64_RCX, msg_rva)
+    a.jmp(e.l_fail1)
+# --- end ONO-0419 ---
+
+def win_rt_format_int(a: X64Asm) -> None:
+    """Inline: decimal text of the signed value in rcx, written backwards
+    into the frame's number buffer. Afterwards rsi = first character and
+    the text ends at rbp-64. Clobbers rax, rcx, rdx, r8."""
+    positive: int = a.new_label()
+    digit: int = a.new_label()
+    unsigned: int = a.new_label()
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.mov_rr(X64_R8, X64_RCX)
+    a.lea(X64_RSI, X64_RBP, -64)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NS, positive)
+    a.unary(X64_U_NEG, X64_RAX)
+    a.bind(positive)
+    a.mov_ri(X64_RCX, 10)
+    a.bind(digit)
+    a.alu_rr(X64_XOR, X64_RDX, X64_RDX)
+    a.unary(X64_U_DIV, X64_RCX)
+    a.alu_ri(X64_I_ADD, X64_RDX, 48)
+    a.alu_ri(X64_I_SUB, X64_RSI, 1)
+    a.store_byte(X64_RSI, 0, X64_RDX)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, digit)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_NS, unsigned)
+    a.alu_ri(X64_I_SUB, X64_RSI, 1)
+    a.store_byte_imm(X64_RSI, 0, 45)
+    a.bind(unsigned)
+
+def win_rt_clamp(a: X64Asm, r: int) -> None:
+    """Inline: clamp the slice bound in `r` to 0..r14 (r14 = length),
+    counting a negative bound from the end."""
+    nonneg: int = a.new_label()
+    low_ok: int = a.new_label()
+    a.alu_rr(X64_TEST, r, r)
+    a.jcc(X64_CC_NS, nonneg)
+    a.alu_rr(X64_ADD, r, X64_R14)
+    a.alu_rr(X64_TEST, r, r)
+    a.jcc(X64_CC_NS, nonneg)
+    a.mov_ri(r, 0)
+    a.bind(nonneg)
+    a.alu_rr(X64_CMP, r, X64_R14)
+    a.jcc(X64_CC_LE, low_ok)
+    a.mov_rr(r, X64_R14)
+    a.bind(low_ok)
+
+def win_rt_grow(a: X64Asm, e: TargetEnv, shift: int) -> None:
+    """Inline: make room for one more element in the collection in rbx
+    (elements are 2**shift bytes). Doubles the capacity when full.
+    Clobbers rax, rcx, rsi, rdi, r14 and the volatile registers."""
+    room: int = a.new_label()
+    a.load(X64_RAX, X64_RBX, 8)
+    a.op_rm(X64_CMP_RM, X64_RAX, X64_RBX, 16)
+    a.jcc(X64_CC_L, room)
+    a.load(X64_RCX, X64_RBX, 16)
+    a.shift_ri(X64_S_SHL, X64_RCX, shift + 1)
+    win_mem_kind(a, e.ms, win_mem_grow_kind(shift))  # ONO-0467
+    a.call(e.l_alloc)
+    a.mov_rr(X64_R14, X64_RAX)
+    a.mov_rr(X64_RDI, X64_RAX)
+    a.load(X64_RSI, X64_RBX, 24)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.shift_ri(X64_S_SHL, X64_RCX, shift)
+    a.rep_movsb()
+    a.load(X64_RCX, X64_RBX, 24)
+    win_mem_kind(a, e.ms, win_mem_grow_kind(shift))  # ONO-0467
+    a.call(e.l_free)
+    a.store(X64_RBX, 24, X64_R14)
+    a.load(X64_RAX, X64_RBX, 16)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RAX)
+    a.store(X64_RBX, 16, X64_RAX)
+    a.bind(room)
+
+def win_rt_collection_new(a: X64Asm, e: TargetEnv, tag: int, shift: int) -> None:
+    """Body of list_new / dict_new: rcx = element count. The result has
+    length = count and capacity = max(count, 4); the caller fills it."""
+    big: int = a.new_label()
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RCX)
+    a.alu_ri(X64_I_CMP, X64_R12, 4)
+    a.jcc(X64_CC_GE, big)
+    a.mov_ri(X64_R12, 4)
+    a.bind(big)
+    a.mov_ri(X64_RCX, 32)
+    win_mem_kind(a, e.ms, win_mem_coll_kind(tag, False))  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494: the header is an object, the slot block is not
+    a.mov_rr(X64_RSI, X64_RAX)
+    a.store_imm(X64_RSI, 0, tag)
+    a.store(X64_RSI, 8, X64_RBX)
+    a.store(X64_RSI, 16, X64_R12)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.shift_ri(X64_S_SHL, X64_RCX, shift)
+    win_mem_kind(a, e.ms, win_mem_coll_kind(tag, True))  # ONO-0467
+    a.call(e.l_alloc)
+    a.store(X64_RSI, 24, X64_RAX)
+    a.mov_rr(X64_RAX, X64_RSI)
+    win_rt_leave(a)
+
+# ---------------------------------------------------------------- routines
+
+def win_rt_emit_io(a: X64Asm, e: TargetEnv) -> None:
+    # fail(rcx = message str): write it to stderr, ExitProcess(70).
+    # Reached by jmp from anywhere, so it re-aligns the stack itself.
+    # ONO-0418: fail1 is the same with status 1 (the reference compiler's TypeError /
+    # ValueError of ord() and chr()); rdi holds the status.
+    failing: int = a.new_label()
+    a.bind(e.l_fail1)
+    a.mov_ri(X64_RDI, 1)
+    a.jmp(failing)
+    a.bind(e.l_fail)
+    a.mov_ri(X64_RDI, 70)
+    a.bind(failing)
+    a.alu_ri(X64_I_AND, X64_RSP, -16)
+    a.alu_ri(X64_I_SUB, X64_RSP, 64)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_ri(X64_RCX, -12)
+    a.call_rip(e.iat_getstd)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.lea(X64_RDX, X64_RBX, 16)
+    a.load(X64_R8, X64_RBX, 8)
+    a.lea(X64_R9, X64_RSP, 48)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+    win_mem_at_fail(a, e.ms)  # ONO-0467: status 1 (an exception) reports, a trap does not
+    a.mov_rr(X64_RCX, X64_RDI)
+    a.call_rip(e.iat_exit)
+    a.int3()
+
+    # write(rcx = bytes, rdx = count): to standard output.
+    a.bind(e.l_write)
+    win_rt_enter(a)
+    a.mov_rr(X64_R8, X64_RDX)
+    a.mov_rr(X64_RDX, X64_RCX)
+    a.load_rip(X64_RCX, e.g_stdout)
+    a.lea(X64_R9, X64_RBP, -56)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+    win_rt_leave(a)
+
+    # print_int(rcx = value): decimal text and a newline. Returns None.
+    a.bind(e.l_print_int)
+    win_rt_enter(a)
+    win_rt_format_int(a)
+    a.store_byte_imm(X64_RBP, -64, 10)
+    a.mov_rr(X64_RCX, X64_RSI)
+    a.lea(X64_RDX, X64_RBP, -63)
+    a.alu_rr(X64_SUB, X64_RDX, X64_RSI)
+    a.call(e.l_write)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # print_str(rcx = str): its bytes and a newline. Returns None.
+    a.bind(e.l_print_str)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.lea(X64_RCX, X64_RBX, 16)
+    a.load(X64_RDX, X64_RBX, 8)
+    a.call(e.l_write)
+    a.lea_rip(X64_RCX, e.msg_nl + 16)
+    a.mov_ri(X64_RDX, 1)
+    a.call(e.l_write)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # print_bool(rcx = 0 or 1): "False" or "True" and a newline. Returns None.
+    chosen: int = a.new_label()
+    a.bind(e.l_print_bool)
+    win_rt_enter(a)
+    a.lea_rip(X64_RBX, e.msg_false)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, chosen)
+    a.lea_rip(X64_RBX, e.msg_true)
+    a.bind(chosen)
+    a.lea(X64_RCX, X64_RBX, 16)
+    a.load(X64_RDX, X64_RBX, 8)
+    a.call(e.l_write)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+
+def win_rt_emit_alloc(a: X64Asm, e: TargetEnv, label: int, header: int) -> None:
+    """The routine at `label`: HeapAlloc(heap, HEAP_ZERO_MEMORY, rcx + header) and the
+    block + header as the result (ONO-0494: header 8 for alloc_obj, 0 for alloc)."""
+    ok: int = a.new_label()
+    a.bind(label)
+    win_rt_enter(a)
+    if header != 0:
+        a.alu_ri(X64_I_ADD, X64_RCX, header)
+    win_mem_alloc_enter(a, e.ms)  # ONO-0467
+    a.mov_rr(X64_R8, X64_RCX)
+    a.mov_ri(X64_RDX, 8)
+    a.load_rip(X64_RCX, e.g_heap)
+    a.call_rip(e.iat_alloc)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, ok)
+    a.lea_rip(X64_RAX, e.msg_oom)
+    a.lea(X64_RCX, X64_RAX, 16)
+    a.load(X64_RDX, X64_RAX, 8)
+    a.call(e.l_write)
+    a.mov_ri(X64_RCX, 71)
+    a.call_rip(e.iat_exit)
+    a.bind(ok)
+    win_mem_alloc_ok(a, e.ms)  # ONO-0467
+    if header != 0:
+        a.alu_ri(X64_I_ADD, X64_RAX, header)
+    win_rt_leave(a)
+
+def win_rt_emit_heap(a: X64Asm, e: TargetEnv) -> None:
+    # alloc(rcx = size) -> zero-filled block; exits with 71 when the heap is exhausted.
+    win_rt_emit_alloc(a, e, e.l_alloc, 0)
+    # --- ONO-0494: alloc_obj(rcx = size) -> p = a zero-filled block of size + 8 bytes,
+    # plus 8: the count word at p - 8 is 0 (one owner). Same registers kept as alloc;
+    # --mem-stats counts the size + 8 that is requested from the heap.
+    win_rt_emit_alloc(a, e, e.l_alloc_obj, WIN_OBJ_HEADER)
+    # --- end ONO-0494 ---
+
+    # free(rcx = block).
+    a.bind(e.l_free)
+    win_rt_enter(a)
+    win_mem_free_enter(a, e.ms)  # ONO-0467
+    a.mov_rr(X64_R8, X64_RCX)
+    a.mov_ri(X64_RDX, 0)
+    a.load_rip(X64_RCX, e.g_heap)
+    a.call_rip(e.iat_free)
+    win_rt_leave(a)
+
+def win_rt_emit_str(a: X64Asm, e: TargetEnv) -> None:
+    # int_to_str(rcx = value) -> str.
+    a.bind(e.l_int_to_str)
+    win_rt_enter(a)
+    win_rt_format_int(a)
+    a.lea(X64_R12, X64_RBP, -64)
+    a.alu_rr(X64_SUB, X64_R12, X64_RSI)
+    a.lea(X64_RCX, X64_R12, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR + WIN_STR_ASCII)  # ONO-0439
+    a.store(X64_RAX, 8, X64_R12)
+    a.lea(X64_RDI, X64_RAX, 16)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.rep_movsb()
+    win_rt_leave(a)
+
+    # str_concat(rcx = a, rdx = b) -> new str.
+    a.bind(e.l_str_concat)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.load(X64_R13, X64_RBX, 8)
+    a.op_rm(X64_ADD_RM, X64_R13, X64_R12, 8)
+    a.lea(X64_RCX, X64_R13, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    win_str_tag_and(a, X64_RAX, X64_RBX, X64_R12, X64_RCX)  # ONO-0439
+    a.store(X64_RAX, 8, X64_R13)
+    a.lea(X64_RDI, X64_RAX, 16)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.rep_movsb()
+    a.lea(X64_RSI, X64_R12, 16)
+    a.load(X64_RCX, X64_R12, 8)
+    a.rep_movsb()
+    win_rt_leave(a)
+
+    # str_index and str_slice count code points: win_rt_emit_str_0439 (ONO-0439).
+
+    # str_eq(rcx = a, rdx = b) -> 1 when the bytes are equal. Leaf.
+    again: int = a.new_label()
+    yes: int = a.new_label()
+    no: int = a.new_label()
+    a.bind(e.l_str_eq)
+    a.load(X64_R8, X64_RCX, 8)
+    a.op_rm(X64_CMP_RM, X64_R8, X64_RDX, 8)
+    a.jcc(X64_CC_NE, no)
+    a.mov_ri(X64_R9, 0)
+    a.bind(again)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, yes)
+    a.load_bytex(X64_RAX, X64_RCX, X64_R9, 16)
+    a.load_bytex(X64_R10, X64_RDX, X64_R9, 16)
+    a.alu_rr(X64_CMP, X64_RAX, X64_R10)
+    a.jcc(X64_CC_NE, no)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(again)
+    a.bind(yes)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+    a.bind(no)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+# --- ONO-0418: strings ---
+def win_rt_utf8_byte(a: X64Asm, k: int, shift: int, mask: int, prefix: int) -> None:
+    """Inline: byte k of the str in rax = prefix | ((rbx >> shift) & mask). Clobbers rcx."""
+    a.mov_rr(X64_RCX, X64_RBX)
+    if shift > 0:
+        a.shift_ri(X64_S_SHR, X64_RCX, shift)
+    a.alu_ri(X64_I_AND, X64_RCX, mask)
+    a.alu_ri(X64_I_OR, X64_RCX, prefix)
+    a.store_byte(X64_RAX, 16 + k, X64_RCX)
+
+def win_rt_emit_str_ono0418(a: X64Asm, e: TargetEnv) -> None:
+    """Routines added for the string run time (ONO-0418)."""
+    # eprint_str(rcx = str): its bytes and a newline on standard error. Returns None.
+    a.bind(e.l_eprint_str)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_ri(X64_RCX, -12)
+    a.call_rip(e.iat_getstd)
+    a.mov_rr(X64_R12, X64_RAX)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.lea(X64_RDX, X64_RBX, 16)
+    a.load(X64_R8, X64_RBX, 8)
+    a.lea(X64_R9, X64_RBP, -56)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.lea_rip(X64_RDX, e.msg_nl + 16)
+    a.mov_ri(X64_R8, 1)
+    a.lea(X64_R9, X64_RBP, -56)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+    # --- ONO-0456: print with end= ---
+    # print_raw(rcx = str): its bytes on standard output, no newline. Returns None.
+    a.bind(e.l_print_raw)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.lea(X64_RCX, X64_RBX, 16)
+    a.load(X64_RDX, X64_RBX, 8)
+    a.call(e.l_write)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+    # --- end ONO-0456 ---
+    win_rt_emit_concat_list(a, e)
+
+def win_rt_emit_concat_list(a: X64Asm, e: TargetEnv) -> None:
+    """Emit a single-allocation UTF-8 join for both native targets."""
+    # str_concat_list(rcx = list[str]) -> one new str: the elements one after another.
+    sum_loop: int = a.new_label()
+    sum_done: int = a.new_label()
+    copy_loop: int = a.new_label()
+    copy_done: int = a.new_label()
+    a.bind(e.l_str_concat_list)
+    win_rt_enter(a)
+    a.load(X64_R12, X64_RCX, 8)
+    a.load(X64_R13, X64_RCX, 24)
+    a.mov_ri(X64_R14, 0)
+    a.mov_ri(X64_RBX, 0)
+    a.mov_ri(X64_RSI, WIN_STR_ASCII)  # ONO-0439: AND of the parts' tags
+    a.bind(sum_loop)
+    a.alu_rr(X64_CMP, X64_RBX, X64_R12)
+    a.jcc(X64_CC_AE, sum_done)
+    a.loadx(X64_RAX, X64_R13, X64_RBX, 3, 0)
+    a.op_rm(X64_ADD_RM, X64_R14, X64_RAX, 8)
+    a.op_rm(WIN_AND_RM, X64_RSI, X64_RAX, 0)  # ONO-0439
+    a.alu_ri(X64_I_ADD, X64_RBX, 1)
+    a.jmp(sum_loop)
+    a.bind(sum_done)
+    a.lea(X64_RCX, X64_R14, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    # ONO-0439: ASCII when every part is.
+    a.alu_ri(X64_I_AND, X64_RSI, WIN_STR_ASCII)
+    a.alu_ri(X64_I_OR, X64_RSI, WIN_TAG_STR)
+    a.store(X64_RAX, 0, X64_RSI)
+    a.store(X64_RAX, 8, X64_R14)
+    a.mov_rr(X64_R14, X64_RAX)
+    a.lea(X64_RDI, X64_RAX, 16)
+    a.mov_ri(X64_RBX, 0)
+    a.bind(copy_loop)
+    a.alu_rr(X64_CMP, X64_RBX, X64_R12)
+    a.jcc(X64_CC_AE, copy_done)
+    a.loadx(X64_RAX, X64_R13, X64_RBX, 3, 0)
+    a.lea(X64_RSI, X64_RAX, 16)
+    a.load(X64_RCX, X64_RAX, 8)
+    a.rep_movsb()
+    a.alu_ri(X64_I_ADD, X64_RBX, 1)
+    a.jmp(copy_loop)
+    a.bind(copy_done)
+    a.mov_rr(X64_RAX, X64_R14)
+    win_rt_leave(a)
+
+def win_rt_emit_str2(a: X64Asm, e: TargetEnv) -> None:
+    # str_cmp(rcx = a, rdx = b) -> -1, 0 or 1: byte-wise order, a proper
+    # prefix sorts first. Leaf.
+    c_loop: int = a.new_label()
+    c_tail: int = a.new_label()
+    c_less: int = a.new_label()
+    c_greater: int = a.new_label()
+    a.bind(e.l_str_cmp)
+    a.load(X64_R8, X64_RCX, 8)
+    a.load(X64_R9, X64_RDX, 8)
+    a.mov_ri(X64_R11, 0)
+    a.bind(c_loop)
+    a.alu_rr(X64_CMP, X64_R11, X64_R8)
+    a.jcc(X64_CC_AE, c_tail)
+    a.alu_rr(X64_CMP, X64_R11, X64_R9)
+    a.jcc(X64_CC_AE, c_tail)
+    a.load_bytex(X64_RAX, X64_RCX, X64_R11, 16)
+    a.load_bytex(X64_R10, X64_RDX, X64_R11, 16)
+    a.alu_ri(X64_I_ADD, X64_R11, 1)
+    a.alu_rr(X64_CMP, X64_RAX, X64_R10)
+    a.jcc(X64_CC_E, c_loop)
+    a.jcc(X64_CC_L, c_less)
+    a.jmp(c_greater)
+    a.bind(c_tail)
+    a.alu_rr(X64_CMP, X64_R8, X64_R9)
+    a.jcc(X64_CC_L, c_less)
+    a.jcc(X64_CC_G, c_greater)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+    a.bind(c_greater)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+    a.bind(c_less)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+    # str_repeat(rcx = s, rdx = count) -> s repeated; a count below 1 gives "".
+    r_nonneg: int = a.new_label()
+    r_again: int = a.new_label()
+    r_done: int = a.new_label()
+    a.bind(e.l_str_repeat)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_NS, r_nonneg)
+    a.mov_ri(X64_R12, 0)
+    a.bind(r_nonneg)
+    a.load(X64_R13, X64_RBX, 8)
+    a.imul_rr(X64_R13, X64_R12)
+    a.lea(X64_RCX, X64_R13, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    win_str_tag_and(a, X64_RAX, X64_RBX, X64_RBX, X64_RCX)  # ONO-0439
+    a.store(X64_RAX, 8, X64_R13)
+    a.lea(X64_RDI, X64_RAX, 16)
+    a.bind(r_again)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_E, r_done)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.rep_movsb()
+    a.alu_ri(X64_I_SUB, X64_R12, 1)
+    a.jmp(r_again)
+    a.bind(r_done)
+    win_rt_leave(a)
+
+    # --- ONO-0418: strings (ord / chr over the whole code-point range) ---
+    # str_ord(rcx = s) -> the value of a one-byte string, or the code point of a
+    # string that is exactly one UTF-8 sequence of 2..4 bytes (the lead byte
+    # decides the length; continuation bits are taken as they are). Anything
+    # else is a runtime error. Leaf.
+    o_bad: int = a.new_label()
+    o_t3: int = a.new_label()
+    o_t4: int = a.new_label()
+    o_cont: int = a.new_label()
+    o_loop: int = a.new_label()
+    o_done: int = a.new_label()
+    a.bind(e.l_str_ord)
+    a.load(X64_R8, X64_RCX, 8)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_E, o_bad)
+    a.load_byte(X64_RAX, X64_RCX, 16)
+    a.alu_ri(X64_I_CMP, X64_R8, 1)
+    a.jcc(X64_CC_E, o_done)
+    a.mov_rr(X64_R9, X64_RAX)
+    a.alu_ri(X64_I_CMP, X64_R8, 2)
+    a.jcc(X64_CC_NE, o_t3)
+    a.alu_ri(X64_I_AND, X64_R9, 0xE0)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xC0)
+    a.jcc(X64_CC_NE, o_bad)
+    a.alu_ri(X64_I_AND, X64_RAX, 0x1F)
+    a.jmp(o_cont)
+    a.bind(o_t3)
+    a.alu_ri(X64_I_CMP, X64_R8, 3)
+    a.jcc(X64_CC_NE, o_t4)
+    a.alu_ri(X64_I_AND, X64_R9, 0xF0)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xE0)
+    a.jcc(X64_CC_NE, o_bad)
+    a.alu_ri(X64_I_AND, X64_RAX, 0x0F)
+    a.jmp(o_cont)
+    a.bind(o_t4)
+    a.alu_ri(X64_I_CMP, X64_R8, 4)
+    a.jcc(X64_CC_NE, o_bad)
+    a.alu_ri(X64_I_AND, X64_R9, 0xF8)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xF0)
+    a.jcc(X64_CC_NE, o_bad)
+    a.alu_ri(X64_I_AND, X64_RAX, 0x07)
+    a.bind(o_cont)
+    a.mov_ri(X64_R10, 1)
+    a.bind(o_loop)
+    a.alu_rr(X64_CMP, X64_R10, X64_R8)
+    a.jcc(X64_CC_AE, o_done)
+    a.load_bytex(X64_R11, X64_RCX, X64_R10, 16)
+    a.shift_ri(X64_S_SHL, X64_RAX, 6)
+    a.alu_ri(X64_I_AND, X64_R11, 0x3F)
+    a.alu_rr(X64_OR, X64_RAX, X64_R11)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.jmp(o_loop)
+    a.bind(o_done)
+    a.ret()
+    a.bind(o_bad)
+    # ONO-0439: one character that is not well-formed UTF-8 (text read from a file
+    # that is not UTF-8) is U+FFFD, as a decoder would make it; several are an error.
+    o_fail: int = a.new_label()
+    a.call(e.rf.l_str_len)
+    a.alu_ri(X64_I_CMP, X64_RAX, 1)
+    a.jcc(X64_CC_NE, o_fail)
+    a.mov_ri(X64_RAX, 0xFFFD)
+    a.ret()
+    a.bind(o_fail)
+    a.lea_rip(X64_RCX, e.msg_ord)
+    a.jmp(e.l_fail1)
+
+    # str_chr(rcx = code) -> the UTF-8 encoding of the code point (1..4 bytes).
+    # Negative codes, codes above 0x10FFFF and surrogates are a runtime error.
+    h_bad: int = a.new_label()
+    h_two: int = a.new_label()
+    h_three: int = a.new_label()
+    a.bind(e.l_str_chr)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.alu_ri(X64_I_CMP, X64_RBX, 128)
+    a.jcc(X64_CC_AE, h_two)
+    # ONO-0439: an ASCII character is the static one-character string (no allocation).
+    win_str_char_entry(a, e, X64_RAX, X64_RBX, X64_RCX)
+    win_rt_leave(a)
+    a.bind(h_two)
+    # (Unsigned: a negative code is a huge number here.)
+    a.alu_ri(X64_I_CMP, X64_RBX, 0x110000)
+    a.jcc(X64_CC_AE, h_bad)
+    a.alu_ri(X64_I_CMP, X64_RBX, 0x800)
+    a.jcc(X64_CC_AE, h_three)
+    a.mov_ri(X64_RCX, 18)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    win_str_store_one_char_tag(a, X64_RAX, X64_RCX)  # ONO-0439
+    a.store_imm(X64_RAX, 8, 2)
+    win_rt_utf8_byte(a, 0, 6, 0x1F, 0xC0)
+    win_rt_utf8_byte(a, 1, 0, 0x3F, 0x80)
+    win_rt_leave(a)
+    h_four: int = a.new_label()
+    a.bind(h_three)
+    a.alu_ri(X64_I_CMP, X64_RBX, 0x10000)
+    a.jcc(X64_CC_AE, h_four)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.alu_ri(X64_I_AND, X64_RCX, -2048)
+    a.alu_ri(X64_I_CMP, X64_RCX, 0xD800)
+    a.jcc(X64_CC_E, h_bad)
+    a.mov_ri(X64_RCX, 19)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    win_str_store_one_char_tag(a, X64_RAX, X64_RCX)  # ONO-0439
+    a.store_imm(X64_RAX, 8, 3)
+    win_rt_utf8_byte(a, 0, 12, 0x0F, 0xE0)
+    win_rt_utf8_byte(a, 1, 6, 0x3F, 0x80)
+    win_rt_utf8_byte(a, 2, 0, 0x3F, 0x80)
+    win_rt_leave(a)
+    a.bind(h_four)
+    a.mov_ri(X64_RCX, 20)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    win_str_store_one_char_tag(a, X64_RAX, X64_RCX)  # ONO-0439
+    a.store_imm(X64_RAX, 8, 4)
+    win_rt_utf8_byte(a, 0, 18, 0x07, 0xF0)
+    win_rt_utf8_byte(a, 1, 12, 0x3F, 0x80)
+    win_rt_utf8_byte(a, 2, 6, 0x3F, 0x80)
+    win_rt_utf8_byte(a, 3, 0, 0x3F, 0x80)
+    win_rt_leave(a)
+    a.bind(h_bad)
+    a.lea_rip(X64_RCX, e.msg_chr)
+    a.jmp(e.l_fail1)
+
+    # str_contains(rcx = needle, rdx = haystack) -> 1 when needle occurs in haystack.
+    s_outer: int = a.new_label()
+    s_inner: int = a.new_label()
+    s_next: int = a.new_label()
+    s_yes: int = a.new_label()
+    s_no: int = a.new_label()
+    s_out: int = a.new_label()
+    a.bind(e.l_str_contains)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    # r13 = last possible start (negative when the needle is longer).
+    a.load(X64_R13, X64_R12, 8)
+    a.op_rm(X64_SUB_RM, X64_R13, X64_RBX, 8)
+    a.mov_ri(X64_R14, 0)
+    a.bind(s_outer)
+    a.alu_rr(X64_CMP, X64_R14, X64_R13)
+    a.jcc(X64_CC_G, s_no)
+    a.mov_ri(X64_R9, 0)
+    a.leax(X64_R10, X64_R12, X64_R14, 0, 16)
+    a.bind(s_inner)
+    a.op_rm(X64_CMP_RM, X64_R9, X64_RBX, 8)
+    a.jcc(X64_CC_AE, s_yes)
+    a.load_bytex(X64_RAX, X64_R10, X64_R9, 0)
+    a.load_bytex(X64_R8, X64_RBX, X64_R9, 16)
+    a.alu_rr(X64_CMP, X64_RAX, X64_R8)
+    a.jcc(X64_CC_NE, s_next)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(s_inner)
+    a.bind(s_next)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.jmp(s_outer)
+    a.bind(s_yes)
+    a.mov_ri(X64_RAX, 1)
+    a.jmp(s_out)
+    a.bind(s_no)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(s_out)
+    win_rt_leave(a)
+
+def win_rt_index_check(a: X64Asm, bad: int) -> None:
+    """Inline: rdx = index into the collection in rcx; adjust a negative
+    index and jump to `bad` when it is out of range."""
+    nonneg: int = a.new_label()
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_NS, nonneg)
+    a.op_rm(X64_ADD_RM, X64_RDX, X64_RCX, 8)
+    a.bind(nonneg)
+    a.op_rm(X64_CMP_RM, X64_RDX, X64_RCX, 8)
+    a.jcc(X64_CC_AE, bad)
+
+def win_rt_emit_append_in_capacity(a: X64Asm) -> None:
+    """Append to a list with available capacity using only volatile registers.
+
+    rcx is the list and rdx is the element. At full capacity the caller's
+    growth path receives both original arguments.
+    """
+    full: int = a.new_label()
+    a.load(X64_RAX, X64_RCX, 8)
+    a.op_rm(X64_CMP_RM, X64_RAX, X64_RCX, 16)
+    a.jcc(X64_CC_GE, full)
+    a.load(X64_R8, X64_RCX, 24)
+    a.storex(X64_R8, X64_RAX, 3, 0, X64_RDX)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store(X64_RCX, 8, X64_RAX)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+    a.bind(full)
+
+
+def win_rt_emit_list_pop_string(a: X64Asm, e: TargetEnv) -> None:
+    """Pop an owned string, taking a reference when the source list was borrowing."""
+    transferred: int = a.new_label()
+    a.bind(e.l_list_pop_string)
+    win_rt_enter(a)
+    a.load(X64_RBX, X64_RCX, 0)
+    a.call(e.l_list_pop)
+    a.alu_ri(X64_I_AND, X64_RBX, WIN_FLAG_REFS)
+    a.jcc(X64_CC_NE, transferred)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.call(e.gc.l_retain)
+    a.bind(transferred)
+    win_rt_leave(a)
+
+
+def win_rt_emit_list(a: X64Asm, e: TargetEnv) -> None:
+    # list_new(rcx = count) -> list whose `count` slots the caller fills.
+    a.bind(e.l_list_new)
+    win_rt_collection_new(a, e, 2, 3)
+
+    # list_append(rcx = list, rdx = value). Returns None.
+    a.bind(e.l_list_append)
+    win_rt_emit_append_in_capacity(a)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    win_rt_grow(a, e, 3)
+    a.load(X64_RAX, X64_RBX, 8)
+    a.load(X64_RCX, X64_RBX, 24)
+    a.storex(X64_RCX, X64_RAX, 3, 0, X64_R12)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store(X64_RBX, 8, X64_RAX)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # list_get(rcx = list, rdx = index) -> element. Leaf.
+    bad: int = a.new_label()
+    a.bind(e.l_list_get)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.loadx(X64_RAX, X64_RAX, X64_RDX, 3, 0)
+    a.ret()
+
+    # list_set(rcx = list, rdx = index, r8 = value). Leaf.
+    a.bind(e.l_list_set)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.storex(X64_RAX, X64_RDX, 3, 0, X64_R8)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # list_pop(rcx = list) -> the removed last element. Leaf.
+    win_rt_emit_list_pop_string(a, e)
+    a.bind(e.l_list_pop)
+    a.load(X64_RAX, X64_RCX, 8)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, bad)
+    a.alu_ri(X64_I_SUB, X64_RAX, 1)
+    a.store(X64_RCX, 8, X64_RAX)
+    a.load(X64_RDX, X64_RCX, 24)
+    a.loadx(X64_RAX, X64_RDX, X64_RAX, 3, 0)
+    a.ret()
+
+    a.bind(bad)
+    win_rt_fail_with(a, e, e.msg_index)
+
+    # list_slice(rcx = list, rdx = low, r8 = high) -> new list (Python clamping).
+    l_ordered: int = a.new_label()
+    a.bind(e.l_list_slice)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.load(X64_R14, X64_RBX, 8)
+    win_rt_clamp(a, X64_R12)
+    win_rt_clamp(a, X64_R13)
+    a.alu_rr(X64_CMP, X64_R13, X64_R12)
+    a.jcc(X64_CC_GE, l_ordered)
+    a.mov_rr(X64_R13, X64_R12)
+    a.bind(l_ordered)
+    a.alu_rr(X64_SUB, X64_R13, X64_R12)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.call(e.l_list_new)
+    a.load(X64_RDI, X64_RAX, 24)
+    a.load(X64_RSI, X64_RBX, 24)
+    a.leax(X64_RSI, X64_RSI, X64_R12, 3, 0)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.shift_ri(X64_S_SHL, X64_RCX, 3)
+    a.rep_movsb()
+    win_rt_leave(a)
+
+    # list_contains(rcx = value, rdx = list) -> 1 when an element is the
+    # same word (ints, bools). Leaf.
+    k_loop: int = a.new_label()
+    k_yes: int = a.new_label()
+    k_no: int = a.new_label()
+    a.bind(e.l_list_contains)
+    a.load(X64_R8, X64_RDX, 8)
+    a.load(X64_R9, X64_RDX, 24)
+    a.mov_ri(X64_R10, 0)
+    a.bind(k_loop)
+    a.alu_rr(X64_CMP, X64_R10, X64_R8)
+    a.jcc(X64_CC_AE, k_no)
+    a.loadx(X64_RAX, X64_R9, X64_R10, 3, 0)
+    a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
+    a.jcc(X64_CC_E, k_yes)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.jmp(k_loop)
+    a.bind(k_yes)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+    a.bind(k_no)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # list_contains_str(rcx = str, rdx = list of str) -> 1 when an element
+    # has the same bytes.
+    t_scan: int = a.new_label()
+    t_found: int = a.new_label()
+    t_none: int = a.new_label()
+    t_out: int = a.new_label()
+    a.bind(e.l_list_contains_str)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.load(X64_R13, X64_RDX, 8)
+    a.load(X64_R14, X64_RDX, 24)
+    a.bind(t_scan)
+    a.alu_rr(X64_TEST, X64_R13, X64_R13)
+    a.jcc(X64_CC_E, t_none)
+    a.load(X64_RCX, X64_R14, 0)
+    a.mov_rr(X64_RDX, X64_RBX)
+    a.call(e.l_str_eq)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, t_found)
+    a.alu_ri(X64_I_ADD, X64_R14, 8)
+    a.alu_ri(X64_I_SUB, X64_R13, 1)
+    a.jmp(t_scan)
+    a.bind(t_found)
+    a.mov_ri(X64_RAX, 1)
+    a.jmp(t_out)
+    a.bind(t_none)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(t_out)
+    win_rt_leave(a)
+
+def win_rt_emit_dict(a: X64Asm, e: TargetEnv) -> None:
+    # dict_new(rcx = pair count) -> dict whose entries the caller fills.
+    a.bind(e.l_dict_new)
+    win_rt_collection_new(a, e, 3, 4)
+
+    # dict_find(rcx = dict, rdx = key str) -> address of the entry, or 0.
+    scan: int = a.new_label()
+    found: int = a.new_label()
+    none: int = a.new_label()
+    out: int = a.new_label()
+    a.bind(e.l_dict_find)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.load(X64_R13, X64_RBX, 8)
+    a.load(X64_R14, X64_RBX, 24)
+    a.bind(scan)
+    a.alu_rr(X64_TEST, X64_R13, X64_R13)
+    a.jcc(X64_CC_E, none)
+    a.load(X64_RCX, X64_R14, 0)
+    a.mov_rr(X64_RDX, X64_R12)
+    a.call(e.l_str_eq)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, found)
+    a.alu_ri(X64_I_ADD, X64_R14, 16)
+    a.alu_ri(X64_I_SUB, X64_R13, 1)
+    a.jmp(scan)
+    a.bind(found)
+    a.mov_rr(X64_RAX, X64_R14)
+    a.jmp(out)
+    a.bind(none)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(out)
+    win_rt_leave(a)
+
+    # dict_get(rcx = dict, rdx = key) -> value; a missing key is a runtime error.
+    missing: int = a.new_label()
+    a.bind(e.l_dict_get)
+    win_rt_enter(a)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, missing)
+    a.load(X64_RAX, X64_RAX, 8)
+    win_rt_leave(a)
+    a.bind(missing)
+    win_rt_fail_with(a, e, e.msg_key)
+
+    # dict_set(rcx = dict, rdx = key, r8 = value). Returns None.
+    insert: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_dict_set)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, insert)
+    a.store(X64_RAX, 8, X64_R13)
+    a.jmp(done)
+    a.bind(insert)
+    win_rt_grow(a, e, 4)
+    a.load(X64_RAX, X64_RBX, 8)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.shift_ri(X64_S_SHL, X64_RCX, 4)
+    a.op_rm(X64_ADD_RM, X64_RCX, X64_RBX, 24)
+    a.store(X64_RCX, 0, X64_R12)
+    a.store(X64_RCX, 8, X64_R13)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store(X64_RBX, 8, X64_RAX)
+    a.bind(done)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # dict_contains(rcx = key str, rdx = dict) -> 1 when the key is present.
+    a.bind(e.l_dict_contains)
+    win_rt_enter(a)
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.mov_rr(X64_RCX, X64_RDX)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.setcc(X64_CC_NE, X64_RAX)
+    win_rt_leave(a)
+
+# ------------------------------------------------- files and command line
+#
+# ONO-0409. Paths are str values (UTF-8 bytes); the Windows calls take
+# UTF-16, so every path goes through MultiByteToWideChar (code page 65001).
+# A file that cannot be opened, read or written ends the process like any
+# other runtime error: a `trap: ...` line on stderr and status 70.
+
+def win_rt_zx32(a: X64Asm, r: int) -> None:
+    """Inline: keep the low 32 bits of `r` (a DWORD or BOOL result; the
+    upper half of rax is not defined for those)."""
+    a.shift_ri(X64_S_SHL, r, 32)
+    a.shift_ri(X64_S_SHR, r, 32)
+
+def win_rt_err_write(a: X64Asm, e: TargetEnv, s: int) -> None:
+    """Inline, in a routine that never returns: write the str in register
+    `s` to the handle in rsi."""
+    a.mov_rr(X64_RCX, X64_RSI)
+    a.lea(X64_RDX, s, 16)
+    a.load(X64_R8, s, 8)
+    a.lea(X64_R9, X64_RSP, 48)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+
+def win_rt_emit_files(a: X64Asm, e: TargetEnv) -> None:
+    # fail_file(rcx = path str): "trap: cannot open file: <path>" on stderr,
+    # ExitProcess(70). Reached by jmp, so it re-aligns the stack itself.
+    a.bind(e.l_fail_file)
+    a.alu_ri(X64_I_AND, X64_RSP, -16)
+    a.alu_ri(X64_I_SUB, X64_RSP, 64)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_ri(X64_RCX, -12)
+    a.call_rip(e.iat_getstd)
+    a.mov_rr(X64_RSI, X64_RAX)
+    a.lea_rip(X64_RDI, e.msg_file)
+    win_rt_err_write(a, e, X64_RDI)
+    win_rt_err_write(a, e, X64_RBX)
+    a.lea_rip(X64_RDI, e.msg_nl)
+    win_rt_err_write(a, e, X64_RDI)
+    a.mov_ri(X64_RCX, 70)
+    a.call_rip(e.iat_exit)
+    a.int3()
+
+    # wide(rcx = str) -> zero-terminated UTF-16 copy (for the ...W calls).
+    # The block is zero-filled and holds one unit more than the text can need.
+    w_done: int = a.new_label()
+    a.bind(e.l_wide)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.load(X64_R12, X64_RBX, 8)
+    a.leax(X64_RCX, X64_R12, X64_R12, 0, 2)
+    win_mem_kind(a, e.ms, WIN_MK_BUFFER)  # ONO-0467
+    a.call(e.l_alloc)
+    a.mov_rr(X64_RSI, X64_RAX)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_E, w_done)
+    a.mov_ri(X64_RCX, 65001)
+    a.mov_ri(X64_RDX, 0)
+    a.lea(X64_R8, X64_RBX, 16)
+    a.mov_rr(X64_R9, X64_R12)
+    a.store(X64_RSP, 32, X64_RSI)
+    a.lea(X64_RAX, X64_R12, 1)
+    a.store(X64_RSP, 40, X64_RAX)
+    a.call_rip(e.iat_mb2wc)
+    a.bind(w_done)
+    a.mov_rr(X64_RAX, X64_RSI)
+    win_rt_leave(a)
+
+    if e.l_host_replace != 0:
+        a.bind(e.l_host_replace)
+        win_rt_enter(a)
+        delete: int = a.new_label()
+        create_dir: int = a.new_label()
+        remove_dir: int = a.new_label()
+        release: int = a.new_label()
+        a.mov_rr(X64_RBX, X64_RDX)
+        a.mov_rr(X64_R13, X64_R8)
+        a.call(e.l_wide)
+        a.mov_rr(X64_R12, X64_RAX)
+        a.alu_ri(X64_I_CMP, X64_R13, 2)
+        a.jcc(X64_CC_E, create_dir)
+        a.alu_ri(X64_I_CMP, X64_R13, 3)
+        a.jcc(X64_CC_E, remove_dir)
+        a.alu_rr(X64_TEST, X64_R13, X64_R13)
+        a.jcc(X64_CC_E, delete)
+        a.store(X64_RBP, -56, X64_R13)
+        a.mov_rr(X64_RCX, X64_RBX)
+        a.call(e.l_wide)
+        a.mov_rr(X64_R13, X64_RAX)
+        a.mov_rr(X64_RCX, X64_R12)
+        a.mov_rr(X64_RDX, X64_R13)
+        a.load(X64_R8, X64_RBP, -56)
+        a.alu_ri(X64_I_AND, X64_R8, 1)  # mode 1 replaces, mode 4 publishes without replace
+        a.call_rip(e.iat_replace)
+        win_rt_zx32(a, X64_RAX)
+        a.mov_rr(X64_RBX, X64_RAX)
+        a.mov_rr(X64_RCX, X64_R13)
+        win_mem_kind(a, e.ms, WIN_MK_BUFFER)
+        a.call(e.l_free)
+        a.jmp(release)
+        a.bind(delete)
+        a.mov_rr(X64_RCX, X64_R12)
+        a.call_rip(e.iat_lock_delete)
+        saved: int = a.new_label()
+        a.jmp(saved)
+        a.bind(create_dir)
+        a.mov_rr(X64_RCX, X64_R12)
+        a.mov_ri(X64_RDX, 0)
+        a.call_rip(e.iat_create_dir)
+        a.jmp(saved)
+        a.bind(remove_dir)
+        a.mov_rr(X64_RCX, X64_R12)
+        a.call_rip(e.iat_remove_dir)
+        a.bind(saved)
+        win_rt_zx32(a, X64_RAX)
+        a.mov_rr(X64_RBX, X64_RAX)
+        a.bind(release)
+        a.mov_rr(X64_RCX, X64_R12)
+        win_mem_kind(a, e.ms, WIN_MK_BUFFER)
+        a.call(e.l_free)
+        a.mov_rr(X64_RAX, X64_RBX)
+        win_rt_leave(a)
+
+    # file_open(rcx = path str, rdx = 0 to read / 1 to create and write) -> handle.
+    o_write: int = a.new_label()
+    o_go: int = a.new_label()
+    o_ok: int = a.new_label()
+    a.bind(e.l_file_open)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.call(e.l_wide)
+    a.mov_rr(X64_R13, X64_RAX)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.mov_ri(X64_R9, 0)
+    a.store_imm(X64_RSP, 40, 128)
+    a.store_imm(X64_RSP, 48, 0)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_NE, o_write)
+    # GENERIC_READ, shared for reading and writing, OPEN_EXISTING.
+    a.mov_ri(X64_RDX, 2147483648)
+    a.mov_ri(X64_R8, 3)
+    a.store_imm(X64_RSP, 32, 3)
+    a.jmp(o_go)
+    a.bind(o_write)
+    # GENERIC_WRITE, not shared, CREATE_ALWAYS.
+    a.mov_ri(X64_RDX, 1073741824)
+    a.mov_ri(X64_R8, 0)
+    a.store_imm(X64_RSP, 32, 2)
+    a.bind(o_go)
+    a.call_rip(e.iat_createfile)
+    # CreateFileW borrows the UTF-16 path for the duration of this call.
+    a.mov_rr(X64_R12, X64_RAX)
+    a.mov_rr(X64_RCX, X64_R13)
+    win_mem_kind(a, e.ms, WIN_MK_BUFFER)
+    a.call(e.l_free)
+    a.mov_rr(X64_RAX, X64_R12)
+    a.alu_ri(X64_I_CMP, X64_RAX, -1)
+    a.jcc(X64_CC_NE, o_ok)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.jmp(e.l_fail_file)
+    a.bind(o_ok)
+    win_rt_leave(a)
+
+    # fs_read_text(rcx = path str) -> str holding the bytes of the file.
+    t_loop: int = a.new_label()
+    t_done: int = a.new_label()
+    t_bad: int = a.new_label()
+    a.bind(e.l_fs_read_text)
+    win_rt_enter(a)
+    a.mov_ri(X64_RDX, 0)
+    a.call(e.l_file_open)
+    a.mov_rr(X64_RBX, X64_RAX)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.lea(X64_RDX, X64_RBP, -56)
+    a.call_rip(e.iat_filesize)
+    win_rt_zx32(a, X64_RAX)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, t_bad)
+    a.load(X64_R12, X64_RBP, -56)
+    a.lea(X64_RCX, X64_R12, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    a.mov_rr(X64_RSI, X64_RAX)
+    a.store_imm(X64_RSI, 0, 1)
+    a.store(X64_RSI, 8, X64_R12)
+    a.mov_ri(X64_R13, 0)
+    a.bind(t_loop)
+    a.alu_rr(X64_CMP, X64_R13, X64_R12)
+    a.jcc(X64_CC_AE, t_done)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.leax(X64_RDX, X64_RSI, X64_R13, 0, 16)
+    a.mov_rr(X64_R8, X64_R12)
+    a.alu_rr(X64_SUB, X64_R8, X64_R13)
+    a.lea(X64_R9, X64_RBP, -56)
+    a.store_imm(X64_RBP, -56, 0)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_readfile)
+    win_rt_zx32(a, X64_RAX)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, t_bad)
+    a.load(X64_RAX, X64_RBP, -56)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, t_bad)
+    a.alu_rr(X64_ADD, X64_R13, X64_RAX)
+    a.jmp(t_loop)
+    a.bind(t_done)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.call_rip(e.iat_close)
+    a.mov_rr(X64_RAX, X64_RSI)
+    win_rt_leave(a)
+    a.bind(t_bad)
+    win_rt_fail_with(a, e, e.msg_io)
+
+    # fs_read_bytes(rcx = path str) -> list of the bytes of the file (ints 0..255).
+    b_loop: int = a.new_label()
+    b_done: int = a.new_label()
+    a.bind(e.l_fs_read_bytes)
+    win_rt_enter(a)
+    a.call(e.l_fs_read_text)
+    a.mov_rr(X64_RBX, X64_RAX)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.call(e.l_list_new)
+    a.load(X64_RDX, X64_RAX, 24)
+    a.load(X64_R8, X64_RBX, 8)
+    a.mov_ri(X64_R9, 0)
+    a.bind(b_loop)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, b_done)
+    a.load_bytex(X64_RCX, X64_RBX, X64_R9, 16)
+    a.storex(X64_RDX, X64_R9, 3, 0, X64_RCX)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(b_loop)
+    a.bind(b_done)
+    # The bytes were copied by value, so the private read buffer has no owners.
+    a.mov_rr(X64_R12, X64_RAX)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.call(e.gc.l_destroy)
+    a.mov_rr(X64_RAX, X64_R12)
+    win_rt_leave(a)
+
+def win_rt_emit_files2(a: X64Asm, e: TargetEnv) -> None:
+    # file_write(rcx = path str, rdx = first byte, r8 = byte count): create
+    # or replace the file with exactly those bytes. Returns None.
+    f_loop: int = a.new_label()
+    f_done: int = a.new_label()
+    f_bad: int = a.new_label()
+    a.bind(e.l_file_write)
+    win_rt_enter(a)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.mov_ri(X64_RDX, 1)
+    a.call(e.l_file_open)
+    a.mov_rr(X64_RBX, X64_RAX)
+    a.mov_ri(X64_R14, 0)
+    a.bind(f_loop)
+    a.alu_rr(X64_CMP, X64_R14, X64_R13)
+    a.jcc(X64_CC_AE, f_done)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.leax(X64_RDX, X64_R12, X64_R14, 0, 0)
+    a.mov_rr(X64_R8, X64_R13)
+    a.alu_rr(X64_SUB, X64_R8, X64_R14)
+    a.lea(X64_R9, X64_RBP, -56)
+    a.store_imm(X64_RBP, -56, 0)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+    win_rt_zx32(a, X64_RAX)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, f_bad)
+    a.load(X64_RAX, X64_RBP, -56)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, f_bad)
+    a.alu_rr(X64_ADD, X64_R14, X64_RAX)
+    a.jmp(f_loop)
+    a.bind(f_done)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.call_rip(e.iat_close)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+    a.bind(f_bad)
+    win_rt_fail_with(a, e, e.msg_io)
+
+    # fs_write_text(rcx = path str, rdx = text str). Returns None. A tail call.
+    a.bind(e.l_fs_write_text)
+    a.load(X64_R8, X64_RDX, 8)
+    a.alu_ri(X64_I_ADD, X64_RDX, 16)
+    a.jmp(e.l_file_write)
+
+    # fs_write_bytes(rcx = path str, rdx = list of ints 0..255). Returns None;
+    # an element outside 0..255 is a runtime error.
+    y_loop: int = a.new_label()
+    y_done: int = a.new_label()
+    y_bad: int = a.new_label()
+    a.bind(e.l_fs_write_bytes)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.load(X64_RCX, X64_R12, 8)
+    a.alu_ri(X64_I_ADD, X64_RCX, 8)
+    win_mem_kind(a, e.ms, WIN_MK_BUFFER)  # ONO-0467
+    a.call(e.l_alloc)
+    a.mov_rr(X64_RSI, X64_RAX)
+    a.load(X64_R8, X64_R12, 8)
+    a.load(X64_RDX, X64_R12, 24)
+    a.mov_ri(X64_R9, 0)
+    a.bind(y_loop)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, y_done)
+    a.loadx(X64_RAX, X64_RDX, X64_R9, 3, 0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 255)
+    a.jcc(X64_CC_A, y_bad)
+    a.leax(X64_R10, X64_RSI, X64_R9, 0, 0)
+    a.store_byte(X64_R10, 0, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(y_loop)
+    a.bind(y_done)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_rr(X64_RDX, X64_RSI)
+    a.load(X64_R8, X64_R12, 8)
+    a.call(e.l_file_write)
+    a.mov_rr(X64_RCX, X64_RSI)
+    win_mem_kind(a, e.ms, WIN_MK_BUFFER)  # ONO-0467
+    a.call(e.l_free)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+    a.bind(y_bad)
+    win_rt_fail_with(a, e, e.msg_byte)
+
+    # fs_exists(rcx = path str) -> 1 when a file or directory has that name.
+    a.bind(e.l_fs_exists)
+    win_rt_enter(a)
+    a.call(e.l_wide)
+    a.mov_rr(X64_RBX, X64_RAX)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.call_rip(e.iat_fileattrs)
+    win_rt_zx32(a, X64_RAX)
+    # Preserve the attributes while releasing the path borrowed by Win32.
+    a.mov_rr(X64_R12, X64_RAX)
+    a.mov_rr(X64_RCX, X64_RBX)
+    win_mem_kind(a, e.ms, WIN_MK_BUFFER)
+    a.call(e.l_free)
+    a.mov_ri(X64_RCX, 4294967295)
+    a.alu_rr(X64_CMP, X64_R12, X64_RCX)
+    a.setcc(X64_CC_NE, X64_RAX)
+    win_rt_leave(a)
+
+    # sys_exit(rcx = status): ExitProcess. Never returns.
+    a.bind(e.l_sys_exit)
+    a.alu_ri(X64_I_SUB, X64_RSP, 40)
+    win_mem_at_sys_exit(a, e.ms)  # ONO-0467
+    a.call_rip(e.iat_exit)
+    a.int3()
+
+def win_rt_emit_argv(a: X64Asm, e: TargetEnv) -> None:
+    # argv() -> list of str: the command line (GetCommandLineW, converted to
+    # UTF-8) split by the rules of the Microsoft C runtime:
+    #   - the program name ends at the first space or tab outside quotes;
+    #     quotes are dropped, backslashes are ordinary characters;
+    #   - arguments are separated by spaces and tabs outside quotes;
+    #   - 2n backslashes + `"` give n backslashes and switch quoting,
+    #     2n+1 backslashes + `"` give n backslashes and a literal `"`,
+    #     backslashes not followed by `"` are ordinary characters;
+    #   - `""` inside quotes is a literal `"`.
+    # All of the syntax is ASCII, so it is done on the UTF-8 bytes.
+    # r14 = cursor, r13 = scratch for the argument being collected,
+    # rbx = its length so far, r12 = the result list, r8 = inside quotes.
+    n_loop: int = a.new_label()
+    n_plain: int = a.new_label()
+    n_copy: int = a.new_label()
+    finish: int = a.new_label()
+    c_loop: int = a.new_label()
+    c_done: int = a.new_label()
+    s_loop: int = a.new_label()
+    s_adv: int = a.new_label()
+    s_done: int = a.new_label()
+    g_loop: int = a.new_label()
+    k_loop: int = a.new_label()
+    k_done: int = a.new_label()
+    q_toggle: int = a.new_label()
+    q_halve: int = a.new_label()
+    e_loop: int = a.new_label()
+    e_done: int = a.new_label()
+    g_keep: int = a.new_label()
+    g_skip: int = a.new_label()
+    all_done: int = a.new_label()
+    a.bind(e.l_argv)
+    win_rt_enter(a)
+    a.call_rip(e.iat_cmdline)
+    a.mov_rr(X64_RBX, X64_RAX)
+    # Size of the UTF-8 form (terminator included), then the conversion.
+    a.mov_ri(X64_RCX, 65001)
+    a.mov_ri(X64_RDX, 0)
+    a.mov_rr(X64_R8, X64_RBX)
+    a.mov_ri(X64_R9, -1)
+    a.store_imm(X64_RSP, 32, 0)
+    a.store_imm(X64_RSP, 40, 0)
+    a.store_imm(X64_RSP, 48, 0)
+    a.store_imm(X64_RSP, 56, 0)
+    a.call_rip(e.iat_wc2mb)
+    win_rt_zx32(a, X64_RAX)
+    a.mov_rr(X64_R12, X64_RAX)
+    a.lea(X64_RCX, X64_R12, 8)
+    win_mem_kind(a, e.ms, WIN_MK_BUFFER)  # ONO-0467
+    a.call(e.l_alloc)
+    a.mov_rr(X64_R14, X64_RAX)
+    a.mov_ri(X64_RCX, 65001)
+    a.mov_ri(X64_RDX, 0)
+    a.mov_rr(X64_R8, X64_RBX)
+    a.mov_ri(X64_R9, -1)
+    a.store(X64_RSP, 32, X64_R14)
+    a.store(X64_RSP, 40, X64_R12)
+    a.store_imm(X64_RSP, 48, 0)
+    a.store_imm(X64_RSP, 56, 0)
+    a.call_rip(e.iat_wc2mb)
+    a.lea(X64_RCX, X64_R12, 8)
+    win_mem_kind(a, e.ms, WIN_MK_BUFFER)  # ONO-0467
+    a.call(e.l_alloc)
+    a.mov_rr(X64_R13, X64_RAX)
+    a.mov_ri(X64_RCX, 0)
+    a.call(e.l_list_new)
+    a.mov_rr(X64_R12, X64_RAX)
+
+    # The program name.
+    a.mov_ri(X64_RBX, 0)
+    a.mov_ri(X64_R8, 0)
+    a.bind(n_loop)
+    a.load_byte(X64_RAX, X64_R14, 0)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, finish)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.alu_ri(X64_I_CMP, X64_RAX, 34)
+    a.jcc(X64_CC_NE, n_plain)
+    a.alu_ri(X64_I_XOR, X64_R8, 1)
+    a.jmp(n_loop)
+    a.bind(n_plain)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_NE, n_copy)
+    a.alu_ri(X64_I_CMP, X64_RAX, 32)
+    a.jcc(X64_CC_E, finish)
+    a.alu_ri(X64_I_CMP, X64_RAX, 9)
+    a.jcc(X64_CC_E, finish)
+    a.bind(n_copy)
+    a.leax(X64_RDX, X64_R13, X64_RBX, 0, 0)
+    a.store_byte(X64_RDX, 0, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_RBX, 1)
+    a.jmp(n_loop)
+
+    # The collected bytes become a str, appended to the list.
+    a.bind(finish)
+    a.lea(X64_RCX, X64_RBX, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    a.store_imm(X64_RAX, 0, 1)
+    a.store(X64_RAX, 8, X64_RBX)
+    a.mov_ri(X64_R8, 0)
+    a.bind(c_loop)
+    a.alu_rr(X64_CMP, X64_R8, X64_RBX)
+    a.jcc(X64_CC_AE, c_done)
+    a.load_bytex(X64_RDX, X64_R13, X64_R8, 0)
+    a.leax(X64_R9, X64_RAX, X64_R8, 0, 16)
+    a.store_byte(X64_R9, 0, X64_RDX)
+    a.alu_ri(X64_I_ADD, X64_R8, 1)
+    a.jmp(c_loop)
+    a.bind(c_done)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.call(e.l_list_append)
+
+    # The next argument, if there is one.
+    a.bind(s_loop)
+    a.load_byte(X64_RAX, X64_R14, 0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 32)
+    a.jcc(X64_CC_E, s_adv)
+    a.alu_ri(X64_I_CMP, X64_RAX, 9)
+    a.jcc(X64_CC_NE, s_done)
+    a.bind(s_adv)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.jmp(s_loop)
+    a.bind(s_done)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, all_done)
+    a.mov_ri(X64_RBX, 0)
+    a.mov_ri(X64_R8, 0)
+    # One step: a run of backslashes (r9 of them), then one character,
+    # which is copied unless it is a quote that switches quoting (r10 = 0).
+    a.bind(g_loop)
+    a.mov_ri(X64_R10, 1)
+    a.mov_ri(X64_R9, 0)
+    a.bind(k_loop)
+    a.load_byte(X64_RAX, X64_R14, 0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 92)
+    a.jcc(X64_CC_NE, k_done)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(k_loop)
+    a.bind(k_done)
+    a.alu_ri(X64_I_CMP, X64_RAX, 34)
+    a.jcc(X64_CC_NE, e_loop)
+    a.mov_rr(X64_RDX, X64_R9)
+    a.alu_ri(X64_I_AND, X64_RDX, 1)
+    a.jcc(X64_CC_NE, q_halve)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_E, q_toggle)
+    a.load_byte(X64_RDX, X64_R14, 1)
+    a.alu_ri(X64_I_CMP, X64_RDX, 34)
+    a.jcc(X64_CC_NE, q_toggle)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.jmp(q_halve)
+    a.bind(q_toggle)
+    a.mov_ri(X64_R10, 0)
+    a.alu_ri(X64_I_XOR, X64_R8, 1)
+    a.bind(q_halve)
+    a.shift_ri(X64_S_SHR, X64_R9, 1)
+    a.bind(e_loop)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, e_done)
+    a.leax(X64_RDX, X64_R13, X64_RBX, 0, 0)
+    a.store_byte_imm(X64_RDX, 0, 92)
+    a.alu_ri(X64_I_ADD, X64_RBX, 1)
+    a.alu_ri(X64_I_SUB, X64_R9, 1)
+    a.jmp(e_loop)
+    a.bind(e_done)
+    a.load_byte(X64_RAX, X64_R14, 0)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, finish)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_NE, g_keep)
+    a.alu_ri(X64_I_CMP, X64_RAX, 32)
+    a.jcc(X64_CC_E, finish)
+    a.alu_ri(X64_I_CMP, X64_RAX, 9)
+    a.jcc(X64_CC_E, finish)
+    a.bind(g_keep)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_E, g_skip)
+    a.leax(X64_RDX, X64_R13, X64_RBX, 0, 0)
+    a.store_byte(X64_RDX, 0, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_RBX, 1)
+    a.bind(g_skip)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.jmp(g_loop)
+    a.bind(all_done)
+    a.store_imm(X64_R12, 0, WIN_TAG_LIST + WIN_FLAG_REFS)
+    a.mov_rr(X64_RAX, X64_R12)
+    win_rt_leave(a)
+def win_rt_emit(a: X64Asm, e: TargetEnv) -> None:
+    """Append every runtime routine to `a` (labels from win_rt_declare)."""
+    win_rt_emit_io(a, e)
+    win_rt_emit_heap(a, e)
+    win_rt_emit_str(a, e)
+    win_rt_emit_str2(a, e)
+    win_rt_emit_list(a, e)
+    win_rt_emit_dict(a, e)
+    win_rt_emit_files(a, e)
+    win_rt_emit_files2(a, e)
+    win_rt_emit_argv(a, e)
+    win_rt_emit_str_ono0418(a, e)
+    win_rt_emit_coll(a, e)
+    win_rt_emit_0439(a, e)  # ONO-0439
+    win_mem_emit(a, e.ms)  # ONO-0467
+    win_gc_emit(a, e.gc, e.rf.g_cache, e.l_free, e.l_free, e.l_fail, e.msg_index, e.ms, e.g_exc)  # ONO-0495, ONO-0504 (M6)
+
+def win_rt_emit_entry(a: X64Asm, e: TargetEnv, toplevel: int) -> None:
+    """The process entry point: set up the runtime globals, run the
+    program's top-level code, ExitProcess(0)."""
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.alu_ri(X64_I_SUB, X64_RSP, 48)
+    win_rt_entry_guard(a, e)  # ONO-0439: fault handlers, stack guarantee
+    a.call_rip(e.iat_getheap)
+    a.store_rip(e.g_heap, X64_RAX)
+    a.mov_ri(X64_RCX, -11)
+    a.call_rip(e.iat_getstd)
+    a.store_rip(e.g_stdout, X64_RAX)
+    a.call(toplevel)
+    win_mem_at_exit(a, e.ms)  # ONO-0467
+    a.mov_ri(X64_RCX, 0)
+    a.call_rip(e.iat_exit)
+    a.int3()
+
+def win_rt_emit_library_entry(a: X64Asm, e: TargetEnv, toplevel: int, detach: int) -> None:
+    """Initialize module globals on process attach and clean up on explicit unload."""
+    attach: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_ri(X64_I_CMP, X64_RDX, 1)
+    a.jcc(X64_CC_E, attach)
+    a.alu_ri(X64_I_CMP, X64_RDX, 0)
+    a.jcc(X64_CC_NE, done)
+    a.alu_ri(X64_I_CMP, X64_R8, 0)  # The loader passes a non-null value at process exit.
+    a.jcc(X64_CC_NE, done)
+    a.alu_ri(X64_I_SUB, X64_RSP, 40)
+    a.call(detach)
+    a.alu_ri(X64_I_ADD, X64_RSP, 40)
+    a.jmp(done)
+    a.bind(attach)
+    a.alu_ri(X64_I_SUB, X64_RSP, 40)
+    a.call_rip(e.iat_getheap)
+    a.store_rip(e.g_heap, X64_RAX)
+    a.mov_ri(X64_RCX, -11)
+    a.call_rip(e.iat_getstd)
+    a.store_rip(e.g_stdout, X64_RAX)
+    a.call(toplevel)
+    a.alu_ri(X64_I_ADD, X64_RSP, 40)
+    a.bind(done)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+
+
+# --- ONO-0423: collections ---
+#
+# Dicts with int or bool keys (a key is equal to another when it is the same word),
+# deletion of an entry (the entries behind it move up one place, so insertion order
+# is kept), and access to the key / value of entry i (`for k in d`, keys(), values()).
+
+def win_rt_find_word(a: X64Asm, notfound: int) -> None:
+    """Inline: r9 = the entry of the dict in rcx whose key is the word in rdx, or jump
+    to `notfound`. Clobbers r9 and r10 only."""
+    scan: int = a.new_label()
+    found: int = a.new_label()
+    a.load(X64_R10, X64_RCX, 8)
+    a.load(X64_R9, X64_RCX, 24)
+    a.bind(scan)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_E, notfound)
+    a.op_rm(X64_CMP_RM, X64_RDX, X64_R9, 0)
+    a.jcc(X64_CC_E, found)
+    a.alu_ri(X64_I_ADD, X64_R9, 16)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.jmp(scan)
+    a.bind(found)
+
+def win_rt_emit_coll(a: X64Asm, e: TargetEnv) -> None:
+    missing: int = a.new_label()
+
+    # dict_get_int(rcx = dict, rdx = key) -> value; a missing key is a runtime error. Leaf.
+    a.bind(e.l_dict_get_int)
+    win_rt_find_word(a, missing)
+    a.load(X64_RAX, X64_R9, 8)
+    a.ret()
+
+    # dict_contains_int(rcx = key, rdx = dict) -> 1 when the key is present. Leaf.
+    absent: int = a.new_label()
+    a.bind(e.l_dict_contains_int)
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.mov_rr(X64_RCX, X64_RDX)
+    a.mov_rr(X64_RDX, X64_RAX)
+    win_rt_find_word(a, absent)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+    a.bind(absent)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # dict_set_int(rcx = dict, rdx = key, r8 = value). Returns None.
+    insert: int = a.new_label()
+    a.bind(e.l_dict_set_int)
+    win_rt_find_word(a, insert)
+    a.store(X64_R9, 8, X64_R8)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+    a.bind(insert)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    win_rt_grow(a, e, 4)
+    a.load(X64_RAX, X64_RBX, 8)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.shift_ri(X64_S_SHL, X64_RCX, 4)
+    a.op_rm(X64_ADD_RM, X64_RCX, X64_RBX, 24)
+    a.store(X64_RCX, 0, X64_R12)
+    a.store(X64_RCX, 8, X64_R13)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store(X64_RBX, 8, X64_RAX)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # dict_del(rcx = dict, rdx = key str) / dict_del_int(rcx = dict, rdx = key word):
+    # remove the entry; a missing key is a runtime error. Returns None.
+    remove: int = a.new_label()
+    a.bind(e.l_dict_del)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, missing)
+    a.jmp(remove)
+    a.bind(e.l_dict_del_int)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    win_rt_find_word(a, missing)
+    a.mov_rr(X64_RAX, X64_R9)
+    # rbx = dict, rax = entry: move the entries behind it up by one.
+    a.bind(remove)
+    a.mov_rr(X64_RDI, X64_RAX)
+    a.lea(X64_RSI, X64_RAX, 16)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.shift_ri(X64_S_SHL, X64_RCX, 4)
+    a.op_rm(X64_ADD_RM, X64_RCX, X64_RBX, 24)
+    a.alu_rr(X64_SUB, X64_RCX, X64_RSI)
+    a.rep_movsb()
+    a.load(X64_RAX, X64_RBX, 8)
+    a.alu_ri(X64_I_SUB, X64_RAX, 1)
+    a.store(X64_RBX, 8, X64_RAX)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    a.bind(missing)
+    win_rt_fail_with(a, e, e.msg_key)
+
+    # dict_key_at / dict_value_at(rcx = dict, rdx = entry index) -> key / value. Leaf.
+    bad: int = a.new_label()
+    a.bind(e.l_dict_key_at)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.shift_ri(X64_S_SHL, X64_RDX, 4)
+    a.loadx(X64_RAX, X64_RAX, X64_RDX, 0, 0)
+    a.ret()
+    a.bind(e.l_dict_value_at)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.shift_ri(X64_S_SHL, X64_RDX, 4)
+    a.loadx(X64_RAX, X64_RAX, X64_RDX, 0, 8)
+    a.ret()
+    a.bind(bad)
+    win_rt_fail_with(a, e, e.msg_index)
+# --- end ONO-0423 ---
+
+# --- ONO-0439: strings by code point, stack guard, hardware faults ---
+#
+# STRING OBJECT  [tag][byte length][UTF-8 bytes]. Bytes and byte length are unchanged
+# (printing, comparing, hashing, concatenating, `in` work on bytes). The tag word:
+#   bits 0..7   kind, WIN_TAG_STR (1)
+#   bit 8       WIN_STR_ASCII: every byte is below 0x80, so code points = bytes
+#   bit 9       WIN_STR_COUNTED: not ASCII, and bits 32..63 hold the number of code points
+#   neither     not known yet (a str built at run time from bytes: a file, the command
+#               line, an FFI buffer, a concatenation of non-ASCII parts). The first
+#               `len` / index scans the bytes once and stores the answer in the tag.
+# Strings in .rdata always carry an exact tag (win_str_tag_of), so the scan never
+# writes to a read-only page.
+# A code point starts at byte 0 and at every byte that is not 10xxxxxx; this is the
+# rule of win_str_tag_of, str_len and str_cp_off alike, so text that is not valid
+# UTF-8 still gives consistent lengths and indexes.
+# Cost: ASCII strings index in constant time. Indexing a non-ASCII string walks from
+# the nearest of: its start, or the position of the previous index into the same
+# string (an 8-entry cache in .bss keyed by the string's address); sequential access
+# (`for c in s`, `while i < len(s): s[i]`) is constant time per step, a random index
+# costs a walk proportional to the distance in bytes. The cache relies on strings never
+# being freed (true today); a future `free` of a str must clear its cache entry.
+#
+# The routines that know this layout: win_str_tag_of (compile time), str_len,
+# str_cp_off, str_cp_at, str_index, str_slice, str_chr (one-character strings),
+# win_str_tag_and (concatenation), and the inline fast paths of str_len / str_byte in
+# win_codegen.tg (win_cg_str_len_0439) and the SSA back end (calls of str_len / str_cp_at).
+
+WIN_AND_RM: int = 0x23
+WIN_STR_CACHE_SLOTS: int = 8
+WIN_STR_CHAR_SIZE: int = 32  # ONO-0494: immortal count word + 24 bytes of str
+# 64 KiB kept for the handler when the stack overflows (SetThreadStackGuarantee).
+WIN_STACK_GUARANTEE: int = 65536
+WIN_PAGE: int = 4096
+
+def win_rt_declare_0439(a: X64Asm, e: TargetEnv) -> None:
+    e.rf.l_str_len = a.new_label()
+    e.rf.l_str_cp_off = a.new_label()
+    e.rf.l_str_cp_at = a.new_label()
+    e.rf.l_str_ord_index_valid = a.new_label()
+    e.rf.l_str_ord_index_checked = a.new_label()
+    e.rf.l_fault_veh = a.new_label()
+    e.rf.l_fault_uef = a.new_label()
+    e.rf.l_depth_trap = a.new_label()
+    e.rf.l_depth_enter = a.new_label()
+    e.rf.l_depth_leave = a.new_label()
+
+def win_str_tag_of(payload: list[int]) -> int:
+    """The exact tag word of a str whose UTF-8 bytes are `payload` (compile time)."""
+    count: int = 0
+    ascii: bool = True
+    n: int = len(payload)
+    i: int = 0
+    while i < n:
+        b: int = payload[i]
+        if b >= 128:
+            ascii = False
+        if b < 128 or b >= 192 or i == 0:
+            count += 1
+        i += 1
+    if ascii:
+        return WIN_TAG_STR + WIN_STR_ASCII
+    return WIN_TAG_STR + WIN_STR_COUNTED + count * 4294967296
+
+def win_str_chars_table() -> list[int]:
+    """.rdata bytes of the 128 one-character ASCII strings followed by the empty string:
+    what s[i], iteration and chr() of an ASCII character return. ONO-0494: each entry is
+    WIN_STR_CHAR_SIZE (32) bytes, the immortal count word and then the str; the table's
+    address (WinRtFix.chars) is that of the first str, 8 bytes into the table."""
+    out: list[int] = []
+    c: int = 0
+    while c <= 128:
+        win_obj_append_immortal(out)  # ONO-0494
+        win_rt_append_u64(out, WIN_TAG_STR + WIN_STR_ASCII)
+        if c < 128:
+            win_rt_append_u64(out, 1)
+            win_rt_append_u64(out, c)
+        else:
+            win_rt_append_u64(out, 0)
+            win_rt_append_u64(out, 0)
+        c += 1
+    return out
+
+def win_rt_append_u64(out: list[int], v: int) -> None:
+    k: int = 0
+    rest: int = v
+    while k < 8:
+        out.append(rest % 256)
+        rest = rest // 256
+        k += 1
+
+def win_str_tag_and(a: X64Asm, obj: int, s1: int, s2: int, tmp: int) -> None:
+    """Inline: the tag of the new str `obj` built from `s1` and `s2`: ASCII when both
+    are, else not known yet. Clobbers `tmp`."""
+    a.load(tmp, s1, 0)
+    a.op_rm(WIN_AND_RM, tmp, s2, 0)
+    a.alu_ri(X64_I_AND, tmp, WIN_STR_ASCII)
+    a.alu_ri(X64_I_OR, tmp, WIN_TAG_STR)
+    a.store(obj, 0, tmp)
+
+def win_str_store_one_char_tag(a: X64Asm, obj: int, tmp: int) -> None:
+    """Inline: tag of a str that is one non-ASCII code point. Clobbers `tmp`."""
+    a.mov_ri(tmp, WIN_TAG_STR + WIN_STR_COUNTED + 4294967296)
+    a.store(obj, 0, tmp)
+
+def win_str_char_entry(a: X64Asm, e: TargetEnv, dst: int, code: int, tmp: int) -> None:
+    """Inline: dst = the static one-character string of the ASCII code in `code`
+    (0..128; 128 is ""). `code` is kept; clobbers `tmp`. (ONO-0494: entries of 32 bytes.)"""
+    a.mov_rr(tmp, code)
+    a.shift_ri(X64_S_SHL, tmp, 5)
+    a.lea_rip(dst, e.rf.chars)
+    a.alu_rr(X64_ADD, dst, tmp)
+
+def win_str_test_ascii(a: X64Asm, s: int, tmp: int, not_ascii: int) -> None:
+    """Inline: jump to `not_ascii` unless the str in `s` is flagged ASCII. Clobbers `tmp`."""
+    a.load(tmp, s, 0)
+    a.alu_ri(X64_I_AND, tmp, WIN_STR_ASCII)
+    a.jcc(X64_CC_E, not_ascii)
+
+def win_str_skip_cont(a: X64Asm, s: int, off: int, limit: int, tmp: int, done: int) -> None:
+    """Inline: advance `off` over the continuation bytes (10xxxxxx) of the str in `s`
+    while off < limit, then fall through to `done`'s position. Clobbers `tmp`."""
+    again: int = a.new_label()
+    a.bind(again)
+    a.alu_rr(X64_CMP, off, limit)
+    a.jcc(X64_CC_AE, done)
+    a.load_bytex(tmp, s, off, 16)
+    a.alu_ri(X64_I_AND, tmp, 0xC0)
+    a.alu_ri(X64_I_CMP, tmp, 0x80)
+    a.jcc(X64_CC_NE, done)
+    a.alu_ri(X64_I_ADD, off, 1)
+    a.jmp(again)
+
+def win_rt_stack_sub(a: X64Asm, n: int, counter: int, scratch: int) -> None:
+    """`sub rsp, n`, touching each page on the way down when n is a page or more:
+    Windows commits a thread's stack through one guard page, and a frame that jumps
+    over it faults (ONO-0439; about 510 locals or parameters). Clobbers `counter` and
+    `scratch` only when n >= 4096."""
+    if n < WIN_PAGE:
+        if n > 0:
+            a.alu_ri(X64_I_SUB, X64_RSP, n)
+        return
+    pages: int = n // WIN_PAGE
+    again: int = a.new_label()
+    a.mov_ri(counter, pages)
+    a.bind(again)
+    a.alu_ri(X64_I_SUB, X64_RSP, WIN_PAGE)
+    a.load(scratch, X64_RSP, 0)
+    a.alu_ri(X64_I_SUB, counter, 1)
+    a.jcc(X64_CC_NE, again)
+    rest: int = n - pages * WIN_PAGE
+    if rest > 0:
+        a.alu_ri(X64_I_SUB, X64_RSP, rest)
+
+# Nested calls of program functions allowed at once, as in the reference interpreter
+# (f(99998) of a function that recurses to 0 runs, f(99999) traps). Counting frames, not
+# bytes, gives the same limit in both back ends, memrun and `tigrc run`, whatever the
+# frame sizes; WIN_STACK_RESERVE (win_pe.tg) leaves room for 100,000 frames of about
+# 600 bytes, and the stack-overflow handler catches what is deeper than that.
+WIN_MAX_DEPTH: int = 100000
+
+def win_rt_depth_enter(a: X64Asm, e: TargetEnv, tmp: int) -> None:
+    """In a prologue: one more nested call; trap past WIN_MAX_DEPTH. A call of a leaf
+    routine (5 bytes a function); clobbers rax only (`tmp` must be rax)."""
+    a.call(e.rf.l_depth_enter)
+
+def win_rt_depth_leave(a: X64Asm, e: TargetEnv, tmp: int) -> None:
+    """Before a function's `leave; ret`: a call of a leaf routine that clobbers rcx
+    only (`tmp` must be rcx), so rax keeps the result."""
+    a.call(e.rf.l_depth_leave)
+
+def win_rt_emit_depth(a: X64Asm, e: TargetEnv) -> None:
+    a.bind(e.rf.l_depth_enter)
+    a.load_rip(X64_RAX, e.rf.g_depth)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store_rip(e.rf.g_depth, X64_RAX)
+    a.alu_ri(X64_I_CMP, X64_RAX, WIN_MAX_DEPTH)
+    a.jcc(X64_CC_GE, e.rf.l_depth_trap)
+    a.ret()
+    a.bind(e.rf.l_depth_leave)
+    a.load_rip(X64_RCX, e.rf.g_depth)
+    a.alu_ri(X64_I_SUB, X64_RCX, 1)
+    a.store_rip(e.rf.g_depth, X64_RCX)
+    a.ret()
+    # The trap of the reference interpreter.
+    a.bind(e.rf.l_depth_trap)
+    a.lea_rip(X64_RCX, e.rf.msg_stack)
+    a.jmp(e.l_fail)
+
+def win_rt_entry_guard(a: X64Asm, e: TargetEnv) -> None:
+    """Inline, in the entry point (frame of 48 bytes): install the fault handlers and
+    keep WIN_STACK_GUARANTEE bytes for them when the stack overflows."""
+    a.mov_ri(X64_RCX, 1)
+    a.lea_label(X64_RDX, e.rf.l_fault_veh)
+    a.call_rip(e.rf.iat_addveh)
+    a.lea_label(X64_RCX, e.rf.l_fault_uef)
+    a.call_rip(e.rf.iat_setuef)
+    a.store_imm(X64_RBP, -8, WIN_STACK_GUARANTEE)
+    a.lea(X64_RCX, X64_RBP, -8)
+    a.call_rip(e.rf.iat_guarantee)
+
+def win_rt_emit_0439(a: X64Asm, e: TargetEnv) -> None:
+    win_rt_emit_str_len(a, e)
+    win_rt_emit_cp_off(a, e)
+    win_rt_emit_cp_at(a, e)
+    win_rt_emit_str_index(a, e)
+    if e.rf.ord_index_used:
+        win_rt_emit_ord_index(a, e, e.rf.l_str_ord_index_valid, e.l_str_index_valid, False)
+        win_rt_emit_ord_index(a, e, e.rf.l_str_ord_index_checked, e.l_str_index, True)
+    win_rt_emit_str_slice(a, e)
+    win_rt_emit_faults(a, e)
+    win_rt_emit_depth(a, e)
+
+def win_rt_emit_str_len(a: X64Asm, e: TargetEnv) -> None:
+    # str_len(rcx = s) -> number of code points. Leaf; clobbers rax, rdx, r8-r11.
+    not_ascii: int = a.new_label()
+    scan: int = a.new_label()
+    loop: int = a.new_label()
+    count: int = a.new_label()
+    nxt: int = a.new_label()
+    ended: int = a.new_label()
+    wide: int = a.new_label()
+    a.bind(e.rf.l_str_len)
+    a.load(X64_RAX, X64_RCX, 0)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RDX, WIN_STR_ASCII)
+    a.jcc(X64_CC_E, not_ascii)
+    a.load(X64_RAX, X64_RCX, 8)
+    a.ret()
+    a.bind(not_ascii)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RDX, WIN_STR_COUNTED)
+    a.jcc(X64_CC_E, scan)
+    a.shift_ri(X64_S_SHR, X64_RAX, 32)
+    a.ret()
+    # Not known yet: count once, store the answer in the tag.
+    a.bind(scan)
+    a.load(X64_R8, X64_RCX, 8)
+    a.mov_ri(X64_R9, 0)
+    a.mov_ri(X64_R10, 0)
+    a.mov_ri(X64_R11, 0)
+    a.bind(loop)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, ended)
+    a.load_bytex(X64_RAX, X64_RCX, X64_R9, 16)
+    a.alu_rr(X64_OR, X64_R11, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RAX, 0xC0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0x80)
+    a.jcc(X64_CC_NE, count)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_NE, nxt)
+    a.bind(count)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.bind(nxt)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(loop)
+    a.bind(ended)
+    a.alu_ri(X64_I_CMP, X64_R11, 0x80)
+    a.jcc(X64_CC_AE, wide)
+    a.store_imm(X64_RCX, 0, WIN_TAG_STR + WIN_STR_ASCII)
+    a.mov_rr(X64_RAX, X64_R8)
+    a.ret()
+    a.bind(wide)
+    a.mov_rr(X64_RAX, X64_R10)
+    a.shift_ri(X64_S_SHL, X64_RAX, 32)
+    a.alu_ri(X64_I_OR, X64_RAX, WIN_TAG_STR + WIN_STR_COUNTED)
+    a.store(X64_RCX, 0, X64_RAX)
+    a.mov_rr(X64_RAX, X64_R10)
+    a.ret()
+
+def win_rt_emit_cp_off(a: X64Asm, e: TargetEnv) -> None:
+    # str_cp_off(rcx = s, rdx = k) -> byte offset of code point k of the str in rcx
+    # (0 <= k <= its code-point count; any str, ASCII ones are not cached). Leaf;
+    # keeps rcx and rdx, clobbers rax, r8-r11. r8 = the cache entry
+    # [str][code point][byte offset] of this string's address.
+    forward: int = a.new_label()
+    restart: int = a.new_label()
+    back: int = a.new_label()
+    back_cont: int = a.new_label()
+    back_step: int = a.new_label()
+    fw: int = a.new_label()
+    fw_step: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.rf.l_str_cp_off)
+    a.mov_rr(X64_R8, X64_RCX)
+    a.shift_ri(X64_S_SHR, X64_R8, 4)
+    a.alu_ri(X64_I_AND, X64_R8, WIN_STR_CACHE_SLOTS - 1)
+    a.leax(X64_R9, X64_R8, X64_R8, 1, 0)
+    a.shift_ri(X64_S_SHL, X64_R9, 3)
+    a.lea_rip(X64_R8, e.rf.g_cache)
+    a.alu_rr(X64_ADD, X64_R8, X64_R9)
+    a.mov_ri(X64_R9, 0)
+    a.mov_ri(X64_R10, 0)
+    a.load(X64_RAX, X64_R8, 0)
+    a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
+    a.jcc(X64_CC_NE, forward)
+    a.load(X64_R9, X64_R8, 8)
+    a.load(X64_R10, X64_R8, 16)
+    a.alu_rr(X64_CMP, X64_RDX, X64_R9)
+    a.jcc(X64_CC_AE, forward)
+    # Before the cached position: walk back, unless the start is nearer.
+    a.mov_rr(X64_RAX, X64_R9)
+    a.alu_rr(X64_SUB, X64_RAX, X64_RDX)
+    a.alu_rr(X64_CMP, X64_RDX, X64_RAX)
+    a.jcc(X64_CC_B, restart)
+    a.bind(back)
+    a.alu_rr(X64_CMP, X64_R9, X64_RDX)
+    a.jcc(X64_CC_BE, done)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.bind(back_cont)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_E, back_step)
+    a.load_bytex(X64_RAX, X64_RCX, X64_R10, 16)
+    a.alu_ri(X64_I_AND, X64_RAX, 0xC0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0x80)
+    a.jcc(X64_CC_NE, back_step)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.jmp(back_cont)
+    a.bind(back_step)
+    a.alu_ri(X64_I_SUB, X64_R9, 1)
+    a.jmp(back)
+    a.bind(restart)
+    a.mov_ri(X64_R9, 0)
+    a.mov_ri(X64_R10, 0)
+    a.bind(forward)
+    a.load(X64_R11, X64_RCX, 8)
+    a.bind(fw)
+    a.alu_rr(X64_CMP, X64_R9, X64_RDX)
+    a.jcc(X64_CC_AE, done)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    win_str_skip_cont(a, X64_RCX, X64_R10, X64_R11, X64_RAX, fw_step)
+    a.bind(fw_step)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(fw)
+    a.bind(done)
+    a.store(X64_R8, 0, X64_RCX)
+    a.store(X64_R8, 8, X64_R9)
+    a.store(X64_R8, 16, X64_R10)
+    a.mov_rr(X64_RAX, X64_R10)
+    a.ret()
+
+def win_rt_emit_cp_at(a: X64Asm, e: TargetEnv) -> None:
+    # str_cp_at(rcx = s, rdx = i) -> the code point at index i (valid, not checked):
+    # MIR `str_byte`, the `__rt_byte` of rt files. Leaf (calls the leaf str_cp_off);
+    # clobbers rax, rdx, r8-r11.
+    slow: int = a.new_label()
+    loop: int = a.new_label()
+    out: int = a.new_label()
+    a.bind(e.rf.l_str_cp_at)
+    win_str_test_ascii(a, X64_RCX, X64_RAX, slow)
+    a.load_bytex(X64_RAX, X64_RCX, X64_RDX, 16)
+    a.ret()
+    a.bind(slow)
+    a.call(e.rf.l_str_cp_off)
+    a.load(X64_R8, X64_RCX, 8)
+    a.load_bytex(X64_R9, X64_RCX, X64_RAX, 16)
+    a.mov_rr(X64_R10, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xC0)
+    a.jcc(X64_CC_B, out)
+    two: int = a.new_label()
+    three: int = a.new_label()
+    a.alu_ri(X64_I_CMP, X64_R9, 0xE0)
+    a.jcc(X64_CC_AE, three)
+    a.alu_ri(X64_I_AND, X64_R9, 0x1F)
+    a.jmp(loop)
+    a.bind(three)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xF0)
+    a.jcc(X64_CC_AE, two)
+    a.alu_ri(X64_I_AND, X64_R9, 0x0F)
+    a.jmp(loop)
+    a.bind(two)
+    a.alu_ri(X64_I_AND, X64_R9, 0x07)
+    a.bind(loop)
+    a.alu_rr(X64_CMP, X64_R10, X64_R8)
+    a.jcc(X64_CC_AE, out)
+    a.load_bytex(X64_R11, X64_RCX, X64_R10, 16)
+    a.mov_rr(X64_RDX, X64_R11)
+    a.alu_ri(X64_I_AND, X64_RDX, 0xC0)
+    a.alu_ri(X64_I_CMP, X64_RDX, 0x80)
+    a.jcc(X64_CC_NE, out)
+    a.shift_ri(X64_S_SHL, X64_R9, 6)
+    a.alu_ri(X64_I_AND, X64_R11, 0x3F)
+    a.alu_rr(X64_OR, X64_R9, X64_R11)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.jmp(loop)
+    a.bind(out)
+    a.mov_rr(X64_RAX, X64_R9)
+    a.ret()
+
+def win_rt_emit_ascii_pattern_count(a: X64Asm) -> None:
+    """Emit native scans for short ASCII patterns before the general MIR body."""
+    generic: int = a.new_label()
+    mixed_init: int = a.new_label()
+    mixed: int = a.new_label()
+    loop: int = a.new_label()
+    wide: int = a.new_label()
+    three: int = a.new_label()
+    four: int = a.new_label()
+    tail: int = a.new_label()
+    add: int = a.new_label()
+    save_len: int = a.new_label()
+    done: int = a.new_label()
+    a.load(X64_RAX, X64_RDX, 8)
+    a.alu_ri(X64_I_CMP, X64_RAX, 1)
+    a.jcc(X64_CC_NE, generic)
+    a.load_byte(X64_RAX, X64_RDX, 16)
+    a.alu_ri(X64_I_CMP, X64_RAX, 128)
+    a.jcc(X64_CC_AE, generic)
+
+    win_rt_enter(a)
+    a.mov_rr(X64_R12, X64_RAX)
+    a.lea(X64_RSI, X64_RCX, 16)
+    a.load(X64_RBX, X64_RCX, 8)
+    a.alu_rr(X64_ADD, X64_RBX, X64_RSI)
+    a.mov_ri(X64_RAX, 0)
+    win_str_test_ascii(a, X64_RCX, X64_R8, mixed_init)
+    a.bind(loop)
+    a.alu_rr(X64_CMP, X64_RSI, X64_RBX)
+    a.jcc(X64_CC_AE, done)
+    a.load_byte(X64_R8, X64_RSI, 0)
+    a.alu_ri(X64_I_ADD, X64_RSI, 1)
+    a.alu_rr(X64_XOR, X64_R11, X64_R11)
+    a.alu_rr(X64_CMP, X64_R8, X64_R12)
+    a.setcc(X64_CC_E, X64_R11)
+    a.alu_rr(X64_ADD, X64_RAX, X64_R11)
+    a.jmp(loop)
+
+    a.bind(mixed_init)
+    a.alu_rr(X64_CMP, X64_RSI, X64_RBX)
+    a.jcc(X64_CC_AE, done)
+    a.mov_rr(X64_R14, X64_RCX)
+    a.mov_ri(X64_R13, 0)
+    a.load_byte(X64_R8, X64_RSI, 0)
+    a.alu_ri(X64_I_AND, X64_R8, 0xC0)
+    a.alu_ri(X64_I_CMP, X64_R8, 0x80)
+    a.setcc(X64_CC_E, X64_R13)
+    a.bind(mixed)
+    a.alu_rr(X64_CMP, X64_RSI, X64_RBX)
+    a.jcc(X64_CC_AE, save_len)
+    a.load_byte(X64_R8, X64_RSI, 0)
+    a.alu_ri(X64_I_ADD, X64_RSI, 1)
+    a.alu_ri(X64_I_CMP, X64_R8, 0x80)
+    a.alu_ri(X64_I_ADC, X64_R13, 0)
+    # Standalone continuation bytes cannot equal the ASCII pattern. For a
+    # multibyte lead, fold the full run of continuations just as str_cp_at does.
+    a.alu_ri(X64_I_CMP, X64_R8, 0xC0)
+    a.jcc(X64_CC_AE, wide)
+    a.bind(add)
+    a.alu_rr(X64_XOR, X64_R11, X64_R11)
+    a.alu_rr(X64_CMP, X64_R8, X64_R12)
+    a.setcc(X64_CC_E, X64_R11)
+    a.alu_rr(X64_ADD, X64_RAX, X64_R11)
+    a.jmp(mixed)
+
+    a.bind(wide)
+    a.alu_ri(X64_I_ADD, X64_R13, 1)
+    a.alu_ri(X64_I_CMP, X64_R8, 0xE0)
+    a.jcc(X64_CC_AE, three)
+    a.alu_ri(X64_I_AND, X64_R8, 0x1F)
+    a.jmp(tail)
+    a.bind(three)
+    a.alu_ri(X64_I_CMP, X64_R8, 0xF0)
+    a.jcc(X64_CC_AE, four)
+    a.alu_ri(X64_I_AND, X64_R8, 0x0F)
+    a.jmp(tail)
+    a.bind(four)
+    a.alu_ri(X64_I_AND, X64_R8, 0x07)
+    a.bind(tail)
+    a.alu_rr(X64_CMP, X64_RSI, X64_RBX)
+    a.jcc(X64_CC_AE, add)
+    a.load_byte(X64_R9, X64_RSI, 0)
+    a.mov_rr(X64_R10, X64_R9)
+    a.alu_ri(X64_I_AND, X64_R10, 0xC0)
+    a.alu_ri(X64_I_CMP, X64_R10, 0x80)
+    a.jcc(X64_CC_NE, add)
+    a.shift_ri(X64_S_SHL, X64_R8, 6)
+    a.alu_ri(X64_I_AND, X64_R9, 0x3F)
+    a.alu_rr(X64_OR, X64_R8, X64_R9)
+    a.alu_ri(X64_I_ADD, X64_RSI, 1)
+    a.jmp(tail)
+
+    a.bind(save_len)
+    a.load(X64_R8, X64_R14, 0)
+    a.alu_ri(X64_I_AND, X64_R8, WIN_STR_COUNTED)
+    a.jcc(X64_CC_NE, done)
+    # Fewer code points than bytes proves the string is not ASCII. Otherwise
+    # leave classification to str_len, since a stray UTF-8 lead may be one byte.
+    a.load(X64_R8, X64_R14, 8)
+    a.alu_rr(X64_CMP, X64_R13, X64_R8)
+    a.jcc(X64_CC_AE, done)
+    a.shift_ri(X64_S_SHL, X64_R13, 32)
+    a.alu_ri(X64_I_OR, X64_R13, WIN_TAG_STR + WIN_STR_COUNTED)
+    a.store(X64_R14, 0, X64_R13)
+    a.bind(done)
+    win_rt_leave(a)
+    a.bind(generic)
+    win_rt_emit_short_ascii_count(a)
+
+def win_rt_emit_short_ascii_count(a: X64Asm) -> None:
+    """Count nonoverlapping 2–8 byte ASCII literals. Check multibyte groups
+    as they are encountered. On malformed input or other patterns fall through
+    to MIR, with the original arguments and no mutations to either string."""
+    finish: int = a.new_label()
+    fallback: int = a.new_label()
+    reject: int = a.new_label()
+    pack: int = a.new_label()
+    scan: int = a.new_label()
+    marked: int = a.new_label()
+    inspect: int = a.new_label()
+    wide: int = a.new_label()
+    advance: int = a.new_label()
+    tail: int = a.new_label()
+    tail_loop: int = a.new_label()
+    matched: int = a.new_label()
+    width_ready: int = a.new_label()
+    three: int = a.new_label()
+    four: int = a.new_label()
+    first_cont: int = a.new_label()
+    after_min: int = a.new_label()
+    check_max: int = a.new_label()
+    check_four_max: int = a.new_label()
+    continuations: int = a.new_label()
+
+    a.load(X64_RAX, X64_RDX, 8)
+    a.alu_ri(X64_I_CMP, X64_RAX, 2)
+    a.jcc(X64_CC_B, fallback)
+    a.alu_ri(X64_I_CMP, X64_RAX, 8)
+    a.jcc(X64_CC_A, fallback)
+    win_rt_enter(a)
+    a.mov_rr(X64_R12, X64_RAX)
+    a.mov_rr(X64_R9, X64_R12)
+    a.mov_ri(X64_RDI, 0)
+    a.mov_ri(X64_R13, 0)
+    a.bind(pack)
+    a.alu_ri(X64_I_SUB, X64_R9, 1)
+    a.load_bytex(X64_R10, X64_RDX, X64_R9, 16)
+    a.alu_ri(X64_I_CMP, X64_R10, 128)
+    a.jcc(X64_CC_AE, reject)
+    a.shift_ri(X64_S_SHL, X64_RDI, 8)
+    a.alu_rr(X64_OR, X64_RDI, X64_R10)
+    a.shift_ri(X64_S_SHL, X64_R13, 8)
+    a.alu_ri(X64_I_OR, X64_R13, 255)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_NE, pack)
+    a.mov_rr(X64_RAX, X64_R10)  # first needle byte, held for the scalar tail
+    a.mov_ri(X64_R8, 72340172838076673)  # one bit per byte in a word
+    a.imul_rr(X64_R8, X64_RAX)
+    a.movq_xr(1, X64_R8)
+    a.packed_rr(X64_PUNPCKLQDQ, 1, 1)
+    a.lea(X64_RSI, X64_RCX, 16)
+    a.load(X64_RBX, X64_RCX, 8)
+    a.alu_rr(X64_ADD, X64_RBX, X64_RSI)
+    a.mov_ri(X64_R14, 0)
+
+    a.bind(scan)
+    a.mov_rr(X64_R8, X64_RBX)
+    a.alu_rr(X64_SUB, X64_R8, X64_RSI)
+    a.jcc(X64_CC_E, finish)
+    a.alu_ri(X64_I_CMP, X64_R8, 16)
+    a.jcc(X64_CC_B, inspect)
+    a.movdqu_load(0, X64_RSI)
+    a.pmovmskb(X64_R10, 0)
+    a.packed_rr(X64_PCMPEQB, 0, 1)
+    a.pmovmskb(X64_R11, 0)
+    a.alu_rr(X64_OR, X64_R10, X64_R11)
+    a.jcc(X64_CC_NE, marked)
+    a.alu_ri(X64_I_ADD, X64_RSI, 16)
+    a.jmp(scan)
+    a.bind(marked)
+    a.bitscan(X64_BSF, X64_R10, X64_R10)
+    a.alu_rr(X64_ADD, X64_RSI, X64_R10)
+    a.alu_rr(X64_SUB, X64_R8, X64_R10)
+
+    a.bind(inspect)
+    a.load_byte(X64_R9, X64_RSI, 0)
+    a.alu_ri(X64_I_CMP, X64_R9, 128)
+    a.jcc(X64_CC_AE, wide)
+    a.alu_rr(X64_CMP, X64_R9, X64_RAX)
+    a.jcc(X64_CC_NE, advance)
+    a.alu_ri(X64_I_CMP, X64_R8, 8)
+    a.jcc(X64_CC_B, tail)
+    a.load(X64_R10, X64_RSI, 0)
+    a.alu_rr(X64_AND, X64_R10, X64_R13)
+    a.alu_rr(X64_CMP, X64_R10, X64_RDI)
+    a.jcc(X64_CC_E, matched)
+    a.bind(advance)
+    a.alu_ri(X64_I_ADD, X64_RSI, 1)
+    a.jmp(scan)
+
+    a.bind(tail)
+    a.alu_rr(X64_CMP, X64_R8, X64_R12)
+    a.jcc(X64_CC_B, advance)
+    a.mov_ri(X64_R10, 1)  # first byte already matched
+    a.bind(tail_loop)
+    a.load_bytex(X64_R11, X64_RSI, X64_R10, 0)
+    a.load_bytex(X64_R9, X64_RDX, X64_R10, 16)
+    a.alu_rr(X64_CMP, X64_R11, X64_R9)
+    a.jcc(X64_CC_NE, advance)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.alu_rr(X64_CMP, X64_R10, X64_R12)
+    a.jcc(X64_CC_B, tail_loop)
+    a.bind(matched)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.alu_rr(X64_ADD, X64_RSI, X64_R12)
+    a.jmp(scan)
+
+    # Valid groups cannot match any part of the ASCII pattern. An orphan
+    # continuation or noncanonical group delegates to the original decoder.
+    a.bind(wide)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xC2)
+    a.jcc(X64_CC_B, reject)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xE0)
+    a.jcc(X64_CC_AE, three)
+    a.mov_ri(X64_R11, 2)
+    a.jmp(width_ready)
+    a.bind(three)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xF0)
+    a.jcc(X64_CC_AE, four)
+    a.mov_ri(X64_R11, 3)
+    a.jmp(width_ready)
+    a.bind(four)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xF4)
+    a.jcc(X64_CC_A, reject)
+    a.mov_ri(X64_R11, 4)
+    a.bind(width_ready)
+    a.alu_rr(X64_CMP, X64_R8, X64_R11)
+    a.jcc(X64_CC_B, reject)
+    a.load_byte(X64_R10, X64_RSI, 1)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xE0)
+    a.jcc(X64_CC_NE, first_cont)
+    a.alu_ri(X64_I_CMP, X64_R10, 0xA0)
+    a.jcc(X64_CC_B, reject)
+    a.bind(first_cont)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xF0)
+    a.jcc(X64_CC_NE, after_min)
+    a.alu_ri(X64_I_CMP, X64_R10, 0x90)
+    a.jcc(X64_CC_B, reject)
+    a.bind(after_min)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xED)
+    a.jcc(X64_CC_NE, check_max)
+    a.alu_ri(X64_I_CMP, X64_R10, 0xA0)
+    a.jcc(X64_CC_AE, reject)
+    a.bind(check_max)
+    a.alu_ri(X64_I_CMP, X64_R9, 0xF4)
+    a.jcc(X64_CC_NE, check_four_max)
+    a.alu_ri(X64_I_CMP, X64_R10, 0x90)
+    a.jcc(X64_CC_AE, reject)
+    a.bind(check_four_max)
+    a.mov_ri(X64_R8, 1)
+    a.bind(continuations)
+    a.load_bytex(X64_R10, X64_RSI, X64_R8, 0)
+    a.alu_ri(X64_I_AND, X64_R10, 0xC0)
+    a.alu_ri(X64_I_CMP, X64_R10, 0x80)
+    a.jcc(X64_CC_NE, reject)
+    a.alu_ri(X64_I_ADD, X64_R8, 1)
+    a.alu_rr(X64_CMP, X64_R8, X64_R11)
+    a.jcc(X64_CC_B, continuations)
+    a.alu_rr(X64_ADD, X64_RSI, X64_R11)
+    a.jmp(scan)
+
+    a.bind(finish)
+    a.mov_rr(X64_RAX, X64_R14)
+    win_rt_leave(a)
+    a.bind(reject)
+    win_rt_restore_frame(a)
+    a.bind(fallback)
+
+def win_rt_emit_ord_index(a: X64Asm, e: TargetEnv, entry: int, index_entry: int, checked: bool) -> None:
+    """Emit ord(s[i]) with the corresponding checked or range-proven entry."""
+    mixed: int = a.new_label()
+    bad: int = a.new_label()
+    a.bind(entry)
+    win_str_test_ascii(a, X64_RCX, X64_RAX, mixed)
+    if checked:
+        win_rt_index_check(a, bad)
+    a.load_bytex(X64_RAX, X64_RCX, X64_RDX, 16)
+    a.ret()
+    a.bind(mixed)
+    win_rt_enter(a)
+    a.call(index_entry)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.call(e.l_str_ord)
+    win_rt_leave(a)
+    if checked:
+        a.bind(bad)
+        win_rt_fail_with(a, e, e.msg_index)
+
+
+def win_rt_emit_str_index(a: X64Asm, e: TargetEnv) -> None:
+    # str_index(rcx = s, rdx = index) -> the one-character str at code point `index`;
+    # a negative index counts from the end. An ASCII character is the static table
+    # entry (no allocation); another one is a new str of its 2..4 bytes.
+    nonneg: int = a.new_label()
+    bad: int = a.new_label()
+    multi: int = a.new_label()
+    table: int = a.new_label()
+    got: int = a.new_label()
+    high: int = a.new_label()
+    valid: int = a.new_label()
+    # Only SSA may call this entry, after proving 0 <= index < len(s) in
+    # code points. Both entries use the same character lookup and allocation.
+    a.bind(e.l_str_index_valid)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.jmp(valid)
+    a.bind(e.l_str_index)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.call(e.rf.l_str_len)
+    a.mov_rr(X64_R13, X64_RAX)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_NS, nonneg)
+    a.alu_rr(X64_ADD, X64_R12, X64_R13)
+    a.bind(nonneg)
+    a.alu_rr(X64_CMP, X64_R12, X64_R13)
+    a.jcc(X64_CC_AE, bad)
+    a.bind(valid)
+    win_str_test_ascii(a, X64_RBX, X64_RAX, multi)
+    a.load_bytex(X64_RCX, X64_RBX, X64_R12, 16)
+    # A byte from 0x80 in a str flagged ASCII is a byte of a `bytes` value: a new
+    # one-byte str, flagged too (b[i] is str_index then str_ord).
+    a.alu_ri(X64_I_CMP, X64_RCX, 0x80)
+    a.jcc(X64_CC_AE, high)
+    a.bind(table)
+    win_str_char_entry(a, e, X64_RAX, X64_RCX, X64_RDX)
+    win_rt_leave(a)
+    a.bind(high)
+    a.mov_rr(X64_R13, X64_RCX)
+    a.mov_ri(X64_RCX, 17)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR + WIN_STR_ASCII)
+    a.store_imm(X64_RAX, 8, 1)
+    a.store_byte(X64_RAX, 16, X64_R13)
+    win_rt_leave(a)
+    a.bind(multi)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_rr(X64_RDX, X64_R12)
+    a.call(e.rf.l_str_cp_off)
+    a.mov_rr(X64_R13, X64_RAX)
+    a.load_bytex(X64_RCX, X64_RBX, X64_R13, 16)
+    a.alu_ri(X64_I_CMP, X64_RCX, 0x80)
+    a.jcc(X64_CC_B, table)
+    a.mov_rr(X64_R14, X64_R13)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.load(X64_R8, X64_RBX, 8)
+    win_str_skip_cont(a, X64_RBX, X64_R14, X64_R8, X64_RCX, got)
+    a.bind(got)
+    a.alu_rr(X64_SUB, X64_R14, X64_R13)
+    a.lea(X64_RCX, X64_R14, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    win_str_store_one_char_tag(a, X64_RAX, X64_RCX)
+    a.store(X64_RAX, 8, X64_R14)
+    a.lea(X64_RDI, X64_RAX, 16)
+    a.leax(X64_RSI, X64_RBX, X64_R13, 0, 16)
+    a.mov_rr(X64_RCX, X64_R14)
+    a.rep_movsb()
+    win_rt_leave(a)
+    a.bind(bad)
+    win_rt_fail_with(a, e, e.msg_index)
+
+def win_rt_emit_str_slice(a: X64Asm, e: TargetEnv) -> None:
+    # str_slice(rcx = s, rdx = low, r8 = high) -> new str of the code points low..high
+    # (Python clamping); "" is the static empty string.
+    ordered: int = a.new_label()
+    multi: int = a.new_label()
+    copy: int = a.new_label()
+    empty: int = a.new_label()
+    mixed: int = a.new_label()
+    a.bind(e.l_str_slice)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.call(e.rf.l_str_len)
+    a.mov_rr(X64_R14, X64_RAX)
+    win_rt_clamp(a, X64_R12)
+    win_rt_clamp(a, X64_R13)
+    a.alu_rr(X64_CMP, X64_R13, X64_R12)
+    a.jcc(X64_CC_LE, empty)
+    win_str_test_ascii(a, X64_RBX, X64_RAX, multi)
+    a.alu_rr(X64_SUB, X64_R13, X64_R12)
+    a.lea(X64_RCX, X64_R13, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR + WIN_STR_ASCII)
+    a.jmp(copy)
+    a.bind(multi)
+    # code points -> byte offsets (the second walk starts where the first stopped)
+    a.mov_rr(X64_RAX, X64_R13)
+    a.alu_rr(X64_SUB, X64_RAX, X64_R12)
+    a.store(X64_RBP, -56, X64_RAX)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_rr(X64_RDX, X64_R12)
+    a.call(e.rf.l_str_cp_off)
+    a.mov_rr(X64_R12, X64_RAX)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_rr(X64_RDX, X64_R13)
+    a.call(e.rf.l_str_cp_off)
+    a.mov_rr(X64_R13, X64_RAX)
+    a.alu_rr(X64_SUB, X64_R13, X64_R12)
+    a.lea(X64_RCX, X64_R13, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)  # ONO-0467
+    a.call(e.l_alloc_obj)  # ONO-0494
+    a.load(X64_RCX, X64_RBP, -56)
+    a.alu_rr(X64_CMP, X64_RCX, X64_R13)
+    a.jcc(X64_CC_NE, mixed)
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR + WIN_STR_ASCII)
+    a.jmp(copy)
+    a.bind(mixed)
+    a.shift_ri(X64_S_SHL, X64_RCX, 32)
+    a.alu_ri(X64_I_OR, X64_RCX, WIN_TAG_STR + WIN_STR_COUNTED)
+    a.store(X64_RAX, 0, X64_RCX)
+    a.bind(copy)
+    a.store(X64_RAX, 8, X64_R13)
+    a.lea(X64_RDI, X64_RAX, 16)
+    a.leax(X64_RSI, X64_RBX, X64_R12, 0, 16)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.rep_movsb()
+    win_rt_leave(a)
+    a.bind(empty)
+    a.mov_ri(X64_RCX, 128)
+    win_str_char_entry(a, e, X64_RAX, X64_RCX, X64_RDX)
+    win_rt_leave(a)
+
+# ---------------------------------------------------------------- faults
+#
+# Every generated program installs, at its entry point, a vectored exception handler
+# (first in the chain) and the top-level unhandled-exception filter, and keeps 64 KiB
+# of stack for them (SetThreadStackGuarantee). So no hardware exception of a Tigr
+# program reaches Windows Error Reporting (no report on C:, no WerFault process):
+#   - stack overflow, anywhere: `trap: stack overflow` on stderr, exit status 70 (the
+#     Rust-hosted compiler's trap);
+#   - any other hardware fault in the program's own code (vectored handler), or any
+#     exception nobody handled (filter): `fatal: <kind> at 0x<offset> (...)` on stderr,
+#     and the process ends with the exception code as its status (0xC0000005 ...), so
+#     test harnesses still classify it as a crash. Exceptions inside DLL code are left
+#     to the DLL's own handlers first.
+# The process ends with TerminateProcess (nothing else runs on the broken stack).
+
+def win_rt_fault_write(a: X64Asm, e: TargetEnv, box: int) -> None:
+    """Inline: WriteFile(r14 = stderr handle, the str in `box`). Frame: [rsp+32] fifth
+    argument, [rsp+40] bytes written. Clobbers the volatile registers."""
+    a.mov_rr(X64_RCX, X64_R14)
+    a.lea(X64_RDX, box, 16)
+    a.load(X64_R8, box, 8)
+    a.lea(X64_R9, X64_RSP, 40)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+
+def win_rt_emit_faults(a: X64Asm, e: TargetEnv) -> None:
+    fatal: int = a.new_label()
+    hardware: int = a.new_label()
+    search: int = a.new_label()
+    # Vectored handler (rcx = EXCEPTION_POINTERS): ours when it is a stack overflow, or
+    # a hardware fault whose address is in this image's code.
+    a.bind(e.rf.l_fault_veh)
+    a.load(X64_RAX, X64_RCX, 0)
+    a.load(X64_RDX, X64_RAX, 0)
+    a.shift_ri(X64_S_SHL, X64_RDX, 32)
+    a.shift_ri(X64_S_SHR, X64_RDX, 32)
+    a.mov_ri(X64_R8, 0xC00000FD)
+    a.alu_rr(X64_CMP, X64_RDX, X64_R8)
+    a.jcc(X64_CC_E, fatal)
+    k: int = 0
+    while k < len(e.rf.kind_codes):
+        a.mov_ri(X64_R8, e.rf.kind_codes[k])
+        a.alu_rr(X64_CMP, X64_RDX, X64_R8)
+        a.jcc(X64_CC_E, hardware)
+        k += 1
+    a.jmp(search)
+    a.bind(hardware)
+    a.load(X64_R9, X64_RAX, 16)
+    a.lea_rip(X64_R8, a.base_rva)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_B, search)
+    a.lea_rip(X64_R8, e.rf.text_end)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, search)
+    a.jmp(fatal)
+    a.bind(search)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+    # Unhandled-exception filter: everything that reached it is fatal.
+    a.bind(e.rf.l_fault_uef)
+    a.bind(fatal)
+    a.load(X64_RBX, X64_RCX, 0)
+    a.load(X64_R12, X64_RBX, 0)
+    a.shift_ri(X64_S_SHL, X64_R12, 32)
+    a.shift_ri(X64_S_SHR, X64_R12, 32)
+    a.load(X64_R13, X64_RBX, 16)
+    a.alu_ri(X64_I_AND, X64_RSP, -16)
+    a.alu_ri(X64_I_SUB, X64_RSP, 96)
+    a.mov_ri(X64_RCX, -12)
+    a.call_rip(e.iat_getstd)
+    a.mov_rr(X64_R14, X64_RAX)
+    other: int = a.new_label()
+    a.mov_ri(X64_R8, 0xC00000FD)
+    a.alu_rr(X64_CMP, X64_R12, X64_R8)
+    a.jcc(X64_CC_NE, other)
+    a.lea_rip(X64_RSI, e.rf.msg_stack)
+    win_rt_fault_write(a, e, X64_RSI)
+    a.mov_ri(X64_RCX, -1)
+    a.mov_ri(X64_RDX, 70)
+    a.call_rip(e.rf.iat_terminate)
+    a.int3()
+    a.bind(other)
+    a.lea_rip(X64_RSI, e.rf.msg_fatal)
+    win_rt_fault_write(a, e, X64_RSI)
+    # The kind: the last message of kind_msgs is the default ("exception").
+    named: int = a.new_label()
+    last: int = len(e.rf.kind_msgs) - 1
+    a.lea_rip(X64_RSI, e.rf.kind_msgs[last])
+    k = 0
+    while k < len(e.rf.kind_codes):
+        nxt: int = a.new_label()
+        a.mov_ri(X64_R8, e.rf.kind_codes[k])
+        a.alu_rr(X64_CMP, X64_R12, X64_R8)
+        a.jcc(X64_CC_NE, nxt)
+        a.lea_rip(X64_RSI, e.rf.kind_msgs[k])
+        a.jmp(named)
+        a.bind(nxt)
+        k += 1
+    a.bind(named)
+    win_rt_fault_write(a, e, X64_RSI)
+    a.lea_rip(X64_RSI, e.rf.msg_at)
+    win_rt_fault_write(a, e, X64_RSI)
+    # The address: an offset in the image when it is in the program's code.
+    outside: int = a.new_label()
+    hex: int = a.new_label()
+    a.lea_rip(X64_RDI, e.rf.msg_outside)
+    a.lea_rip(X64_R8, a.base_rva)
+    a.alu_rr(X64_CMP, X64_R13, X64_R8)
+    a.jcc(X64_CC_B, outside)
+    a.lea_rip(X64_R8, e.rf.text_end)
+    a.alu_rr(X64_CMP, X64_R13, X64_R8)
+    a.jcc(X64_CC_AE, outside)
+    a.lea_rip(X64_R8, 0)
+    a.alu_rr(X64_SUB, X64_R13, X64_R8)
+    a.lea_rip(X64_RDI, e.rf.msg_inside)
+    a.bind(outside)
+    a.lea(X64_RSI, X64_RSP, 96)
+    a.mov_rr(X64_RAX, X64_R13)
+    digit: int = a.new_label()
+    small: int = a.new_label()
+    a.bind(hex)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RDX, 15)
+    a.alu_ri(X64_I_CMP, X64_RDX, 10)
+    a.jcc(X64_CC_B, small)
+    a.alu_ri(X64_I_ADD, X64_RDX, 39)
+    a.bind(small)
+    a.alu_ri(X64_I_ADD, X64_RDX, 48)
+    a.alu_ri(X64_I_SUB, X64_RSI, 1)
+    a.store_byte(X64_RSI, 0, X64_RDX)
+    a.shift_ri(X64_S_SHR, X64_RAX, 4)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, hex)
+    a.bind(digit)
+    a.mov_rr(X64_RCX, X64_R14)
+    a.mov_rr(X64_RDX, X64_RSI)
+    a.lea(X64_R8, X64_RSP, 96)
+    a.alu_rr(X64_SUB, X64_R8, X64_RSI)
+    a.lea(X64_R9, X64_RSP, 40)
+    a.store_imm(X64_RSP, 32, 0)
+    a.call_rip(e.iat_write)
+    win_rt_fault_write(a, e, X64_RDI)
+    a.mov_ri(X64_RCX, -1)
+    a.mov_rr(X64_RDX, X64_R12)
+    a.call_rip(e.rf.iat_terminate)
+    a.int3()
+
+def win_rt_fault_kinds() -> list[str]:
+    """Codes (hex text) and names of the hardware exceptions the handler reports by name,
+    as pairs; the vectored handler takes these (in the program's code) and stack overflow."""
+    return ["C0000005", "access violation", "C000001D", "illegal instruction",
+            "C0000094", "integer division by zero", "C0000095", "integer overflow",
+            "C0000096", "privileged instruction", "C0000006", "in-page error",
+            "80000002", "misaligned data", "80000003", "breakpoint",
+            "C000008C", "array bounds exceeded", "C000008D", "floating-point error",
+            "C000008E", "floating-point division by zero", "C000008F", "floating-point error",
+            "C0000090", "floating-point error", "C0000091", "floating-point overflow",
+            "C0000092", "floating-point error", "C0000093", "floating-point underflow"]
+# --- end ONO-0439 ---

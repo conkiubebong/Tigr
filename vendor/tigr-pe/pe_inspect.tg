@@ -1,0 +1,493 @@
+# tigr-pe / pe_inspect.tg
+#
+# Structural self-checks for a PE32+ image held as `list[int]` bytes. They
+# re-read the finished file the way the Windows loader does (headers,
+# section table, import tables, base relocations) and report every rule
+# that does not hold, so a regression in pe_writer.tg is caught without
+# running the executable. Independent of PeImage: it only sees the bytes.
+#
+#   problems: list[str] = pe_verify(image)      # empty list = all checks hold
+#   imports: list[str] = pe_list_imports(image) # "KERNEL32.dll!ExitProcess", ...
+#   sections: list[str] = pe_list_sections(image)
+
+from byteints import u16le_at, u32le_at
+from pe_writer import pe_align, pe_checksum
+
+def pe_hex(v: int) -> str:
+    """`v` (non-negative) as 0x-prefixed lowercase hex."""
+    digits = "0123456789abcdef"
+    if v == 0:
+        return "0x0"
+    out = ""
+    x = v
+    while x > 0:
+        out = digits[x % 16] + out
+        x = x // 16
+    return "0x" + out
+
+def pe_u64le_at(image: list[int], i: int) -> int:
+    return u32le_at(image, i) + u32le_at(image, i + 4) * 4294967296
+
+def pe_headers_ok(image: list[int]) -> bool:
+    """True when the fixed-size headers and the whole section table are
+    inside the file, so the other readers can index without checks."""
+    n = len(image)
+    if n < 0x40:
+        return False
+    if image[0] != 0x4D or image[1] != 0x5A:
+        return False
+    pe = u32le_at(image, 0x3C)
+    if pe < 0x40 or pe + 24 + 240 > n:
+        return False
+    if u32le_at(image, pe) != 0x00004550:
+        return False
+    if u16le_at(image, pe + 20) != 240:
+        return False
+    nsec = u16le_at(image, pe + 6)
+    if nsec < 1 or nsec > 96:
+        return False
+    if pe + 24 + 240 + 40 * nsec > n:
+        return False
+    return True
+
+def pe_section_count(image: list[int]) -> int:
+    return u16le_at(image, u32le_at(image, 0x3C) + 6)
+
+def pe_section_header_offset(image: list[int], index: int) -> int:
+    return u32le_at(image, 0x3C) + 24 + 240 + 40 * index
+
+def pe_section_name(image: list[int], index: int) -> str:
+    h = pe_section_header_offset(image, index)
+    out = ""
+    i = 0
+    while i < 8 and image[h + i] != 0:
+        out = out + chr(image[h + i])
+        i = i + 1
+    return out
+
+def pe_rva_to_offset(image: list[int], rva: int, size: int) -> int:
+    """File offset of `size` bytes at `rva`, or -1 when they are not all
+    inside the file-backed part of one section."""
+    nsec = pe_section_count(image)
+    i = 0
+    while i < nsec:
+        h = pe_section_header_offset(image, i)
+        va = u32le_at(image, h + 12)
+        raw = u32le_at(image, h + 16)
+        ptr = u32le_at(image, h + 20)
+        vsize = u32le_at(image, h + 8)
+        limit = raw
+        if vsize < limit:
+            limit = vsize
+        if rva >= va and rva + size <= va + limit:
+            off = ptr + (rva - va)
+            if off + size <= len(image):
+                return off
+        i = i + 1
+    return -1
+
+def pe_rva_in_image(image: list[int], rva: int, size: int) -> bool:
+    """True when `size` bytes at `rva` are inside one section's virtual
+    range (file-backed or zero-filled)."""
+    nsec = pe_section_count(image)
+    i = 0
+    while i < nsec:
+        h = pe_section_header_offset(image, i)
+        va = u32le_at(image, h + 12)
+        vsize = u32le_at(image, h + 8)
+        if rva >= va and rva + size <= va + vsize:
+            return True
+        i = i + 1
+    return False
+
+def pe_read_name(image: list[int], rva: int) -> str:
+    """The NUL-terminated printable-ASCII string at `rva`; "" when it is
+    unmapped, unterminated, empty or not printable."""
+    off = pe_rva_to_offset(image, rva, 1)
+    if off < 0:
+        return ""
+    out = ""
+    n = len(image)
+    while off < n and image[off] != 0:
+        c = image[off]
+        if c < 33 or c > 126 or len(out) > 255:
+            return ""
+        out = out + chr(c)
+        off = off + 1
+    if off >= n:
+        return ""
+    return out
+
+def pe_dir_rva(image: list[int], index: int) -> int:
+    return u32le_at(image, u32le_at(image, 0x3C) + 24 + 112 + 8 * index)
+
+def pe_dir_size(image: list[int], index: int) -> int:
+    return u32le_at(image, u32le_at(image, 0x3C) + 24 + 112 + 8 * index + 4)
+
+def pe_entry_rva(image: list[int]) -> int:
+    return u32le_at(image, u32le_at(image, 0x3C) + 24 + 16)
+
+def pe_list_sections(image: list[int]) -> list[str]:
+    """One line per section: name, RVA, virtual size, file offset, raw size, flags."""
+    out: list[str] = []
+    if not pe_headers_ok(image):
+        return out
+    nsec = pe_section_count(image)
+    i = 0
+    while i < nsec:
+        h = pe_section_header_offset(image, i)
+        line = pe_section_name(image, i) + " rva=" + pe_hex(u32le_at(image, h + 12))
+        line = line + " vsize=" + pe_hex(u32le_at(image, h + 8))
+        line = line + " file=" + pe_hex(u32le_at(image, h + 20))
+        line = line + " raw=" + pe_hex(u32le_at(image, h + 16))
+        line = line + " flags=" + pe_hex(u32le_at(image, h + 36))
+        out.append(line)
+        i = i + 1
+    return out
+
+def pe_list_imports(image: list[int]) -> list[str]:
+    """"DLL!Function" for every import, in table order. Stops silently at
+    the first malformed table (pe_verify reports what is wrong)."""
+    out: list[str] = []
+    if not pe_headers_ok(image):
+        return out
+    rva = pe_dir_rva(image, 1)
+    if pe_dir_size(image, 1) == 0:
+        return out
+    # (No `return out` inside the loops: returning an owned list from inside
+    # a loop is rejected by the ownership checker, see README "Compiler gaps".)
+    guard = 0
+    more = True
+    while more and guard < 1024:
+        d = pe_rva_to_offset(image, rva + 20 * guard, 20)
+        ilt = 0
+        name_rva = 0
+        if d >= 0:
+            ilt = u32le_at(image, d)
+            name_rva = u32le_at(image, d + 12)
+        if d < 0 or (ilt == 0 and name_rva == 0):
+            more = False
+        else:
+            dll = pe_read_name(image, name_rva)
+            k = 0
+            walking = True
+            while walking and k < 65536:
+                e = pe_rva_to_offset(image, ilt + 8 * k, 8)
+                entry = 0
+                if e >= 0:
+                    entry = pe_u64le_at(image, e)
+                if entry == 0:
+                    walking = False
+                    if e < 0:
+                        more = False
+                else:
+                    fname = pe_read_name(image, entry + 2)
+                    out.append(dll + "!" + fname)
+                    k = k + 1
+        guard = guard + 1
+    return out
+
+def pe_count_relocs(image: list[int]) -> int:
+    """Number of DIR64 base relocation entries; -1 when the table is malformed."""
+    if not pe_headers_ok(image):
+        return -1
+    rva = pe_dir_rva(image, 5)
+    size = pe_dir_size(image, 5)
+    if size == 0:
+        return 0
+    off = pe_rva_to_offset(image, rva, size)
+    if off < 0:
+        return -1
+    count = 0
+    pos = 0
+    while pos < size:
+        if pos + 8 > size:
+            return -1
+        block = u32le_at(image, off + pos + 4)
+        if block < 8 or block % 4 != 0 or pos + block > size:
+            return -1
+        k = 8
+        while k < block:
+            if u16le_at(image, off + pos + k) // 4096 == 10:
+                count = count + 1
+            k = k + 2
+        pos = pos + block
+    return count
+
+def pe_verify(image: list[int]) -> list[str]:
+    """Every structural rule the image breaks; an empty list means none."""
+    bad: list[str] = []
+    if not pe_headers_ok(image):
+        bad.append("headers: no MZ/PE signature, wrong optional header size, or a truncated section table")
+        return bad
+    n = len(image)
+    pe = u32le_at(image, 0x3C)
+    coff = pe + 4
+    opt = pe + 24
+    nsec = pe_section_count(image)
+    table = opt + 240
+
+    # ---- COFF header
+    if pe % 8 != 0:
+        bad.append("e_lfanew is not 8-byte aligned")
+    if u16le_at(image, coff) != 0x8664:
+        bad.append("Machine is not AMD64 (0x8664)")
+    file_flags = u16le_at(image, coff + 18)
+    if file_flags & 0x0002 == 0:
+        bad.append("Characteristics lacks EXECUTABLE_IMAGE")
+    if file_flags & 0x0020 == 0:
+        bad.append("Characteristics lacks LARGE_ADDRESS_AWARE")
+    if file_flags & 0x2000 != 0:
+        bad.append("Characteristics says DLL")
+
+    # ---- optional header
+    if u16le_at(image, opt) != 0x020B:
+        bad.append("optional header magic is not PE32+ (0x20b)")
+    image_base = pe_u64le_at(image, opt + 24)
+    if image_base % 0x10000 != 0 or image_base < 0x10000:
+        bad.append("ImageBase is not a 64 KiB multiple")
+    if u32le_at(image, opt + 32) != 0x1000:
+        bad.append("SectionAlignment is not 0x1000")
+    if u32le_at(image, opt + 36) != 0x200:
+        bad.append("FileAlignment is not 0x200")
+    if u16le_at(image, opt + 48) < 4:
+        bad.append("MajorSubsystemVersion is below 4")
+    subsystem = u16le_at(image, opt + 68)
+    if subsystem != 2 and subsystem != 3:
+        bad.append("Subsystem is neither GUI (2) nor console (3)")
+    dll_flags = u16le_at(image, opt + 70)
+    if dll_flags & 0x0100 == 0:
+        bad.append("DllCharacteristics lacks NX_COMPAT")
+    if u32le_at(image, opt + 108) != 16:
+        bad.append("NumberOfRvaAndSizes is not 16")
+    if pe_u64le_at(image, opt + 80) > pe_u64le_at(image, opt + 72):
+        bad.append("stack commit exceeds stack reserve")
+    if pe_u64le_at(image, opt + 96) > pe_u64le_at(image, opt + 88):
+        bad.append("heap commit exceeds heap reserve")
+    headers_size = u32le_at(image, opt + 60)
+    if headers_size != pe_align(table + 40 * nsec, 0x200):
+        bad.append("SizeOfHeaders is not the section table end rounded up to FileAlignment")
+    image_size = u32le_at(image, opt + 56)
+
+    # ---- section table
+    next_rva = pe_align(headers_size, 0x1000)
+    next_ptr = headers_size
+    code_sum = 0
+    data_sum = 0
+    i = 0
+    while i < nsec:
+        h = pe_section_header_offset(image, i)
+        name = pe_section_name(image, i)
+        vsize = u32le_at(image, h + 8)
+        va = u32le_at(image, h + 12)
+        raw = u32le_at(image, h + 16)
+        ptr = u32le_at(image, h + 20)
+        flags = u32le_at(image, h + 36)
+        if vsize == 0:
+            bad.append(name + ": VirtualSize is 0")
+        if va % 0x1000 != 0:
+            bad.append(name + ": VirtualAddress is not page aligned")
+        if va != next_rva:
+            bad.append(name + ": VirtualAddress " + pe_hex(va) + " does not follow the previous section (" + pe_hex(next_rva) + ")")
+        if raw % 0x200 != 0:
+            bad.append(name + ": SizeOfRawData is not a FileAlignment multiple")
+        if raw != 0:
+            if ptr % 0x200 != 0:
+                bad.append(name + ": PointerToRawData is not a FileAlignment multiple")
+            if ptr != next_ptr:
+                bad.append(name + ": PointerToRawData " + pe_hex(ptr) + " does not follow the previous raw data (" + pe_hex(next_ptr) + ")")
+            if ptr + raw > n:
+                bad.append(name + ": raw data runs past the end of the file")
+            if raw >= vsize + 0x200:
+                bad.append(name + ": SizeOfRawData is more than VirtualSize rounded up")
+        else:
+            if ptr != 0:
+                bad.append(name + ": PointerToRawData is set for a section without raw data")
+        if flags & 0x40000000 == 0:
+            bad.append(name + ": section is not readable")
+        if flags & 0x20000000 != 0 and flags & 0x80000000 != 0:
+            bad.append(name + ": section is both writable and executable")
+        if flags & 0x00000020 != 0:
+            code_sum = code_sum + raw
+        else:
+            data_sum = data_sum + raw
+        if flags & 0x00000080 != 0 and raw != 0:
+            bad.append(name + ": flagged as uninitialised data but has raw data")
+        next_rva = pe_align(va + vsize, 0x1000)
+        next_ptr = next_ptr + raw
+        i = i + 1
+    if image_size != next_rva:
+        bad.append("SizeOfImage " + pe_hex(image_size) + " is not the end of the last section (" + pe_hex(next_rva) + ")")
+    if n != next_ptr:
+        bad.append("file length " + pe_hex(n) + " is not the end of the last raw data (" + pe_hex(next_ptr) + ")")
+    if u32le_at(image, opt + 4) != code_sum:
+        bad.append("SizeOfCode is not the sum of the code sections' raw sizes")
+    if u32le_at(image, opt + 8) != data_sum:
+        bad.append("SizeOfInitializedData is not the sum of the data sections' raw sizes")
+    if u32le_at(image, opt + 20) != u32le_at(image, pe_section_header_offset(image, 0) + 12):
+        bad.append("BaseOfCode is not the first section")
+    if len(bad) != 0:
+        # The table readers below need a sane section table.
+        return bad
+
+    pe_verify_tables(image, bad)
+    return bad
+
+def pe_verify_tables(image: list[int], bad: list[str]) -> None:
+    """Second half of pe_verify (entry point, checksum, imports, base
+    relocations); needs a section table that already passed the first half.
+    Appends to `bad`."""
+    pe = u32le_at(image, 0x3C)
+    opt = pe + 24
+    nsec = pe_section_count(image)
+    file_flags = u16le_at(image, pe + 4 + 18)
+    dll_flags = u16le_at(image, opt + 70)
+    image_base = pe_u64le_at(image, opt + 24)
+    image_size = u32le_at(image, opt + 56)
+
+    # ---- entry point: inside file-backed bytes of an executable section
+    entry = u32le_at(image, opt + 16)
+    entry_ok = False
+    i = 0
+    while i < nsec:
+        h = pe_section_header_offset(image, i)
+        va = u32le_at(image, h + 12)
+        raw = u32le_at(image, h + 16)
+        flags = u32le_at(image, h + 36)
+        if entry >= va and entry < va + raw and flags & 0x20000000 != 0:
+            entry_ok = True
+        i = i + 1
+    if not entry_ok:
+        bad.append("AddressOfEntryPoint is not inside an executable section's raw data")
+
+    # ---- checksum
+    if u32le_at(image, opt + 64) != pe_checksum(image):
+        bad.append("CheckSum does not match the file")
+
+    # ---- imports
+    import_rva = pe_dir_rva(image, 1)
+    import_size = pe_dir_size(image, 1)
+    iat_rva = pe_dir_rva(image, 12)
+    iat_size = pe_dir_size(image, 12)
+    if import_size == 0:
+        if iat_size != 0:
+            bad.append("an IAT directory without an import directory")
+    else:
+        if import_size % 20 != 0:
+            bad.append("import directory size is not a multiple of 20")
+        if pe_rva_to_offset(image, import_rva, import_size) < 0:
+            bad.append("import directory is not inside a section")
+            return
+        ndesc = import_size // 20 - 1
+        last = pe_rva_to_offset(image, import_rva + 20 * ndesc, 20)
+        k = 0
+        while k < 20:
+            if image[last + k] != 0:
+                bad.append("import directory is not terminated by an all-zero descriptor")
+                k = 20
+            k = k + 1
+        slots = 0
+        dnum = 0
+        while dnum < ndesc:
+            d = pe_rva_to_offset(image, import_rva + 20 * dnum, 20)
+            ilt = u32le_at(image, d)
+            name_rva = u32le_at(image, d + 12)
+            iat = u32le_at(image, d + 16)
+            dll = pe_read_name(image, name_rva)
+            if dll == "":
+                bad.append("import descriptor " + str(dnum) + ": DLL name is missing or not printable")
+            if ilt == 0 or iat == 0:
+                bad.append(dll + ": import descriptor without a lookup or address table")
+                return
+            if ilt % 8 != 0 or iat % 8 != 0:
+                bad.append(dll + ": import tables are not 8-byte aligned")
+            k = 0
+            done = False
+            while not done:
+                a = pe_rva_to_offset(image, ilt + 8 * k, 8)
+                b = pe_rva_to_offset(image, iat + 8 * k, 8)
+                if a < 0 or b < 0:
+                    bad.append(dll + ": import table runs out of its section")
+                    return
+                entry_a = pe_u64le_at(image, a)
+                entry_b = pe_u64le_at(image, b)
+                if entry_a != entry_b:
+                    bad.append(dll + ": lookup and address table differ at slot " + str(k))
+                if iat + 8 * k < iat_rva or iat + 8 * k + 8 > iat_rva + iat_size:
+                    bad.append(dll + ": address table slot " + str(k) + " is outside the IAT directory")
+                if entry_a == 0:
+                    done = True
+                else:
+                    if entry_a >= 0x80000000:
+                        bad.append(dll + ": slot " + str(k) + " is an ordinal or has high bits set")
+                    else:
+                        if entry_a % 2 != 0:
+                            bad.append(dll + ": hint/name entry of slot " + str(k) + " is at an odd RVA")
+                        fname = pe_read_name(image, entry_a + 2)
+                        if fname == "":
+                            bad.append(dll + ": slot " + str(k) + " has no printable function name")
+                    slots = slots + 1
+                    k = k + 1
+                    if k > 65536:
+                        bad.append(dll + ": import table is not terminated")
+                        return
+            if k == 0:
+                bad.append(dll + ": imports no function")
+            dnum = dnum + 1
+        if iat_size != 8 * (slots + ndesc):
+            bad.append("IAT directory size is not 8 bytes per import plus one terminator per DLL")
+
+    # ---- base relocations
+    reloc_rva = pe_dir_rva(image, 5)
+    reloc_size = pe_dir_size(image, 5)
+    if dll_flags & 0x0040 != 0:
+        if reloc_size == 0:
+            bad.append("DYNAMIC_BASE is set but there is no base relocation directory")
+        if file_flags & 0x0001 != 0:
+            bad.append("DYNAMIC_BASE is set together with RELOCS_STRIPPED")
+    else:
+        if file_flags & 0x0001 == 0:
+            bad.append("a fixed-base image should set RELOCS_STRIPPED")
+        if reloc_size != 0:
+            bad.append("a fixed-base image has a base relocation directory")
+    if dll_flags & 0x0020 != 0 and dll_flags & 0x0040 == 0:
+        bad.append("HIGH_ENTROPY_VA without DYNAMIC_BASE")
+    if reloc_size != 0:
+        off = pe_rva_to_offset(image, reloc_rva, reloc_size)
+        if off < 0:
+            bad.append("base relocation directory is not inside a section")
+            return
+        pos = 0
+        previous_page = -1
+        while pos < reloc_size:
+            if pos + 8 > reloc_size:
+                bad.append("base relocation block header is truncated")
+                return
+            page = u32le_at(image, off + pos)
+            block = u32le_at(image, off + pos + 4)
+            if block < 8 or block % 4 != 0 or pos + block > reloc_size:
+                bad.append("base relocation block has a bad size")
+                return
+            if page % 0x1000 != 0:
+                bad.append("base relocation block page is not page aligned")
+            if page <= previous_page:
+                bad.append("base relocation blocks are not in ascending page order")
+            previous_page = page
+            k = 8
+            while k < block:
+                item = u16le_at(image, off + pos + k)
+                kind = item // 4096
+                if kind == 10:
+                    slot = page + item % 4096
+                    s = pe_rva_to_offset(image, slot, 8)
+                    if s < 0:
+                        bad.append("relocation slot " + pe_hex(slot) + " is not file-backed")
+                    else:
+                        target = pe_u64le_at(image, s) - image_base
+                        if target < 0 or target >= image_size:
+                            bad.append("relocation slot " + pe_hex(slot) + " does not hold an address inside the image")
+                else:
+                    if item != 0:
+                        bad.append("base relocation entry of an unsupported type " + str(kind))
+                k = k + 2
+            pos = pos + block

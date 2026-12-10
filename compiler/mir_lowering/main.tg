@@ -1,0 +1,870 @@
+"""Tigr MIR lowering — stage 3 self-hosting (task ONO-0123).
+
+Reads a JSON array of AST nodes on stdin (the same format consumed by the
+stage-2 type checker) and writes a JSON MIR (Mid-level Intermediate
+Representation) object to stdout.
+
+Input (stdin): JSON array of AST nodes.  Only FuncDef nodes are lowered;
+  all other top-level nodes are ignored.
+
+Output (stdout): JSON object:
+    {"mir": [<Func>, ...]}
+
+Each Func:
+    {"name": "...", "params": [...], "blocks": [<BasicBlock>, ...]}
+
+Each BasicBlock:
+    {"id": N, "instrs": [<Instr>, ...], "terminator": <Terminator>}
+
+Instruction (always Assign):
+    {"kind": "Assign", "dest": "tmp0", "src": <Src>}
+
+Src kinds:
+    {"kind": "Const",  "value": <value>}
+    {"kind": "Var",    "name": "x"}
+    {"kind": "BinOp",  "op": "+", "left": "tmp0", "right": "tmp1"}
+    {"kind": "Call",   "func": "f", "args": ["tmp0", ...]}
+
+Terminator kinds:
+    {"kind": "Return",   "value": "tmp0"}
+    {"kind": "Jump",     "target": 2}
+    {"kind": "BranchIf", "cond": "tmp0", "then_block": 1, "else_block": 2}
+
+This is stage 3 of the Tigr self-hosting plan (compiler/README.md).
+Exit code: always 0.
+
+SPEC-QUESTION(ONO-0123): The lowering of For loops uses the iter expression
+  result as the numeric limit for the loop variable comparison.  For
+  range(n), this is a Call result, not n directly.  A future revision
+  should extract the range argument when the iter is a range() call.
+"""
+
+import sys
+
+# ---------------------------------------------------------------------------
+# JSON parser (identical to stage-2 type checker)
+# ---------------------------------------------------------------------------
+
+
+class JsonParser:
+    """Minimal recursive-descent JSON parser.
+
+    Handles: null, true, false, strings (with common escapes), integers,
+    floats, arrays, and objects.
+    """
+
+    text: str
+    pos: int
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pos = 0
+
+    def skip_ws(self) -> None:
+        """Skip whitespace characters."""
+        n = len(self.text)
+        while self.pos < n and self.text[self.pos] in " \t\n\r":
+            self.pos += 1
+
+    def parse_string(self) -> str:
+        """Parse a JSON string literal (the opening quote is current)."""
+        self.pos += 1
+        result: str = ""
+        n = len(self.text)
+        while self.pos < n:
+            ch = self.text[self.pos]
+            if ch == '"':
+                self.pos += 1
+                return result
+            elif ch == "\\":
+                self.pos += 1
+                if self.pos < n:
+                    ec = self.text[self.pos]
+                    if ec == '"':
+                        result = result + '"'
+                    elif ec == "\\":
+                        result = result + "\\"
+                    elif ec == "/":
+                        result = result + "/"
+                    elif ec == "n":
+                        result = result + "\n"
+                    elif ec == "r":
+                        result = result + "\r"
+                    elif ec == "t":
+                        result = result + "\t"
+                    elif ec == "b":
+                        result = result + "\x08"
+                    elif ec == "f":
+                        result = result + "\x0c"
+                    elif ec == "u":
+                        self.pos += 4
+                    else:
+                        result = result + ec
+                    self.pos += 1
+            else:
+                result = result + ch
+                self.pos += 1
+        return result
+
+    def parse_number(self) -> object:
+        """Parse a JSON number (integer or float)."""
+        start = self.pos
+        n = len(self.text)
+        if self.pos < n and self.text[self.pos] == "-":
+            self.pos += 1
+        while self.pos < n and self.text[self.pos] in "0123456789":
+            self.pos += 1
+        is_float: bool = False
+        if self.pos < n and self.text[self.pos] == ".":
+            is_float = True
+            self.pos += 1
+            while self.pos < n and self.text[self.pos] in "0123456789":
+                self.pos += 1
+        if self.pos < n and self.text[self.pos] in "eE":
+            is_float = True
+            self.pos += 1
+            if self.pos < n and self.text[self.pos] in "+-":
+                self.pos += 1
+            while self.pos < n and self.text[self.pos] in "0123456789":
+                self.pos += 1
+        num_str = self.text[start:self.pos]
+        if is_float:
+            return float(num_str)
+        return int(num_str)
+
+    def parse_array(self) -> list:
+        """Parse a JSON array (the '[' is current)."""
+        self.pos += 1
+        result: list = []
+        self.skip_ws()
+        n = len(self.text)
+        if self.pos < n and self.text[self.pos] == "]":
+            self.pos += 1
+            return result
+        while self.pos < n:
+            self.skip_ws()
+            val = self.parse_value()
+            result.append(val)
+            self.skip_ws()
+            if self.pos < n and self.text[self.pos] == ",":
+                self.pos += 1
+            elif self.pos < n and self.text[self.pos] == "]":
+                self.pos += 1
+                break
+            else:
+                break
+        return result
+
+    def parse_object(self) -> dict:
+        """Parse a JSON object (the '{' is current)."""
+        self.pos += 1
+        result: dict = {}
+        self.skip_ws()
+        n = len(self.text)
+        if self.pos < n and self.text[self.pos] == "}":
+            self.pos += 1
+            return result
+        while self.pos < n:
+            self.skip_ws()
+            if self.pos >= n:
+                break
+            if self.text[self.pos] != '"':
+                break
+            key = self.parse_string()
+            self.skip_ws()
+            if self.pos < n and self.text[self.pos] == ":":
+                self.pos += 1
+            self.skip_ws()
+            val = self.parse_value()
+            result[key] = val
+            self.skip_ws()
+            if self.pos < n and self.text[self.pos] == ",":
+                self.pos += 1
+            elif self.pos < n and self.text[self.pos] == "}":
+                self.pos += 1
+                break
+            else:
+                break
+        return result
+
+    def parse_value(self) -> object:
+        """Parse a JSON value."""
+        self.skip_ws()
+        n = len(self.text)
+        if self.pos >= n:
+            return None
+        c = self.text[self.pos]
+        if c == '"':
+            return self.parse_string()
+        elif c == "[":
+            return self.parse_array()
+        elif c == "{":
+            return self.parse_object()
+        elif self.text[self.pos:self.pos + 4] == "null":
+            self.pos += 4
+            return None
+        elif self.text[self.pos:self.pos + 4] == "true":
+            self.pos += 4
+            return True
+        elif self.text[self.pos:self.pos + 5] == "false":
+            self.pos += 5
+            return False
+        elif c in "0123456789-":
+            return self.parse_number()
+        else:
+            self.pos += 1
+            return None
+
+
+def parse_json(text: str) -> object:
+    """Parse a JSON string and return the parsed value."""
+    p = JsonParser(text)
+    p.skip_ws()
+    return p.parse_value()
+
+
+# ---------------------------------------------------------------------------
+# JSON encoding helpers
+# ---------------------------------------------------------------------------
+
+
+def json_escape(s: str) -> str:
+    """Escape a string for embedding inside a JSON string literal."""
+    out: str = ""
+    for ch in s:
+        if ch == '"':
+            out = out + '\\"'
+        elif ch == "\\":
+            out = out + "\\\\"
+        elif ch == "\n":
+            out = out + "\\n"
+        elif ch == "\r":
+            out = out + "\\r"
+        elif ch == "\t":
+            out = out + "\\t"
+        else:
+            out = out + ch
+    return out
+
+
+def json_str(s: str) -> str:
+    """Encode s as a JSON string literal."""
+    return '"' + json_escape(s) + '"'
+
+
+def join_items(items: list, sep: str) -> str:
+    """Join a list of strings with sep."""
+    result: str = ""
+    i = 0
+    n = len(items)
+    while i < n:
+        if i > 0:
+            result = result + sep
+        result = result + items[i]
+        i += 1
+    return result
+
+
+def encode_value(v: object) -> str:
+    """Encode a scalar value as a JSON literal."""
+    if v is None:
+        return "null"
+    if type(v) == bool:
+        if v:
+            return "true"
+        return "false"
+    if type(v) == int:
+        return str(v)
+    if type(v) == float:
+        return str(v)
+    if type(v) == str:
+        return json_str(v)
+    return "null"
+
+
+# ---------------------------------------------------------------------------
+# MIR data structures
+# ---------------------------------------------------------------------------
+
+
+class BasicBlock:
+    """A basic block: a sequence of instructions with one terminator.
+
+    id: block index (0 is entry)
+    instrs: list of Assign instruction dicts
+    terminator: terminator dict (Return, Jump, or BranchIf)
+    """
+
+    id: int
+    instrs: list
+    terminator: dict
+
+    def __init__(self, block_id: int) -> None:
+        """Create a new BasicBlock with an empty Return terminator."""
+        self.id = block_id
+        self.instrs = []
+        t: dict = {}
+        t["kind"] = "Return"
+        t["value"] = ""
+        self.terminator = t
+
+
+class Func:
+    """A MIR function: name, params, and a list of BasicBlocks.
+
+    Block 0 is always the entry block.
+    _tmp_counter: counter for fresh temporary names (tmp0, tmp1, ...)
+    _blk_counter: counter for block ids (0 is entry)
+    """
+
+    name: str
+    params: list
+    blocks: list
+    _tmp_counter: int
+    _blk_counter: int
+
+    def __init__(self, name: str, params: list) -> None:
+        """Create a Func with an entry block (id=0)."""
+        self.name = name
+        self.params = params
+        self.blocks = []
+        self._tmp_counter = 0
+        self._blk_counter = 0
+        entry: BasicBlock = BasicBlock(0)
+        self.blocks.append(entry)
+        self._blk_counter = 1
+
+    def fresh_tmp(self) -> str:
+        """Allocate a new unique temporary name."""
+        t: str = "tmp" + str(self._tmp_counter)
+        self._tmp_counter = self._tmp_counter + 1
+        return t
+
+    def new_block(self) -> int:
+        """Allocate a new BasicBlock and return its id."""
+        bid: int = self._blk_counter
+        self._blk_counter = self._blk_counter + 1
+        blk: BasicBlock = BasicBlock(bid)
+        self.blocks.append(blk)
+        return bid
+
+
+# ---------------------------------------------------------------------------
+# MIR instruction builders
+# ---------------------------------------------------------------------------
+
+
+def make_assign(dest: str, src: dict) -> dict:
+    """Build an Assign instruction dict."""
+    instr: dict = {}
+    instr["kind"] = "Assign"
+    instr["dest"] = dest
+    instr["src"] = src
+    return instr
+
+
+def make_const(value: object) -> dict:
+    """Build a Const src dict."""
+    src: dict = {}
+    src["kind"] = "Const"
+    src["value"] = value
+    return src
+
+
+def make_var(name: str) -> dict:
+    """Build a Var src dict."""
+    src: dict = {}
+    src["kind"] = "Var"
+    src["name"] = name
+    return src
+
+
+def make_binop(op: str, left: str, right: str) -> dict:
+    """Build a BinOp src dict (left and right are temp/var names)."""
+    src: dict = {}
+    src["kind"] = "BinOp"
+    src["op"] = op
+    src["left"] = left
+    src["right"] = right
+    return src
+
+
+def make_call(func_name: str, args: list) -> dict:
+    """Build a Call src dict (args is a list of temp/var name strings)."""
+    src: dict = {}
+    src["kind"] = "Call"
+    src["func"] = func_name
+    src["args"] = args
+    return src
+
+
+# ---------------------------------------------------------------------------
+# Expression lowering
+# ---------------------------------------------------------------------------
+
+
+def lower_expr(func: Func, cur: int, node: object) -> str:
+    """Lower an expression node into instructions in the current block.
+
+    Parameters:
+        func: the Func being built
+        cur:  index of the current BasicBlock in func.blocks
+        node: AST expression node (dict or None)
+
+    Returns:
+        The name of a fresh temporary that holds the expression result.
+    """
+    if node is None:
+        tmp: str = func.fresh_tmp()
+        func.blocks[cur].instrs.append(make_assign(tmp, make_const(0)))
+        return tmp
+
+    if type(node) != dict:
+        tmp2: str = func.fresh_tmp()
+        func.blocks[cur].instrs.append(make_assign(tmp2, make_const(0)))
+        return tmp2
+
+    k: str = node.get("kind", "")
+    if k == "":
+        k = node.get("type", "")
+
+    # Numeric / string / bool literals
+    if k in ("Const", "Int", "Float", "Bool", "Str", "FStr", "None_"):
+        v = node.get("value", 0)
+        tmp3: str = func.fresh_tmp()
+        func.blocks[cur].instrs.append(make_assign(tmp3, make_const(v)))
+        return tmp3
+
+    # Variable reference
+    if k in ("Name", "Ident"):
+        name: str = node.get("name", "")
+        tmp4: str = func.fresh_tmp()
+        func.blocks[cur].instrs.append(make_assign(tmp4, make_var(name)))
+        return tmp4
+
+    # Binary operation
+    if k in ("BinOp", "BinaryOp"):
+        op: str = node.get("op", "+")
+        left_node = node.get("left")
+        right_node = node.get("right")
+        tmp_l: str = lower_expr(func, cur, left_node)
+        tmp_r: str = lower_expr(func, cur, right_node)
+        tmp5: str = func.fresh_tmp()
+        func.blocks[cur].instrs.append(make_assign(tmp5, make_binop(op, tmp_l, tmp_r)))
+        return tmp5
+
+    # Function call
+    if k == "Call":
+        func_node = node.get("func")
+        fname: str = ""
+        if type(func_node) == str:
+            fname = func_node
+        elif type(func_node) == dict:
+            fname = func_node.get("name", "")
+        args_node = node.get("args")
+        arg_tmps: list = []
+        if type(args_node) == list:
+            ai: int = 0
+            while ai < len(args_node):
+                at: str = lower_expr(func, cur, args_node[ai])
+                arg_tmps.append(at)
+                ai = ai + 1
+        tmp6: str = func.fresh_tmp()
+        func.blocks[cur].instrs.append(make_assign(tmp6, make_call(fname, arg_tmps)))
+        return tmp6
+
+    # Fallback: emit Const(0) placeholder for unrecognised expressions
+    tmp7: str = func.fresh_tmp()
+    func.blocks[cur].instrs.append(make_assign(tmp7, make_const(0)))
+    return tmp7
+
+
+# ---------------------------------------------------------------------------
+# Statement lowering
+# ---------------------------------------------------------------------------
+
+
+def lower_stmt(func: Func, cur: int, node: object) -> int:
+    """Lower a statement node into instructions.
+
+    Parameters:
+        func: the Func being built
+        cur:  current block index
+
+    Returns:
+        The new current block index (may change for If/For/While).
+    """
+    if node is None:
+        return cur
+    if type(node) != dict:
+        return cur
+
+    k: str = node.get("kind", "")
+    if k == "":
+        k = node.get("type", "")
+
+    # Assign / annotated assign
+    if k in ("Assign", "AnnAssign"):
+        value_node = node.get("value")
+        tmp: str = lower_expr(func, cur, value_node)
+        # Bind the target name
+        targets = node.get("targets")
+        if type(targets) == list and len(targets) > 0:
+            t0 = targets[0]
+            tname: str = ""
+            if type(t0) == dict:
+                tname = t0.get("name", "")
+            elif type(t0) == str:
+                tname = t0
+            if tname != "":
+                func.blocks[cur].instrs.append(make_assign(tname, make_var(tmp)))
+        else:
+            # Sparse format: target is a plain string
+            target_str = node.get("target", "")
+            if type(target_str) == str and target_str != "":
+                func.blocks[cur].instrs.append(make_assign(target_str, make_var(tmp)))
+        return cur
+
+    # Augmented assign: lower RHS, skip re-binding
+    if k == "AugAssign":
+        rhs = node.get("value")
+        lower_expr(func, cur, rhs)
+        return cur
+
+    # Return
+    if k == "Return":
+        val_node = node.get("value")
+        if val_node is not None:
+            ret_tmp: str = lower_expr(func, cur, val_node)
+            term: dict = {}
+            term["kind"] = "Return"
+            term["value"] = ret_tmp
+            func.blocks[cur].terminator = term
+        else:
+            term2: dict = {}
+            term2["kind"] = "Return"
+            term2["value"] = ""
+            func.blocks[cur].terminator = term2
+        return cur
+
+    # Expr statement: lower expression, discard result
+    if k == "Expr":
+        expr_node = node.get("value")
+        if expr_node is not None:
+            lower_expr(func, cur, expr_node)
+        return cur
+
+    # If statement: allocate then/else/merge blocks
+    if k == "If":
+        test_node = node.get("test")
+        body_stmts = node.get("body")
+        orelse_stmts = node.get("orelse")
+        # Lower the test condition
+        cond: str = lower_expr(func, cur, test_node)
+        # Allocate three new blocks
+        then_id: int = func.new_block()
+        else_id: int = func.new_block()
+        merge_id: int = func.new_block()
+        # Set BranchIf terminator on current block
+        bi_term: dict = {}
+        bi_term["kind"] = "BranchIf"
+        bi_term["cond"] = cond
+        bi_term["then_block"] = then_id
+        bi_term["else_block"] = else_id
+        func.blocks[cur].terminator = bi_term
+        # Lower then-body
+        then_cur: int = then_id
+        if type(body_stmts) == list:
+            ti: int = 0
+            while ti < len(body_stmts):
+                then_cur = lower_stmt(func, then_cur, body_stmts[ti])
+                ti = ti + 1
+        # Jump from end of then to merge
+        then_jump: dict = {}
+        then_jump["kind"] = "Jump"
+        then_jump["target"] = merge_id
+        func.blocks[then_cur].terminator = then_jump
+        # Lower else-body
+        else_cur: int = else_id
+        if type(orelse_stmts) == list:
+            ei: int = 0
+            while ei < len(orelse_stmts):
+                else_cur = lower_stmt(func, else_cur, orelse_stmts[ei])
+                ei = ei + 1
+        # Jump from end of else to merge
+        else_jump: dict = {}
+        else_jump["kind"] = "Jump"
+        else_jump["target"] = merge_id
+        func.blocks[else_cur].terminator = else_jump
+        # Continue from merge block
+        return merge_id
+
+    # For loop: allocate header/body/exit blocks
+    if k == "For":
+        # Determine loop variable name
+        loop_var_node = node.get("target", "")
+        loop_var: str = ""
+        if type(loop_var_node) == str:
+            loop_var = loop_var_node
+        elif type(loop_var_node) == dict:
+            loop_var = loop_var_node.get("name", "_")
+        if loop_var == "":
+            loop_var = "_"
+        # Lower the iterable expression into the pre-loop block (cur)
+        iter_node = node.get("iter")
+        limit_tmp: str = lower_expr(func, cur, iter_node)
+        # Allocate header, body, exit blocks
+        header_id: int = func.new_block()
+        body_id: int = func.new_block()
+        exit_id: int = func.new_block()
+        # Pre-loop block: init loop_var = 0, Jump → header
+        init_tmp: str = func.fresh_tmp()
+        func.blocks[cur].instrs.append(make_assign(init_tmp, make_const(0)))
+        func.blocks[cur].instrs.append(make_assign(loop_var, make_var(init_tmp)))
+        pre_jump: dict = {}
+        pre_jump["kind"] = "Jump"
+        pre_jump["target"] = header_id
+        func.blocks[cur].terminator = pre_jump
+        # Header block: cond = loop_var < limit, BranchIf
+        cond_tmp: str = func.fresh_tmp()
+        func.blocks[header_id].instrs.append(
+            make_assign(cond_tmp, make_binop("<", loop_var, limit_tmp))
+        )
+        hdr_term: dict = {}
+        hdr_term["kind"] = "BranchIf"
+        hdr_term["cond"] = cond_tmp
+        hdr_term["then_block"] = body_id
+        hdr_term["else_block"] = exit_id
+        func.blocks[header_id].terminator = hdr_term
+        # Body block: lower body statements, increment loop_var, Jump → header
+        body_stmts2 = node.get("body")
+        body_cur: int = body_id
+        if type(body_stmts2) == list:
+            bi2: int = 0
+            while bi2 < len(body_stmts2):
+                body_cur = lower_stmt(func, body_cur, body_stmts2[bi2])
+                bi2 = bi2 + 1
+        one_tmp: str = func.fresh_tmp()
+        func.blocks[body_cur].instrs.append(make_assign(one_tmp, make_const(1)))
+        inc_tmp: str = func.fresh_tmp()
+        func.blocks[body_cur].instrs.append(
+            make_assign(inc_tmp, make_binop("+", loop_var, one_tmp))
+        )
+        func.blocks[body_cur].instrs.append(make_assign(loop_var, make_var(inc_tmp)))
+        body_back: dict = {}
+        body_back["kind"] = "Jump"
+        body_back["target"] = header_id
+        func.blocks[body_cur].terminator = body_back
+        # Continue from exit block
+        return exit_id
+
+    # While loop: allocate header/body/exit blocks
+    if k == "While":
+        while_header: int = func.new_block()
+        while_body: int = func.new_block()
+        while_exit: int = func.new_block()
+        # Pre-loop Jump → header
+        wh_pre: dict = {}
+        wh_pre["kind"] = "Jump"
+        wh_pre["target"] = while_header
+        func.blocks[cur].terminator = wh_pre
+        # Header: lower test, BranchIf
+        test_node2 = node.get("test")
+        wh_cond: str = lower_expr(func, while_header, test_node2)
+        wh_term: dict = {}
+        wh_term["kind"] = "BranchIf"
+        wh_term["cond"] = wh_cond
+        wh_term["then_block"] = while_body
+        wh_term["else_block"] = while_exit
+        func.blocks[while_header].terminator = wh_term
+        # Body: lower stmts, Jump → header
+        wbody_stmts = node.get("body")
+        wbody_cur: int = while_body
+        if type(wbody_stmts) == list:
+            wi: int = 0
+            while wi < len(wbody_stmts):
+                wbody_cur = lower_stmt(func, wbody_cur, wbody_stmts[wi])
+                wi = wi + 1
+        wbody_back: dict = {}
+        wbody_back["kind"] = "Jump"
+        wbody_back["target"] = while_header
+        func.blocks[wbody_cur].terminator = wbody_back
+        return while_exit
+
+    # All other statement kinds: skip
+    return cur
+
+
+# ---------------------------------------------------------------------------
+# Function lowering
+# ---------------------------------------------------------------------------
+
+
+def lower_func(func_node: dict) -> Func:
+    """Lower a FuncDef AST node to a MIR Func.
+
+    Parameters:
+        func_node: a FuncDef AST node dict
+
+    Returns:
+        A fully populated Func object.
+    """
+    name: str = func_node.get("name", "")
+    args_node = func_node.get("args")
+    params: list = []
+    if type(args_node) == list:
+        pi: int = 0
+        while pi < len(args_node):
+            a = args_node[pi]
+            if type(a) == str:
+                params.append(a)
+            elif type(a) == dict:
+                params.append(a.get("name", ""))
+            pi = pi + 1
+    func: Func = Func(name, params)
+    cur: int = 0
+    body = func_node.get("body")
+    if type(body) == list:
+        si: int = 0
+        while si < len(body):
+            cur = lower_stmt(func, cur, body[si])
+            si = si + 1
+    return func
+
+
+# ---------------------------------------------------------------------------
+# MIR JSON encoders
+# ---------------------------------------------------------------------------
+
+
+def encode_src(src: dict) -> str:
+    """Encode a Src dict as a JSON object string."""
+    if src is None:
+        return '{"kind": "Const", "value": 0}'
+    k: str = src.get("kind", "")
+    if k == "Const":
+        v = src.get("value", 0)
+        return '{"kind": "Const", "value": ' + encode_value(v) + "}"
+    if k == "Var":
+        name: str = src.get("name", "")
+        return '{"kind": "Var", "name": ' + json_str(name) + "}"
+    if k == "BinOp":
+        op: str = src.get("op", "+")
+        left: str = src.get("left", "")
+        right: str = src.get("right", "")
+        return ('{"kind": "BinOp", "op": ' + json_str(op)
+                + ', "left": ' + json_str(left)
+                + ', "right": ' + json_str(right) + "}")
+    if k == "Call":
+        fname: str = src.get("func", "")
+        args = src.get("args")
+        arg_parts: list = []
+        if type(args) == list:
+            ci: int = 0
+            while ci < len(args):
+                arg_parts.append(json_str(args[ci]))
+                ci = ci + 1
+        return ('{"kind": "Call", "func": ' + json_str(fname)
+                + ', "args": [' + join_items(arg_parts, ", ") + "]}")
+    return '{"kind": "Const", "value": 0}'
+
+
+def encode_instr(instr: dict) -> str:
+    """Encode an Assign instruction as a JSON object string."""
+    dest: str = instr.get("dest", "")
+    src = instr.get("src")
+    return ('{"kind": "Assign", "dest": ' + json_str(dest)
+            + ', "src": ' + encode_src(src) + "}")
+
+
+def encode_term(term: dict) -> str:
+    """Encode a Terminator as a JSON object string."""
+    if term is None:
+        return '{"kind": "Return", "value": ""}'
+    k: str = term.get("kind", "Return")
+    if k == "Return":
+        value: str = term.get("value", "")
+        return '{"kind": "Return", "value": ' + json_str(value) + "}"
+    if k == "Jump":
+        target: int = term.get("target", 0)
+        return '{"kind": "Jump", "target": ' + str(target) + "}"
+    if k == "BranchIf":
+        cond: str = term.get("cond", "")
+        then_b: int = term.get("then_block", 0)
+        else_b: int = term.get("else_block", 0)
+        return ('{"kind": "BranchIf", "cond": ' + json_str(cond)
+                + ', "then_block": ' + str(then_b)
+                + ', "else_block": ' + str(else_b) + "}")
+    return '{"kind": "Return", "value": ""}'
+
+
+def encode_block(blk: BasicBlock) -> str:
+    """Encode a BasicBlock as a JSON object string."""
+    instr_parts: list = []
+    ii: int = 0
+    while ii < len(blk.instrs):
+        instr_parts.append(encode_instr(blk.instrs[ii]))
+        ii = ii + 1
+    return ('{"id": ' + str(blk.id)
+            + ', "instrs": [' + join_items(instr_parts, ", ") + "]"
+            + ', "terminator": ' + encode_term(blk.terminator) + "}")
+
+
+def encode_func_mir(func: Func) -> str:
+    """Encode a Func as a JSON object string."""
+    param_parts: list = []
+    pi2: int = 0
+    while pi2 < len(func.params):
+        param_parts.append(json_str(func.params[pi2]))
+        pi2 = pi2 + 1
+    block_parts: list = []
+    bj: int = 0
+    while bj < len(func.blocks):
+        block_parts.append(encode_block(func.blocks[bj]))
+        bj = bj + 1
+    return ('{"name": ' + json_str(func.name)
+            + ', "params": [' + join_items(param_parts, ", ") + "]"
+            + ', "blocks": [' + join_items(block_parts, ", ") + "]}")
+
+
+# ---------------------------------------------------------------------------
+# Main driver
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    """Read JSON AST from stdin, lower FuncDef nodes to MIR, write JSON to stdout."""
+    text: str = sys.stdin.read()
+    ast_nodes = parse_json(text)
+
+    if type(ast_nodes) != list:
+        print('{"mir": []}')
+        sys.exit(0)
+        return
+
+    funcs: list = []
+    i: int = 0
+    n: int = len(ast_nodes)
+    while i < n:
+        node = ast_nodes[i]
+        if type(node) == dict:
+            k: str = node.get("kind", "")
+            if k == "":
+                k = node.get("type", "")
+            if k == "FuncDef":
+                f: Func = lower_func(node)
+                funcs.append(f)
+        i = i + 1
+
+    func_parts: list = []
+    fi: int = 0
+    while fi < len(funcs):
+        func_parts.append(encode_func_mir(funcs[fi]))
+        fi = fi + 1
+
+    out: str = '{"mir": [' + join_items(func_parts, ", ") + "]}"
+    print(out)
+    sys.exit(0)
+
+
+main()

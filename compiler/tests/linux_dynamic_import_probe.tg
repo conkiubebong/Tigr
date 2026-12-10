@@ -1,0 +1,229 @@
+import fs
+import sys
+from linux_dyn import ElfImports, elf_dyn_finish, elf_dyn_import, elf_dyn_prepare, elf_dyn_slot, elf_dyn_string
+from linux_elf2 import elf_add_bss, elf_add_rdata, elf_bss_rva, elf_emit, elf_layout, elf_new, elf_rdata_rva, elf_text_rva
+from win_x64 import X64Asm, X64_RAX, X64_RCX, X64_RDI, X64_RDX, X64_RSI, X64_RSP, X64_R8, X64_R9, X64_R11
+from win_x64 import X64_CC_NE, X64_CC_E, X64_I_ADD, X64_I_CMP, X64_I_SUB, X64_S_SHL, X64_S_SHR, X64_TEST, X64_CMP
+
+# Dimensions and FFmpeg ABI fields of this pinned oracle fixture.
+PROBE_WIDTH: int = 122
+PROBE_HEIGHT: int = 264
+PROBE_PIXELS: int = PROBE_WIDTH * PROBE_HEIGHT * 3 // 2
+PACKET_DATA: int = 24
+FRAME_LINESIZE: int = 64
+FRAME_DIMENSIONS: int = 104
+FRAME_FORMAT: int = 116
+
+
+def probe_status(a: X64Asm, expected: int, bad: int) -> None:
+    """Branch on a 32-bit C status without assuming the upper return bits."""
+    a.shift_ri(X64_S_SHL, X64_RAX, 32)
+    a.shift_ri(X64_S_SHR, X64_RAX, 32)
+    a.alu_ri(X64_I_CMP, X64_RAX, expected)
+    a.jcc(X64_CC_NE, bad)
+
+
+def probe_decode(a: X64Asm, slots: list[int], packet: int, size: int, pixels: int, bad: int) -> None:
+    """Emit a one-access-unit decode and write tightly packed YUV420P."""
+    # Stack slots 0 and 16 hold AVCodecContext and AVFrame from main.
+    a.call_rip(slots[0])  # av_packet_alloc
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, bad)
+    a.store(X64_RSP, 24, X64_RAX)
+    a.mov_rr(X64_RDI, X64_RAX)
+    a.mov_ri(X64_RSI, size)
+    a.call_rip(slots[1])  # av_new_packet
+    probe_status(a, 0, bad)
+    a.load(X64_RAX, X64_RSP, 24)
+    a.load(X64_RDI, X64_RAX, PACKET_DATA)
+    a.lea_rip(X64_RSI, packet)
+    a.mov_ri(X64_RCX, size)
+    a.rep_movsb()
+    a.load(X64_RDI, X64_RSP, 0)
+    a.load(X64_RSI, X64_RSP, 24)
+    a.call_rip(slots[2])  # avcodec_send_packet
+    probe_status(a, 0, bad)
+    a.load(X64_RDI, X64_RSP, 0)
+    a.mov_ri(X64_RSI, 0)
+    a.call_rip(slots[2])  # flush delayed output for the single access unit
+    probe_status(a, 0, bad)
+    a.load(X64_RDI, X64_RSP, 0)
+    a.load(X64_RSI, X64_RSP, 16)
+    a.call_rip(slots[3])  # avcodec_receive_frame
+    probe_status(a, 0, bad)
+
+    a.load(X64_RDX, X64_RSP, 16)
+    a.load(X64_RAX, X64_RDX, FRAME_DIMENSIONS)
+    a.mov_ri(X64_R11, PROBE_WIDTH + PROBE_HEIGHT * 4294967296)
+    a.alu_rr(X64_CMP, X64_RAX, X64_R11)
+    a.jcc(X64_CC_NE, bad)
+    a.load(X64_RAX, X64_RDX, FRAME_FORMAT)
+    probe_status(a, 0, bad)  # AV_PIX_FMT_YUV420P
+
+    # av_image_copy_to_buffer(dst, size, data, linesize, format, w, h, align)
+    a.lea_rip(X64_RDI, pixels)
+    a.mov_ri(X64_RSI, PROBE_PIXELS)
+    a.lea(X64_RCX, X64_RDX, FRAME_LINESIZE)
+    a.mov_ri(X64_R8, 0)
+    a.mov_ri(X64_R9, PROBE_WIDTH)
+    a.alu_ri(X64_I_SUB, X64_RSP, 16)
+    a.store_imm(X64_RSP, 0, PROBE_HEIGHT)
+    a.store_imm(X64_RSP, 8, 1)
+    a.call_rip(slots[4])
+    a.alu_ri(X64_I_ADD, X64_RSP, 16)
+    probe_status(a, PROBE_PIXELS, bad)
+    a.lea(X64_RDI, X64_RSP, 24)
+    a.call_rip(slots[5])  # av_packet_free
+    a.lea_rip(X64_RSI, pixels)
+    a.mov_ri(X64_RDX, PROBE_PIXELS)
+    a.mov_ri(X64_RDI, 1)
+    a.mov_ri(X64_RAX, 1)
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, PROBE_PIXELS)
+    a.jcc(X64_CC_NE, bad)
+
+
+def probe_import_errors() -> None:
+    """Reject paths and ambiguous global symbol requests before layout."""
+    elf = elf_new()
+    imports = ElfImports()
+    assert elf_dyn_import(elf, imports, "one.so", "example") == 0
+    assert elf_dyn_import(elf, imports, "one.so", "example") == 0
+    assert elf_dyn_import(elf, imports, "two.so", "example") == -1
+    assert elf.error != ""
+    path = elf_new()
+    assert elf_dyn_import(path, ElfImports(), "./one.so", "example") == -1
+    assert path.error != ""
+    token = elf_new()
+    assert elf_dyn_import(token, ElfImports(), "$ORIGIN", "example") == -1
+    assert token.error != ""
+
+
+def main(args: list[str]) -> int:
+    """Generate one ELF probe with FFmpeg functions resolved by the loader."""
+    n: int = len(args)
+    if n < 2:
+        return 2
+    mode: str = args[n - 2]
+    packet: list[int] = []
+    if n >= 3 and args[n - 3] == "decode":
+        mode = "decode"
+        packet = fs.read_bytes(args[n - 2])
+        if len(packet) == 0 or len(packet) > 1048576:
+            return 2
+    elif mode != "normal" and mode != "missing-symbol" and mode != "missing-library":
+        return 2
+    probe_import_errors()
+
+    codec: str = "libavcodec.so.62"
+    codec_symbol: str = "avcodec_version"
+    if mode == "missing-symbol":
+        codec_symbol = "tigr_fixture_missing_avcodec_version"
+    if mode == "missing-library":
+        codec = "libtigr_fixture_missing_codec.so.62"
+    util: str = "libavutil.so.60"
+    elf = elf_new()
+    imports = ElfImports()
+    avcodec_version: int = elf_dyn_import(elf, imports, codec, codec_symbol)
+    avutil_version: int = elf_dyn_import(elf, imports, util, "avutil_version")
+    find_decoder: int = elf_dyn_import(elf, imports, codec, "avcodec_find_decoder")
+    alloc_context: int = elf_dyn_import(elf, imports, codec, "avcodec_alloc_context3")
+    open_context: int = elf_dyn_import(elf, imports, codec, "avcodec_open2")
+    free_context: int = elf_dyn_import(elf, imports, codec, "avcodec_free_context")
+    alloc_frame: int = elf_dyn_import(elf, imports, util, "av_frame_alloc")
+    free_frame: int = elf_dyn_import(elf, imports, util, "av_frame_free")
+    packet_off: int = 0
+    pixels_off: int = 0
+    decode_indices: list[int] = []
+    if mode == "decode":
+        packet_off = elf_add_rdata(elf, packet, 16)
+        pixels_off = elf_add_bss(elf, PROBE_PIXELS, 16)
+        for name in ["av_packet_alloc", "av_new_packet", "avcodec_send_packet", "avcodec_receive_frame"]:
+            decode_indices.append(elf_dyn_import(elf, imports, codec, name))
+        decode_indices.append(elf_dyn_import(elf, imports, util, "av_image_copy_to_buffer"))
+        decode_indices.append(elf_dyn_import(elf, imports, codec, "av_packet_free"))
+
+    message: str = "ELF FFmpeg ABI probe OK\n"
+    bytes: list[int] = []
+    elf_dyn_string(bytes, message)
+    message_off: int = elf_add_rdata(elf, bytes, 1)
+    elf_dyn_prepare(elf, imports)
+    elf_layout(elf, 4096)
+    elf_dyn_finish(elf, imports)
+
+    a = X64Asm(elf_text_rva(elf))
+    bad: int = a.new_label()
+    # The Linux entry stack is 16-byte aligned. Preserve that alignment
+    # before each SysV call and reserve four pointer slots.
+    a.alu_ri(X64_I_SUB, X64_RSP, 32)
+    a.call_rip(elf_dyn_slot(elf, imports, avcodec_version))
+    a.shift_ri(X64_S_SHL, X64_RAX, 32)
+    a.shift_ri(X64_S_SHR, X64_RAX, 48)
+    a.alu_ri(X64_I_CMP, X64_RAX, 62)
+    a.jcc(X64_CC_NE, bad)
+    a.call_rip(elf_dyn_slot(elf, imports, avutil_version))
+    a.shift_ri(X64_S_SHL, X64_RAX, 32)
+    a.shift_ri(X64_S_SHR, X64_RAX, 48)
+    a.alu_ri(X64_I_CMP, X64_RAX, 60)
+    a.jcc(X64_CC_NE, bad)
+
+    a.mov_ri(X64_RDI, 27)  # AV_CODEC_ID_H264
+    a.call_rip(elf_dyn_slot(elf, imports, find_decoder))
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, bad)
+    a.store(X64_RSP, 8, X64_RAX)
+    a.mov_rr(X64_RDI, X64_RAX)
+    a.call_rip(elf_dyn_slot(elf, imports, alloc_context))
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, bad)
+    a.store(X64_RSP, 0, X64_RAX)
+    a.mov_rr(X64_RDI, X64_RAX)
+    a.load(X64_RSI, X64_RSP, 8)
+    a.mov_ri(X64_RDX, 0)
+    a.call_rip(elf_dyn_slot(elf, imports, open_context))
+    probe_status(a, 0, bad)
+
+    a.call_rip(elf_dyn_slot(elf, imports, alloc_frame))
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, bad)
+    a.store(X64_RSP, 16, X64_RAX)
+    if mode == "decode":
+        decode_slots: list[int] = []
+        for index in decode_indices:
+            decode_slots.append(elf_dyn_slot(elf, imports, index))
+        probe_decode(a, decode_slots, elf_rdata_rva(elf, packet_off), len(packet), elf_bss_rva(elf, pixels_off), bad)
+    a.lea(X64_RDI, X64_RSP, 16)
+    a.call_rip(elf_dyn_slot(elf, imports, free_frame))
+    a.load(X64_RAX, X64_RSP, 16)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_NE, bad)
+    a.mov_rr(X64_RDI, X64_RSP)
+    a.call_rip(elf_dyn_slot(elf, imports, free_context))
+    a.load(X64_RAX, X64_RSP, 0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_NE, bad)
+
+    if mode != "decode":
+        a.lea_rip(X64_RSI, elf_rdata_rva(elf, message_off))
+        a.mov_ri(X64_RDX, len(message))
+        a.mov_ri(X64_RDI, 1)
+        a.mov_ri(X64_RAX, 1)  # write(1, message, len)
+        a.syscall()
+    a.mov_ri(X64_RDI, 0)
+    a.mov_ri(X64_RAX, 60)
+    a.syscall()
+    a.bind(bad)
+    a.mov_ri(X64_RDI, 1)
+    a.mov_ri(X64_RAX, 60)
+    a.syscall()
+    a.resolve()
+
+    image: list[int] = elf_emit(elf, a.code, 0)
+    if elf.error != "" or a.error != "":
+        eprint(elf.error + a.error)
+        return 1
+    fs.write_bytes(args[n - 1], image)
+    return 0
+
+
+sys.exit(main(sys.argv))

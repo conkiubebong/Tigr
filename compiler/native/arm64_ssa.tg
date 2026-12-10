@@ -1,0 +1,569 @@
+"""Scalar SSA lowering to AArch64 with deterministic frame slots."""
+
+from arm64_asm import Arm64Asm, ARM64_SP, ARM64_LR, ARM64_XZR
+from arm64_asm import ARM64_EQ, ARM64_NE, ARM64_LO, ARM64_LS, ARM64_LT, ARM64_LE, ARM64_GT, ARM64_GE, ARM64_VS
+from arm64_asm import ARM64_AND, ARM64_OR, ARM64_XOR, ARM64_ORN
+from arm64_asm import ARM64_SHIFT_LSL, ARM64_SHIFT_LSR, ARM64_SHIFT_ASR, ARM64_SHIFT_ROR
+from ssa_ir import SsaFn, SsaBackend, ssa_arg, ssa_op_name
+from ssa_ir import SSA_NOP, SSA_UNDEF, SSA_ARG, SSA_PARAM, SSA_CONST, SSA_SCONST, SSA_GLOAD, SSA_GSTORE, SSA_LOAD, SSA_STORE
+from ssa_ir import SSA_ADD, SSA_SUB, SSA_MUL, SSA_NEG, SSA_NOT, SSA_BNOT, SSA_AND, SSA_OR, SSA_XOR
+from ssa_ir import SSA_DIV, SSA_MOD, SSA_SHL, SSA_SHR, SSA_WSHIFT
+from ssa_ir import SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE
+from ssa_ir import SSA_JUMP, SSA_BR, SSA_RET, SSA_CALL, SSA_WADD64, SSA_WMUL64
+from ssa_ir import SSA_STACKOP, SSA_SO_CCALL, SSA_SO_SIZED, SSA_FBITS, SSA_FWORD, SSA_FCMP
+from win_ffi import win_ffi_split
+from ssa_ir import SSA_NULLCHK, SSA_INSTOF, SSA_CHKU32, SSA_CHKSIGN, SSA_FAIL
+from ssa_verify import SsaVerify, ssa_vf_run, ssa_vf_text
+from win_sized import win_sx_bits, win_sx_signed, win_sx_type_index, win_sx_type_names
+
+ARM64_ARG_REGS: int = 8
+ARM64_MAX_SCALAR_ARGS: int = 256
+
+
+class Arm64Call:
+    """Register and stack assignments for a direct AAPCS64 C call."""
+
+    slot: int
+    result: str
+    floating: list[bool]
+    registers: list[int]
+    stack_offsets: list[int]
+    stack_bytes: int
+
+    def __init__(self, slot: int, signature: str) -> None:
+        """Assign integer and floating arguments to independent register banks."""
+        self.slot = slot
+        self.result = ""
+        self.floating = []
+        self.registers = []
+        self.stack_offsets = []
+        self.stack_bytes = 0
+        if signature == "":
+            return  # Older integer-only MIR declarations have no signature.
+        parts: list[str] = []
+        win_ffi_split(signature, ",", parts)
+        self.result = parts[0]
+        for index in range(1, len(parts)):
+            abi: str = parts[index]
+            self.floating.append(abi == "f64")
+            if abi == "str":
+                self.floating.append(False)
+        integers: int = 0
+        doubles: int = 0
+        for floating in self.floating:
+            register: int = doubles if floating else integers
+            if register >= ARM64_ARG_REGS:
+                self.registers.append(-1)
+                self.stack_offsets.append(self.stack_bytes)
+                self.stack_bytes += 8
+            else:
+                self.registers.append(register)
+                self.stack_offsets.append(-1)
+                if floating:
+                    doubles += 1
+                else:
+                    integers += 1
+        self.stack_bytes = ((self.stack_bytes + 15) // 16) * 16
+
+
+class Arm64Traps:
+    """Image-wide labels for checked SSA operations."""
+
+    overflow: int
+    bounds: int
+    div_zero: int
+    mod_zero: int
+    null_object: int
+    negative_shift: int
+    u32_range: int
+    u64_range: int
+    int_range: int
+    fail: int
+    conversion: list[int]
+
+    def __init__(self, a: Arm64Asm) -> None:
+        """Reserve labels that the executable driver binds to diagnostics."""
+        self.overflow = a.new_label()
+        self.bounds = a.new_label()
+        self.div_zero = a.new_label()
+        self.mod_zero = a.new_label()
+        self.null_object = a.new_label()
+        self.negative_shift = a.new_label()
+        self.u32_range = a.new_label()
+        self.u64_range = a.new_label()
+        self.int_range = a.new_label()
+        self.fail = a.new_label()
+        self.conversion = []
+        for type_name in win_sx_type_names():
+            self.conversion.append(a.new_label())
+
+
+class Arm64Frame:
+    """Local SSA slots and parallel edge-copy scratch below a fixed SP."""
+
+    labels: list[int]
+    size: int
+    out_bytes: int
+    arity_limit: bool
+    edge: int
+    traps: Arm64Traps
+    base: int
+    globals: int
+    strings: list[int]
+    callees: list[int]
+    foreign: SsaBackend
+    calls: list[Arm64Call]
+    error: str
+
+    def __init__(self, a: Arm64Asm, f: SsaFn, base: int, globals: int,
+                 strings: list[int], traps: Arm64Traps, callees: list[int], foreign: SsaBackend, calls: list[Arm64Call]) -> None:
+        """Assign slots for every SSA value and reserve temporary edge slots."""
+        self.labels = []
+        max_args: int = 0
+        foreign_bytes: int = 0
+        for i in range(len(f.op)):
+            if f.op[i] == SSA_CALL:
+                max_args = max(max_args, f.arg_n[i])
+            elif f.op[i] == SSA_STACKOP:
+                site: int = f.imm[i]
+                if foreign.so_kind[site] == SSA_SO_CCALL and foreign.so_n2[site] == 0:
+                    index: int = foreign.so_n1[site]
+                    if index >= 0 and index < len(calls):
+                        foreign_bytes = max(foreign_bytes, calls[index].stack_bytes)
+                        max_args = max(max_args, f.arg_n[i])
+        self.arity_limit = max_args > ARM64_MAX_SCALAR_ARGS or f.arity > ARM64_MAX_SCALAR_ARGS
+        self.out_bytes = max(foreign_bytes, ((max(0, max_args - ARM64_ARG_REGS) * 8 + 15) // 16) * 16)
+        self.edge = self.out_bytes + 16 + len(f.op) * 8
+        max_edge: int = 0
+        for count in f.b_np:
+            max_edge = max(max_edge, count)
+        self.size = ((self.edge + max_edge * 8 + 15) // 16) * 16
+        self.traps = traps
+        self.base = base
+        self.globals = globals
+        self.strings = strings
+        self.callees = callees
+        self.foreign = foreign
+        self.calls = calls
+        self.error = ""
+        for block in range(len(f.b_head)):
+            self.labels.append(a.new_label())
+
+
+def arm64_frame_adjust(a: Arm64Asm, size: int, allocate: bool) -> None:
+    """Adjust SP by a 16-byte-aligned amount without truncating immediates."""
+    remaining: int = size
+    while remaining > 0:
+        part: int = min(remaining, 4080)
+        a.alu_imm(ARM64_SP, ARM64_SP, part, allocate, False)
+        if allocate and size > 4080:
+            a.mem64(ARM64_XZR, ARM64_SP, 0, True)
+        remaining -= part
+
+
+def arm64_lower_ssa(a: Arm64Asm, f: SsaFn, base: int, globals: int,
+                    strings: list[int], traps: Arm64Traps, callees: list[int], foreign: SsaBackend, calls: list[Arm64Call]) -> str:
+    """Emit a verified scalar SSA function or return the reason it was refused.
+
+    Internal scalar calls use x0-x7 and then eight-byte stack slots. Each
+    frame places outgoing arguments below its saved FP/LR and live values.
+    The caller discards the image on any error returned here.
+    """
+    verified: SsaVerify = SsaVerify()
+    if not ssa_vf_run(f, verified):
+        return ssa_vf_text(verified)
+    frame: Arm64Frame = Arm64Frame(a, f, base, globals, strings, traps, callees, foreign, calls)
+    if frame.size > 1048576:
+        return "ARM64 bootstrap stack frame exceeds 1 MiB in " + f.name
+    if frame.arity_limit:
+        return "ARM64 bootstrap supports at most 256 scalar arguments in " + f.name
+    arm64_frame_adjust(a, frame.size, True)
+    a.stack64(29, frame.out_bytes, True)
+    a.stack64(ARM64_LR, frame.out_bytes + 8, True)
+    a.alu_imm(29, ARM64_SP, frame.out_bytes, False, False)
+    for block in f.order:
+        a.bind(frame.labels[block])
+        i: int = f.b_head[block]
+        while i >= 0 and frame.error == "":
+            _emit(a, f, frame, i)
+            i = f.nxt[i]
+        if frame.error != "":
+            return f.name + ": " + frame.error
+    return a.error
+
+
+def _slot(frame: Arm64Frame, value: int) -> int:
+    return frame.out_bytes + 16 + value * 8
+
+
+def _value(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, value: int, register: int) -> None:
+    if f.op[value] == SSA_UNDEF:
+        frame.error = "ARM64 value is undefined"
+        return
+    a.stack64(register, _slot(frame, value), False)
+
+
+def _bits(value: int) -> u64:
+    if value < 0:
+        return u64(value + 9223372036854775807 + 1) | u64(1).wrapping_shl(63)
+    return u64(value)
+
+
+def _compare(op: int) -> int:
+    if op == SSA_EQ:
+        return ARM64_EQ
+    if op == SSA_NE:
+        return ARM64_NE
+    if op == SSA_LT:
+        return ARM64_LT
+    if op == SSA_LE:
+        return ARM64_LE
+    if op == SSA_GT:
+        return ARM64_GT
+    return ARM64_GE
+
+
+def _binary(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int, op: int) -> None:
+    _value(a, f, frame, ssa_arg(f, i, 0), 9)
+    _value(a, f, frame, ssa_arg(f, i, 1), 10)
+    if op == SSA_ADD or op == SSA_SUB or op == SSA_WADD64:
+        a.alu_reg(11, 9, 10, op == SSA_SUB, op != SSA_WADD64)
+        if op != SSA_WADD64:
+            a.branch_if_far(frame.traps.overflow, ARM64_VS)
+    elif op == SSA_MUL or op == SSA_WMUL64:
+        a.mul(11, 9, 10)
+        if op == SSA_MUL:
+            a.mul(12, 9, 10, True)
+            a.asr_imm(13, 11, 63)
+            a.alu_reg(ARM64_XZR, 12, 13, True, True)
+            a.branch_if_far(frame.traps.overflow, ARM64_NE)
+    elif op == SSA_DIV or op == SSA_MOD:
+        _divide(a, frame.traps, op == SSA_MOD)
+    elif op == SSA_SHL or op == SSA_SHR or op == SSA_WSHIFT:
+        _shift(a, frame.traps, op, f.imm[i])
+    elif op == SSA_AND or op == SSA_OR or op == SSA_XOR:
+        opcode: int = ARM64_AND if op == SSA_AND else (ARM64_OR if op == SSA_OR else ARM64_XOR)
+        a.logic_reg(opcode, 11, 9, 10)
+    else:
+        a.alu_reg(ARM64_XZR, 9, 10, True, True)
+        a.cset(11, _compare(op))
+    a.stack64(11, _slot(frame, i), True)
+
+
+def _divide(a: Arm64Asm, traps: Arm64Traps, modulo: bool) -> None:
+    done: int = a.new_label()
+    a.alu_imm(ARM64_XZR, 10, 0, True, True)
+    a.branch_if_far(traps.mod_zero if modulo else traps.div_zero, ARM64_EQ)
+    if not modulo:
+        normal: int = a.new_label()
+        a.alu_imm(ARM64_XZR, 10, 1, False, True)
+        a.branch_if(normal, ARM64_NE)
+        a.alu_reg(11, ARM64_XZR, 9, True, True)
+        a.branch_if_far(traps.overflow, ARM64_VS)
+        a.branch(done)
+        a.bind(normal)
+
+    quotient: int = 12 if modulo else 11
+    remainder: int = 11 if modulo else 12
+    a.sdiv(quotient, 9, 10)
+    # AArch64 wraps INT_MIN / -1 to INT_MIN. MSUB then gives zero for %.
+    a.msub(remainder, quotient, 10, 9)
+    a.alu_imm(ARM64_XZR, remainder, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    a.logic_reg(ARM64_XOR, 13, 10, remainder)
+    a.alu_imm(ARM64_XZR, 13, 0, True, True)
+    a.branch_if(done, ARM64_GE)
+    if modulo:
+        a.alu_reg(11, 11, 10, False, False)
+    else:
+        a.alu_imm(11, 11, 1, True, False)
+    a.bind(done)
+
+
+def _shift(a: Arm64Asm, traps: Arm64Traps, op: int, kind: int) -> None:
+    a.alu_imm(ARM64_XZR, 10, 0, True, True)
+    a.branch_if_far(traps.negative_shift, ARM64_LT)
+    if op == SSA_WSHIFT:
+        a.shift_reg(11, 9, 10, ARM64_SHIFT_LSL if kind % 2 == 0 else ARM64_SHIFT_LSR, kind >= 2)
+        return
+    small: int = a.new_label()
+    a.alu_imm(ARM64_XZR, 10, 64, True, True)
+    a.branch_if(small, ARM64_LT)
+    if op == SSA_SHR:
+        a.mov_u64(10, u64(63))
+        a.bind(small)
+        a.shift_reg(11, 9, 10, ARM64_SHIFT_ASR)
+    else:
+        done: int = a.new_label()
+        a.alu_imm(ARM64_XZR, 9, 0, True, True)
+        a.branch_if_far(traps.overflow, ARM64_NE)
+        a.mov_u64(11, u64(0))
+        a.branch(done)
+        a.bind(small)
+        a.shift_reg(11, 9, 10, ARM64_SHIFT_LSL)
+        a.shift_reg(12, 11, 10, ARM64_SHIFT_ASR)
+        a.alu_reg(ARM64_XZR, 12, 9, True, True)
+        a.branch_if_far(traps.overflow, ARM64_NE)
+        a.bind(done)
+
+
+def _jump(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int) -> None:
+    block: int = f.imm[i]
+    for k in range(f.b_np[block]):
+        if f.bparams[f.b_pat[block] + k] >= 0:
+            value: int = ssa_arg(f, i, k)
+            _value(a, f, frame, value, 9)
+            a.stack64(9, frame.edge + k * 8, True)
+    for k in range(f.b_np[block]):
+        param: int = f.bparams[f.b_pat[block] + k]
+        if param >= 0:
+            a.stack64(9, frame.edge + k * 8, False)
+            a.stack64(9, _slot(frame, param), True)
+    a.branch(frame.labels[block])
+
+
+def _sized_wrapping(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int, operation: str, type_name: str) -> None:
+    if f.arg_n[i] != 2 or win_sx_type_index(type_name) < 0:
+        frame.error = "ARM64 invalid fixed-width operation " + operation
+        return
+    bits: int = win_sx_bits(type_name)
+    signed: bool = win_sx_signed(type_name)
+    _value(a, f, frame, ssa_arg(f, i, 0), 9)
+    _value(a, f, frame, ssa_arg(f, i, 1), 10)
+    if operation == "fx_rotl" or operation == "fx_rotr":
+        if operation == "fx_rotl":
+            a.alu_reg(10, ARM64_XZR, 10, True, False)
+        if bits < 32:
+            # Repeating the narrow value across a word gives it the required
+            # period, including for negative or oversized rotation counts.
+            a.extend(9, bits, False)
+            a.mov_u64(11, u64(0x01010101 if bits == 8 else 0x00010001))
+            a.mul(9, 9, 11)
+        a.shift_reg(9, 9, 10, ARM64_SHIFT_ROR, bits == 64)
+    elif operation == "fx_wmul":
+        a.mul(9, 9, 10)
+    else:
+        a.alu_reg(9, 9, 10, operation == "fx_wsub", False)
+    if bits < 64:
+        a.extend(9, bits, signed)
+    a.stack64(9, _slot(frame, i), True)
+
+
+def _sized_conversion(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int, operation: str, types: str) -> None:
+    target: str = types
+    source: str = "int"
+    split: int = types.find(" ")
+    if split >= 0:
+        target = types[:split]
+        source = types[split + 1:]
+    index: int = win_sx_type_index(target)
+    if f.arg_n[i] != 1 or index < 0 or (source != "int" and source != "bool" and win_sx_type_index(source) < 0):
+        frame.error = "ARM64 invalid fixed-width conversion " + types
+        return
+    bits: int = win_sx_bits(target)
+    signed: bool = win_sx_signed(target)
+    _value(a, f, frame, ssa_arg(f, i, 0), 9)
+    if operation == "fx_from":
+        source_wide_unsigned: bool = source == "u64" or source == "usize"
+        if (signed and source_wide_unsigned) or (not signed and win_sx_signed(source) and bits == 64):
+            a.alu_imm(ARM64_XZR, 9, 0, True, True)
+            a.branch_if_far(frame.traps.conversion[index], ARM64_LT)
+        if bits < 64:
+            a.alu_imm(10, 9, 0, False, False)
+            a.extend(10, bits, signed)
+            a.alu_reg(ARM64_XZR, 9, 10, True, True)
+            a.branch_if_far(frame.traps.conversion[index], ARM64_NE)
+    elif bits < 64:
+        a.extend(9, bits, signed)
+    a.stack64(9, _slot(frame, i), True)
+
+
+def _call_foreign(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int) -> None:
+    table: SsaBackend = frame.foreign
+    site: int = f.imm[i]
+    if table.so_kind[site] != SSA_SO_CCALL or table.so_n2[site] != 0:
+        frame.error = "ARM64 unsupported SSA foreign operation " + table.so_op[site]
+        return
+    index: int = table.so_n1[site]
+    if index < 0 or index >= len(frame.calls):
+        frame.error = "ARM64 missing C call descriptor"
+        return
+    call: Arm64Call = frame.calls[index]
+    argc: int = f.arg_n[i]
+    width: str = table.so_arg[site]
+    typed: bool = call.result != ""
+    if (typed and argc != len(call.registers)) or (not typed and argc > ARM64_ARG_REGS):
+        frame.error = "ARM64 C call arguments do not match the declaration"
+        return
+    if (width == "f64") != (call.result == "f64"):
+        frame.error = "ARM64 C double result does not match the declaration"
+        return
+    if width != "void" and width != "i64" and width != "u64" and width != "bool" and width != "i8" and width != "u8" and width != "i16" and width != "u16" and width != "i32" and width != "u32" and width != "f64":
+        frame.error = "ARM64 unsupported C result " + width
+        return
+    for k in range(argc):
+        register: int = call.registers[k] if typed else k
+        floating: bool = typed and call.floating[k]
+        scratch: int = 9 if floating or register < 0 else register
+        _value(a, f, frame, ssa_arg(f, i, k), scratch)
+        if register < 0:
+            a.stack64(scratch, call.stack_offsets[k], True)
+        elif floating:
+            a.move_double_bits(register, scratch, True)
+    a.address(16, frame.base, call.slot)
+    a.mem64(16, 16, 0, False)
+    a.call_register(16)
+    if width == "f64":
+        a.move_double_bits(0, 0, False)
+    elif width == "void":
+        a.mov_u64(0, u64(0))
+    elif width == "bool":
+        a.extend(0, 8, False)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.cset(0, ARM64_NE)
+    elif width == "i8" or width == "u8" or width == "i16" or width == "u16" or width == "i32" or width == "u32":
+        bits: int = 8 if width.endswith("8") else (16 if width.endswith("16") else 32)
+        a.extend(0, bits, width.startswith("i"))
+    a.stack64(0, _slot(frame, i), True)
+
+
+def _emit(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int) -> None:
+    op: int = f.op[i]
+    if op == SSA_NOP or op == SSA_PARAM or op == SSA_UNDEF:
+        return
+    if op == SSA_CONST:
+        a.mov_u64(9, _bits(f.imm[i]))
+        a.stack64(9, _slot(frame, i), True)
+    elif op == SSA_FBITS or op == SSA_FWORD:
+        _value(a, f, frame, ssa_arg(f, i, 0), 9)
+        a.stack64(9, _slot(frame, i), True)
+    elif op == SSA_FCMP:
+        conditions: list[int] = [ARM64_EQ, ARM64_NE, ARM64_LO, ARM64_LS, ARM64_GT, ARM64_GE]
+        _value(a, f, frame, ssa_arg(f, i, 0), 9)
+        _value(a, f, frame, ssa_arg(f, i, 1), 10)
+        a.move_double_bits(0, 9, True)
+        a.move_double_bits(1, 10, True)
+        a.compare_double(0, 1)
+        a.cset(9, conditions[f.imm[i]])
+        a.stack64(9, _slot(frame, i), True)
+    elif op == SSA_SCONST:
+        a.address(9, frame.base, frame.strings[f.imm[i]])
+        a.stack64(9, _slot(frame, i), True)
+    elif op == SSA_ARG:
+        index: int = f.imm[i]
+        if index < ARM64_ARG_REGS:
+            a.stack64(index, _slot(frame, i), True)
+        else:
+            a.stack64(9, frame.size + (index - ARM64_ARG_REGS) * 8, False)
+            a.stack64(9, _slot(frame, i), True)
+    elif op == SSA_NULLCHK:
+        _value(a, f, frame, ssa_arg(f, i, 0), 9)
+        a.alu_imm(ARM64_XZR, 9, 0, True, True)
+        a.branch_if_far(frame.traps.null_object, ARM64_EQ)
+    elif op == SSA_FAIL:
+        _value(a, f, frame, ssa_arg(f, i, 0), 0)
+        a.branch(frame.traps.fail)
+    elif op == SSA_CHKU32 or op == SSA_CHKSIGN:
+        _value(a, f, frame, ssa_arg(f, i, 0), 9)
+        if op == SSA_CHKU32:
+            a.lsr_imm(9, 9, 32)
+            a.alu_imm(ARM64_XZR, 9, 0, True, True)
+            a.branch_if_far(frame.traps.u32_range, ARM64_NE)
+        else:
+            a.alu_imm(ARM64_XZR, 9, 0, True, True)
+            a.branch_if_far(frame.traps.u64_range if f.imm[i] == 0 else frame.traps.int_range, ARM64_LT)
+    elif op == SSA_INSTOF:
+        _instance_of(a, f, frame, i)
+    elif op == SSA_LOAD or op == SSA_STORE:
+        _value(a, f, frame, ssa_arg(f, i, 0), 9)
+        a.alu_imm(ARM64_XZR, 9, 0, True, True)
+        a.branch_if_far(frame.traps.bounds, ARM64_EQ)
+        if op == SSA_STORE:
+            _value(a, f, frame, ssa_arg(f, i, 1), 10)
+            a.mem64(10, 9, f.imm[i], True)
+        else:
+            a.mem64(10, 9, f.imm[i], False)
+            a.stack64(10, _slot(frame, i), True)
+    elif op == SSA_GLOAD or op == SSA_GSTORE:
+        a.address(10, frame.base, frame.globals + f.imm[i] * 8)
+        if op == SSA_GLOAD:
+            a.mem64(9, 10, 0, False)
+            a.stack64(9, _slot(frame, i), True)
+        else:
+            _value(a, f, frame, ssa_arg(f, i, 0), 9)
+            a.mem64(9, 10, 0, True)
+    elif (op >= SSA_ADD and op <= SSA_SHR) or op == SSA_WADD64 or op == SSA_WMUL64 or op == SSA_WSHIFT or (op >= SSA_EQ and op <= SSA_GE):
+        _binary(a, f, frame, i, op)
+    elif op == SSA_NEG or op == SSA_NOT or op == SSA_BNOT:
+        _value(a, f, frame, ssa_arg(f, i, 0), 9)
+        if op == SSA_NEG:
+            a.alu_reg(9, ARM64_XZR, 9, True, True)
+            a.branch_if_far(frame.traps.overflow, ARM64_VS)
+        elif op == SSA_NOT:
+            a.logic_reg(ARM64_ORN, 9, ARM64_XZR, 9)
+        else:
+            a.alu_imm(ARM64_XZR, 9, 0, True, True)
+            a.cset(9, ARM64_EQ)
+        a.stack64(9, _slot(frame, i), True)
+    elif op == SSA_JUMP:
+        _jump(a, f, frame, i)
+    elif op == SSA_BR:
+        _value(a, f, frame, ssa_arg(f, i, 0), 9)
+        a.alu_imm(ARM64_XZR, 9, 0, True, True)
+        a.branch_if(frame.labels[f.imm[i]], ARM64_NE)
+        a.branch(frame.labels[f.aux[i]])
+    elif op == SSA_CALL:
+        callee: int = f.imm[i]
+        if callee not in frame.callees:
+            frame.error = "ARM64 unsupported call " + f.names[f.aux[i]]
+            return
+        for k in range(f.arg_n[i]):
+            if k < ARM64_ARG_REGS:
+                _value(a, f, frame, ssa_arg(f, i, k), k)
+            else:
+                _value(a, f, frame, ssa_arg(f, i, k), 9)
+                a.stack64(9, (k - ARM64_ARG_REGS) * 8, True)
+        a.branch(callee, True)
+        a.stack64(0, _slot(frame, i), True)
+    elif op == SSA_STACKOP:
+        table: SsaBackend = frame.foreign
+        site: int = f.imm[i]
+        operation: str = table.so_op[site]
+        if table.so_kind[site] == SSA_SO_SIZED and (operation == "fx_rotl" or operation == "fx_rotr" or
+                operation == "fx_wadd" or operation == "fx_wsub" or operation == "fx_wmul"):
+            _sized_wrapping(a, f, frame, i, operation, table.so_arg[site])
+        elif table.so_kind[site] == SSA_SO_SIZED and (operation == "fx_from" or operation == "fx_wrap"):
+            _sized_conversion(a, f, frame, i, operation, table.so_arg[site])
+        elif table.so_kind[site] == SSA_SO_SIZED and operation == "fx_mul" and table.so_arg[site] == "u64":
+            _value(a, f, frame, ssa_arg(f, i, 0), 9)
+            _value(a, f, frame, ssa_arg(f, i, 1), 10)
+            a.umulh(11, 9, 10)
+            a.alu_imm(ARM64_XZR, 11, 0, True, True)
+            a.branch_if_far(frame.traps.overflow, ARM64_NE)
+            a.mul(11, 9, 10)
+            a.stack64(11, _slot(frame, i), True)
+        else:
+            _call_foreign(a, f, frame, i)
+    elif op == SSA_RET:
+        _value(a, f, frame, ssa_arg(f, i, 0), 0)
+        a.stack64(29, frame.out_bytes, False)
+        a.stack64(ARM64_LR, frame.out_bytes + 8, False)
+        arm64_frame_adjust(a, frame.size, False)
+        a.ret()
+    else:
+        frame.error = "ARM64 unsupported SSA operation " + ssa_op_name(op)
+
+
+def _instance_of(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int) -> None:
+    done: int = a.new_label()
+    _value(a, f, frame, ssa_arg(f, i, 0), 9)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    a.mem64(9, 9, 8, False)
+    a.mov_u64(10, u64(f.imm[i]))
+    a.alu_reg(9, 9, 10, True, False)
+    a.mov_u64(10, u64(f.aux[i]))
+    a.alu_reg(ARM64_XZR, 9, 10, True, True)
+    a.cset(9, ARM64_LO)
+    a.bind(done)
+    a.stack64(9, _slot(frame, i), True)

@@ -1,0 +1,1111 @@
+# Command-line driver for the DaoMai toolchain.
+
+import fs
+from pipeline_v2 import Compilation, compile_front, int_to_str
+from installed_modules import installed_module_roots
+from install_module import install_module_main, install_module_usage
+from tool_update import DAOMAI_VERSION, daomai_update_check
+from pipeline_v2 import path_dir, path_join, path_module_name
+# --- ONO-0425: interpreter (tigrc run) ---
+from mir_interp import interp_main
+# --- ONO-0433: in-memory run ---
+from win_memrun import memrun_main
+# --- ONO-0438: modules: messages show a name of another module as written (m.f) ---
+from pipeline_v2 import mod_display
+
+# --- ONO-0431: SSA back end (--backend=ssa, --backend-stats, --ssa-dump=<function>, ...: native/ssa_driver.tg) ---
+from ssa_driver import ssa_is_option
+# --- ONO-0442: the ownership check (pipeline/ownership.tg) ---
+from ownership import OwnOptions, own_compile, OwnershipChecker
+# --- DAOMAI-GRAPH-5: `tigrc graph <input.tg>` (pipeline/graph_extract.tg, pipeline/graph_store.tg) ---
+from graph_extract import extract_module, GraphWriter
+from graph_store import GraphStore, build_store, write_store
+# --- graph-callviz: markdown export (pipeline/graph_markdown.tg, DAOMAI-GRAPH-4), wired into
+# the CLI here for the first time - DAOMAI-GRAPH-5 shipped only the binary store and left this
+# as an explicit follow-up (see this file's own comment below, now resolved). ---
+from graph_markdown import write_markdown_file
+from target_registry import NativeTarget, native_target_index, native_targets, native_host_index
+from host_platform import HOST_WINDOWS_X64, HOST_LINUX_X64
+from __rt_host_platform import host_platform_id
+from build_reporting import BuildReporting
+from compile_driver import BuildInvocation, compile_native_product, tigrc_print_lines
+from project_manifest import FeatureOptions, ProjectPlan, plan_project
+from project_lock import sync_project_lock
+from cli_config import CliConfig, cli_positive_integer
+from build_worker import BuildWorker, worker_pack, worker_unpack
+from __rt_host_environment import host_stdout_accepts_ansi
+
+def tigrc_usage() -> None:
+    print("       daomai build [entry.tg | --manifest-path FILE] [--package NAME] [--debug|--release|--profile NAME]")
+    print("                    [--bin NAME | --example NAME | --test NAME | --bench NAME | --lib[=NAME] | --all-targets]")
+    print("                    [--workspace [--exclude NAME]...] [--jobs N] [--keep-going]")
+    print("                    [--features NAMES] [--all-features] [--no-default-features]")
+    print("                    [--locked] [--offline] [--frozen]")
+    print("                    [--config FILE|KEY=VALUE]...")
+    print("                    [--target TARGET]  (see daomai target list)")
+    print("                    [-o OUTPUT | --target-dir DIR] [--verbose | --quiet]")
+    print("                    [--message-format human|short|json] [--color auto|never|always] [--timings]")
+    print("       daomai target list")
+    print("usage: tigrc <input.tg> -o <output.exe> [--path <dir>]... [--emit-mir <file>] [--emit-drops <file>] [--own-notes] [--strict] [--explain-shared] [--rt-report] [--backend=ssa|stack] [--backend-stats] [--target=windows|linux] [--mem-stats] [--mem-stats-table] [--mem-debug]")
+    print("       tigrc run [--strict] [--explain-shared] [--native] [--path <dir>]... [--mem-stats] [--mem-stats-table] <input.tg> [-- arguments]")
+    print("       daomai run [--manifest-path FILE] [--package NAME] [--bin NAME | --example NAME] [-- arguments]")
+    print("                    [--features NAMES] [--all-features] [--no-default-features]")
+    print("                    [--locked] [--offline] [--frozen]")
+    print("                    [--config FILE|KEY=VALUE]...")
+    print("       tigrc graph [--path <dir>]... <input.tg>")
+
+# --- DAOMAI-GRAPH-5: `tigrc graph <input.tg>` ---
+#
+# Whole-program-only MVP slice of the design doc's `daomai graph` entry point
+# (planning/design/daomai-graph-design-2026-12-06.md, sections 7/8/9, DAOMAI-GRAPH-5): compiles
+# and ownership-checks `<input.tg>` (the same `compile_front` + `OwnershipChecker.check()` seam
+# `compiler/tests/graph_runner.tg`/`graph_store_test.tg` already exercise), extracts the
+# graph with `extract_module` (DAOMAI-GRAPH-1) and transcodes it with `build_store`
+# (DAOMAI-GRAPH-2), then writes `nodes.bin`/`edges.bin`/`strings.bin` under a `Tigr-Graph`
+# directory next to `<input.tg>` (section 4's layout), then renders DAOMAI-GRAPH-4's
+# `write_markdown` over that same store and writes it to `graph.md` in the same directory
+# (graph-callviz: this was the one follow-up DAOMAI-GRAPH-5 explicitly left open - the
+# binary store alone isn't grep-able; the markdown export is the AI-facing artifact the
+# design doc names as primary, section 4). No manifest/splice (DAOMAI-GRAPH-8/9), no
+# server/viewer (DAOMAI-GRAPH-6/7) - this is the "exit after writing files" slice section 9
+# names for this task.
+
+def tigrc_graph_usage() -> None:
+    print("usage: tigrc graph [--path <dir>]... <input.tg>")
+
+def tigrc_graph_ensure_dir(path: str) -> bool:
+    """True when `path` already exists as a directory. There is no directory-creation builtin
+    `tigrc graph` can use yet: `fs` has no `mkdir` (only `write_text`/`write_bytes`/`read_text`/
+    `read_bytes`/`exists`/`remove`/`list_dir`, pipeline_v2.tg's `stdmod_call`/direct `fs.*`
+    cases), and `subprocess` - which could shell out to `cmd /c mkdir` the way `own_driver.tg`
+    does - is accepted as a module name (pipeline_v2.tg's `ok`/`reserved` lists) but has no
+    `run`/`returncode`/`stdout`/`stderr` case in `stdmod_call` or the direct `fs`-style cases,
+    so a self-hosted self-compile of this very file would reject the call ("module subprocess
+    has no method `run` taking 1 argument(s) of these types") even though `tigr run` alone
+    accepts it fine - `tigrc.tg` must stay typecheckable by its OWN front end for the
+    self-hosting fixed point, so this file cannot rely on `subprocess`. Follow-up, once one of
+    these lands: create `path` here instead of requiring the caller to have made it already."""
+    # A trailing separator requires a directory on both native targets.
+    return fs.exists(path + "/")
+
+def tigrc_graph_module_name(path: str) -> str:
+    """The file name of `path`, without its directory or a trailing `.tg` extension - used as
+    `extract_module`'s `module_name` (the label its `IMPORTS` edges name as their source)."""
+    cut: int = 0
+    i: int = 0
+    while i < len(path):
+        if path[i] == "/" or path[i] == "\\":
+            cut = i + 1
+        i += 1
+    base: str = path[cut:len(path)]
+    n: int = len(base)
+    if n > 3 and base[n - 3:n] == ".tg":
+        base = base[0:n - 3]
+    return base
+
+def tigrc_graph_main(args: list[str]) -> int:
+    """`args` is the whole `sys.argv`-shaped command line, `args[1] == "graph"`."""
+    source_path: str = ""
+    paths: list[str] = []
+    n: int = len(args)
+    i: int = 2
+    while i < n:
+        arg: str = args[i]
+        if arg == "--path":
+            if i + 1 >= n:
+                print("tigrc: --path needs a value")
+                return 2
+            paths.append(args[i + 1])
+            i += 2
+        elif len(arg) > 0 and arg[0] == "-":
+            print("tigrc: unknown option " + arg)
+            tigrc_graph_usage()
+            return 2
+        elif source_path != "":
+            print("tigrc: more than one input file: " + source_path + " and " + arg)
+            return 2
+        else:
+            source_path = arg
+            i += 1
+    if source_path == "":
+        tigrc_graph_usage()
+        return 2
+    source_len: int = len(source_path)
+    if source_len <= 3 or source_path[source_len - 3:source_len] != ".tg":
+        print("tigrc: graph expects a Tigr .tg entry file")
+        return 2
+    for folder in installed_module_roots(source_path):
+        if folder not in paths:
+            paths.append(folder)
+    comp: Compilation = compile_front(source_path, paths)
+    if len(comp.errors) > 0:
+        k: int = 0
+        while k < len(comp.errors):
+            print(comp.errors[k])
+            k += 1
+        print("tigrc: " + int_to_str(len(comp.errors)) + " error(s), graph not written")
+        return 1
+    oc: OwnershipChecker = OwnershipChecker()
+    oc.file = source_path
+    oc.default_file = source_path
+    s: int = 0
+    while s < len(comp.loader.sources.names):
+        oc.src_names.append(comp.loader.sources.names[s])
+        oc.src_starts.append(comp.loader.sources.starts[s])
+        s += 1
+    count: int = oc.check(comp.loader.parser.ast, comp.root, comp.checker.info)
+    if count > 0:
+        k = 0
+        while k < len(oc.errors):
+            print(oc.errors[k])
+            k += 1
+        print("tigrc: " + int_to_str(count) + " error(s), graph not written")
+        return 1
+    module_name: str = tigrc_graph_module_name(source_path)
+    gw: GraphWriter = extract_module(comp.loader.parser.ast, comp.checker.info, comp.root, comp.loader.mod_roots[0], module_name)
+    store: GraphStore = build_store(gw)
+    out_dir: str = path_join(path_dir(source_path), "Tigr-Graph")
+    if not tigrc_graph_ensure_dir(out_dir):
+        print("tigrc: graph output must be an existing directory: " + out_dir)
+        return 1
+    nodes_path: str = path_join(out_dir, "nodes.bin")
+    edges_path: str = path_join(out_dir, "edges.bin")
+    strings_path: str = path_join(out_dir, "strings.bin")
+    write_store(store, nodes_path, edges_path, strings_path)
+    md_path: str = path_join(out_dir, "graph.md")
+    write_markdown_file(store, md_path)
+    print("tigrc: graph written to " + out_dir + " (nodes=" + int_to_str(len(store.node_kind)) + " edges=" + int_to_str(len(store.edge_rel)) + ")")
+    return 0
+
+# --- LINUXSSA-07: --target=windows|linux ---
+def tigrc_starts_with(text: str, prefix: str) -> bool:
+    n: int = len(prefix)
+    if len(text) < n:
+        return False
+    return text[0:n] == prefix
+
+
+def tigrc_build_value_options() -> list[str]:
+    """Return build options whose following token belongs to that option."""
+    options: list[str] = ["-o", "--path", "--target", "--target-dir", "--profile", "--emit-mir", "--emit-drops",
+                          "--manifest-path", "--package", "--bin", "--example", "--test", "--bench", "--exclude",
+                          "--features", "-F", "--config", "--message-format", "--color", "--jobs", "-j"]
+    return options
+
+
+def tigrc_build_config(args: list[str]) -> CliConfig:
+    """Load explicit config layers before processing command-line overrides."""
+    config = CliConfig()
+    value_options: list[str] = tigrc_build_value_options()
+    i: int = 2
+    while i < len(args):
+        consumed: int = config.consume(args, i)
+        if consumed > 0:
+            i += consumed
+        else:
+            if args[i] in value_options and i + 1 < len(args) and not tigrc_starts_with(args[i + 1], "-"):
+                i += 1
+            i += 1
+    return config
+
+
+def tigrc_build_reporting(args: list[str], config: CliConfig) -> BuildReporting:
+    """Select the diagnostic stream before validating the remaining build flags."""
+    reporting = BuildReporting()
+    reporting.color = "auto"
+    style: str = ""
+    color: str = ""
+    configured_format: str = config.text("term.message-format")
+    configured_color: str = config.text("term.color")
+    if configured_format != "":
+        reporting.format = configured_format
+    if configured_color != "":
+        reporting.color = configured_color
+    reporting.timings = config.flag("build.timings")
+    value_options: list[str] = tigrc_build_value_options()
+    i: int = 2
+    while i < len(args):
+        arg: str = args[i]
+        format_option: bool = arg == "--message-format" or tigrc_starts_with(arg, "--message-format=")
+        color_option: bool = arg == "--color" or tigrc_starts_with(arg, "--color=")
+        if format_option or color_option:
+            value: str = ""
+            if arg == "--message-format" or arg == "--color":
+                if i + 1 < len(args):
+                    i += 1
+                    value = args[i]
+            elif format_option:
+                value = arg[17:len(arg)]
+            else:
+                value = arg[8:len(arg)]
+            if format_option:
+                if value != "human" and value != "short" and value != "json":
+                    reporting.problem = "daomai build: --message-format expects human, short or json"
+                elif style != "" and style != value:
+                    reporting.problem = "daomai build: conflicting --message-format values"
+                else:
+                    style = value
+                    reporting.format = value
+            elif value != "never" and value != "always" and value != "auto":
+                reporting.problem = "daomai build: --color expects auto, never or always"
+            elif color != "" and color != value:
+                reporting.problem = "daomai build: conflicting --color values"
+            else:
+                color = value
+                reporting.color = value
+        elif arg in value_options and i + 1 < len(args) and not tigrc_starts_with(args[i + 1], "-"):
+            i += 1
+        i += 1
+    if reporting.format == "json" and reporting.color == "always":
+        reporting.problem = "daomai build: --color always is incompatible with JSON diagnostics"
+    if reporting.color == "auto":
+        reporting.color = "always" if reporting.format != "json" and host_stdout_accepts_ansi() else "never"
+    return reporting
+
+
+class ProjectOptions:
+    """Read manifest, package and product selectors before the application arguments."""
+
+    manifest_path: str
+    package_name: str
+    product_kind: str
+    product_name: str
+    workspace: bool
+    excludes: list[str]
+    keep_going: bool
+    features: FeatureOptions
+    locked: bool
+    offline: bool
+    problem: str
+
+    def __init__(self) -> None:
+        self.manifest_path = ""
+        self.package_name = ""
+        self.product_kind = "bin"
+        self.product_name = ""
+        self.workspace = False
+        self.excludes = []
+        self.keep_going = False
+        self.features = FeatureOptions()
+        self.locked = False
+        self.offline = False
+        self.problem = ""
+
+    def consume(self, args: list[str], i: int) -> int:
+        """Return the number of tokens consumed, or zero for other options."""
+        arg: str = args[i]
+        equals: int = arg.find("=")
+        name: str = arg[0:equals] if equals >= 0 else arg
+        if arg == "--all-targets":
+            if self.product_name != "" or (self.product_kind != "bin" and self.product_kind != "all"):
+                self.problem = "conflicting product selectors"
+            self.product_kind = "all"
+            return 1
+        if name == "--lib":
+            lib_name: str = arg[6:len(arg)] if equals >= 0 else ""
+            if equals >= 0 and lib_name == "":
+                self.problem = "--lib= requires a library name"
+            elif (self.product_kind != "bin" or self.product_name != "") and (self.product_kind != "lib" or self.product_name != lib_name):
+                self.problem = "conflicting product selectors"
+            self.product_kind = "lib"
+            self.product_name = lib_name
+            return 1
+        if arg == "--locked" or arg == "--offline" or arg == "--frozen":
+            self.locked = self.locked or arg == "--locked" or arg == "--frozen"
+            self.offline = self.offline or arg == "--offline" or arg == "--frozen"
+            return 1
+        if arg == "--all-features":
+            self.features.all = True
+            return 1
+        if arg == "--no-default-features":
+            self.features.defaults = False
+            return 1
+        if arg == "--workspace" or arg == "--keep-going":
+            if arg == "--workspace":
+                self.workspace = True
+            else:
+                self.keep_going = True
+            return 1
+        selectors: list[str] = ["--manifest-path", "--package", "--bin", "--example", "--test", "--bench", "--exclude", "--features", "-F"]
+        if name not in selectors:
+            return 0
+        used: int = 1
+        value: str = ""
+        if arg != name:
+            value = arg[len(name) + 1:len(arg)]
+        elif i + 1 < len(args):
+            candidate: str = args[i + 1]
+            if not tigrc_starts_with(candidate, "-"):
+                value = candidate
+                used = 2
+        if value == "":
+            self.problem = name + " needs a value"
+        elif name == "--manifest-path":
+            if self.manifest_path != "" and self.manifest_path != value:
+                self.problem = "conflicting --manifest-path values"
+            self.manifest_path = value
+        elif name == "--package":
+            if self.package_name != "" and self.package_name != value:
+                self.problem = "conflicting --package values"
+            self.package_name = value
+        elif name == "--exclude":
+            if value not in self.excludes:
+                self.excludes.append(value)
+        elif name == "--features" or name == "-F":
+            names: list[str] = value.replace(",", " ").replace("\t", " ").split(" ")
+            valid: bool = False
+            for feature in names:
+                if feature != "":
+                    valid = True
+                    if feature not in self.features.names:
+                        self.features.names.append(feature)
+            if not valid:
+                self.problem = name + " needs at least one feature"
+        else:
+            kind: str = name[2:len(name)]
+            if (self.product_name != "" or self.product_kind != "bin") and (self.product_name != value or self.product_kind != kind):
+                self.problem = "conflicting product selectors"
+            self.product_kind = kind
+            self.product_name = value
+        return used
+
+    def selected(self) -> bool:
+        """Return whether the command requests a manifest, package or named product."""
+        return self.manifest_path != "" or self.package_name != "" or self.product_name != "" or self.product_kind != "bin" or self.workspace or len(self.excludes) > 0 or self.features.selected() or self.locked or self.offline
+
+
+def tigrc_run_project_args(args: list[str], project: ProjectOptions, native_linux: bool) -> list[str]:
+    """Resolve project-mode run into the existing source-mode VM command."""
+    out: list[str] = [args[0], args[1]]
+    config = CliConfig()
+    i: int = 2
+    while i < len(args):
+        arg: str = args[i]
+        if arg == "--":
+            break
+        if arg != "" and arg[0] != "-":
+            if project.selected():
+                project.problem = "project selection cannot be combined with a source file; use -- before application arguments"
+            tigrc_run_config_args(out, config)
+            while i < len(args):
+                out.append(args[i])
+                i += 1
+            return out
+        config_used: int = config.consume(args, i)
+        if config_used > 0:
+            if config.problem != "":
+                project.problem = config.problem
+                return out
+            i += config_used
+            continue
+        consumed: int = project.consume(args, i)
+        if project.problem != "":
+            return out
+        if project.workspace or len(project.excludes) > 0 or project.keep_going:
+            project.problem = "--workspace, --exclude and --keep-going are build options"
+            return out
+        if project.product_kind != "bin" and project.product_kind != "example":
+            project.problem = "--all-targets is a build selector" if project.product_kind == "all" else "--" + project.product_kind + " is a build selector"
+            return out
+        if consumed == 0:
+            out.append(arg)
+            consumed = 1
+            if arg == "--path" and i + 1 < len(args):
+                out.append(args[i + 1])
+                consumed = 2
+        i += consumed
+    project.offline = project.offline or config.flag("run.offline")
+    project.locked = project.locked or config.flag("run.locked")
+    plan: ProjectPlan = plan_project(project.manifest_path, project.package_name, project.product_kind,
+                                     project.product_name, False, project.excludes, False, project.features, project.offline)
+    project.problem = plan.problem
+    if project.problem == "":
+        tigrc_run_config_args(out, config)
+        project.problem = sync_project_lock(plan.lock_path, plan.lock_text, project.locked, native_linux)
+    if project.problem == "":
+        for folder in plan.entries[0].module_paths:
+            out.append("--path")
+            out.append(folder)
+        out.append(plan.entries[0].source)
+        while i < len(args):
+            out.append(args[i])
+            i += 1
+    return out
+
+
+def tigrc_run_config_args(args: list[str], config: CliConfig) -> None:
+    """Apply run configuration ahead of the VM source path."""
+    folder: str = config.text("run.path")
+    if folder != "":
+        args.append("--path")
+        args.append(folder)
+    if config.flag("run.strict"):
+        args.append("--strict")
+
+# --- ONO-0442: `tigrc run --strict ...` ---
+def tigrc_strict_run(args: list[str]) -> list[str]:
+    """`args` of a `tigrc run` without `--strict` (a copy). With `--strict` (anywhere
+    before the input file) the program is first type- and ownership-checked as a build
+    would be; when that fails the errors are printed and the result is empty."""
+    out: list[str] = []
+    strict: bool = False
+    explain: bool = False  # ONO-0457
+    source_path: str = ""
+    source_index: int = -2
+    paths: list[str] = []
+    n: int = len(args)
+    i: int = 0
+    while i < n:
+        arg: str = args[i]
+        if source_path == "" and i > 1 and arg == "--strict":
+            strict = True
+        elif source_path == "" and i > 1 and arg == "--explain-shared":  # ONO-0457
+            explain = True
+        elif i == source_index + 1 and arg == "--":
+            # Only the first separator immediately after the source belongs to the driver.
+            pass
+        else:
+            if source_path == "" and i > 1 and arg != "" and arg[0] != "-":
+                for folder in installed_module_roots(arg):
+                    if folder not in paths:
+                        paths.append(folder)
+                        out.append("--path")
+                        out.append(folder)
+            out.append(arg)
+            if source_path == "" and i > 1:
+                if arg == "--path" and i + 1 < n:
+                    paths.append(args[i + 1])
+                    out.append(args[i + 1])
+                    i += 1
+                elif len(arg) > 0 and arg[0] != "-":
+                    source_path = arg
+                    source_index = i
+        i += 1
+    if (not strict and not explain) or source_path == "":
+        return out
+    opts: OwnOptions = OwnOptions()
+    opts.lower = False
+    opts.strict = strict  # ONO-0457
+    opts.explain = explain
+    comp: Compilation = own_compile(source_path, paths, opts)
+    tigrc_print_lines(opts.explain_lines)  # ONO-0457
+    failed: int = len(comp.errors)
+    if failed == 0:
+        return out
+    k: int = 0
+    while k < failed:
+        print(comp.errors[k])
+        k += 1
+    print("tigrc: " + int_to_str(failed) + " error(s), not run")
+    empty: list[str] = []
+    return empty
+
+# --- ONO-0467: --mem-stats ---
+def tigrc_run_has_mem_stats(args: list[str]) -> bool:
+    """True when --mem-stats or --mem-stats-table comes before the input file of a `tigrc run`."""
+    i: int = 2
+    while i < len(args):
+        arg: str = args[i]
+        if arg == "--mem-stats" or arg == "--mem-stats-table":
+            return True
+        if arg == "--path":
+            i += 1
+        elif len(arg) == 0 or arg[0] != "-":
+            return False
+        i += 1
+    return False
+# --- end ONO-0467 ---
+
+def tigrc_main(args: list[str], host: int) -> int:
+    """Dispatch a command using the platform embedded in this compiler."""
+    posix_host: bool = host != HOST_WINDOWS_X64
+    if len(args) == 2 and args[1] == "--version":
+        print("DaoMai " + DAOMAI_VERSION)
+        return 0
+    if len(args) > 1 and args[1] == "update":
+        if len(args) > 3 or (len(args) == 3 and args[2] != "--check"):
+            eprint("usage: daomai update [--check]")
+            return 2
+        if host == HOST_WINDOWS_X64 or host == HOST_LINUX_X64:
+            return daomai_update_check(host == HOST_WINDOWS_X64)
+        eprint("daomai update: check for updates with GitHub Releases on this host")
+        return 2
+    if len(args) > 1 and args[1] == "install":
+        if host == HOST_WINDOWS_X64 or host == HOST_LINUX_X64:
+            return install_module_main(args, host == HOST_WINDOWS_X64)
+        eprint("daomai install: the registry transport is available on Windows x64 and Linux x64")
+        return 2
+    if len(args) > 1:
+        bootstrap_target: str = tigrc_bootstrap_target(args[1])
+        if bootstrap_target != "":
+            return tigrc_bootstrap_native(args, bootstrap_target)
+    if len(args) > 1 and args[1] == "target":
+        if len(args) != 3 or args[2] != "list":
+            print("usage: daomai target list")
+            return 2
+        registry: list[NativeTarget] = native_targets()
+        for supported in registry:
+            print(supported.name, supported.architecture, supported.abi, supported.calling_convention,
+                  supported.pointer_bits, supported.executable_format)
+        return 0
+    # --- DAOMAI-GRAPH-5: `tigrc graph <input.tg>` is its own sibling subcommand, not a flag
+    # on the build command line (design doc section 7), same as `tigrc run` below ---
+    if len(args) > 1 and args[1] == "graph":
+        return tigrc_graph_main(args)
+    # --- ONO-0442: `tigrc run` is permissive (no ownership check) unless `--strict` is given ---
+    run_args: list[str] = []
+    if len(args) > 1 and args[1] == "run":
+        if len(args) == 3 and args[2] == "--help":
+            tigrc_usage()
+            return 0
+        run_project = ProjectOptions()
+        prepared: list[str] = tigrc_run_project_args(args, run_project, posix_host)
+        if run_project.problem != "":
+            print("daomai run: " + run_project.problem)
+            return 2
+        run_args = tigrc_strict_run(prepared)
+        if len(run_args) == 0:
+            return 1
+    # --- ONO-0467: --mem-stats counts in the image: `tigrc run --native` only (the interpreter: step M3) ---
+    if len(run_args) > 2 and run_args[2] != "--native" and tigrc_run_has_mem_stats(run_args):
+        print("tigrc run: --mem-stats needs --native (counters in the interpreter are step M3 of MEMORY.md)")
+        return 2
+    # --- ONO-0433: in-memory run: `tigrc run --native <file.tg> [arguments]` ---
+    if len(run_args) > 2 and run_args[2] == "--native":
+        return memrun_main(run_args)
+    # --- ONO-0425: `tigrc run <file.tg> [arguments]` interprets the program ---
+    if len(run_args) > 1:
+        return interp_main(run_args)
+    build_command: bool = len(args) > 1 and args[1] == "build"
+    if build_command and len(args) > 2 and args[2] == "--help":
+        tigrc_usage()
+        return 0
+    reporting = BuildReporting()
+    config = CliConfig()
+    if build_command:
+        config = tigrc_build_config(args)
+        reporting = tigrc_build_reporting(args, config)
+        if reporting.problem != "":
+            return reporting.fail(reporting.problem, 2)
+        if config.problem != "":
+            return reporting.fail("daomai build: " + config.problem, 2)
+    profile: str = ""
+    target_dir: str = ""
+    verbose: bool = False
+    quiet: bool = False
+    source_path: str = ""
+    output: str = ""
+    emit_mir: str = ""
+    emit_drops: str = ""  # ONO-0442
+    own_notes: bool = False  # ONO-0442
+    strict: bool = False  # ONO-0457
+    explain: bool = False  # ONO-0457
+    rt_report: bool = False  # ONO-0468
+    paths: list[str] = []
+    ssa_args: list[str] = []  # ONO-0431
+    mem_stats: bool = False  # ONO-0467
+    mem_table: bool = False  # ONO-0467
+    mem_debug: bool = False  # ONO-0495
+    targets: list[NativeTarget] = native_targets()
+    build_project = ProjectOptions()
+    jobs: int = 0
+    target_index: int = -1
+    n: int = len(args)
+    i: int = 2 if build_command else 1
+    if build_command:
+        ssa_args.append("--backend=ssa")
+    while i < n:
+        arg: str = args[i]
+        project_used: int = build_project.consume(args, i) if build_command else 0
+        if project_used > 0:
+            if build_project.problem != "":
+                return reporting.fail("daomai build: " + build_project.problem, 2)
+            i += project_used
+            continue
+        if build_command and (arg == "--message-format" or arg == "--color" or arg == "--config"):
+            i += 2  # The reporting pass already validated the value.
+        elif build_command and (tigrc_starts_with(arg, "--message-format=") or tigrc_starts_with(arg, "--color=")
+                                 or tigrc_starts_with(arg, "--config=")):
+            i += 1
+        elif build_command and arg == "--timings":
+            reporting.timings = True
+            i += 1
+        elif build_command and (arg == "--jobs" or arg == "-j" or tigrc_starts_with(arg, "--jobs=")):
+            job_value: str = ""
+            if arg == "--jobs" or arg == "-j":
+                if i + 1 < n:
+                    i += 1
+                    job_value = args[i]
+            else:
+                job_value = arg[7:len(arg)]
+            count: int = cli_positive_integer(job_value)
+            if count == 0:
+                return reporting.fail("daomai build: --jobs requires a positive integer", 2)
+            if jobs > 0 and jobs != count:
+                return reporting.fail("daomai build: conflicting --jobs values", 2)
+            jobs = count
+            i += 1
+        elif build_command and (arg == "--release" or arg == "--debug" or arg == "--profile"
+                              or tigrc_starts_with(arg, "--profile=")):
+            name: str = ""
+            if arg == "--profile":
+                if i + 1 >= n:
+                    return reporting.fail("daomai build: --profile needs a value", 2)
+                i += 1
+                name = args[i]
+            elif tigrc_starts_with(arg, "--profile="):
+                name = arg[10:len(arg)]
+            else:
+                name = arg[2:len(arg)]
+            if name == "dev":
+                name = "debug"
+            if name == "" or name[0] == "-":
+                return reporting.fail("daomai build: --profile needs a value", 2)
+            if profile != "" and profile != name:
+                return reporting.fail("daomai build: conflicting build profiles", 2)
+            profile = name
+            i += 1
+        elif build_command and (arg == "--target-dir" or tigrc_starts_with(arg, "--target-dir=")):
+            directory: str = ""
+            if arg == "--target-dir":
+                if i + 1 >= n:
+                    return reporting.fail("daomai build: --target-dir needs a value", 2)
+                i += 1
+                directory = args[i]
+            else:
+                directory = arg[13:len(arg)]
+            if directory == "" or directory[0] == "-" or (target_dir != "" and target_dir != directory):
+                return reporting.fail("daomai build: invalid or conflicting --target-dir value", 2)
+            target_dir = directory
+            i += 1
+        elif build_command and (arg == "--verbose" or arg == "-v" or arg == "--quiet" or arg == "-q"):
+            if arg == "--verbose" or arg == "-v":
+                verbose = True
+            else:
+                quiet = True
+            if verbose and quiet:
+                return reporting.fail("daomai build: --verbose and --quiet cannot be combined", 2)
+            i += 1
+        elif build_command and arg == "--backend=stack":
+            return reporting.fail("daomai build: profiles require the SSA backend", 2)
+        elif ssa_is_option(arg):  # --- ONO-0431: SSA back end: its options are applied below ---
+            ssa_args.append(arg)
+            i += 1
+        elif arg == "--mem-stats" or arg == "--mem-stats-table":  # ONO-0467
+            mem_stats = True
+            if arg == "--mem-stats-table":
+                mem_table = True
+            i += 1
+        elif arg == "--mem-debug":  # ONO-0495
+            mem_debug = True
+            i += 1
+        elif arg == "--own-notes":  # ONO-0442
+            own_notes = True
+            i += 1
+        elif arg == "--strict":  # ONO-0457
+            strict = True
+            i += 1
+        elif arg == "--explain-shared":  # ONO-0457
+            explain = True
+            i += 1
+        elif arg == "--rt-report":  # ONO-0468
+            rt_report = True
+            i += 1
+        elif arg == "--target" or tigrc_starts_with(arg, "--target="):
+            name: str = arg[9:len(arg)]
+            if arg == "--target":
+                if i + 1 >= n:
+                    return reporting.fail("tigrc: --target needs a value", 2)
+                i += 1
+                name = args[i]
+            selected: int = native_target_index(targets, name)
+            if selected < 0:
+                return reporting.fail("tigrc: unsupported target " + name + "; see daomai target list", 2)
+            if target_index >= 0 and target_index != selected:
+                return reporting.fail("tigrc: conflicting --target values", 2)
+            target_index = selected
+            i += 1
+        elif arg == "--emit-drops":  # ONO-0442
+            if i + 1 >= n:
+                return reporting.fail("tigrc: " + arg + " needs a value", 2)
+            emit_drops = args[i + 1]
+            i += 2
+        elif arg == "-o" or arg == "--path" or arg == "--emit-mir":
+            if i + 1 >= n:
+                return reporting.fail("tigrc: " + arg + " needs a value", 2)
+            value: str = args[i + 1]
+            if arg == "-o":
+                output = value
+            elif arg == "--path":
+                paths.append(value)
+            else:
+                emit_mir = value
+            i += 2
+        elif len(arg) > 0 and arg[0] == "-":
+            if reporting.format == "json":
+                return reporting.fail("tigrc: unknown option " + arg, 2)
+            print("tigrc: unknown option " + arg)
+            tigrc_usage()
+            return 2
+        elif source_path != "":
+            return reporting.fail("tigrc: more than one input file: " + source_path + " and " + arg, 2)
+        else:
+            source_path = arg
+            i += 1
+    if build_command and source_path != "" and build_project.selected():
+        return reporting.fail("daomai build: project selection cannot be combined with a source file", 2)
+    optimize: bool = True
+    if build_command:
+        if profile == "":
+            profile = config.text("build.profile")
+        if profile == "" or profile == "dev":
+            profile = "debug"
+        optimize = config.profile_optimize(profile)
+        if config.problem != "":
+            return reporting.fail("daomai build: " + config.problem, 2)
+        if target_index < 0 and config.text("build.target") != "":
+            configured_target: str = config.text("build.target")
+            target_index = native_target_index(targets, configured_target)
+            if target_index < 0:
+                return reporting.fail("daomai build: unsupported configured target " + configured_target, 2)
+        if output == "" and target_dir == "":
+            target_dir = config.text("build.target-dir")
+        if not (quiet or verbose):
+            quiet = config.flag("term.quiet")
+            verbose = config.flag("term.verbose")
+            if quiet and verbose:
+                return reporting.fail("daomai build: term.quiet and term.verbose cannot both be true", 2)
+        config_path: str = config.text("build.path")
+        if config_path != "" and config_path not in paths:
+            paths.append(config_path)
+        build_project.keep_going = build_project.keep_going or config.flag("build.keep-going")
+        if jobs == 0:
+            jobs = cli_positive_integer(config.text("build.jobs"))
+        if source_path == "":
+            build_project.locked = build_project.locked or config.flag("build.locked")
+            build_project.offline = build_project.offline or config.flag("build.offline")
+    if build_project.workspace and build_project.package_name != "":
+        return reporting.fail("daomai build: --workspace and --package cannot be combined", 2)
+    if len(build_project.excludes) > 0 and not build_project.workspace:
+        return reporting.fail("daomai build: --exclude requires --workspace", 2)
+    sources: list[str] = []
+    stems: list[str] = []
+    roots: list[str] = []
+    plan = ProjectPlan()
+    if build_command and source_path == "":
+        plan = plan_project(build_project.manifest_path, build_project.package_name,
+                            build_project.product_kind, build_project.product_name,
+                            build_project.workspace, build_project.excludes, True, build_project.features, build_project.offline)
+        if plan.problem != "":
+            return reporting.fail("daomai build: " + plan.problem, 2)
+        for entry in plan.entries:
+            stem: str = entry.name
+            if target_dir != "" and plan.multiple_packages:
+                stem = entry.package + "--" + stem
+            sources.append(entry.source)
+            roots.append(entry.root)
+            stems.append(stem)
+    elif source_path == "":
+        if reporting.format == "json":
+            return reporting.fail("tigrc: missing input source", 2)
+        tigrc_usage()
+        return 2
+    else:
+        sources.append(source_path)
+        stems.append(path_module_name(source_path))
+        roots.append("")
+    if len(sources) > 1 and (output != "" or emit_mir != "" or emit_drops != ""):
+        return reporting.fail("daomai build: explicit output and dump paths require a single product", 2)
+    if target_index < 0:
+        target_index = native_host_index(targets, host if build_command else HOST_WINDOWS_X64)
+        if target_index < 0:
+            return reporting.fail("daomai build: the host target is private; select a supported --target", 2)
+    selected_target = targets[target_index]
+    target: str = selected_target.os_name
+    if target_dir != "":
+        if output != "":
+            return reporting.fail("daomai build: -o and --target-dir cannot be combined", 2)
+        if not fs.exists(target_dir + "/"):
+            return reporting.fail("daomai build: --target-dir must be an existing directory: " + target_dir, 2)
+    outputs: list[str] = []
+    output_keys: list[str] = []
+    for at in range(len(sources)):
+        path: str = output
+        kind: str = plan.entries[at].kind if len(plan.entries) > 0 else "bin"
+        suffix: str = selected_target.executable_suffix
+        product_suffix: str = ""
+        if kind == "lib":
+            suffix = selected_target.library_suffix
+            if suffix == "":
+                return reporting.fail("daomai build: shared libraries are not supported for " + selected_target.name, 2)
+        elif kind != "bin":
+            product_suffix = "." + kind
+        default_name: str = stems[at] + "." + selected_target.name + product_suffix + suffix
+        if target_dir != "":
+            path = path_join(target_dir, default_name)
+        if path == "" and emit_mir == "" and emit_drops == "" and not explain and not rt_report:
+            if source_path != "":
+                return reporting.fail("tigrc: no output: give -o <output> or use build --target-dir <directory>", 2)
+            path = path_join(roots[at], default_name)
+        extension: str = path[max(0, len(path) - 3):len(path)]
+        if path != "" and (path == sources[at] or extension.lower() == ".tg"):
+            return reporting.fail("tigrc: output cannot use a Tigr source path", 2)
+        key: str = path.lower() if target_dir != "" else path
+        if key != "" and key in output_keys:
+            return reporting.fail("daomai build: multiple products write to " + path, 2)
+        output_keys.append(key)
+        outputs.append(path)
+    if build_command and not optimize:
+        ssa_args.append("--ssa-no-opt")
+    structured: bool = reporting.format == "json"
+    if structured:
+        if own_notes or explain or rt_report:
+            return reporting.fail("daomai build: text-only reports are incompatible with JSON diagnostics", 2)
+        for option in ssa_args:
+            if option == "--ssa-live-check" or tigrc_starts_with(option, "--ssa-dump=") or tigrc_starts_with(option, "--ssa-live-dump="):
+                return reporting.fail("daomai build: text-only SSA diagnostics are incompatible with JSON", 2)
+    lock_problem: str = sync_project_lock(plan.lock_path, plan.lock_text, build_project.locked, posix_host)
+    if lock_problem != "":
+        return reporting.fail("daomai build: " + lock_problem, 2)
+    invocation = BuildInvocation()
+    invocation.emit_mir = emit_mir
+    invocation.emit_drops = emit_drops
+    invocation.mem_stats = mem_stats
+    invocation.mem_table = mem_table
+    invocation.mem_debug = mem_debug
+    invocation.strict = strict
+    invocation.explain = explain
+    invocation.own_notes = own_notes
+    invocation.rt_report = rt_report
+    invocation.verbose = verbose
+    invocation.quiet = quiet
+    if jobs > 1 and len(sources) > 1:
+        return tigrc_build_parallel(plan, outputs, paths, ssa_args, target, selected_target.name, profile,
+                                    invocation, reporting, jobs, build_project.keep_going)
+    status: int = 0
+    failed_packages: list[str] = []
+    reporting.grouped = len(sources) > 1
+    for job in range(len(sources)):
+        job_paths: list[str] = []
+        for path in paths:
+            job_paths.append(path)
+        if len(plan.entries) > 0:
+            entry = plan.entries[job]
+            invocation.library = entry.kind == "lib"
+            blocked: str = ""
+            for dependency in entry.dependencies:
+                if dependency in failed_packages:
+                    blocked = dependency
+                    break
+            if blocked != "":
+                reporting.diagnostic("daomai build: skipped package " + entry.package + " after dependency " + blocked + " failed")
+                continue
+            for path in entry.module_paths:
+                if path not in job_paths:
+                    job_paths.append(path)
+        code: int = tigrc_build_one(sources[job], outputs[job], job_paths, ssa_args, target, selected_target.name,
+                                    profile, invocation, reporting)
+        if code != 0:
+            if len(plan.entries) > 0:
+                failed_packages.append(plan.entries[job].package)
+            if status == 0:
+                status = code
+            if not build_project.keep_going:
+                break
+    if reporting.grouped:
+        reporting.grouped = False
+        reporting.finished(status == 0)
+    return status
+
+
+def tigrc_worker_packet(source: str, output: str, paths: list[str], ssa_args: list[str], target: str,
+                        target_name: str, profile: str, invocation: BuildInvocation, reporting: BuildReporting) -> str:
+    """Build the private compiler request consumed by one child process."""
+    flags: str = ("m" if invocation.mem_stats else "") + ("M" if invocation.mem_table else "")
+    flags += ("d" if invocation.mem_debug else "") + ("s" if invocation.strict else "")
+    flags += ("e" if invocation.explain else "") + ("n" if invocation.own_notes else "")
+    flags += ("r" if invocation.rt_report else "") + ("v" if invocation.verbose else "")
+    flags += ("q" if invocation.quiet else "") + ("l" if invocation.library else "")
+    flags += "t" if reporting.timings else ""
+    fields: list[str] = ["tigr-worker-1", source, output, target, target_name, profile, reporting.format,
+                         reporting.color, flags, worker_pack(paths), worker_pack(ssa_args)]
+    return worker_pack(fields)
+
+
+def tigrc_worker_main(request: str) -> int:
+    """Execute one previously resolved product without re-entering project planning."""
+    if not fs.exists(request) or fs.exists(request + "/"):
+        print("tigr worker: request file is missing")
+        return 2
+    fields: list[str] = worker_unpack(fs.read_text(request))
+    if len(fields) != 11 or fields[0] != "tigr-worker-1":
+        print("tigr worker: invalid request")
+        return 2
+    paths: list[str] = worker_unpack(fields[9])
+    ssa_args: list[str] = worker_unpack(fields[10])
+    flags: str = fields[8]
+    invocation = BuildInvocation()
+    invocation.mem_stats = "m" in flags
+    invocation.mem_table = "M" in flags
+    invocation.mem_debug = "d" in flags
+    invocation.strict = "s" in flags
+    invocation.explain = "e" in flags
+    invocation.own_notes = "n" in flags
+    invocation.rt_report = "r" in flags
+    invocation.verbose = "v" in flags
+    invocation.quiet = "q" in flags
+    invocation.library = "l" in flags
+    reporting = BuildReporting()
+    reporting.format = fields[6]
+    reporting.color = fields[7]
+    reporting.timings = "t" in flags
+    reporting.grouped = True
+    return tigrc_build_one(fields[1], fields[2], paths, ssa_args, fields[3], fields[4], fields[5], invocation, reporting)
+
+
+BUILD_PENDING: int = 0
+BUILD_RUNNING: int = 1
+BUILD_SUCCEEDED: int = 2
+BUILD_FAILED: int = 3
+
+
+def tigrc_build_parallel(plan: ProjectPlan, outputs: list[str], paths: list[str], ssa_args: list[str], target: str,
+                         target_name: str, profile: str, invocation: BuildInvocation, reporting: BuildReporting,
+                         jobs: int, keep_going: bool) -> int:
+    """Run dependency-ready waves of up to jobs children and replay their logs in order."""
+    states: list[int] = []
+    count: int = len(plan.entries)
+    for index in range(count):
+        states.append(BUILD_PENDING)
+    completed: int = 0
+    status: int = 0
+    while completed < count:
+        wave: list[int] = []
+        workers: list[BuildWorker] = []
+        for index in range(count):
+            if states[index] != BUILD_PENDING:
+                continue
+            entry = plan.entries[index]
+            blocked: str = ""
+            ready: bool = True
+            for earlier in range(index):
+                dependency: str = plan.entries[earlier].package
+                if dependency in entry.dependencies:
+                    if states[earlier] == BUILD_FAILED:
+                        blocked = dependency
+                        break
+                    if states[earlier] != BUILD_SUCCEEDED:
+                        ready = False
+            if blocked != "":
+                reporting.diagnostic("daomai build: skipped package " + entry.package + " after dependency " + blocked + " failed")
+                states[index] = BUILD_FAILED
+                completed += 1
+                continue
+            if not ready:
+                continue
+            job_paths: list[str] = []
+            for path in paths:
+                job_paths.append(path)
+            for path in entry.module_paths:
+                if path not in job_paths:
+                    job_paths.append(path)
+            invocation.library = entry.kind == "lib"
+            packet: str = tigrc_worker_packet(entry.source, outputs[index], job_paths, ssa_args, target, target_name,
+                                              profile, invocation, reporting)
+            worker = BuildWorker(outputs[index], index, packet)
+            states[index] = BUILD_RUNNING
+            workers.append(worker)
+            wave.append(index)
+            if len(wave) >= jobs:
+                break
+        for at in range(len(wave)):
+            workers[at].start()
+            if workers[at].handle >= 0:
+                reporting.worker_started(outputs[wave[at]], invocation.verbose)
+        for at in range(len(wave)):
+            index: int = wave[at]
+            code: int = workers[at].collect(reporting)
+            reporting.worker_finished(outputs[index], code)
+            if code != 0:
+                if code < 0 or code == 125:
+                    reporting.diagnostic("daomai build: could not start or collect worker for " + outputs[index])
+                    code = 1
+                if status == 0:
+                    status = code
+                states[index] = BUILD_FAILED
+            else:
+                states[index] = BUILD_SUCCEEDED
+            completed += 1
+        if status != 0 and not keep_going:
+            break
+        if len(wave) == 0 and completed < count:
+            return reporting.fail("daomai build: no dependency-ready products remain", 2)
+    reporting.finished(status == 0)
+    return status
+
+
+def tigrc_build_one(source_path: str, output: str, paths: list[str], ssa_args: list[str], target: str,
+                    target_name: str, profile: str, invocation: BuildInvocation, reporting: BuildReporting,
+                    bootstrap_compiler: bool = False) -> int:
+    """Resolve installed imports and compile one product."""
+    for folder in installed_module_roots(source_path):
+        if folder not in paths:
+            paths.append(folder)
+    return compile_native_product(source_path, output, paths, ssa_args, target, target_name, profile,
+                                  invocation, reporting, bootstrap_compiler)
+
+
+def tigrc_bootstrap_target(command: str) -> str:
+    """Map private bootstrap commands to their target names."""
+    if command == "__bootstrap-macos-x64":
+        return "macos-x64"
+    if command == "__bootstrap-macos-arm64":
+        return "macos-arm64"
+    if command == "__bootstrap-android-arm64":
+        return "android-arm64"
+    if command == "__bootstrap-android-armv7":
+        return "android-armv7"
+    return ""
+
+
+def tigrc_bootstrap_native(args: list[str], target_name: str) -> int:
+    """Build a native image for acceptance testing before target registration."""
+    usage: str = "usage: tigrc " + args[1] + " [--host-compiler] [--path=DIR] SOURCE OUTPUT"
+    if len(args) < 4:
+        print(usage)
+        return 2
+    paths: list[str] = []
+    bootstrap_compiler: bool = False
+    for arg in args[2:len(args) - 2]:
+        if arg == "--host-compiler":
+            bootstrap_compiler = True
+        elif arg.startswith("--path=") and len(arg) > 7:
+            paths.append(arg[7:len(arg)])
+        else:
+            print(usage)
+            return 2
+    source: str = args[len(args) - 2]
+    output: str = args[len(args) - 1]
+    if source == "" or output == "" or source.startswith("--") or output.startswith("--"):
+        print(usage)
+        return 2
+    invocation: BuildInvocation = BuildInvocation()
+    invocation.quiet = True
+    target: str = "android" if target_name.startswith("android-") else "macos"
+    return tigrc_build_one(source, output, paths, [], target, target_name, "debug",
+                           invocation, BuildReporting(), bootstrap_compiler)
+
+
+def tigrc_entry(args: list[str]) -> int:
+    """Normalize the legacy Linux argv layout before entering the common CLI."""
+    host: int = host_platform_id()
+    if len(args) == 2 and args[0] == "__build-worker":
+        return tigrc_worker_main(args[1])
+    if len(args) == 3 and args[1] == "__build-worker":
+        return tigrc_worker_main(args[2])
+    if host == HOST_LINUX_X64 and len(args) > 0 and (args[0] == "build" or args[0] == "run" or args[0] == "graph" or args[0] == "target" or args[0] == "install" or args[0] == "update" or args[0] == "--version" or tigrc_bootstrap_target(args[0]) != ""):
+        normalized: list[str] = ["daomai"]
+        for item in args:
+            normalized.append(item)
+        return tigrc_main(normalized, host)
+    return tigrc_main(args, host)

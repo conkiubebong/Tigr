@@ -1,0 +1,1602 @@
+# compiler/native/ssa_build.tg
+#
+# Stack MIR -> SSA (ONO-0431): one function of the typed MIR
+# (compiler/MIR.md) becomes an `SsaFn` by abstract interpretation of the
+# operand stack and of the local slots.
+#
+# How it works. The MIR lines of the function are walked once, in order.
+# The builder keeps the operand stack as a list of SSA values and, for every
+# parameter and local, the value it holds now. `load x` pushes that value,
+# `store x` replaces it: no instruction is produced, which is where copy
+# propagation comes from. At a MIR label a block with parameters starts: one
+# parameter for every variable that is assigned somewhere in the function
+# and one for every operand-stack slot that is live across the label; every
+# jump to the label passes the values it has. ssa_opt.tg removes the
+# parameters that turn out to be the same value on every path.
+#
+# Code after a `jump` or `return` is dead until the next label and is not
+# translated. A branch on a constant is decided here.
+#
+# Anything this file does not translate sets `f.error`: the caller then
+# compiles the function with the stack back end (win_codegen.tg), which
+# also reports the real errors of a malformed MIR. The meaning of every
+# instruction is the one win_codegen.tg gives it: same run-time routines,
+# same traps, same evaluation order.
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `Ssa`.
+
+from win_runtime import TargetEnv
+from ssa_ir import SSA_WADD64, SSA_WMUL64
+from ssa_ir import SsaBackend, SsaFn, ssa_fail, ssa_new_block, ssa_raw, ssa_ins, ssa_add_arg
+from ssa_ir import ssa_ins1, ssa_ins2, ssa_ins3, ssa_name_id
+from ssa_ir import ssa_ix  # ONO-0481
+from ssa_ir import SSA_OFF_TCO
+from ssa_ir import SSA_CONST, SSA_SCONST, SSA_ARG, SSA_UNDEF, SSA_PARAM, SSA_GLOAD, SSA_GSTORE
+from ssa_ir import SSA_ADD, SSA_SUB, SSA_MUL, SSA_AND, SSA_OR, SSA_XOR, SSA_DIV, SSA_MOD, SSA_SHL, SSA_SHR
+from ssa_ir import SSA_NEG, SSA_NOT, SSA_BNOT, SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE
+from ssa_ir import SSA_LOAD, SSA_STORE, SSA_LOADB, SSA_NULLCHK, SSA_CALL, SSA_LISTGET, SSA_LISTSET
+from ssa_ir import SSA_FAIL, SSA_CHKU32, SSA_CHKSIGN, SSA_FNADDR, SSA_CALLI, SSA_JUMP, SSA_BR, SSA_RET
+from ssa_ir import SSA_INSTOF
+# --- ONO-0441: coverage ---
+from ssa_ir import SSA_WSHIFT, SSA_RLOAD, SSA_RSTORE, SSA_STACKOP, SSA_FBITS, SSA_FWORD
+from ssa_ir import SSA_FADD, SSA_FSUB, SSA_FMUL, SSA_FDIV, SSA_FCMP, SSA_ITOF, SSA_FCALL, SSA_T_F64
+from ssa_ir import SSA_SO_SIZED, SSA_SO_CCALL, SSA_SO_READ, SSA_SO_WRITE
+from win_sized import win_sx_arity
+from win_memstats import WIN_MK_COUNT, WIN_MK_TUPLE, WIN_MK_CLOSURE  # ONO-0481
+from win_ffi import win_ffi_is_mem, win_ffi_width, win_ffi_msg_null, win_ffi_msg_code, win_ffi_msg_rva, win_ffi_find
+# --- end ONO-0441 ---
+from ssa_ir import SSA_T_NONE, SSA_T_I64, SSA_T_BOOL, SSA_T_PTR, SSA_T_ANY
+from ssa_ir import SSA_B_LABEL, SSA_B_CONT, SSA_B_EDGE
+
+# ------------------------------------------------------------ text helpers
+# (The same helpers exist in win_codegen.tg, which imports this back end and
+# so cannot be imported from here.)
+
+def ssa_text_op(line: str) -> str:
+    """The opcode of a MIR line: the text before the first space."""
+    n: int = len(line)
+    i: int = 0
+    while i < n:
+        if line[i] == " ":
+            return line[0:i]
+        i += 1
+    return line
+
+def ssa_text_arg(line: str) -> str:
+    """The operand of a MIR line: everything after the first space."""
+    n: int = len(line)
+    i: int = 0
+    while i < n:
+        if line[i] == " ":
+            return line[i + 1:n]
+        i += 1
+    return ""
+
+def ssa_b_is_self_call(arg: str, name: str, arity: int) -> bool:
+    """True when a `call` line's operand text (`<callee> <argc>`) is a call
+    of the function itself with the right number of arguments: a candidate
+    for tail-call-to-loop conversion (ONO-OPT-TCO) when it is immediately
+    followed by `return`."""
+    cname: str = ssa_text_op(arg)
+    ctext: str = ssa_text_arg(arg)
+    if cname != name:
+        return False
+    if not ssa_is_int(ctext):
+        return False
+    return ssa_parse_int(ctext) == arity
+
+def ssa_b_tail_suffix(ops: list[str], call_at: int, returns_none: bool) -> int:
+    """Counts the instructions after a self call that can be replaced by a back edge.
+
+    The call must return directly, or discard its result and return None in a
+    function proven to return None. MIR emits tracked drops and finally bodies
+    before the return, and exception checks immediately after may-raise calls.
+    Exact adjacency leaves each of these operations on its original path.
+    """
+    n: int = len(ops)
+    if call_at + 1 < n and ops[call_at + 1] == "return":
+        return 1
+    if returns_none and call_at + 3 < n:
+        if ops[call_at + 1] == "pop" and ops[call_at + 2] == "none" and ops[call_at + 3] == "return":
+            return 3
+    return 0
+
+def ssa_find(names: list[str], name: str) -> int:
+    """Index of `name` in `names`, or -1."""
+    i: int = 0
+    n: int = len(names)
+    while i < n:
+        if names[i] == name:
+            return i
+        i += 1
+    return -1
+
+def ssa_split(text: str, sep: str, parts: list[str]) -> None:
+    """Appends the `sep`-separated pieces of `text` to `parts`."""
+    n: int = len(text)
+    start: int = 0
+    i: int = 0
+    while i < n:
+        if text[i] == sep:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    parts.append(text[start:n])
+
+def ssa_is_int(text: str) -> bool:
+    """True for a decimal integer whose magnitude fits in 63 bits."""
+    n: int = len(text)
+    first: int = 0
+    if n > 0 and text[0] == "-":
+        first = 1
+    digits: int = n - first
+    if digits < 1 or digits > 19:
+        return False
+    i: int = first
+    while i < n:
+        c: int = ord(text[i])
+        if c < 48 or c > 57:
+            return False
+        i += 1
+    if digits == 19:
+        magnitude: str = text[first:n]
+        return magnitude <= "9223372036854775807"
+    return True
+
+def ssa_parse_int(text: str) -> int:
+    """Value of a text accepted by ssa_is_int."""
+    n: int = len(text)
+    i: int = 0
+    negative: bool = False
+    if n > 0 and text[0] == "-":
+        negative = True
+        i = 1
+    value: int = 0
+    while i < n:
+        value = value * 10 + (ord(text[i]) - 48)
+        i += 1
+    if negative:
+        return 0 - value
+    return value
+
+# ----------------------------------------------------------------- builder
+
+class SsaBuild:
+    """The abstract state while one function is translated."""
+
+    stack: list[int]
+    var_names: list[str]
+    var_slot: list[int]
+    slot_var: list[int]
+    cur_vars: list[int]
+    nphi: int
+    label_names: list[str]
+    label_blk: list[int]
+    label_done: list[int]
+    cur: int
+    pad_names: list[str]  # ONO-0441: the labels of exc_label: entered without operand-stack slots
+
+    def __init__(self) -> None:
+        self.stack = []
+        self.var_names = []
+        self.var_slot = []
+        self.slot_var = []
+        self.cur_vars = []
+        self.nphi = 0
+        self.label_names = []
+        self.label_blk = []
+        self.label_done = []
+        self.cur = -1
+        self.pad_names = []
+
+def ssa_b_pop(f: SsaFn, bs: SsaBuild) -> int:
+    """Pops the top of the abstract operand stack."""
+    if len(bs.stack) < 1:
+        ssa_fail(f, "operand stack underflow")
+        return f.undef
+    return bs.stack.pop()
+
+def ssa_b_need(f: SsaFn, bs: SsaBuild, count: int) -> bool:
+    if len(bs.stack) < count:
+        ssa_fail(f, "operand stack underflow")
+        return False
+    return True
+
+def ssa_b_const(f: SsaFn, bs: SsaBuild, value: int, ty: int) -> int:
+    return ssa_ins(f, bs.cur, SSA_CONST, ty, value)
+
+def ssa_b_target(f: SsaFn, bs: SsaBuild, name: str) -> int:
+    """The block of MIR label `name`, reached from the current state. The
+    first reference creates it, with one parameter per assigned variable
+    and per operand-stack slot. -1 (and `f.error`) when the paths disagree."""
+    at: int = ssa_find(bs.label_names, name)
+    if at >= 0:
+        known: int = bs.label_blk[at]
+        if known < 0:
+            ssa_fail(f, "jump to a label that follows unreachable code: " + name)
+            return -1
+        if f.b_depth[known] != len(bs.stack) and ssa_find(bs.pad_names, name) < 0:
+            ssa_fail(f, "operand stack depth differs between the paths to label " + name)
+            return -1
+        return known
+    depth: int = len(bs.stack)
+    if ssa_find(bs.pad_names, name) >= 0:
+        # ONO-0441: a pad is reached with any number of operands; they are dropped.
+        depth = 0
+    b: int = ssa_new_block(f, SSA_B_LABEL, depth)
+    n: int = bs.nphi + depth
+    f.b_pat[b] = len(f.bparams)
+    f.b_np[b] = n
+    k: int = 0
+    while k < n:
+        f.bparams.append(ssa_raw(f, b, SSA_PARAM, SSA_T_ANY, k))
+        k += 1
+    bs.label_names.append(name)
+    bs.label_blk.append(b)
+    bs.label_done.append(0)
+    f.b_label[b] = len(f.labels)
+    f.labels.append(name)
+    return b
+
+def ssa_b_jump(f: SsaFn, bs: SsaBuild, b: int) -> None:
+    """Ends the current block with a jump to label block `b`, passing the
+    variables and the operand stack."""
+    j: int = ssa_ins(f, bs.cur, SSA_JUMP, SSA_T_NONE, b)
+    k: int = 0
+    while k < bs.nphi:
+        ssa_add_arg(f, j, bs.cur_vars[bs.slot_var[k]])
+        k += 1
+    k = 0
+    # (ONO-0441: as many operand-stack slots as the block takes; a pad takes none.)
+    n: int = f.b_depth[b]
+    while k < n:
+        ssa_add_arg(f, j, bs.stack[k])
+        k += 1
+
+def ssa_b_enter(f: SsaFn, bs: SsaBuild, b: int) -> None:
+    """Continues in label block `b`: the state is its parameters."""
+    bs.cur = b
+    f.order.append(b)
+    at: int = f.b_pat[b]
+    k: int = 0
+    while k < bs.nphi:
+        bs.cur_vars[bs.slot_var[k]] = f.bparams[at + k]
+        k += 1
+    while len(bs.stack) > 0:
+        bs.stack.pop()
+    n: int = f.b_np[b]
+    while k < n:
+        bs.stack.append(f.bparams[at + k])
+        k += 1
+
+def ssa_b_label(f: SsaFn, bs: SsaBuild, name: str) -> None:
+    """`label NAME`."""
+    if bs.cur >= 0:
+        b: int = ssa_b_target(f, bs, name)
+        if b < 0:
+            return
+        at: int = ssa_find(bs.label_names, name)
+        if bs.label_done[at] != 0:
+            ssa_fail(f, "label bound twice: " + name)
+            return
+        bs.label_done[at] = 1
+        ssa_b_jump(f, bs, b)
+        ssa_b_enter(f, bs, b)
+        return
+    seen: int = ssa_find(bs.label_names, name)
+    if seen < 0:
+        # Only dead code leads here so far: what follows stays dead.
+        bs.label_names.append(name)
+        bs.label_blk.append(-1)
+        bs.label_done.append(1)
+        return
+    if bs.label_done[seen] != 0:
+        ssa_fail(f, "label bound twice: " + name)
+        return
+    bs.label_done[seen] = 1
+    ssa_b_enter(f, bs, bs.label_blk[seen])
+
+def ssa_b_branch(f: SsaFn, bs: SsaBuild, name: str, on_true: bool) -> None:
+    """`branch_true NAME` / `branch_false NAME`."""
+    cond: int = ssa_b_pop(f, bs)
+    if f.error != "":
+        return
+    if f.op[cond] == SSA_CONST:
+        taken: bool = (f.imm[cond] != 0) == on_true
+        if taken:
+            t: int = ssa_b_target(f, bs, name)
+            if t >= 0:
+                ssa_b_jump(f, bs, t)
+                bs.cur = -1
+        return
+    target: int = ssa_b_target(f, bs, name)
+    if target < 0:
+        return
+    ssa_b_branch_on(f, bs, cond, target, on_true)
+
+def ssa_b_binary(f: SsaFn, bs: SsaBuild, op: int, ty: int) -> None:
+    if not ssa_b_need(f, bs, 2):
+        return
+    y: int = bs.stack.pop()
+    x: int = bs.stack.pop()
+    bs.stack.append(ssa_ins2(f, bs.cur, op, ty, 0, x, y))
+
+def ssa_b_unary(f: SsaFn, bs: SsaBuild, op: int, ty: int) -> None:
+    if not ssa_b_need(f, bs, 1):
+        return
+    x: int = bs.stack.pop()
+    bs.stack.append(ssa_ins1(f, bs.cur, op, ty, 0, x))
+
+def ssa_b_call(f: SsaFn, bs: SsaBuild, label: int, name: str, argc: int, ty: int) -> int:
+    """Calls `label` with the top `argc` operands (first pushed = first
+    argument) and pushes the result. Returns the call."""
+    if not ssa_b_need(f, bs, argc):
+        return f.undef
+    c: int = ssa_ins(f, bs.cur, SSA_CALL, ty, label)
+    f.aux[c] = ssa_name_id(f, name)
+    base: int = len(bs.stack) - argc
+    k: int = 0
+    while k < argc:
+        ssa_add_arg(f, c, bs.stack[base + k])
+        k += 1
+    k = 0
+    while k < argc:
+        bs.stack.pop()
+        k += 1
+    bs.stack.append(c)
+    return c
+
+# --- ONO-OPT-TCO: self-recursive tail call -> loop (see ssa_build for the
+# loop header set up at function entry) ---
+def ssa_b_tail_call(f: SsaFn, bs: SsaBuild, lh: int) -> None:
+    """Jumps from a verified self-tail-call site back to loop header `lh`.
+
+    The operand stack contains exactly the new arguments in call order.
+    Each is an already evaluated SSA value, so the edge can pass them all
+    to the new block parameters in parallel. Clears the operand stack and
+    closes the current block.
+    """
+    argc: int = f.arity
+    j: int = ssa_ins(f, bs.cur, SSA_JUMP, SSA_T_NONE, lh)
+    s: int = 0
+    while s < bs.nphi:
+        var: int = bs.slot_var[s]
+        if var < argc:
+            ssa_add_arg(f, j, bs.stack[var])
+        else:
+            # A non-parameter local: a fresh call frame would start it as
+            # unbound, same as at the real function entry.
+            ssa_add_arg(f, j, f.undef)
+        s += 1
+    while len(bs.stack) > 0:
+        bs.stack.pop()
+    bs.cur = -1
+# --- end ONO-OPT-TCO ---
+
+# --- ONO-0481: --mem-stats kinds of the SSA back end's own allocations ---
+def ssa_b_alloc_name(e: TargetEnv, kind: int) -> str:
+    """The callee name of an allocation: `rt.alloc`, or with --mem-stats `rt.alloc#<kind>`,
+    which x64_mir.tg turns into the kind store in front of the call (win_mem_kind)."""
+    if e.ms.on:
+        return "rt.alloc#" + str(kind)
+    return "rt.alloc"
+
+def ssa_b_class_kind(ssa: SsaBackend, ci: int) -> int:
+    """win_mem_class_code of win_codegen.tg on the SSA back end's copy of the class tables:
+    16 + 2 * class id, + 1 when the root class is BaseException."""
+    c: int = ci
+    steps: int = 0
+    while ssa.class_pidx[c] >= 0 and steps <= len(ssa.class_names):
+        c = ssa.class_pidx[c]
+        steps += 1
+    root: str = ssa.class_names[c]
+    exc: int = 0
+    if len(root) >= 13 and root[len(root) - 13:len(root)] == "BaseException":
+        exc = 1
+    if ssa.mi_on != 0:
+        # ONO-0487: BaseException may be on the MRO without being the first base's root.
+        j: int = 0
+        while j < ssa.mro_n[ci]:
+            other: str = ssa.class_names[ssa.mro_flat[ssa.mro_at[ci] + j]]
+            if len(other) >= 13 and other[len(other) - 13:len(other)] == "BaseException":
+                exc = 1
+            j += 1
+    return WIN_MK_COUNT + 2 * ssa.class_id[ci] + exc
+# --- end ONO-0481 ---
+
+def ssa_b_alloc(f: SsaFn, bs: SsaBuild, e: TargetEnv, size: int, tag: int, second: int, kind: int) -> int:
+    """A new heap block of `size` bytes whose first two words are `tag`
+    and `second`. Not pushed. (ONO-0481: `kind` is the --mem-stats kind code. ONO-0494:
+    an object from alloc_obj, with its count word at p - 8.)"""
+    b: int = bs.cur
+    n: int = ssa_b_const(f, bs, size, SSA_T_I64)
+    obj: int = ssa_ins1(f, b, SSA_CALL, SSA_T_PTR, e.l_alloc_obj, n)  # ONO-0494: count word at p - 8
+    f.aux[obj] = ssa_name_id(f, ssa_b_alloc_name(e, kind))
+    t: int = ssa_b_const(f, bs, tag, SSA_T_I64)
+    ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 0, obj, t)
+    s: int = ssa_b_const(f, bs, second, SSA_T_I64)
+    ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 8, obj, s)
+    return obj
+
+def ssa_b_resolve(ssa: SsaBackend, ci: int, method: str) -> int:
+    """Function index of `method` as class `ci` sees it, or -1."""
+    if ssa.mi_on != 0 and ci >= 0:
+        # ONO-0487: in the order of the MRO
+        j: int = 0
+        while j < ssa.mro_n[ci]:
+            fm: int = ssa_ix(ssa.fn_names, ssa.ix_fn, ssa.class_names[ssa.mro_flat[ssa.mro_at[ci] + j]] + "." + method)
+            if fm >= 0:
+                return fm
+            j += 1
+        return -1
+    c: int = ci
+    steps: int = 0
+    while c >= 0 and steps <= len(ssa.class_names):
+        fi: int = ssa_ix(ssa.fn_names, ssa.ix_fn, ssa.class_names[c] + "." + method)
+        if fi >= 0:
+            return fi
+        c = ssa.class_pidx[c]
+        steps += 1
+    return -1
+
+def ssa_b_call_named(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, e: TargetEnv, name: str, argc: int) -> None:
+    """`call NAME N`: a function of the program, a constructor, or one of
+    the built-ins the stack back end knows."""
+    if not ssa_b_need(f, bs, argc):
+        return
+    fi: int = ssa_ix(ssa.fn_names, ssa.ix_fn, name)
+    if fi >= 0:
+        if ssa.fn_arity[fi] != argc:
+            ssa_fail(f, "wrong number of arguments in a call of " + name)
+            return
+        ssa_b_call(f, bs, ssa.fn_labels[fi], name, argc, SSA_T_ANY)
+        return
+    ci: int = ssa_ix(ssa.class_names, ssa.ix_class, name)
+    if ci >= 0:
+        obj: int = ssa_b_alloc(f, bs, e, 16 + 8 * ssa.class_size[ci], 4, ssa.class_id[ci], ssa_b_class_kind(ssa, ci))
+        init: int = ssa_b_resolve(ssa, ci, "__init__")
+        if init >= 0:
+            if ssa.fn_arity[init] != argc + 1:
+                ssa_fail(f, "wrong number of arguments for the constructor of " + name)
+                return
+            c: int = ssa_ins(f, bs.cur, SSA_CALL, SSA_T_ANY, ssa.fn_labels[init])
+            f.aux[c] = ssa_name_id(f, ssa.fn_names[init])
+            ssa_add_arg(f, c, obj)
+            base: int = len(bs.stack) - argc
+            k: int = 0
+            while k < argc:
+                ssa_add_arg(f, c, bs.stack[base + k])
+                k += 1
+            k = 0
+            while k < argc:
+                bs.stack.pop()
+                k += 1
+        elif argc != 0:
+            ssa_fail(f, "class " + name + " has no __init__ but was given arguments")
+            return
+        bs.stack.append(obj)
+        return
+    if name == "print" and argc == 1:
+        ssa_b_call(f, bs, e.l_print_int, "rt.print_int", 1, SSA_T_ANY)
+    elif name == "str" and argc == 1:
+        ssa_b_call(f, bs, e.l_int_to_str, "rt.int_to_str", 1, SSA_T_PTR)
+    elif name == "fs.exists" and argc == 1:
+        ssa_b_call(f, bs, e.l_fs_exists, "rt.fs_exists", 1, SSA_T_BOOL)
+    elif name == "fs.read_text" and argc == 1:
+        ssa_b_call(f, bs, e.l_fs_read_text, "rt.fs_read_text", 1, SSA_T_PTR)
+    elif name == "fs.read_bytes" and argc == 1:
+        ssa_b_call(f, bs, e.l_fs_read_bytes, "rt.fs_read_bytes", 1, SSA_T_PTR)
+    elif name == "fs.write_text" and argc == 2:
+        ssa_b_call(f, bs, e.l_fs_write_text, "rt.fs_write_text", 2, SSA_T_ANY)
+    elif name == "fs.write_bytes" and argc == 2:
+        ssa_b_call(f, bs, e.l_fs_write_bytes, "rt.fs_write_bytes", 2, SSA_T_ANY)
+    elif name == "__rt_host_write_executable" and argc == 2:
+        label: int = e.l_fs_write_executable if e.l_fs_write_executable != 0 else e.l_fs_write_bytes
+        ssa_b_call(f, bs, label, name, 2, SSA_T_ANY)
+    elif name == "__rt_linux_tcp_connect" and argc == 2 and e.l_linux_tcp_connect != 0:
+        ssa_b_call(f, bs, e.l_linux_tcp_connect, name, 2, SSA_T_I64)
+    elif name == "__rt_linux_unix_connect" and argc == 2 and e.l_linux_unix_connect != 0:
+        ssa_b_call(f, bs, e.l_linux_unix_connect, name, 2, SSA_T_I64)
+    elif name == "__rt_linux_tcp_read_into" and argc == 4 and e.l_linux_tcp_read_into != 0:
+        ssa_b_call(f, bs, e.l_linux_tcp_read_into, name, 4, SSA_T_I64)
+    elif name == "__rt_linux_tcp_write_from" and argc == 5 and e.l_linux_tcp_write_from != 0:
+        ssa_b_call(f, bs, e.l_linux_tcp_write_from, name, 5, SSA_T_I64)
+    elif name == "__rt_linux_file_read_into" and argc == 4 and e.l_linux_file_read_into != 0:
+        ssa_b_call(f, bs, e.l_linux_file_read_into, name, 4, SSA_T_I64)
+    elif name == "__rt_linux_file_write_from" and argc == 5 and e.l_linux_file_write_from != 0:
+        ssa_b_call(f, bs, e.l_linux_file_write_from, name, 5, SSA_T_I64)
+    elif name == "__rt_linux_file_path_op" and argc == 2 and e.l_linux_file_path_op != 0:
+        ssa_b_call(f, bs, e.l_linux_file_path_op, name, 2, SSA_T_I64)
+    elif name == "__rt_linux_file_publish" and argc == 2 and e.l_linux_file_publish != 0:
+        ssa_b_call(f, bs, e.l_linux_file_publish, name, 2, SSA_T_I64)
+    elif name == "__rt_linux_file_handle_op" and argc == 3 and e.l_linux_file_handle_op != 0:
+        ssa_b_call(f, bs, e.l_linux_file_handle_op, name, 3, SSA_T_I64)
+    elif name == "__rt_linux_tcp_close" and argc == 1 and e.l_linux_tcp_close != 0:
+        ssa_b_call(f, bs, e.l_linux_tcp_close, name, 1, SSA_T_I64)
+    elif name == "__rt_linux_poll_read" and argc == 3 and e.l_linux_poll_read != 0:
+        ssa_b_call(f, bs, e.l_linux_poll_read, name, 3, SSA_T_I64)
+    elif (name == "__rt_linux_monotonic_ms" or name == "__rt_host_monotonic_ms") and argc == 0 and e.l_linux_monotonic_ms != 0:
+        ssa_b_call(f, bs, e.l_linux_monotonic_ms, name, 0, SSA_T_I64)
+    elif name == "__rt_host_platform" and argc == 0:
+        bs.stack.append(ssa_b_const(f, bs, e.host_platform, SSA_T_I64))
+    elif name == "__rt_host_pid" and argc == 0 and e.l_host_pid != 0:
+        ssa_b_call(f, bs, e.l_host_pid, name, 0, SSA_T_I64)
+    elif name == "__rt_host_replace" and argc == 3 and e.l_host_replace != 0:
+        ssa_b_call(f, bs, e.l_host_replace, name, 3, SSA_T_I64)
+    elif name == "__rt_worker_spawn" and argc == 3 and e.l_worker_spawn != 0:
+        ssa_b_call(f, bs, e.l_worker_spawn, name, 3, SSA_T_I64)
+    elif name == "__rt_worker_wait" and argc == 1 and e.l_worker_wait != 0:
+        ssa_b_call(f, bs, e.l_worker_wait, name, 1, SSA_T_I64)
+    elif name == "__rt_host_cwd" and argc == 0 and e.l_host_cwd != 0:
+        ssa_b_call(f, bs, e.l_host_cwd, name, 0, SSA_T_ANY)
+    elif name == "__rt_host_stdout_ansi" and argc == 0 and e.l_host_stdout_ansi != 0:
+        ssa_b_call(f, bs, e.l_host_stdout_ansi, name, 0, SSA_T_BOOL)
+    elif name == "sys.exit" and argc == 1:
+        ssa_b_call(f, bs, e.l_sys_exit, "rt.sys_exit", 1, SSA_T_ANY)
+    elif ssa_b_mem(f, bs, ssa, name, argc):  # ONO-0441
+        pass
+    else:
+        ssa_fail(f, "call " + name)
+
+def ssa_b_collection(f: SsaFn, bs: SsaBuild, label: int, name: str, count: int, words: int) -> None:
+    """`list_new N` / `new_dict N`: the routine allocates, the operands are
+    stored into the backing store."""
+    total: int = count * words
+    if not ssa_b_need(f, bs, total):
+        return
+    b: int = bs.cur
+    n: int = ssa_b_const(f, bs, count, SSA_T_I64)
+    box: int = ssa_ins1(f, b, SSA_CALL, SSA_T_PTR, label, n)
+    f.aux[box] = ssa_name_id(f, name)
+    if total > 0:
+        data: int = ssa_ins1(f, b, SSA_LOAD, SSA_T_PTR, 24, box)
+        base: int = len(bs.stack) - total
+        k: int = 0
+        while k < total:
+            ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 8 * k, data, bs.stack[base + k])
+            k += 1
+        k = 0
+        while k < total:
+            bs.stack.pop()
+            k += 1
+    bs.stack.append(box)
+
+def ssa_b_field(f: SsaFn, ssa: SsaBackend, name: str) -> int:
+    """Byte offset of field `Owner.f` in an object, or -1."""
+    at: int = ssa_ix(ssa.field_names, ssa.ix_field, name)
+    if at < 0:
+        ssa_fail(f, "unknown field " + name)
+        return -1
+    return 16 + 8 * ssa.field_slots[at]
+
+def ssa_b_load_name(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, name: str) -> None:
+    vi: int = ssa_find(bs.var_names, name)
+    if vi >= 0:
+        bs.stack.append(bs.cur_vars[vi])
+        return
+    gi: int = ssa_ix(ssa.globals, ssa.ix_global, name)
+    if gi < 0:
+        ssa_fail(f, "undefined name: " + name)
+        return
+    bs.stack.append(ssa_ins(f, bs.cur, SSA_GLOAD, SSA_T_ANY, gi))
+
+def ssa_b_store_global(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, name: str) -> None:
+    gi: int = ssa_ix(ssa.globals, ssa.ix_global, name)
+    if gi < 0:
+        ssa_fail(f, "store to an unknown name: " + name)
+        return
+    v: int = ssa_b_pop(f, bs)
+    ssa_ins1(f, bs.cur, SSA_GSTORE, SSA_T_NONE, gi, v)
+
+def ssa_b_compare_op(op: str) -> int:
+    if op == "cmp_eq":
+        return SSA_EQ
+    if op == "cmp_ne":
+        return SSA_NE
+    if op == "cmp_lt":
+        return SSA_LT
+    if op == "cmp_le":
+        return SSA_LE
+    if op == "cmp_gt":
+        return SSA_GT
+    if op == "cmp_ge":
+        return SSA_GE
+    return -1
+
+def ssa_b_str_order(f: SsaFn, bs: SsaBuild, e: TargetEnv, op: int) -> None:
+    """`str_lt` and friends: str_cmp gives -1, 0 or 1; compare that with 0."""
+    c: int = ssa_b_call(f, bs, e.l_str_cmp, "rt.str_cmp", 2, SSA_T_I64)
+    if f.error != "":
+        return
+    bs.stack.pop()
+    zero: int = ssa_b_const(f, bs, 0, SSA_T_I64)
+    bs.stack.append(ssa_ins2(f, bs.cur, op, SSA_T_BOOL, 0, c, zero))
+
+def ssa_b_tuple_new(f: SsaFn, bs: SsaBuild, e: TargetEnv, k: int) -> None:
+    if not ssa_b_need(f, bs, k):
+        return
+    t: int = ssa_b_alloc(f, bs, e, 16 + 8 * k, 5, k, WIN_MK_TUPLE)
+    base: int = len(bs.stack) - k
+    j: int = 0
+    while j < k:
+        ssa_ins2(f, bs.cur, SSA_STORE, SSA_T_NONE, 16 + 8 * j, t, bs.stack[base + j])
+        j += 1
+    j = 0
+    while j < k:
+        bs.stack.pop()
+        j += 1
+    bs.stack.append(t)
+
+def ssa_b_fn_make(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, e: TargetEnv, arg: str) -> None:
+    """`fn_make F K`: a closure object [6][code][K][captures]."""
+    name: str = ssa_text_op(arg)
+    count_text: str = ssa_text_arg(arg)
+    if not ssa_is_int(count_text):
+        ssa_fail(f, "malformed fn_make")
+        return
+    k: int = ssa_parse_int(count_text)
+    fi: int = ssa_ix(ssa.fn_names, ssa.ix_fn, name)
+    if fi < 0:
+        ssa_fail(f, "fn_make of an unknown function: " + name)
+        return
+    if not ssa_b_need(f, bs, k):
+        return
+    b: int = bs.cur
+    n: int = ssa_b_const(f, bs, 24 + 8 * k, SSA_T_I64)
+    obj: int = ssa_ins1(f, b, SSA_CALL, SSA_T_PTR, e.l_alloc_obj, n)  # ONO-0494: count word at p - 8
+    f.aux[obj] = ssa_name_id(f, ssa_b_alloc_name(e, WIN_MK_CLOSURE))  # ONO-0481
+    tag: int = ssa_b_const(f, bs, 6, SSA_T_I64)
+    ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 0, obj, tag)
+    code: int = ssa_ins(f, b, SSA_FNADDR, SSA_T_I64, ssa.fn_labels[fi])
+    ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 8, obj, code)
+    kk: int = ssa_b_const(f, bs, k, SSA_T_I64)
+    ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 16, obj, kk)
+    base: int = len(bs.stack) - k
+    j: int = 0
+    while j < k:
+        ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 24 + 8 * j, obj, bs.stack[base + j])
+        j += 1
+    j = 0
+    while j < k:
+        bs.stack.pop()
+        j += 1
+    bs.stack.append(obj)
+
+def ssa_b_fn_call(f: SsaFn, bs: SsaBuild, arg: str) -> None:
+    """`fn_call N`: closure a1 .. aN -> result; the closure is argument 0. A
+    function value that is None stops the program."""
+    if not ssa_is_int(arg):
+        ssa_fail(f, "malformed fn_call")
+        return
+    argc: int = ssa_parse_int(arg) + 1
+    if not ssa_b_need(f, bs, argc):
+        return
+    b: int = bs.cur
+    base: int = len(bs.stack) - argc
+    fn: int = bs.stack[base]
+    ssa_ins1(f, b, SSA_NULLCHK, SSA_T_NONE, 0, fn)
+    code: int = ssa_ins1(f, b, SSA_LOAD, SSA_T_I64, 8, fn)
+    c: int = ssa_ins(f, b, SSA_CALLI, SSA_T_ANY, 0)
+    ssa_add_arg(f, c, code)
+    k: int = 0
+    while k < argc:
+        ssa_add_arg(f, c, bs.stack[base + k])
+        k += 1
+    k = 0
+    while k < argc:
+        bs.stack.pop()
+        k += 1
+    bs.stack.append(c)
+
+def ssa_b_rare(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, e: TargetEnv, op: str, arg: str) -> None:
+    """The instructions that are not in the first chain of ssa_b_line."""
+    b: int = bs.cur
+    if op == "str_slice":
+        ssa_b_call(f, bs, e.l_str_slice, "rt.str_slice", 3, SSA_T_PTR)
+    elif op == "list_slice":
+        ssa_b_call(f, bs, e.l_list_slice, "rt.list_slice", 3, SSA_T_PTR)
+    elif op == "str_slice_from" or op == "list_slice_from":
+        # No upper bound: the routines clamp, so any number that is at least
+        # the length means "to the end" (the stack back end's constant).
+        if ssa_b_need(f, bs, 2):
+            bs.stack.append(ssa_b_const(f, bs, 4611686018427387904, SSA_T_I64))
+            if op == "str_slice_from":
+                ssa_b_call(f, bs, e.l_str_slice, "rt.str_slice", 3, SSA_T_PTR)
+            else:
+                ssa_b_call(f, bs, e.l_list_slice, "rt.list_slice", 3, SSA_T_PTR)
+    elif op == "str_lt":
+        ssa_b_str_order(f, bs, e, SSA_LT)
+    elif op == "str_le":
+        ssa_b_str_order(f, bs, e, SSA_LE)
+    elif op == "str_gt":
+        ssa_b_str_order(f, bs, e, SSA_GT)
+    elif op == "str_ge":
+        ssa_b_str_order(f, bs, e, SSA_GE)
+    elif op == "str_repeat":
+        ssa_b_call(f, bs, e.l_str_repeat, "rt.str_repeat", 2, SSA_T_PTR)
+    elif op == "str_contains":
+        ssa_b_call(f, bs, e.l_str_contains, "rt.str_contains", 2, SSA_T_BOOL)
+    elif op == "str_ord":
+        ssa_b_call(f, bs, e.l_str_ord, "rt.str_ord", 1, SSA_T_I64)
+    elif op == "str_chr":
+        ssa_b_call(f, bs, e.l_str_chr, "rt.str_chr", 1, SSA_T_PTR)
+    elif op == "print_str":
+        ssa_b_call(f, bs, e.l_print_str, "rt.print_str", 1, SSA_T_ANY)
+    elif op == "print_bool":
+        ssa_b_call(f, bs, e.l_print_bool, "rt.print_bool", 1, SSA_T_ANY)
+    elif op == "eprint_str":
+        ssa_b_call(f, bs, e.l_eprint_str, "rt.eprint_str", 1, SSA_T_ANY)
+    elif op == "print_raw":  # ONO-0456
+        ssa_b_call(f, bs, e.l_print_raw, "rt.print_raw", 1, SSA_T_ANY)
+    elif op == "str_concat_list":
+        ssa_b_call(f, bs, e.l_str_concat_list, "rt.str_concat_list", 1, SSA_T_PTR)
+    elif op == "list_contains":
+        ssa_b_call(f, bs, e.l_list_contains, "rt.list_contains", 2, SSA_T_BOOL)
+    elif op == "list_contains_str":
+        ssa_b_call(f, bs, e.l_list_contains_str, "rt.list_contains_str", 2, SSA_T_BOOL)
+    elif op == "dict_get":
+        ssa_b_call(f, bs, e.l_dict_get, "rt.dict_get", 2, SSA_T_ANY)
+    elif op == "dict_contains":
+        ssa_b_call(f, bs, e.l_dict_contains, "rt.dict_contains", 2, SSA_T_BOOL)
+    elif op == "dict_set":
+        # Operands: value, dict, key -> dict_set(dict, key, value); nothing is pushed.
+        if ssa_b_need(f, bs, 3):
+            key: int = bs.stack.pop()
+            box: int = bs.stack.pop()
+            value: int = bs.stack.pop()
+            c: int = ssa_ins3(f, b, SSA_CALL, SSA_T_NONE, e.l_dict_set, box, key, value)
+            f.aux[c] = ssa_name_id(f, "rt.dict_set")
+    elif op == "new_dict":
+        if not ssa_is_int(arg):
+            ssa_fail(f, "malformed new_dict")
+            return
+        ssa_b_collection(f, bs, e.l_dict_new, "rt.dict_new", ssa_parse_int(arg), 2)
+    elif op == "sys_argv":
+        ssa_b_call(f, bs, e.l_argv, "rt.argv", 0, SSA_T_PTR)
+    elif op == "ifloordiv":
+        ssa_b_binary(f, bs, SSA_DIV, SSA_T_I64)
+    elif op == "imod":
+        ssa_b_binary(f, bs, SSA_MOD, SSA_T_I64)
+    elif op == "iand":
+        ssa_b_binary(f, bs, SSA_AND, SSA_T_I64)
+    elif op == "ior":
+        ssa_b_binary(f, bs, SSA_OR, SSA_T_I64)
+    elif op == "ixor":
+        ssa_b_binary(f, bs, SSA_XOR, SSA_T_I64)
+    elif op == "ishl":
+        ssa_b_binary(f, bs, SSA_SHL, SSA_T_I64)
+    elif op == "ishr":
+        ssa_b_binary(f, bs, SSA_SHR, SSA_T_I64)
+    elif op == "inot":
+        ssa_b_unary(f, bs, SSA_NOT, SSA_T_I64)
+    elif op == "bool_not":
+        ssa_b_unary(f, bs, SSA_BNOT, SSA_T_BOOL)
+    elif op == "store_global":
+        ssa_b_store_global(f, bs, ssa, arg)
+    elif op == "list_clear":
+        # The elements stay allocated; the length becomes 0. Pushes None.
+        if ssa_b_need(f, bs, 1):
+            xs: int = bs.stack.pop()
+            zero: int = ssa_b_const(f, bs, 0, SSA_T_I64)
+            ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 8, xs, zero)
+            bs.stack.append(ssa_b_const(f, bs, 0, SSA_T_ANY))
+    elif op == "tuple_new" or op == "tuple_get" or op == "fn_env":
+        if not ssa_is_int(arg):
+            ssa_fail(f, "malformed " + op)
+            return
+        k: int = ssa_parse_int(arg)
+        if op == "tuple_new":
+            ssa_b_tuple_new(f, bs, e, k)
+        elif ssa_b_need(f, bs, 1):
+            box2: int = bs.stack.pop()
+            if op == "tuple_get":
+                bs.stack.append(ssa_ins1(f, b, SSA_LOAD, SSA_T_ANY, 16 + 8 * k, box2))
+            else:
+                bs.stack.append(ssa_ins1(f, b, SSA_LOAD, SSA_T_ANY, 24 + 8 * k, box2))
+    elif op == "fn_make":
+        ssa_b_fn_make(f, bs, ssa, e, arg)
+    elif op == "fn_call":
+        ssa_b_fn_call(f, bs, arg)
+    elif op == "str_byte":
+        ssa_b_str_byte(f, bs, e)  # ONO-0439 / ONO-0466
+    elif op == "str_trap":
+        # The message is the complete text; the routine does not return. The
+        # MIR still expects a value on the stack afterwards.
+        if ssa_b_need(f, bs, 1):
+            message: int = bs.stack.pop()
+            ssa_ins1(f, b, SSA_FAIL, SSA_T_NONE, 0, message)
+            bs.stack.append(ssa_b_const(f, bs, 0, SSA_T_ANY))
+    elif op == "u32_from_int":
+        if ssa_b_need(f, bs, 1):
+            ssa_ins1(f, b, SSA_CHKU32, SSA_T_NONE, 0, bs.stack[len(bs.stack) - 1])
+    elif op == "u64_from_int":
+        if ssa_b_need(f, bs, 1):
+            ssa_ins1(f, b, SSA_CHKSIGN, SSA_T_NONE, 0, bs.stack[len(bs.stack) - 1])
+    elif op == "u64_to_int":
+        if ssa_b_need(f, bs, 1):
+            ssa_ins1(f, b, SSA_CHKSIGN, SSA_T_NONE, 1, bs.stack[len(bs.stack) - 1])
+    elif op == "instance_of":
+        ci: int = ssa_ix(ssa.class_names, ssa.ix_class, arg)
+        if ci < 0:
+            ssa_fail(f, "instance_of an unknown class: " + arg)
+        elif ssa.mi_on != 0:
+            # --- ONO-0487: one range test per run of class ids, or-ed ---
+            if not ssa_b_need(f, bs, 1):
+                return
+            o2: int = bs.stack.pop()
+            acc: int = -1
+            k: int = 0
+            while k < ssa.rng_n[ci]:
+                t2: int = ssa_ins1(f, b, SSA_INSTOF, SSA_T_BOOL, ssa.rng_lo[ssa.rng_at[ci] + k], o2)
+                f.aux[t2] = ssa.rng_len[ssa.rng_at[ci] + k]
+                if acc < 0:
+                    acc = t2
+                else:
+                    acc = ssa_ins2(f, b, SSA_OR, SSA_T_BOOL, 0, acc, t2)
+                k += 1
+            if acc < 0:
+                acc = ssa_b_const(f, bs, 0, SSA_T_BOOL)
+            bs.stack.append(acc)
+        elif ssa_b_need(f, bs, 1):
+            o: int = bs.stack.pop()
+            t: int = ssa_ins1(f, b, SSA_INSTOF, SSA_T_BOOL, ssa.class_id[ci], o)
+            f.aux[t] = ssa.class_end[ci] - ssa.class_id[ci]
+            bs.stack.append(t)
+    elif op == "class_def" or op == "class_refs":
+        # ONO-0504 (M6): a scan-time declaration (win_scan already read it into
+        # p.class_refmask); same no-op as native/win_codegen.tg's win_cg_line. Without
+        # this arm, any class with a non-zero reference mask (a `list`/`dict`/object
+        # field) makes the whole module/function fail SSA compilation here
+        # (ssa_fail falls to the `else` below), silently handing it to the stack back
+        # end - safe at run time, but it breaks the self-hosting fixed point: which
+        # generation's ssa_build.tg is doing the compiling then decides whether that
+        # code is SSA- or stack-compiled, a mismatch the SelfCompile gate catches as a
+        # byte difference (surfaced by win_test_mro_super.tg's `A.log: list[str]`).
+        pass
+    elif op == "class_refs":
+        # ONO-0495's GC reference mask: a pure scan-time declaration, same
+        # bucket as class_def (win_codegen.tg's win_cg_body treats both as a
+        # no-op, win_codegen.tg:1773); ssa_backend_classes already consumed
+        # this information from WinProgram's own tables (win_scan), so
+        # there is nothing left for the instruction stream to do here.
+        # Found missing while compiling a str-keyed dict literal through
+        # the Linux SSA driver (LINUXSSA-10): RtCollDict's class_def line is
+        # always followed by one of these, and any class with a non-empty
+        # reference mask would have hit this same gap on the Windows SSA
+        # path too, not just Linux's -- this fix is OS-independent.
+        pass
+    elif ssa_b_coll(f, bs, e, op):
+        pass
+    elif ssa_b_cover(f, bs, ssa, e, op, arg):  # ONO-0441
+        pass
+    # --- ONO-0495 (M2/M11), LINUX-GC: retain / release / destroy / mark_refs /
+    # list_swap had no SSA lowering on EITHER back end (native/win_codegen.tg's
+    # stack back end and the interpreter, interp/mir_interp.tg, were the only two
+    # implementations). On Windows this gap was invisible because ssa_driver.tg's
+    # per-function fallback silently hands any function this file can't lower to
+    # the stack back end -- but these five ops call directly into `e.gc`
+    # (win_gc.tg's `WinGc`/`win_gc_declare`/`win_gc_emit`), which is itself shared,
+    # OS-independent machine code keyed only off the same retain-count/object-
+    # layout conventions both targets already use, so lowering them here (rather
+    # than inventing a second GC module) gives Windows real SSA coverage for the
+    # first time too, same as swap_attr before it (LINUXSSA-FP-RTCOLLDICT).
+    elif op == "retain":
+        # `p -> p` (MEMORY.md 5.1): a leaf call, result pushed back (the caller
+        # keeps using the same value, now one count higher).
+        ssa_b_call(f, bs, e.gc.l_retain, "rt.retain", 1, SSA_T_ANY)
+    elif op == "release" or op == "destroy":
+        # `p -> ` (MEMORY.md 5.1/section 4): nothing is pushed back, same as
+        # dict_set/dict_set_int/list_set above -- the MIR lowerer (pipeline_v2.tg)
+        # never emits a `pop` after these, so ssa_b_call's own "always push a
+        # result" shape would leave the operand stack unbalanced here.
+        if ssa_b_need(f, bs, 1):
+            p_rd: int = bs.stack.pop()
+            target_rd: int = e.gc.l_release
+            name_rd: str = "rt.release"
+            if op == "destroy":
+                target_rd = e.gc.l_destroy
+                name_rd = "rt.destroy"
+            c_rd: int = ssa_ins1(f, b, SSA_CALL, SSA_T_NONE, target_rd, p_rd)
+            f.aux[c_rd] = ssa_name_id(f, name_rd)
+    elif op == "mark_refs":
+        # `p -> p` (ONO-0495 step M2): sets the WIN_FLAG_REFS bit (1024) of the
+        # kind word at offset 0 in place, no run-time call -- the exact inline
+        # sequence native/win_codegen.tg's win_cg_line uses (pop, OR, store,
+        # push the SAME pointer back, not the loaded word).
+        if ssa_b_need(f, bs, 1):
+            p_mr: int = bs.stack.pop()
+            kind_mr: int = ssa_ins1(f, b, SSA_LOAD, SSA_T_I64, 0, p_mr)
+            flag_mr: int = ssa_b_const(f, bs, 1024, SSA_T_I64)
+            new_kind_mr: int = ssa_ins2(f, b, SSA_OR, SSA_T_I64, 0, kind_mr, flag_mr)
+            ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 0, p_mr, new_kind_mr)
+            bs.stack.append(p_mr)
+    elif op == "list_swap":
+        # `v list idx -> old` (MEMORY.md 5.1): same push order as list_set above
+        # (value, list, index), but win_gc.tg's l_list_swap wants (list, index,
+        # value) in rcx/rdx/r8 and returns the displaced element in rax, which
+        # IS pushed (unlike list_set/dict_set: the caller always uses this
+        # result, it is how the displaced value reaches the following `destroy`
+        # MIR line -- pipeline_v2.tg's own "list_swap" + "destroy" pair).
+        if ssa_b_need(f, bs, 3):
+            index_ls: int = bs.stack.pop()
+            xs_ls: int = bs.stack.pop()
+            value_ls: int = bs.stack.pop()
+            c_ls: int = ssa_ins3(f, b, SSA_CALL, SSA_T_ANY, e.gc.l_list_swap, xs_ls, index_ls, value_ls)
+            f.aux[c_ls] = ssa_name_id(f, "rt.list_swap")
+            bs.stack.append(c_ls)
+    # --- end ONO-0495 / LINUX-GC ---
+    else:
+        ssa_fail(f, op)
+
+# --- ONO-0437: the dict instructions of ONO-0423 ---
+def ssa_b_coll(f: SsaFn, bs: SsaBuild, e: TargetEnv, op: str) -> bool:
+    """The dict instructions added by ONO-0423 (MIR.md), each the call of the
+    run-time routine win_cg_coll_line calls, with the operands in the same
+    places; False for any other instruction."""
+    b: int = bs.cur
+    if op == "dict_get_int":
+        ssa_b_call(f, bs, e.l_dict_get_int, "rt.dict_get_int", 2, SSA_T_ANY)
+    elif op == "dict_contains_int":
+        ssa_b_call(f, bs, e.l_dict_contains_int, "rt.dict_contains_int", 2, SSA_T_BOOL)
+    elif op == "dict_key_at":
+        ssa_b_call(f, bs, e.l_dict_key_at, "rt.dict_key_at", 2, SSA_T_ANY)
+    elif op == "dict_value_at":
+        ssa_b_call(f, bs, e.l_dict_value_at, "rt.dict_value_at", 2, SSA_T_ANY)
+    elif op == "dict_set_int":
+        # Operands: value, dict, key -> dict_set_int(dict, key, value); nothing is pushed.
+        if ssa_b_need(f, bs, 3):
+            key: int = bs.stack.pop()
+            box: int = bs.stack.pop()
+            value: int = bs.stack.pop()
+            c: int = ssa_ins3(f, b, SSA_CALL, SSA_T_NONE, e.l_dict_set_int, box, key, value)
+            f.aux[c] = ssa_name_id(f, "rt.dict_set_int")
+    elif op == "dict_del" or op == "dict_del_int":
+        # Operands: dict, key; nothing is pushed.
+        if ssa_b_need(f, bs, 2):
+            key2: int = bs.stack.pop()
+            box2: int = bs.stack.pop()
+            target: int = e.l_dict_del
+            if op == "dict_del_int":
+                target = e.l_dict_del_int
+            c2: int = ssa_ins2(f, b, SSA_CALL, SSA_T_NONE, target, box2, key2)
+            f.aux[c2] = ssa_name_id(f, "rt." + op)
+    elif op == "dict_clear":
+        # The entries stay allocated; the length becomes 0. Pushes None.
+        if ssa_b_need(f, bs, 1):
+            d: int = bs.stack.pop()
+            zero: int = ssa_b_const(f, bs, 0, SSA_T_I64)
+            ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, 8, d, zero)
+            bs.stack.append(ssa_b_const(f, bs, 0, SSA_T_ANY))
+    else:
+        return False
+    return True
+# --- end ONO-0437 ---
+
+# --- ONO-0441: coverage (call_virtual, exceptions, fixed-width integers, the C boundary, floats) ---
+
+def ssa_b_str_len(f: SsaFn, bs: SsaBuild, e: TargetEnv) -> None:
+    """`str_len`: str -> its length in code points (ONO-0439): the leaf run-time routine
+    str_len (the word at offset 8 is the byte length, which equals the length only for an
+    ASCII str). ONO-0466: the one place that says how the SSA back end reads it."""
+    ssa_b_call(f, bs, e.rf.l_str_len, "rt.str_len", 1, SSA_T_I64)
+
+def ssa_b_str_byte(f: SsaFn, bs: SsaBuild, e: TargetEnv) -> None:
+    """`str_byte`: str, code-point index -> the code point there (ONO-0439, `__rt_byte` of
+    rt files): the leaf run-time routine str_cp_at (index cache, static one-character
+    strings). ONO-0466: never a byte load at offset 16 + index."""
+    ssa_b_call(f, bs, e.rf.l_str_cp_at, "rt.str_cp_at", 2, SSA_T_I64)
+
+def ssa_b_str_c_args(f: SsaFn, bs: SsaBuild, text: int) -> None:
+    """`c_str_args`: str -> the address of its bytes, its byte length (win_cg_ffi); the
+    one place that knows the layout of a str ([tag][byte length][UTF-8 bytes], unchanged
+    by ONO-0439: the C boundary takes bytes, as win_cg_ffi does)."""
+    sixteen: int = ssa_b_const(f, bs, 16, SSA_T_I64)
+    bs.stack.append(ssa_ins2(f, bs.cur, SSA_ADD, SSA_T_ANY, 0, text, sixteen))
+    bs.stack.append(ssa_ins1(f, bs.cur, SSA_LOAD, SSA_T_I64, 8, text))
+
+def ssa_so_find(ssa: SsaBackend, kind: int, op: str, arg: str, argc: int, n1: int, n2: int) -> int:
+    """Index of this stack-code instruction in the program-wide table (added when new)."""
+    k: int = 0
+    n: int = len(ssa.so_kind)
+    while k < n:
+        if ssa.so_kind[k] == kind and ssa.so_argc[k] == argc and ssa.so_n1[k] == n1 and ssa.so_n2[k] == n2:
+            if ssa.so_op[k] == op and ssa.so_arg[k] == arg:
+                return k
+        k += 1
+    ssa.so_kind.append(kind)
+    ssa.so_op.append(op)
+    ssa.so_arg.append(arg)
+    ssa.so_argc.append(argc)
+    ssa.so_n1.append(n1)
+    ssa.so_n2.append(n2)
+    return n
+
+def ssa_b_stackop(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, kind: int, op: str, arg: str, argc: int, n1: int, n2: int) -> None:
+    """Pops `argc` operands and pushes the result of one instruction that the code
+    generators of the stack back end compile (SSA_STACKOP)."""
+    if not ssa_b_need(f, bs, argc):
+        return
+    i: int = ssa_ins(f, bs.cur, SSA_STACKOP, SSA_T_ANY, ssa_so_find(ssa, kind, op, arg, argc, n1, n2))
+    base: int = len(bs.stack) - argc
+    k: int = 0
+    while k < argc:
+        ssa_add_arg(f, i, bs.stack[base + k])
+        k += 1
+    k = 0
+    while k < argc:
+        bs.stack.pop()
+        k += 1
+    bs.stack.append(i)
+
+def ssa_b_mem(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, name: str, argc: int) -> bool:
+    """`call mem.<function> argc` (win_cg_ffi_mem). False when `name` is not in `mem`."""
+    if not win_ffi_is_mem(name):
+        return False
+    read_width: str = win_ffi_width(name, "mem.read_")
+    write_width: str = win_ffi_width(name, "mem.write_")
+    # Keep the SSA_STACKOP memory effects and trap ordering. Machine selection
+    # uses the read/write kinds to lower these accesses directly.
+    if read_width != "" and argc == 1:
+        ssa_b_stackop(f, bs, ssa, SSA_SO_READ, name, read_width, 1, win_ffi_msg_rva(ssa.strings, ssa.string_rvas, win_ffi_msg_null(name)), 0)
+    elif write_width != "" and argc == 2:
+        ssa_b_stackop(f, bs, ssa, SSA_SO_WRITE, name, write_width, 2, win_ffi_msg_rva(ssa.strings, ssa.string_rvas, win_ffi_msg_null(name)), 0)
+    elif name == "mem.alloc" and argc == 1:
+        ssa_b_call(f, bs, ssa.ffi_l_alloc, name, 1, SSA_T_ANY)
+    elif name == "mem.free" and argc == 1:
+        ssa_b_call(f, bs, ssa.ffi_l_free, name, 1, SSA_T_ANY)
+    elif name == "mem.copy" and argc == 3:
+        ssa_b_call(f, bs, ssa.ffi_l_copy, name, 3, SSA_T_ANY)
+    elif name == "mem.fill" and argc == 3:
+        ssa_b_call(f, bs, ssa.ffi_l_fill, name, 3, SSA_T_ANY)
+    else:
+        bulk: int = win_ffi_find(ssa.ffi_bulk_names, name)
+        if bulk >= 0 and argc == 4:
+            ssa_b_call(f, bs, ssa.ffi_bulk_labels[bulk], name, 4, SSA_T_ANY)
+        else:
+            ssa_fail(f, "call " + name)
+    return True
+
+def ssa_b_ffi(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, op: str, arg: str) -> bool:
+    """One instruction of the C boundary (win_cg_ffi). False when `op` is not one."""
+    b: int = bs.cur
+    if op == "extern_c" or op == "callback_c":
+        return True
+    if op == "c_list_addr":
+        # list -> the address of its element block; 0 for a list without elements:
+        # store & -(length != 0).
+        if ssa_b_need(f, bs, 1):
+            xs: int = bs.stack.pop()
+            n: int = ssa_ins1(f, b, SSA_LOAD, SSA_T_I64, 8, xs)
+            data: int = ssa_ins1(f, b, SSA_LOAD, SSA_T_ANY, 24, xs)
+            zero: int = ssa_b_const(f, bs, 0, SSA_T_I64)
+            filled: int = ssa_ins2(f, b, SSA_NE, SSA_T_BOOL, 0, n, zero)
+            mask: int = ssa_ins1(f, b, SSA_NEG, SSA_T_I64, 0, filled)
+            bs.stack.append(ssa_ins2(f, b, SSA_AND, SSA_T_ANY, 0, data, mask))
+        return True
+    if op == "c_str_args":
+        if ssa_b_need(f, bs, 1):
+            ssa_b_str_c_args(f, bs, bs.stack.pop())
+        return True
+    if op == "callback_addr":
+        cb: int = win_ffi_find(ssa.ffi_cb_names, arg)
+        if cb < 0:
+            ssa_fail(f, "callback_addr of a function without callback_c: " + arg)
+        else:
+            bs.stack.append(ssa_ins(f, b, SSA_FNADDR, SSA_T_I64, ssa.ffi_cb_labels[cb]))
+        return True
+    if op == "call_c" or op == "call_c_indirect":
+        parts: list[str] = []
+        ssa_split(arg, " ", parts)
+        if len(parts) != 3 or not ssa_is_int(parts[1]):
+            ssa_fail(f, "malformed " + op)
+            return True
+        argc: int = ssa_parse_int(parts[1])
+        if op == "call_c_indirect":
+            ssa_b_stackop(f, bs, ssa, SSA_SO_CCALL, op, parts[2], argc + 1, win_ffi_msg_rva(ssa.strings, ssa.string_rvas, win_ffi_msg_code(parts[0])), 1)
+        else:
+            at: int = win_ffi_find(ssa.ffi_ext_names, parts[0])
+            if at < 0 or at >= len(ssa.ffi_ext_iat):
+                ssa_fail(f, "call_c of a function without extern_c: " + parts[0])
+                return True
+            ssa_b_stackop(f, bs, ssa, SSA_SO_CCALL, op, parts[2], argc, ssa.ffi_ext_iat[at], 0)
+        return True
+    return False
+
+def ssa_b_branch_on(f: SsaFn, bs: SsaBuild, cond: int, target: int, on_true: bool) -> None:
+    """Ends the current block with `br cond`: to label block `target` (through an
+    edge block that passes the state) when cond is `on_true`, else on in a new block."""
+    edge: int = ssa_new_block(f, SSA_B_EDGE, 0)
+    cont: int = ssa_new_block(f, SSA_B_CONT, 0)
+    br: int = 0
+    if on_true:
+        br = ssa_ins(f, bs.cur, SSA_BR, SSA_T_NONE, edge)
+        f.aux[br] = cont
+    else:
+        br = ssa_ins(f, bs.cur, SSA_BR, SSA_T_NONE, cont)
+        f.aux[br] = edge
+    ssa_add_arg(f, br, cond)
+    bs.cur = edge
+    f.order.append(edge)
+    ssa_b_jump(f, bs, target)
+    bs.cur = cont
+    f.order.append(cont)
+
+def ssa_b_exc(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, e: TargetEnv, op: str, arg: str) -> bool:
+    """The exception instructions (MIR.md, ONO-0419; win_cg_exc). The pending exception
+    is the word at e.g_exc. A pad (`exc_label`) is a label block that takes the
+    variables but no operand-stack slots: whoever jumps to it drops its operands, which
+    is the `rsp = rbp - frame` of the stack back end. False when `op` is not one."""
+    b: int = bs.cur
+    if op == "exc_check":
+        pending: int = ssa_ins(f, b, SSA_RLOAD, SSA_T_ANY, e.g_exc)
+        pad: int = ssa_b_target(f, bs, arg)
+        if pad >= 0:
+            ssa_b_branch_on(f, bs, pending, pad, True)
+    elif op == "exc_throw":
+        if ssa_b_need(f, bs, 1):
+            ssa_ins1(f, b, SSA_RSTORE, SSA_T_NONE, e.g_exc, bs.stack.pop())
+            pad2: int = ssa_b_target(f, bs, arg)
+            if pad2 >= 0:
+                ssa_b_jump(f, bs, pad2)
+                bs.cur = -1
+    elif op == "exc_take":
+        taken: int = ssa_ins(f, b, SSA_RLOAD, SSA_T_ANY, e.g_exc)
+        ssa_ins1(f, b, SSA_RSTORE, SSA_T_NONE, e.g_exc, ssa_b_const(f, bs, 0, SSA_T_ANY))
+        bs.stack.append(taken)
+    elif op == "exc_match":
+        if ssa_b_need(f, bs, 1):
+            names: list[str] = []
+            ssa_split(arg, ",", names)
+            exc: int = bs.stack.pop()
+            cid: int = ssa_ins1(f, b, SSA_LOAD, SSA_T_I64, 8, exc)
+            result: int = -1
+            k: int = 0
+            while k < len(names):
+                ci: int = ssa_ix(ssa.class_names, ssa.ix_class, names[k])
+                if ci < 0:
+                    ssa_fail(f, "exc_match names an unknown class: " + names[k])
+                    return True
+                want: int = ssa_b_const(f, bs, ssa.class_id[ci], SSA_T_I64)
+                same: int = ssa_ins2(f, b, SSA_EQ, SSA_T_BOOL, 0, cid, want)
+                if result < 0:
+                    result = same
+                else:
+                    result = ssa_ins2(f, b, SSA_OR, SSA_T_BOOL, 0, result, same)
+                k += 1
+            if result < 0:
+                result = ssa_b_const(f, bs, 0, SSA_T_BOOL)
+            bs.stack.append(result)
+    else:
+        return False
+    return True
+
+def ssa_b_fval(f: SsaFn, bs: SsaBuild, v: int) -> int:
+    """The f64 value whose bits are word `v`."""
+    if f.op[v] == SSA_FWORD:
+        return f.pool[f.arg_at[v]]
+    return ssa_ins1(f, bs.cur, SSA_FBITS, SSA_T_F64, 0, v)
+
+def ssa_b_float(f: SsaFn, bs: SsaBuild, e: TargetEnv, op: str, arg: str) -> bool:
+    """The float instructions (MIR.md, ONO-0416; win_cg_float). On the operand stack,
+    in a variable, an argument, a field or a list a float is its 64 bits in a word, as
+    in the stack back end; the arithmetic works on f64 values (XMM registers) and its
+    result is pushed as SSA_FWORD of it, which the next float instruction undoes
+    without code (ssa_b_fval) and ssa_float_tidy removes when nobody else wants the
+    word. False when `op` is not one."""
+    b: int = bs.cur
+    if op == "fconst":
+        if not ssa_is_int(arg):
+            ssa_fail(f, "unsupported float constant: " + arg)
+            return True
+        bs.stack.append(ssa_b_const(f, bs, ssa_parse_int(arg), SSA_T_ANY))
+    elif op == "fadd" or op == "fsub" or op == "fmul" or op == "fdiv":
+        if ssa_b_need(f, bs, 2):
+            y: int = bs.stack.pop()
+            x: int = bs.stack.pop()
+            fx: int = ssa_b_fval(f, bs, x)
+            fy: int = ssa_b_fval(f, bs, y)
+            code: int = SSA_FADD
+            if op == "fsub":
+                code = SSA_FSUB
+            elif op == "fmul":
+                code = SSA_FMUL
+            elif op == "fdiv":
+                code = SSA_FDIV
+            r: int = ssa_ins2(f, b, code, SSA_T_F64, 0, fx, fy)
+            bs.stack.append(ssa_ins1(f, b, SSA_FWORD, SSA_T_ANY, 0, r))
+    elif op == "fcmp_eq" or op == "fcmp_ne" or op == "fcmp_lt" or op == "fcmp_le" or op == "fcmp_gt" or op == "fcmp_ge":
+        if ssa_b_need(f, bs, 2):
+            y2: int = bs.stack.pop()
+            x2: int = bs.stack.pop()
+            fx2: int = ssa_b_fval(f, bs, x2)
+            fy2: int = ssa_b_fval(f, bs, y2)
+            pred: int = 0
+            if op == "fcmp_ne":
+                pred = 1
+            elif op == "fcmp_lt":
+                pred = 2
+            elif op == "fcmp_le":
+                pred = 3
+            elif op == "fcmp_gt":
+                pred = 4
+            elif op == "fcmp_ge":
+                pred = 5
+            bs.stack.append(ssa_ins2(f, b, SSA_FCMP, SSA_T_BOOL, pred, fx2, fy2))
+    elif op == "fneg":
+        # Flip the sign bit (also of a zero, an infinity, a NaN).
+        if ssa_b_need(f, bs, 1):
+            v: int = bs.stack.pop()
+            sign: int = ssa_b_const(f, bs, (0 - 9223372036854775807) - 1, SSA_T_ANY)
+            bs.stack.append(ssa_ins2(f, b, SSA_XOR, SSA_T_ANY, 0, v, sign))
+    elif op == "fabs":
+        # Clear the sign bit.
+        if ssa_b_need(f, bs, 1):
+            v2: int = bs.stack.pop()
+            rest: int = ssa_b_const(f, bs, 9223372036854775807, SSA_T_ANY)
+            bs.stack.append(ssa_ins2(f, b, SSA_AND, SSA_T_ANY, 0, v2, rest))
+    elif op == "itof":
+        if ssa_b_need(f, bs, 1):
+            n: int = bs.stack.pop()
+            r2: int = ssa_ins1(f, b, SSA_ITOF, SSA_T_F64, 0, n)
+            bs.stack.append(ssa_ins1(f, b, SSA_FWORD, SSA_T_ANY, 0, r2))
+    elif op == "fcall":
+        if ssa_b_need(f, bs, 1):
+            slot: int = ssa_find(e.fl.names, arg)
+            if slot < 0:
+                ssa_fail(f, "fcall of a function that was not imported: " + arg)
+                return True
+            x3: int = bs.stack.pop()
+            r3: int = ssa_ins1(f, b, SSA_FCALL, SSA_T_F64, slot, ssa_b_fval(f, bs, x3))
+            bs.stack.append(ssa_ins1(f, b, SSA_FWORD, SSA_T_ANY, 0, r3))
+    else:
+        return False
+    return True
+
+def ssa_b_cover(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, e: TargetEnv, op: str, arg: str) -> bool:
+    """The instructions milestone 1 left to the stack back end. False for any other."""
+    if op == "call_virtual":
+        key: str = ssa_text_op(arg)
+        count_text: str = ssa_text_arg(arg)
+        at: int = ssa_ix(ssa.virtuals, ssa.ix_virtual, key)
+        if not ssa_is_int(count_text) or at < 0:
+            ssa_fail(f, "call_virtual " + key)
+        elif ssa.virtual_argc[at] != ssa_parse_int(count_text):
+            ssa_fail(f, "call_virtual " + key + " with different argument counts")
+        else:
+            ssa_b_call(f, bs, ssa.virtual_labels[at], key, ssa.virtual_argc[at], SSA_T_ANY)
+        return True
+    if op == "u32_wshl" or op == "u32_wshr" or op == "u64_wshl" or op == "u64_wshr":
+        if ssa_b_need(f, bs, 2):
+            count: int = bs.stack.pop()
+            value: int = bs.stack.pop()
+            which: int = 0
+            if op == "u32_wshr":
+                which = 1
+            elif op == "u64_wshl":
+                which = 2
+            elif op == "u64_wshr":
+                which = 3
+            bs.stack.append(ssa_ins2(f, bs.cur, SSA_WSHIFT, SSA_T_ANY, which, value, count))
+        return True
+    if ssa_b_exc(f, bs, ssa, e, op, arg):
+        return True
+    if ssa_b_float(f, bs, e, op, arg):
+        return True
+    if ssa_b_ffi(f, bs, ssa, op, arg):
+        return True
+    if op == "fx_wadd" and (arg == "i64" or arg == "u64"):
+        ssa_b_binary(f, bs, SSA_WADD64, SSA_T_I64)
+        return True
+    if op == "fx_wmul" and (arg == "i64" or arg == "u64"):
+        ssa_b_binary(f, bs, SSA_WMUL64, SSA_T_I64)
+        return True
+    sized: int = win_sx_arity(op)
+    if sized >= 0:
+        ssa_b_stackop(f, bs, ssa, SSA_SO_SIZED, op, arg, sized, 0, 0)
+        return True
+    return False
+# --- end ONO-0441 ---
+
+def ssa_b_line(f: SsaFn, bs: SsaBuild, ssa: SsaBackend, e: TargetEnv, op: str, arg: str) -> None:
+    """One MIR instruction (not a label) in live code. The chain is ordered
+    by how often the compiler's own MIR uses each instruction."""
+    b: int = bs.cur
+    if op == "load":
+        ssa_b_load_name(f, bs, ssa, arg)
+    elif op == "call":
+        count_text: str = ssa_text_arg(arg)
+        if not ssa_is_int(count_text):
+            ssa_fail(f, "malformed call")
+            return
+        ssa_b_call_named(f, bs, ssa, e, ssa_text_op(arg), ssa_parse_int(count_text))
+    elif op == "iconst":
+        if not ssa_is_int(arg):
+            ssa_fail(f, "unsupported integer literal: " + arg)
+            return
+        bs.stack.append(ssa_b_const(f, bs, ssa_parse_int(arg), SSA_T_I64))
+    elif op == "get_attr":
+        off: int = ssa_b_field(f, ssa, arg)
+        if off >= 0 and ssa_b_need(f, bs, 1):
+            obj: int = bs.stack.pop()
+            ssa_ins1(f, b, SSA_NULLCHK, SSA_T_NONE, 0, obj)
+            bs.stack.append(ssa_ins1(f, b, SSA_LOAD, SSA_T_ANY, off, obj))
+    elif op == "pop":
+        ssa_b_pop(f, bs)
+    elif op == "store":
+        vi: int = ssa_find(bs.var_names, arg)
+        if vi >= 0:
+            if ssa_b_need(f, bs, 1):
+                bs.cur_vars[vi] = bs.stack.pop()
+        else:
+            ssa_b_store_global(f, bs, ssa, arg)
+    elif op == "sconst":
+        si: int = ssa_ix(ssa.strings, ssa.ix_string, arg)
+        if si < 0:
+            ssa_fail(f, "string literal missing from the scan")
+            return
+        bs.stack.append(ssa_ins(f, b, SSA_SCONST, SSA_T_PTR, si))
+    elif op == "branch_false":
+        ssa_b_branch(f, bs, arg, False)
+    elif op == "jump":
+        t: int = ssa_b_target(f, bs, arg)
+        if t >= 0:
+            ssa_b_jump(f, bs, t)
+            bs.cur = -1
+    elif op == "return":
+        v: int = 0
+        if len(bs.stack) >= 1:
+            v = bs.stack.pop()
+        else:
+            v = ssa_b_const(f, bs, 0, SSA_T_ANY)
+        ssa_ins1(f, b, SSA_RET, SSA_T_NONE, 0, v)
+        bs.cur = -1
+    elif op == "list_index":
+        if ssa_b_need(f, bs, 2):
+            if ssa.inline_lists != 0:
+                index: int = bs.stack.pop()
+                xs: int = bs.stack.pop()
+                bs.stack.append(ssa_ins2(f, b, SSA_LISTGET, SSA_T_ANY, 0, xs, index))
+            else:
+                ssa_b_call(f, bs, e.l_list_get, "rt.list_get", 2, SSA_T_ANY)
+    elif op == "str_concat":
+        ssa_b_call(f, bs, e.l_str_concat, "rt.str_concat", 2, SSA_T_PTR)
+    elif op == "list_append":
+        ssa_b_call(f, bs, e.l_list_append, "rt.list_append", 2, SSA_T_ANY)
+    elif op == "cmp_eq" or op == "cmp_ne" or op == "cmp_lt" or op == "cmp_le" or op == "cmp_gt" or op == "cmp_ge":
+        ssa_b_binary(f, bs, ssa_b_compare_op(op), SSA_T_BOOL)
+    elif op == "iadd":
+        ssa_b_binary(f, bs, SSA_ADD, SSA_T_I64)
+    elif op == "str_eq":
+        ssa_b_call(f, bs, e.l_str_eq, "rt.str_eq", 2, SSA_T_BOOL)
+    elif op == "set_attr":
+        # Operands: value, object.
+        off2: int = ssa_b_field(f, ssa, arg)
+        if off2 >= 0 and ssa_b_need(f, bs, 2):
+            target: int = bs.stack.pop()
+            ssa_ins1(f, b, SSA_NULLCHK, SSA_T_NONE, 0, target)
+            value: int = bs.stack.pop()
+            ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, off2, target, value)
+    elif op == "swap_attr":
+        # `v obj -> old` (MEMORY.md): set_attr that also pushes the value the
+        # field held, owned by the stack -- the lowerer emits this instead of
+        # set_attr when the field being overwritten holds a uniquely-owned
+        # value that must be destroyed after the store (ONO-0495 step M2/M3).
+        # Same operand order as set_attr (value, object); get_attr's own
+        # SSA_LOAD shape above gives the "old" half, set_attr's SSA_STORE
+        # shape gives the "overwrite" half -- this is exactly those two
+        # combined, same as native/win_codegen.tg's win_cg_line and
+        # interp/mir_interp.tg's op_swap_attr do for the stack back end and
+        # the interpreter respectively. Missing here (LINUXSSA-FP follow-up)
+        # made RtCollDict.__init__ -- whose lowered `self.keys = []` uses
+        # swap_attr, not set_attr, because `keys` already holds an
+        # uniquely-owned list from the object's default field init -- fail
+        # this file's own `else: ssa_fail(f, op)` below, which the Windows
+        # SSA back end silently papers over with its per-function stack-back-
+        # end fallback (ssa_driver.tg's ssa_fallback) but the Linux driver
+        # cannot: it has no stack-back-end fallback wired in yet
+        # (linux_codegen.tg's header), so it rejected the whole program at
+        # the eligibility-scan stage instead. Fixed here, in the OS-
+        # independent shared pipeline, so both back ends gain real SSA
+        # coverage for it (Windows no longer needs the stack-back-end
+        # fallback for this op either).
+        off3: int = ssa_b_field(f, ssa, arg)
+        if off3 >= 0 and ssa_b_need(f, bs, 2):
+            target2: int = bs.stack.pop()
+            ssa_ins1(f, b, SSA_NULLCHK, SSA_T_NONE, 0, target2)
+            value2: int = bs.stack.pop()
+            old: int = ssa_ins1(f, b, SSA_LOAD, SSA_T_ANY, off3, target2)
+            ssa_ins2(f, b, SSA_STORE, SSA_T_NONE, off3, target2, value2)
+            bs.stack.append(old)
+    elif op == "branch_true":
+        ssa_b_branch(f, bs, arg, True)
+    elif op == "none":
+        bs.stack.append(ssa_b_const(f, bs, 0, SSA_T_ANY))
+    elif op == "ineg":
+        ssa_b_unary(f, bs, SSA_NEG, SSA_T_I64)
+    elif op == "bconst":
+        if arg == "true":
+            bs.stack.append(ssa_b_const(f, bs, 1, SSA_T_BOOL))
+        else:
+            bs.stack.append(ssa_b_const(f, bs, 0, SSA_T_BOOL))
+    elif op == "str_len":
+        ssa_b_str_len(f, bs, e)  # ONO-0439 / ONO-0466
+    elif op == "list_len" or op == "dict_len":
+        if ssa_b_need(f, bs, 1):
+            box: int = bs.stack.pop()
+            bs.stack.append(ssa_ins1(f, b, SSA_LOAD, SSA_T_I64, 8, box))
+    elif op == "list_new":
+        if not ssa_is_int(arg):
+            ssa_fail(f, "malformed list_new")
+            return
+        ssa_b_collection(f, bs, e.l_list_new, "rt.list_new", ssa_parse_int(arg), 1)
+    elif op == "isub":
+        ssa_b_binary(f, bs, SSA_SUB, SSA_T_I64)
+    elif op == "list_pop":
+        ssa_b_call(f, bs, e.l_list_pop_string if arg == "string" else e.l_list_pop, "rt.list_pop", 1, SSA_T_ANY)
+    elif op == "str_index":
+        ssa_b_call(f, bs, e.l_str_index, "rt.str_index", 2, SSA_T_PTR)
+    elif op == "str_ne":
+        c: int = ssa_b_call(f, bs, e.l_str_eq, "rt.str_eq", 2, SSA_T_BOOL)
+        if f.error == "":
+            bs.stack.pop()
+            one: int = ssa_b_const(f, bs, 1, SSA_T_BOOL)
+            bs.stack.append(ssa_ins2(f, b, SSA_XOR, SSA_T_BOOL, 0, c, one))
+    elif op == "imul":
+        ssa_b_binary(f, bs, SSA_MUL, SSA_T_I64)
+    elif op == "list_set":
+        # Operands: value, list, index.
+        if ssa_b_need(f, bs, 3):
+            index2: int = bs.stack.pop()
+            xs2: int = bs.stack.pop()
+            value2: int = bs.stack.pop()
+            if ssa.inline_lists != 0:
+                ssa_ins3(f, b, SSA_LISTSET, SSA_T_NONE, 0, xs2, index2, value2)
+            else:
+                c2: int = ssa_ins3(f, b, SSA_CALL, SSA_T_NONE, e.l_list_set, xs2, index2, value2)
+                f.aux[c2] = ssa_name_id(f, "rt.list_set")
+    else:
+        ssa_b_rare(f, bs, ssa, e, op, arg)
+
+def ssa_build(f: SsaFn, ssa: SsaBackend, e: TargetEnv, lines: list[str], first: int, last: int, name: str, params: str, is_top: bool) -> None:
+    """Translates the MIR lines [first, last) of function `name` into `f`.
+    On return `f.error` is "" or the reason why the function is left to the
+    stack back end."""
+    f.name = name
+    bs: SsaBuild = SsaBuild()
+    if params != "":
+        ssa_split(params, " ", bs.var_names)
+    f.arity = len(bs.var_names)
+    k: int = 0
+    while k < f.arity:
+        bs.var_slot.append(-1)
+        k += 1
+    # Split every line once; a name stored anywhere in the body is a local,
+    # and a variable that is stored gets a block parameter at every label.
+    is_method: bool = not is_top and ssa_ix(ssa.instance_methods, ssa.ix_inst, name) >= 0
+    # --- ONO-OPT-TCO: per-pass switch; methods are excluded (the receiver
+    # null-check at entry would otherwise not run again per "call") ---
+    tco_enabled: bool = not is_top and not is_method and (ssa.opt_off // SSA_OFF_TCO) % 2 == 0
+    returns_none: bool = True
+    # --- end ONO-OPT-TCO ---
+    ops: list[str] = []
+    args: list[str] = []
+    self_calls: list[int] = []
+    i: int = first
+    while i < last:
+        line: str = lines[i]
+        op: str = ssa_text_op(line)
+        arg: str = ssa_text_arg(line)
+        if tco_enabled and op == "call" and ssa_b_is_self_call(arg, name, f.arity):
+            self_calls.append(len(ops))
+        ops.append(op)
+        args.append(arg)
+        # --- ONO-0441: the pads are known before the first jump to one ---
+        if op == "exc_label":
+            bs.pad_names.append(arg)
+        # --- end ONO-0441 ---
+        # --- ONO-OPT-TCO: the textual MIR has no return type; only an
+        # explicit None return proves that forwarding a discarded
+        # self-call result is harmless ---
+        if op == "return" and (len(ops) < 2 or ops[len(ops) - 2] != "none"):
+            returns_none = False
+        # --- end ONO-OPT-TCO ---
+        # (ONO-0441: at the module level every name is a global: no locals, no parameters.)
+        if op == "store" and not is_top:
+            at: int = ssa_find(bs.var_names, arg)
+            if at < 0:
+                bs.var_names.append(arg)
+                bs.var_slot.append(bs.nphi)
+                bs.slot_var.append(len(bs.var_names) - 1)
+                bs.nphi += 1
+            elif bs.var_slot[at] < 0:
+                bs.var_slot[at] = bs.nphi
+                bs.slot_var.append(at)
+                bs.nphi += 1
+        i += 1
+
+    # --- ONO-OPT-TCO: methods keep their receiver check at each call; for
+    # ordinary functions, check the self-call sites now that the return
+    # scan above is complete ---
+    has_tail: bool = False
+    site: int = 0
+    while site < len(self_calls) and not has_tail:
+        has_tail = ssa_b_tail_suffix(ops, self_calls[site], returns_none) != 0
+        site += 1
+    # --- end ONO-OPT-TCO ---
+
+    entry: int = ssa_new_block(f, SSA_B_CONT, 0)
+    f.order.append(entry)
+    bs.cur = entry
+    f.undef = ssa_ins(f, entry, SSA_UNDEF, SSA_T_ANY, 0)
+    k = 0
+    while k < len(bs.var_names):
+        if k < f.arity:
+            bs.cur_vars.append(ssa_ins(f, entry, SSA_ARG, SSA_T_ANY, k))
+        else:
+            bs.cur_vars.append(f.undef)
+        k += 1
+    # A method called on None stops the program (as in win_cg_body).
+    if is_method:
+        if f.arity == 0:
+            ssa_fail(f, "method without a receiver")
+            return
+        ssa_ins1(f, entry, SSA_NULLCHK, SSA_T_NONE, 0, bs.cur_vars[0])
+
+    # --- ONO-OPT-TCO: the loop header. Every parameter becomes a block
+    # parameter of `tco_lh` (forcing it into the phi slot scheme even when
+    # the body never re-`store`s it), so a jump back to `tco_lh` can carry
+    # new argument values the same way an ordinary loop label carries a
+    # re-bound local. `entry` falls straight through to it, passing the
+    # just-computed SSA_ARG values: that is the "first iteration".
+    tco_lh: int = -1
+    if has_tail:
+        k = 0
+        while k < f.arity:
+            if bs.var_slot[k] < 0:
+                bs.var_slot[k] = bs.nphi
+                bs.slot_var.append(k)
+                bs.nphi += 1
+            k += 1
+        tco_lh = ssa_new_block(f, SSA_B_LABEL, 0)
+        f.b_pat[tco_lh] = len(f.bparams)
+        f.b_np[tco_lh] = bs.nphi
+        k = 0
+        while k < bs.nphi:
+            f.bparams.append(ssa_raw(f, tco_lh, SSA_PARAM, SSA_T_ANY, k))
+            k += 1
+        ssa_b_jump(f, bs, tco_lh)
+        ssa_b_enter(f, bs, tco_lh)
+    # --- end ONO-OPT-TCO ---
+
+    n: int = len(ops)
+    i = 0
+    site = 0
+    while i < n and f.error == "":
+        # --- ONO-OPT-TCO ---
+        suffix: int = 0
+        if site < len(self_calls) and i == self_calls[site]:
+            if bs.cur >= 0 and tco_lh >= 0 and len(bs.stack) == f.arity:
+                suffix = ssa_b_tail_suffix(ops, i, returns_none)
+            site += 1
+        if suffix != 0:
+            ssa_b_tail_call(f, bs, tco_lh)
+            i += suffix
+        # --- end ONO-OPT-TCO ---
+        elif ops[i] == "label" or ops[i] == "exc_label":
+            ssa_b_label(f, bs, args[i])
+        elif bs.cur >= 0:
+            ssa_b_line(f, bs, ssa, e, ops[i], args[i])
+        i += 1
+    if f.error != "":
+        return
+    if bs.cur >= 0:
+        if len(bs.stack) != 0:
+            ssa_fail(f, "operands left on the stack at the end of the body")
+            return
+        zero: int = ssa_b_const(f, bs, 0, SSA_T_ANY)
+        ssa_ins1(f, bs.cur, SSA_RET, SSA_T_NONE, 0, zero)
+    k = 0
+    while k < len(bs.label_names):
+        if bs.label_done[k] == 0:
+            ssa_fail(f, "jump to a label that is not defined: " + bs.label_names[k])
+        k += 1

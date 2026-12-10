@@ -1,0 +1,356 @@
+# compiler/rt/float.tg  (ONO-0416)
+#
+# Run-time support of floating point, written in Tigr. The self-hosted compiler adds this
+# module (and the ones it imports) to every program that uses floats; the lowerer calls
+# the functions `rt_float_*` by name for everything that is longer than one machine
+# instruction, and the functions the program does not reach are removed from the image.
+#
+# The modules (small files: the interpreted compiler lexes a file in time quadratic in its
+# size), and when the compiler loads them (ModuleLoader.rt_load in pipeline_v2.tg):
+#   float.tg         always: text, int(x), int / int, int ** int, comparisons, min / max
+#   float_big.tg     always: big integers, the correctly rounded ratio
+#   float_text.tg    always: float -> shortest text
+#   float_parse.tg   always: text -> float
+#   float_divmod.tg  when the program has `//` or `%`: float floor division and modulo
+#   float_round.tg   when the program calls `round`
+#   float_pow.tg     when the program has `**` or imports math: float power (musl's pow),
+#   float_pow_log.tg, float_pow_exp.tg   and its two tables
+#   float_f32.tg     (ONO-0489) when the program calls mem.read_f32 / mem.write_f32
+#   float_fmt.tg     (ONO-0489) when the program formats a float with `text % x`
+#
+# The semantics are those of the Rust-hosted compiler (crates/tigr_rt/src/num.rs, type
+# system section 6), which follow CPython:
+#   - `int / int` is the exact quotient, correctly rounded;
+#   - float `//` and `%` are CPython's `float_divmod` on an exact `fmod`;
+#   - `int ** int` is exact and traps on overflow; float `**` is musl's `pow`
+#     (rt/float_pow.tg) behind the checks of rule 3;
+#   - an int and a float are compared exactly (the int is not rounded to a float);
+#   - `round(x)` rounds half to even; `round(x, n)` is `x * 10.0 ** n` rounded to a
+#     whole number and divided by `10.0 ** n` again (not always what CPython gives).
+#
+# What raises in the Rust-hosted interpreter (a zero divisor, `int(nan)`, ...) writes
+# `trap: <message>` to standard error here and ends with status 70 (ONO-0429: also now
+# that compiled programs have exceptions, ONO-0419; `except` does not catch these).
+# --- ONO-0465: float-domain errors are exceptions ---
+# Since ONO-0465 the float-domain errors are exceptions, with CPython 3.11's class and
+# message (`raise` in this file and in float_divmod.tg / float_pow.tg): int() of NaN
+# (ValueError) or of an infinity (OverflowError), int / int by zero, `0 ** -n`
+# (ZeroDivisionError), float(str) of a text that is no number (ValueError). An int out
+# of range (`int(1e30)`, `int ** int` overflow) stays a trap (ADR-0021).
+# --- end ONO-0465 ---
+#
+# This module is an rt file (ONO-0418; ONO-0429: asked for with require_rt, as are
+# float_pow / float_round / float_divmod), compiled only by the self-hosted compiler.
+# Names that exist for the rt files:
+#   __float_bits(x) -> int        the 64 bits of a float (no code)
+#   __float_from_bits(n) -> float the float with these bits (no code)
+#   __rt_trap(text)               stops with the text (`str_trap`; was __float_trap)
+#
+# Top-level names start with `rt_float_`.
+
+from float_big import RT_FLOAT_N, RT_FLOAT_D
+from float_big import rt_float_big_set, rt_float_big_shl, rt_float_ratio
+from float_parse import rt_float_parse_str
+from float_text import rt_float_text
+
+# ------------------------------------------------------------------ text
+
+def rt_float_str(x: float) -> str:
+    """`str(x)`, and what `print(x)` writes."""
+    return rt_float_text(__float_bits(x))
+
+def rt_float_from_str(text: str) -> float:
+    """`float(text)`."""
+    bits: int = rt_float_parse_str(text)
+    if bits == -1:
+        raise ValueError("could not convert string to float: " + rt_float_quote(text))  # ONO-0465
+    return __float_from_bits(bits)
+
+# --- ONO-0465 ---
+def rt_float_quote(text: str) -> str:
+    """`text` quoted as CPython's repr does it (single quotes unless the text holds a
+    single quote and no double quote; backslash, the quote, and control characters
+    escaped). (`repr` of a str gives the text unquoted in both compilers.)"""
+    q: str = "'"
+    if "'" in text and not ("\"" in text):
+        q = "\""
+    parts: list[str] = [q]
+    hexd: str = "0123456789abcdef"
+    i: int = 0
+    while i < len(text):
+        c: str = text[i]
+        o: int = ord(c)
+        if c == q or c == "\\":
+            parts.append("\\" + c)
+        elif o == 10:
+            parts.append("\\n")
+        elif o == 13:
+            parts.append("\\r")
+        elif o == 9:
+            parts.append("\\t")
+        elif o < 32 or o == 127:
+            parts.append("\\x" + hexd[o >> 4] + hexd[o & 15])
+        else:
+            parts.append(c)
+        i += 1
+    parts.append(q)
+    return "".join(parts)
+# --- end ONO-0465 ---
+
+# ------------------------------------------------------------------ parts of a float
+
+def rt_float_signed(bits: int, negative: bool) -> float:
+    """The float with the bits `bits` (sign bit clear), negated when `negative`."""
+    if negative:
+        return -__float_from_bits(bits)
+    return __float_from_bits(bits)
+
+def rt_float_finite(x: float) -> bool:
+    return (__float_bits(x) & 0x7FFFFFFFFFFFFFFF) < 0x7FF0000000000000
+
+def rt_float_trunc_f(x: float) -> float:
+    """x rounded toward zero, as a float (infinities and NaN unchanged, the sign of
+    zero kept)."""
+    bits: int = __float_bits(x)
+    exponent: int = ((bits >> 52) & 0x7ff) - 1023
+    if exponent >= 52:
+        return x
+    if exponent < 0:
+        return rt_float_signed(0, bits < 0)
+    mask: int = (1 << (52 - exponent)) - 1
+    return __float_from_bits(bits - (bits & mask))
+
+def rt_float_floor_f(x: float) -> float:
+    """x rounded toward negative infinity, as a float."""
+    t: float = rt_float_trunc_f(x)
+    if t > x:
+        return t - 1.0
+    return t
+
+def rt_float_to_int(x: float) -> int:
+    """`int(x)` and `math.trunc(x)`: x rounded toward zero."""
+    bits: int = __float_bits(x)
+    mag: int = bits & 0x7FFFFFFFFFFFFFFF
+    biased: int = mag >> 52
+    if biased < 1023:
+        return 0
+    frac: int = mag & 0xFFFFFFFFFFFFF
+    # --- ONO-0465: exceptions, as in CPython ---
+    if biased == 2047:
+        if frac != 0:
+            raise ValueError("cannot convert float NaN to integer")
+        raise OverflowError("cannot convert float infinity to integer")
+    # --- end ONO-0465 ---
+    e: int = biased - 1075
+    if e >= 11:
+        # |x| >= 2^63: only -2^63 itself is an int.
+        if bits < 0 and e == 11 and frac == 0:
+            return 0 - 9223372036854775807 - 1
+        __rt_trap("trap: float out of range in int()\n")
+        return 0
+    f: int = frac + 0x10000000000000
+    v: int = 0
+    if e >= 0:
+        v = f << e
+    else:
+        v = f >> (0 - e)
+    if bits < 0:
+        return 0 - v
+    return v
+
+def rt_float_floor(x: float) -> int:
+    """`math.floor(x)`."""
+    return rt_float_to_int(rt_float_floor_f(x))
+
+def rt_float_ceil(x: float) -> int:
+    """`math.ceil(x)`."""
+    t: float = rt_float_trunc_f(x)
+    if t < x:
+        t = t + 1.0
+    return rt_float_to_int(t)
+
+# ------------------------------------------------------------------ int / int, int ** int
+
+def rt_float_big_set_abs(a: list[int], v: int) -> None:
+    """a = |v| (also for the most negative int)."""
+    if v >= 0:
+        rt_float_big_set(a, v)
+    elif v == 0 - 9223372036854775807 - 1:
+        rt_float_big_set(a, 1)
+        rt_float_big_shl(a, 63)
+    else:
+        rt_float_big_set(a, 0 - v)
+
+def rt_float_idiv(a: int, b: int) -> float:
+    """`a / b` on ints: the exact quotient rounded to the nearest float (ties to
+    even); an exact zero takes the sign of the quotient."""
+    if b == 0:
+        raise ZeroDivisionError("division by zero")  # ONO-0465
+    lim: int = 9007199254740992
+    if a >= 0 - lim and a <= lim and b >= 0 - lim and b <= lim:
+        # Both are exact floats: the division is correctly rounded.
+        return float(a) / float(b)
+    negative: bool = False
+    if a < 0:
+        negative = not negative
+    if b < 0:
+        negative = not negative
+    if a == 0:
+        return rt_float_signed(0, negative)
+    rt_float_big_set_abs(RT_FLOAT_N, a)
+    rt_float_big_set_abs(RT_FLOAT_D, b)
+    return rt_float_signed(rt_float_ratio(0), negative)
+
+def rt_float_imul(a: int, b: int) -> int:
+    """a * b, or the trap `integer overflow in '**'` when it is not an int."""
+    if a == 0 or b == 0:
+        return 0
+    low: int = 0 - 9223372036854775807 - 1
+    negative: bool = False
+    if a < 0:
+        negative = not negative
+    if b < 0:
+        negative = not negative
+    if a == low or b == low:
+        # -2^63 times anything but 1 is out of range.
+        if a == 1 or b == 1:
+            return low
+        __rt_trap("trap: integer overflow in '**'\n")
+        return 0
+    ua: int = a
+    if a < 0:
+        ua = 0 - a
+    ub: int = b
+    if b < 0:
+        ub = 0 - b
+    if ua > 9223372036854775807 // ub:
+        # |a * b| >= 2^63; exactly 2^63 is the most negative int.
+        if negative and 9223372036854775807 // ub == ua - 1 and 9223372036854775807 % ub == ub - 1:
+            return low
+        __rt_trap("trap: integer overflow in '**'\n")
+        return 0
+    if negative:
+        return 0 - ua * ub
+    return ua * ub
+
+def rt_float_ipow(base: int, exp: int) -> int:
+    """`base ** exp` on ints: exact; `0 ** 0` is 1."""
+    if exp < 0:
+        if base == 0:
+            raise ZeroDivisionError("0.0 cannot be raised to a negative power")  # ONO-0465
+        __rt_trap("trap: negative exponent in int '**'\n")
+        return 0
+    result: int = 1
+    b: int = base
+    e: int = exp
+    while e > 0:
+        if (e & 1) == 1:
+            result = rt_float_imul(result, b)
+        e = e >> 1
+        if e > 0:
+            b = rt_float_imul(b, b)
+    return result
+
+def rt_float_iabs(a: int) -> int:
+    if a < 0:
+        return 0 - a
+    return a
+
+def rt_float_imin(a: int, b: int) -> int:
+    if b < a:
+        return b
+    return a
+
+def rt_float_imax(a: int, b: int) -> int:
+    if b > a:
+        return b
+    return a
+
+def rt_float_min(a: float, b: float) -> float:
+    """The earlier value unless the later one is strictly smaller (so a NaN stays
+    where it is first, and is skipped when it comes later)."""
+    if b < a:
+        return b
+    return a
+
+def rt_float_max(a: float, b: float) -> float:
+    if b > a:
+        return b
+    return a
+
+# ------------------------------------------------------------------ int against float
+
+def rt_float_cmp_int(i: int, f: float) -> int:
+    """Exact comparison of an int with a float: -1 (i < f), 0, 1 (i > f), or 2 when f
+    is NaN."""
+    if f != f:
+        return 2
+    if f >= 9223372036854775808.0:
+        return -1
+    if f < -9223372036854775808.0:
+        return 1
+    t: float = rt_float_trunc_f(f)
+    ti: int = rt_float_to_int(t)
+    if i < ti:
+        return -1
+    if i > ti:
+        return 1
+    frac: float = f - t
+    if frac > 0.0:
+        return -1
+    if frac < 0.0:
+        return 1
+    return 0
+
+def rt_float_cmp_if(i: int, f: float, op: int) -> bool:
+    """`i op f`; op: 0 `==`, 1 `!=`, 2 `<`, 3 `<=`, 4 `>`, 5 `>=`."""
+    c: int = rt_float_cmp_int(i, f)
+    if op == 0:
+        return c == 0
+    if op == 1:
+        return c != 0
+    if op == 2:
+        return c == -1
+    if op == 3:
+        return c == -1 or c == 0
+    if op == 4:
+        return c == 1
+    return c == 1 or c == 0
+
+def rt_float_cmp_fi(f: float, i: int, op: int) -> bool:
+    """`f op i` (the mirror image of rt_float_cmp_if)."""
+    c: int = rt_float_cmp_int(i, f)
+    if op == 0:
+        return c == 0
+    if op == 1:
+        return c != 0
+    if op == 2:
+        return c == 1
+    if op == 3:
+        return c == 1 or c == 0
+    if op == 4:
+        return c == -1
+    return c == -1 or c == 0
+
+def rt_float_list_contains(x: float, xs: list[float]) -> bool:
+    """`x in xs`: some element equals x (a NaN equals nothing; the two zeros are equal)."""
+    n: int = len(xs)
+    i: int = 0
+    while i < n:
+        if xs[i] == x:
+            return True
+        i += 1
+    return False
+
+# --- ONO-0489: sum() of a list[float] ---
+def rt_float_list_sum(xs: list[float], start: float) -> float:
+    """`sum(xs, start)`: plain additions from left to right, as CPython 3.11 does (3.12
+    added a compensated sum; 3.11's float path is `f_result += item`)."""
+    total: float = start
+    n: int = len(xs)
+    i: int = 0
+    while i < n:
+        total = total + xs[i]
+        i += 1
+    return total
+# --- end ONO-0489 ---

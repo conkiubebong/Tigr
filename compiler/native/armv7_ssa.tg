@@ -1,0 +1,465 @@
+"""Verified scalar SSA lowering using paired 32-bit words and AAPCS32 calls."""
+
+from armv7_asm import Armv7Asm, ARM32_AL, ARM32_EQ, ARM32_NE, ARM32_HS, ARM32_LO, ARM32_FRAME_LIMIT
+from armv7_asm import ARM32_VS, ARM32_HI, ARM32_LS, ARM32_GE, ARM32_LT, ARM32_GT, ARM32_LE
+from armv7_asm import ARM32_AND, ARM32_OR, ARM32_XOR, ARM32_ADD, ARM32_ADC, ARM32_SUB, ARM32_SBC
+from armv7_ffi import Armv7Call, Armv7Ffi, armv7_ffi_wide, armv7_ffi_check_size, armv7_ffi_result
+from armv7_sized import armv7_sized_binary, armv7_sized_conversion
+from win_sized import win_sx_type_index
+from ssa_ir import SsaFn, SsaBackend, ssa_arg, ssa_op_name
+from ssa_ir import SSA_NOP, SSA_UNDEF, SSA_ARG, SSA_PARAM, SSA_CONST, SSA_SCONST, SSA_GLOAD, SSA_GSTORE
+from ssa_ir import SSA_ADD, SSA_SUB, SSA_MUL, SSA_DIV, SSA_MOD, SSA_NEG, SSA_NOT, SSA_BNOT, SSA_AND, SSA_OR, SSA_XOR
+from ssa_ir import SSA_SHL, SSA_SHR, SSA_WSHIFT, SSA_WMUL64, SSA_CHKU32, SSA_CHKSIGN
+from ssa_ir import SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE
+from ssa_ir import SSA_JUMP, SSA_BR, SSA_RET, SSA_CALL, SSA_WADD64, SSA_FAIL
+from ssa_ir import SSA_LOAD, SSA_STORE, SSA_NULLCHK, SSA_INSTOF
+from ssa_ir import SSA_SO_CCALL, SSA_SO_SIZED, SSA_STACKOP, SSA_FBITS, SSA_FWORD, SSA_FCMP
+from ssa_verify import SsaVerify, ssa_vf_run, ssa_vf_text
+from win_gc import WIN_GC_TAG_TUPLE
+
+ARM32_WORD_LIMIT: int = 4294967296
+
+
+class Armv7Frame:
+    """Frame slots, outgoing argument space and parallel-copy temporaries."""
+
+    out_bytes: int
+    edge: int
+    size: int
+    code: int
+    globals: int
+    overflow: int
+    products: list[int]
+    divide: int
+    shifts: list[int]
+    width_traps: list[int]
+    fail: int
+    strings: list[int]
+    bounds: int
+    callees: list[int]
+    labels: list[int]
+    error: str
+    ffi: Armv7Ffi
+    ctx: SsaBackend
+    tuples: list[int]
+
+    def __init__(self, a: Armv7Asm, f: SsaFn, code: int, globals: int,
+                 overflow: int, products: list[int], divide: int, callees: list[int], strings: list[int], fail: int, bounds: int,
+                 ffi: Armv7Ffi, ctx: SsaBackend, alloc: int, shifts: list[int], width_traps: list[int]) -> None:
+        """Allocate eight-byte slots and preserve stack alignment across calls."""
+        self.out_bytes = 0
+        for i in range(len(f.op)):
+            if f.op[i] == SSA_CALL:
+                self.out_bytes = max(self.out_bytes, max(0, f.arg_n[i] - 2) * 8)
+            elif f.op[i] == SSA_STACKOP:
+                site: int = f.imm[i]
+                if ctx.so_kind[site] == SSA_SO_CCALL and ctx.so_n2[site] == 0:
+                    index: int = ctx.so_n1[site]
+                    if index >= 0 and index < len(ffi.calls):
+                        self.out_bytes = max(self.out_bytes, ffi.calls[index].stack_bytes)
+        self.edge = self.out_bytes + len(f.op) * 8
+        params: int = 0
+        for count in f.b_np:
+            params = max(params, count)
+        self.size = self.edge + params * 8
+        self.tuples = []
+        if alloc != 0:
+            self.place_local_tuples(f, alloc)
+        self.code = code
+        self.globals = globals
+        self.overflow = overflow
+        self.products = products
+        self.divide = divide
+        self.shifts = shifts
+        self.width_traps = width_traps
+        self.fail = fail
+        self.strings = strings
+        self.bounds = bounds
+        self.callees = callees
+        self.ffi = ffi
+        self.ctx = ctx
+        self.labels = []
+        self.error = ""
+        for block in f.b_head:
+            self.labels.append(a.new_label())
+
+    def place_local_tuples(self, f: SsaFn, alloc: int) -> None:
+        """Reserve frame space for small tuples used solely by direct field accesses."""
+        sizes: list[int] = [0] * len(f.op)
+        tagged: list[int] = [0] * len(f.op)
+        for i in range(len(f.op)):
+            if f.op[i] == SSA_CALL and f.imm[i] == alloc and f.arg_n[i] == 1:
+                amount: int = ssa_arg(f, i, 0)
+                if f.op[amount] == SSA_CONST and f.imm[amount] >= 16 and f.imm[amount] <= 128 and f.imm[amount] % 8 == 0:
+                    sizes[i] = f.imm[amount]
+        for i in range(len(f.op)):
+            if f.op[i] == SSA_NOP:
+                continue
+            for k in range(f.arg_n[i]):
+                if f.op[i] == SSA_JUMP and f.bparams[f.b_pat[f.imm[i]] + k] < 0:
+                    continue  # Trivial block parameters leave unused argument slots.
+                base: int = ssa_arg(f, i, k)
+                size: int = sizes[base]
+                if size == 0:
+                    continue
+                offset: int = f.imm[i]
+                if k != 0 or (f.op[i] != SSA_LOAD and f.op[i] != SSA_STORE) or offset < 0 or offset % 8 != 0 or offset >= size:
+                    sizes[base] = 0
+                elif f.op[i] == SSA_STORE and offset == 0:
+                    value: int = ssa_arg(f, i, 1)
+                    if f.op[value] == SSA_CONST and f.imm[value] == WIN_GC_TAG_TUPLE:
+                        tagged[base] = 1
+                    else:
+                        sizes[base] = 0
+        self.tuples = [-1] * len(f.op)
+        limit: int = min(ARM32_FRAME_LIMIT, self.size + 4096)
+        for i in range(len(f.op)):
+            if sizes[i] > 0 and tagged[i] != 0 and self.size + sizes[i] <= limit:
+                self.tuples[i] = self.size
+                self.size += sizes[i]
+
+
+def armv7_lower_ssa(a: Armv7Asm, f: SsaFn, code: int, globals: int, overflow: int, products: list[int], divide: int,
+                    callees: list[int], strings: list[int], fail: int, bounds: int, ffi: Armv7Ffi, ctx: SsaBackend,
+                    alloc: int, shifts: list[int], width_traps: list[int]) -> str:
+    """Emit verified scalar SSA using r0:r1, r2:r3 and aligned stacked arguments.
+
+    The slots and return register pair retain both halves of Tigr's 64-bit
+    integer. Return an error so the parent discards an unsupported image.
+    """
+    checked: SsaVerify = SsaVerify()
+    if not ssa_vf_run(f, checked):
+        return ssa_vf_text(checked)
+    frame: Armv7Frame = Armv7Frame(a, f, code, globals, overflow, products, divide, callees, strings, fail, bounds, ffi, ctx,
+                                 alloc, shifts, width_traps)
+    if frame.size > ARM32_FRAME_LIMIT or f.arity > 128:
+        return "ARMv7 bootstrap frame or argument count exceeds current limits in " + f.name
+    a.enter(frame.size)
+    for block in f.order:
+        a.bind(frame.labels[block])
+        i: int = f.b_head[block]
+        while i >= 0 and frame.error == "":
+            _emit(a, f, frame, i)
+            i = f.nxt[i]
+        if frame.error != "":
+            return f.name + ": " + frame.error
+    return a.error
+
+
+def _read(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, value: int, register: int) -> None:
+    if f.op[value] == SSA_UNDEF:
+        frame.error = "ARMv7 value is undefined"
+        return
+    if len(frame.tuples) != 0 and frame.tuples[value] >= 0:
+        frame.error = "ARMv7 frame-local tuple used outside direct field access"
+        return
+    a.pair32(register, 13, frame.out_bytes + value * 8, False)
+
+
+def _save(a: Armv7Asm, frame: Armv7Frame, i: int, register: int) -> None:
+    a.pair32(register, 13, frame.out_bytes + i * 8, True)
+
+
+def _materialize(a: Armv7Asm, value: int) -> None:
+    low: int = ((value % ARM32_WORD_LIMIT) + ARM32_WORD_LIMIT) % ARM32_WORD_LIMIT
+    high: int = value // ARM32_WORD_LIMIT
+    a.mov_bits(0, u32(low))
+    a.mov_bits(1, u32((high + ARM32_WORD_LIMIT) % ARM32_WORD_LIMIT))
+
+
+def _condition(op: int, low: bool) -> int:
+    if op == SSA_EQ:
+        return ARM32_EQ
+    if op == SSA_NE:
+        return ARM32_NE
+    if op == SSA_LT:
+        return ARM32_LO if low else ARM32_LT
+    if op == SSA_LE:
+        return ARM32_LS if low else ARM32_LE
+    if op == SSA_GT:
+        return ARM32_HI if low else ARM32_GT
+    return ARM32_HS if low else ARM32_GE
+
+
+def _binary(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int, op: int) -> None:
+    _read(a, f, frame, ssa_arg(f, i, 0), 0)
+    _read(a, f, frame, ssa_arg(f, i, 1), 2)
+    if op == SSA_ADD or op == SSA_SUB or op == SSA_WADD64:
+        a.alu(ARM32_SUB if op == SSA_SUB else ARM32_ADD, 0, 0, 2, True)
+        a.alu(ARM32_SBC if op == SSA_SUB else ARM32_ADC, 1, 1, 3, op != SSA_WADD64)
+        if op != SSA_WADD64:
+            a.branch(frame.overflow, ARM32_VS)
+    elif op == SSA_MUL:
+        a.branch(frame.products[0], ARM32_AL, True)
+    elif op == SSA_DIV or op == SSA_MOD:
+        a.mov_byte(12, 1 if op == SSA_MOD else 0)
+        a.branch(frame.divide, ARM32_AL, True)
+    elif op == SSA_SHL or op == SSA_SHR:
+        a.branch(frame.shifts[op - SSA_SHL], ARM32_AL, True)
+    elif op == SSA_WSHIFT:
+        a.mov_byte(12, f.imm[i])
+        a.branch(frame.shifts[2], ARM32_AL, True)
+    elif op == SSA_WMUL64:
+        armv7_sized_binary(a, "fx_wmul", "u64")
+    elif op == SSA_AND or op == SSA_OR or op == SSA_XOR:
+        machine: int = ARM32_AND if op == SSA_AND else (ARM32_OR if op == SSA_OR else ARM32_XOR)
+        a.alu(machine, 0, 0, 2, False)
+        a.alu(machine, 1, 1, 3, False)
+    else:
+        high: int = a.new_label()
+        done: int = a.new_label()
+        a.cmp(1, 3)
+        a.branch(high, ARM32_NE)
+        a.cmp(0, 2)
+        a.mov_byte(0, 0)
+        a.mov_byte(0, 1, _condition(op, True))
+        a.branch(done)
+        a.bind(high)
+        a.mov_byte(0, 0)
+        a.mov_byte(0, 1, _condition(op, False))
+        a.bind(done)
+        a.mov_byte(1, 0)
+    _save(a, frame, i, 0)
+
+
+def _unary(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int, op: int) -> None:
+    _read(a, f, frame, ssa_arg(f, i, 0), 0)
+    if op == SSA_NEG:
+        a.mov_byte(2, 0)
+        a.alu(ARM32_SUB, 0, 2, 0, True)
+        a.alu(ARM32_SBC, 1, 2, 1, True)
+        a.branch(frame.overflow, ARM32_VS)
+    elif op == SSA_NOT:
+        a.mov_bits(2, u32(4294967295))
+        a.alu(ARM32_XOR, 0, 0, 2, False)
+        a.alu(ARM32_XOR, 1, 1, 2, False)
+    else:
+        a.alu(ARM32_OR, 0, 0, 1, True)
+        a.mov_byte(0, 0)
+        a.mov_byte(0, 1, ARM32_EQ)
+        a.mov_byte(1, 0)
+    _save(a, frame, i, 0)
+
+
+def _jump(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
+    block: int = f.imm[i]
+    for k in range(f.b_np[block]):
+        if f.bparams[f.b_pat[block] + k] >= 0:
+            _read(a, f, frame, ssa_arg(f, i, k), 0)
+            a.pair32(0, 13, frame.edge + k * 8, True)
+    for k in range(f.b_np[block]):
+        param: int = f.bparams[f.b_pat[block] + k]
+        if param >= 0:
+            a.pair32(0, 13, frame.edge + k * 8, False)
+            _save(a, frame, param, 0)
+    a.branch(frame.labels[block])
+
+
+def _call(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
+    if len(frame.tuples) != 0 and frame.tuples[i] >= 0:
+        a.mov_byte(0, 0)
+        a.mov_byte(1, 0)
+        for offset in range(0, f.imm[ssa_arg(f, i, 0)], 8):
+            a.pair32(0, 13, frame.tuples[i] + offset, True)
+        return
+    callee: int = f.imm[i]
+    count: int = f.arg_n[i]
+    if count > 128 or callee not in frame.callees:
+        frame.error = "ARMv7 unsupported call " + f.names[f.aux[i]]
+        return
+    for k in range(2, count):
+        _read(a, f, frame, ssa_arg(f, i, k), 0)
+        a.pair32(0, 13, (k - 2) * 8, True)
+    for k in range(min(count, 2)):
+        _read(a, f, frame, ssa_arg(f, i, k), k * 2)
+    a.branch(callee, ARM32_AL, True)
+    _save(a, frame, i, 0)
+
+
+def _call_c(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
+    site: int = f.imm[i]
+    ctx: SsaBackend = frame.ctx
+    index: int = ctx.so_n1[site]
+    if ctx.so_kind[site] != SSA_SO_CCALL or ctx.so_n2[site] != 0 or index < 0 or index >= len(frame.ffi.calls):
+        frame.error = "ARMv7 unsupported SSA foreign operation " + ctx.so_op[site]
+        return
+    call: Armv7Call = frame.ffi.calls[index]
+    if f.arg_n[i] != len(call.args):
+        frame.error = "ARMv7 incompatible C argument count in " + call.name
+        return
+    for k in range(len(call.args)):
+        abi: str = call.args[k]
+        word: int = call.words[k]
+        if word >= 4 or abi == "usize" or abi == "isize":
+            _read(a, f, frame, ssa_arg(f, i, k), 0)
+            if abi == "usize" or abi == "isize":
+                armv7_ffi_check_size(a, abi, frame.ffi.range_fail)
+        if word >= 4:
+            offset: int = (word - 4) * 4
+            if armv7_ffi_wide(abi):
+                a.pair32(0, 13, offset, True)
+            else:
+                a.mem32(0, 13, offset, True)
+    for k in range(len(call.args)):
+        word: int = call.words[k]
+        if word < 4:
+            value: int = ssa_arg(f, i, k)
+            if armv7_ffi_wide(call.args[k]):
+                _read(a, f, frame, value, word)
+            elif f.op[value] == SSA_UNDEF:
+                frame.error = "ARMv7 C argument is undefined"
+                return
+            else:
+                a.frame_load32(word, frame.out_bytes + value * 8)
+    a.call_slot(frame.code, call.slot)
+    armv7_ffi_result(a, call.result)
+    _save(a, frame, i, 0)
+
+
+def _sized(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int, operation: str, types: str) -> None:
+    if operation == "fx_from" or operation == "fx_wrap":
+        target: str = types
+        source: str = "int"
+        split: int = types.find(" ")
+        if split >= 0:
+            target = types[:split]
+            source = types[split + 1:]
+        index: int = win_sx_type_index(target)
+        if f.arg_n[i] != 1 or index < 0 or (source != "int" and source != "bool" and win_sx_type_index(source) < 0):
+            frame.error = "ARMv7 invalid fixed-width conversion " + types
+            return
+        _read(a, f, frame, ssa_arg(f, i, 0), 0)
+        trap: int = 0
+        if operation == "fx_from":
+            if index + 3 >= len(frame.width_traps):
+                frame.error = "ARMv7 missing fixed-width conversion trap for " + target
+                return
+            trap = frame.width_traps[3 + index]
+        armv7_sized_conversion(a, target, source, trap)
+    else:
+        supported: bool = (operation == "fx_rotl" or operation == "fx_rotr" or operation == "fx_wadd" or
+                           operation == "fx_wsub" or operation == "fx_wmul" or (operation == "fx_mul" and types == "u64"))
+        if not supported or f.arg_n[i] != 2 or win_sx_type_index(types) < 0:
+            frame.error = "ARMv7 unsupported fixed-width operation " + operation + " " + types
+            return
+        _read(a, f, frame, ssa_arg(f, i, 0), 0)
+        _read(a, f, frame, ssa_arg(f, i, 1), 2)
+        if operation == "fx_mul":
+            a.branch(frame.products[1], ARM32_AL, True)
+        else:
+            armv7_sized_binary(a, operation, types)
+    _save(a, frame, i, 0)
+
+
+def _emit(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
+    op: int = f.op[i]
+    if op == SSA_NOP or op == SSA_PARAM or op == SSA_UNDEF:
+        return
+    if op == SSA_CONST:
+        _materialize(a, f.imm[i])
+        _save(a, frame, i, 0)
+    elif op == SSA_FBITS or op == SSA_FWORD:
+        _read(a, f, frame, ssa_arg(f, i, 0), 0)
+        _save(a, frame, i, 0)
+    elif op == SSA_FCMP:
+        conditions: list[int] = [ARM32_EQ, ARM32_NE, ARM32_LO, ARM32_LS, ARM32_GT, ARM32_GE]
+        _read(a, f, frame, ssa_arg(f, i, 0), 0)
+        _read(a, f, frame, ssa_arg(f, i, 1), 2)
+        a.compare_double_pairs()
+        a.mov_byte(0, 0)
+        a.mov_byte(1, 0)
+        a.mov_byte(0, 1, conditions[f.imm[i]])
+        _save(a, frame, i, 0)
+    elif op == SSA_SCONST:
+        a.address(0, frame.code, frame.strings[f.imm[i]])
+        a.mov_byte(1, 0)
+        _save(a, frame, i, 0)
+    elif op == SSA_ARG:
+        index: int = f.imm[i]
+        if index < 2:
+            _save(a, frame, i, index * 2)
+        else:
+            a.pair32(0, 11, 8 + (index - 2) * 8, False)
+            _save(a, frame, i, 0)
+    elif op == SSA_GLOAD or op == SSA_GSTORE:
+        if op == SSA_GSTORE:
+            # Loading from a distant frame slot may use r12 as scratch.
+            _read(a, f, frame, ssa_arg(f, i, 0), 0)
+        a.address(12, frame.code, frame.globals + f.imm[i] * 8)
+        if op == SSA_GLOAD:
+            a.pair32(0, 12, 0, False)
+            _save(a, frame, i, 0)
+        else:
+            a.pair32(0, 12, 0, True)
+    elif op == SSA_LOAD or op == SSA_STORE or op == SSA_NULLCHK:
+        base: int = ssa_arg(f, i, 0)
+        slot: int = frame.tuples[base] if len(frame.tuples) != 0 else -1
+        register: int = 2
+        offset: int = f.imm[i]
+        if slot >= 0:
+            register = 13
+            offset += slot
+        else:
+            _read(a, f, frame, base, 2)
+            a.mov_byte(12, 0)
+            a.cmp(2, 12)
+            a.branch(frame.ctx.l_none if op == SSA_NULLCHK else frame.bounds, ARM32_EQ)
+        if op == SSA_LOAD:
+            a.pair32(0, register, offset, False)
+            _save(a, frame, i, 0)
+        elif op == SSA_STORE:
+            _read(a, f, frame, ssa_arg(f, i, 1), 0)
+            a.pair32(0, register, offset, True)
+    elif op == SSA_INSTOF:
+        _instance_of(a, f, frame, i)
+    elif op == SSA_CHKU32 or op == SSA_CHKSIGN:
+        _read(a, f, frame, ssa_arg(f, i, 0), 0)
+        a.alu_byte(ARM32_SUB, 12, 1, 0, True)
+        if op == SSA_CHKU32:
+            a.branch(frame.width_traps[0], ARM32_NE)
+        else:
+            a.branch(frame.width_traps[1 + f.imm[i]], ARM32_LT)
+    elif (op >= SSA_ADD and op <= SSA_SHR) or op == SSA_WADD64 or op == SSA_WSHIFT or op == SSA_WMUL64 or (op >= SSA_EQ and op <= SSA_GE):
+        _binary(a, f, frame, i, op)
+    elif op == SSA_NEG or op == SSA_NOT or op == SSA_BNOT:
+        _unary(a, f, frame, i, op)
+    elif op == SSA_JUMP:
+        _jump(a, f, frame, i)
+    elif op == SSA_BR:
+        _read(a, f, frame, ssa_arg(f, i, 0), 0)
+        a.alu(ARM32_OR, 0, 0, 1, True)
+        a.branch(frame.labels[f.imm[i]], ARM32_NE)
+        a.branch(frame.labels[f.aux[i]])
+    elif op == SSA_CALL:
+        _call(a, f, frame, i)
+    elif op == SSA_STACKOP:
+        site: int = f.imm[i]
+        if frame.ctx.so_kind[site] == SSA_SO_SIZED:
+            _sized(a, f, frame, i, frame.ctx.so_op[site], frame.ctx.so_arg[site])
+        else:
+            _call_c(a, f, frame, i)
+    elif op == SSA_FAIL:
+        _read(a, f, frame, ssa_arg(f, i, 0), 0)
+        a.branch(frame.fail)
+    elif op == SSA_RET:
+        _read(a, f, frame, ssa_arg(f, i, 0), 0)
+        a.leave()
+    else:
+        frame.error = "ARMv7 unsupported SSA operation " + ssa_op_name(op)
+
+
+def _instance_of(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
+    done: int = a.new_label()
+    _read(a, f, frame, ssa_arg(f, i, 0), 2)
+    a.mov_byte(0, 0)
+    a.mov_byte(1, 0)
+    a.cmp(2, 0)
+    a.branch(done, ARM32_EQ)
+    a.mem32(2, 2, 8, False)
+    a.mov_bits(12, u32(f.imm[i]))
+    a.alu(ARM32_SUB, 2, 2, 12, False)
+    a.mov_bits(12, u32(f.aux[i]))
+    a.cmp(2, 12)
+    a.mov_byte(0, 1, ARM32_LO)
+    a.bind(done)
+    _save(a, frame, i, 0)

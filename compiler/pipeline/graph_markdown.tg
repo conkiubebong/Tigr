@@ -1,0 +1,226 @@
+"""daomai graph - markdown exporter: human/AI-readable `.md` rendering of a `GraphStore`
+(DAOMAI-GRAPH-4).
+
+Design: `planning/design/daomai-graph-design-2026-12-06.md` (control repo), section 4's
+"Decision" paragraph and task list (DAOMAI-GRAPH-4): markdown is the *primary AI-facing
+artifact* - an agent `Read`s or `Grep`s it exactly like any other source file, no
+binary/JSON parsing required. This module turns a `GraphStore` (DAOMAI-GRAPH-2's
+`graph_store.tg` - `read_store`/`build_store`, in-memory parallel-list tables of nodes/
+edges/interned strings) into that markdown text; it does no extraction and no file I/O of
+its own graph data beyond writing the one `.md` string it builds (`write_markdown_file`).
+
+Scope of this task (the design doc's own task breakdown, section 9): render one `.md`
+*document* per store (today that is whole-program, matching DAOMAI-GRAPH-2's whole-
+program-only store) rather than the design doc's eventual per-module/per-function split
+(`Tigr-Graph/md/<module>.md`, `<module>__<function>.md`) - that split needs the directory
+orchestration DAOMAI-GRAPH-5 adds (which module a given node belongs to is not yet a
+`GraphStore` column; `NK_MODULE` nodes exist, but a `FUNCTION`/`CLASS`/`VARIABLE` node is
+not yet tagged with its owning module). Splitting the *rendering* into one buffer per
+module, once that information exists, is a straightforward follow-up on top of the
+section/node loop below - not a rewrite.
+
+Layout of the rendered document, simple and skim-friendly by design (this is the AI/human
+artifact, not another binary format - the design doc's own framing, section 4):
+
+    # Tigr-Graph
+
+    ## <NODE KIND> (<count>)
+
+    ### <node name>
+
+    - Outgoing:
+      - **<RELATION>**: <other node kind> <other node name> (@<line>), ...
+    - Incoming:
+      - **<RELATION>**: <other node kind> <other node name> (@<line>), ...
+
+One `##` section per node kind, in `graph_store.NK_NAMES` order (`MODULE`, `FUNCTION`,
+`CLASS`, `VARIABLE`, `TYPE`); within a section, one `###` subsection per node of that kind,
+in node-id order (`build_store`'s first-seen order - deterministic, same as `dump_text`).
+Each subsection lists the node's outgoing and incoming edges, grouped by relation (in
+`graph_store.REL_NAMES` order so the six DAOMAI-GRAPH-1 relations always come first,
+matching the on-disk code assignment's own stability rationale) with the edge's *other*
+endpoint named `<kind> <name>` (`nk_name`/the endpoint's own interned `name` string) and its
+source line - both "outgoing" and "incoming" use `rel_name`/`nk_name` for display, per this
+task's brief, never a raw on-disk code.
+
+Node and edge counts in a real program are small enough (per-function/module scale, not
+per-token) that the straightforward O(nodes + edges) adjacency-bucket pass below (build
+once, reuse for every node's outgoing/incoming lookup) is the right cost/complexity
+tradeoff - no index structure needs to survive past one `write_markdown` call.
+
+Call-graph section (this task's addition, follow-up to DAOMAI-GRAPH-4): the per-kind
+sections above already carry CALLS in both directions (every node's "Outgoing"/"Incoming"
+blocks include a `**CALLS**: ...` line when applicable, grouped alongside its other 11
+relations), so the edge data was already bidirectional - no change to `graph_extract.tg`
+or `graph_store.tg` was needed. What was missing is a *dedicated* view: tracing control
+flow through a `**CALLS**` line buried among a function's READS/WRITES/REFERENCES/
+TYPE_OF/etc. is exactly the "re-derive it yourself" friction the task brief calls out.
+`gmd_write_call_graph` below adds one more top-level `## Call Graph` section, one
+`### <function>` subsection per `FUNCTION` node with just two lines - `Calls`/`Called by` -
+filtered to the `CALLS` relation only, reusing the exact same adjacency buckets
+`write_markdown` already built for the per-kind sections (one extra O(edges) filter pass,
+no new graph walk, no new storage format).
+"""
+
+import fs
+from graph_store import GraphStore, REL_NAMES, NK_NAMES, rel_name, nk_name, rel_code, nk_code
+from graph_extract import REL_CALLS, NK_FUNCTION
+
+def gmd_node_label(store: GraphStore, nid: int) -> str:
+    """The display label of node `nid`: `<KIND NAME> <name>`, e.g. `FUNCTION run` -
+    always rendered through `nk_name`, never the raw `node_kind` code."""
+    return nk_name(store.node_kind[nid]) + " " + store.strings[store.node_name[nid]]
+
+def gmd_build_adjacency(store: GraphStore) -> list[list[int]]:
+    """Builds `2 * n_nodes` buckets of edge indices in one pass: bucket `2*nid` is the
+    outgoing edges of node `nid` (`edge_src[idx] == nid`), bucket `2*nid + 1` its incoming
+    edges (`edge_dst[idx] == nid`). Packed into one flat `list[list[int]]` (rather than two
+    separate lists) only to keep this one function's return shape simple; callers pass the
+    bucket index (`2*nid` or `2*nid+1`) straight through to `gmd_edge_block` rather than
+    extracting a sub-list (the ownership checker treats that as a move - see
+    `gmd_edge_block`'s own docstring)."""
+    n_nodes: int = len(store.node_kind)
+    adj: list[list[int]] = []
+    i: int = 0
+    while i < n_nodes * 2:
+        adj.append([])
+        i += 1
+    i = 0
+    n_edges: int = len(store.edge_rel)
+    while i < n_edges:
+        adj[store.edge_src[i] * 2].append(i)
+        adj[store.edge_dst[i] * 2 + 1].append(i)
+        i += 1
+    return adj
+
+def gmd_edge_block(label: str, adj: list[list[int]], bucket_idx: int, store: GraphStore, outgoing: bool) -> str:
+    """Renders one `- Outgoing:`/`- Incoming:` block: every edge index in
+    `adj[bucket_idx]` (already known to be exactly this node's outgoing or incoming
+    edges - `bucket_idx` is `2*nid` or `2*nid+1`, see `gmd_build_adjacency`), grouped by
+    relation in `REL_NAMES` order, each group's targets joined on one line. `outgoing`
+    selects which endpoint of the edge is "this" node (and therefore which is "the other
+    one" to display): true shows each edge's `edge_dst`, false shows its `edge_src`.
+
+    Reads every list element through a nested index (`adj[bucket_idx][k]`, `buckets[r][k]`)
+    rather than binding a whole `list[int]` sub-list to a local - the self-hosted front end's
+    ownership checker treats extracting an owned `list[int]` out of another list by index as
+    a move (`error[E0650]`), same as `ownership.tg`'s own `self.fx_fn[fi][k]` precedent;
+    only `int` elements (`Copy`) are read out of these lists directly, never the sub-lists
+    themselves."""
+    edge_count: int = len(adj[bucket_idx])
+    if edge_count == 0:
+        return "- " + label + ": _none_\n"
+    buckets: list[list[int]] = []
+    r: int = 0
+    while r < len(REL_NAMES):
+        buckets.append([])
+        r += 1
+    k: int = 0
+    while k < edge_count:
+        idx: int = adj[bucket_idx][k]
+        buckets[store.edge_rel[idx]].append(idx)
+        k += 1
+    out: str = "- " + label + ":\n"
+    r = 0
+    while r < len(REL_NAMES):
+        blen: int = len(buckets[r])
+        if blen > 0:
+            parts: list[str] = []
+            k = 0
+            while k < blen:
+                idx = buckets[r][k]
+                other: int = store.edge_dst[idx]
+                if not outgoing:
+                    other = store.edge_src[idx]
+                parts.append(gmd_node_label(store, other) + " (@" + str(store.edge_line[idx]) + ")")
+                k += 1
+            out = out + "  - **" + rel_name(r) + "**: " + ", ".join(parts) + "\n"
+        r += 1
+    return out
+
+def gmd_call_list(store: GraphStore, adj: list[list[int]], nid: int, outgoing: bool, call_code: int) -> str:
+    """The comma-joined `<kind> <name> (@<line>)` list of `nid`'s CALLS-only edges in one
+    direction (`outgoing` selects calls *made* vs. calls *received*, same convention as
+    `gmd_edge_block`), or `"_none_"` when there are none. Reuses `adj` (built once by
+    `write_markdown`) and filters its bucket down to `call_code` only - every other
+    relation in the bucket (READS, WRITES, REFERENCES, ...) is skipped here, not re-walked
+    from the AST or the store, since `gmd_edge_block` already proves a node's full bucket
+    is cheap to scan."""
+    bucket_idx: int = nid * 2
+    if not outgoing:
+        bucket_idx = nid * 2 + 1
+    edge_count: int = len(adj[bucket_idx])
+    parts: list[str] = []
+    k: int = 0
+    while k < edge_count:
+        idx: int = adj[bucket_idx][k]
+        if store.edge_rel[idx] == call_code:
+            other: int = store.edge_dst[idx]
+            if not outgoing:
+                other = store.edge_src[idx]
+            parts.append(gmd_node_label(store, other) + " (@" + str(store.edge_line[idx]) + ")")
+        k += 1
+    if len(parts) == 0:
+        return "_none_"
+    return ", ".join(parts)
+
+def gmd_write_call_graph(store: GraphStore, adj: list[list[int]], sections: list[str]) -> None:
+    """The dedicated bidirectional call-graph section (module docstring): one `###`
+    subsection per `FUNCTION` node, node-id order (matching every other section's own
+    ordering, see `write_markdown`'s docstring), with just `Calls`/`Called by` - isolating
+    the `CALLS` relation from the generic per-node Outgoing/Incoming blocks (which mix all
+    12 relations) so a human or AI tracing control flow reads this section directly instead
+    of picking `**CALLS**` lines out of a function's full relation list."""
+    fn_code: int = nk_code(NK_FUNCTION)
+    call_code: int = rel_code(REL_CALLS)
+    n_nodes: int = len(store.node_kind)
+    sections.append("## Call Graph\n\n")
+    any_fn: bool = False
+    i: int = 0
+    while i < n_nodes:
+        if store.node_kind[i] == fn_code:
+            any_fn = True
+            name: str = store.strings[store.node_name[i]]
+            sections.append("### " + name + "\n\n")
+            sections.append("- Calls: " + gmd_call_list(store, adj, i, True, call_code) + "\n")
+            sections.append("- Called by: " + gmd_call_list(store, adj, i, False, call_code) + "\n\n")
+        i += 1
+    if not any_fn:
+        sections.append("_none_\n\n")
+
+def write_markdown(store: GraphStore) -> str:
+    """Renders the whole of `store` as one markdown document (see module docstring for the
+    exact layout). Deterministic: node order within a kind is node-id order, relation order
+    within a node is `REL_NAMES` order, edge order within a relation group is edge-index
+    (storage) order - the same three orderings `dump_text()` already relies on for its own
+    round-trip comparisons, so two `write_markdown` calls on the same store always produce
+    byte-identical text."""
+    # Keep node sections separate so rendering never copies the growing document.
+    n_nodes: int = len(store.node_kind)
+    adj: list[list[int]] = gmd_build_adjacency(store)
+    sections: list[str] = ["# Tigr-Graph\n\n"]
+    k: int = 0
+    while k < len(NK_NAMES):
+        kind_nodes: list[int] = []
+        i: int = 0
+        while i < n_nodes:
+            if store.node_kind[i] == k:
+                kind_nodes.append(i)
+            i += 1
+        sections.append("## " + nk_name(k) + " (" + str(len(kind_nodes)) + ")\n\n")
+        if len(kind_nodes) == 0:
+            sections.append("_none_\n\n")
+        for nid in kind_nodes:
+            sections.append("### " + store.strings[store.node_name[nid]] + "\n\n")
+            sections.append(gmd_edge_block("Outgoing", adj, nid * 2, store, True))
+            sections.append(gmd_edge_block("Incoming", adj, nid * 2 + 1, store, False))
+            sections.append("\n")
+        k += 1
+    gmd_write_call_graph(store, adj, sections)
+    return "".join(sections)
+
+def write_markdown_file(store: GraphStore, path: str) -> None:
+    """Renders `store` and writes it to `path` (a plain UTF-8 `.md` file - `fs.write_text`,
+    the same primitive every other self-hosted module uses for text output, not a new I/O
+    path)."""
+    fs.write_text(path, write_markdown(store))

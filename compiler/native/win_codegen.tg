@@ -1,0 +1,2251 @@
+# compiler/native/win_codegen.tg
+#
+# MIR -> x86-64 machine code for the Windows x64 ABI (ONO-0389, ONO-0391).
+#
+# Input: the flat instruction list the self-hosted front end produces
+# (`Mir.instrs` of pipeline_v2.tg: one text line per stack-machine
+# instruction, functions bracketed by `func_begin` / `func_end`). The
+# instruction set is the typed MIR of compiler/MIR.md: every
+# instruction names the types it works on, so nothing here looks at a
+# value to decide what an operation means.
+# Output: code appended to an `X64Asm`.
+#
+# Code shape. The MIR is a stack machine, and so is the generated code:
+# every value is one 64-bit word on the hardware stack (the idea, and the
+# static tracking of the operand-stack depth, are adapted from the Linux
+# back end, origin/work: native/linux_x64.tg). What differs is the ABI.
+# Each function is a normal Windows x64 function:
+#
+#     push rbp ; mov rbp, rsp ; sub rsp, 16 * k      locals at [rbp - 8 * (i + 1)]
+#     mov [rbp + 16 + 8 * i], <rcx|rdx|r8|r9>        parameters live in their home slots
+#
+# so parameter i (register or stack) is always [rbp + 16 + 8 * i]. A call
+# reserves max(argc, 4) slots plus padding below the operand stack, so
+# that rsp is 16-byte aligned at the `call` whatever the operand-stack
+# depth is, copies the arguments from the operand stack into rcx, rdx, r8,
+# r9 and the stack slots above the 32-byte shadow space, and afterwards
+# drops the area together with the consumed operands. Generated code uses
+# only rax, rcx, rdx, r8, r9 and rbp/rsp, so no callee-saved register
+# needs saving. Calls into the runtime (win_runtime.tg) use the very same
+# sequence.
+#
+# Nothing runs at import time. Top-level names start with `win_` / `Win`.
+
+from win_x64 import X64Asm
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RSP, X64_RBP, X64_R8, X64_R9
+from win_x64 import X64_ADD, X64_OR, X64_AND, X64_SUB, X64_XOR, X64_CMP, X64_TEST
+from win_x64 import X64_I_ADD, X64_I_AND, X64_I_SUB, X64_I_XOR, X64_I_CMP, X64_I_OR
+from win_x64 import X64_U_NOT, X64_U_NEG, X64_U_IDIV
+from win_x64 import X64_S_SHL, X64_S_SHR, X64_S_SAR
+from win_x64 import X64_CC_E, X64_CC_NE, X64_CC_NS, X64_CC_L, X64_CC_GE, X64_CC_LE, X64_CC_G
+from win_x64 import X64_CC_B
+from win_x64 import X64_R10  # ONO-0439
+from win_runtime import TargetEnv, win_rt_declare, win_rt_emit, win_rt_emit_entry, win_rt_fail_with
+from win_runtime import win_rt_emit_library_entry
+from win_worker import win_worker_declare, win_worker_emit
+from host_environment import win_host_environment_emit
+from win_runtime import win_rt_raise_with
+from win_runtime import win_rt_emit_ascii_pattern_count
+from win_runtime import win_str_test_ascii, win_rt_stack_sub, win_rt_depth_enter, win_rt_depth_leave  # ONO-0439
+from win_gc import win_gc_emit_class_table  # ONO-0495
+from win_sized import win_sx_arity, win_sx_emit, win_sx_trap_if, win_sx_divmod, win_sx_declare, win_sx_emit_runtime
+from win_sized import WIN_SX_CC_O, WIN_SX_M_ADD, WIN_SX_M_SUB, WIN_SX_M_MUL
+# --- ONO-0422: foreign function interface ---
+from win_ffi import WinFfi, win_ffi_scan, win_ffi_declare, win_ffi_emit, win_ffi_find
+from win_ffi import win_ffi_is_mem, win_ffi_width, win_ffi_msg_rva, win_ffi_msg_null, win_ffi_msg_code
+from win_ffi import win_ffi_emit_call, win_ffi_emit_read, win_ffi_emit_write, win_ffi_lea_label
+# --- end ONO-0422 ---
+# --- ONO-0431: SSA back end ---
+from ssa_ir import SsaBackend
+from ssa_driver import ssa_backend_functions, ssa_backend_data, ssa_backend_classes, ssa_backend_function
+from ssa_driver import ssa_backend_mro
+from ssa_driver import ssa_backend_cover, ssa_backend_toplevel  # ONO-0441
+from ssa_inline import ssa_inline_tables  # ONO-0441 (opt)
+# --- end ONO-0431 ---
+# ONO-0416: floats.
+from win_x64 import X64_SD_ADD, X64_SD_SUB, X64_SD_MUL, X64_SD_DIV
+# --- ONO-0467: --mem-stats (native/win_memstats.tg) ---
+from win_memstats import win_mem_kind, WIN_MK_COUNT, WIN_MK_TUPLE, WIN_MK_CLOSURE
+# --- end ONO-0467 ---
+
+# ------------------------------------------------------------ text helpers
+
+def win_op(line: str) -> str:
+    """The opcode of a MIR line: the text before the first space."""
+    n: int = len(line)
+    i: int = 0
+    while i < n:
+        if line[i] == " ":
+            return line[0:i]
+        i += 1
+    return line
+
+def win_arg(line: str) -> str:
+    """The operand of a MIR line: everything after the first space."""
+    n: int = len(line)
+    i: int = 0
+    while i < n:
+        if line[i] == " ":
+            return line[i + 1:n]
+        i += 1
+    return ""
+
+def win_find(names: list[str], name: str) -> int:
+    """Index of `name` in `names`, or -1."""
+    i: int = 0
+    n: int = len(names)
+    while i < n:
+        if names[i] == name:
+            return i
+        i += 1
+    return -1
+
+# --- ONO-0471: lookups by name through an index (win_find scans the list) ---
+class WinIndex:
+    """Name -> first index in a list that only grows by `append`: the entries
+    names[0:done] are in `at`; win_ix adds the ones appended since."""
+    at: dict[str, int]
+    done: int
+
+    def __init__(self) -> None:
+        self.at = {}
+        self.done = 0
+
+def win_ix_put(at: dict[str, int], name: str, i: int) -> None:
+    # (`w.at[k] = v` is rejected by the interpreter of stage 1: E0290)
+    at[name] = i
+
+def win_ix(names: list[str], w: WinIndex, name: str) -> int:
+    """win_find(names, name) in constant time; `w` belongs to `names`."""
+    n: int = len(names)
+    while w.done < n:
+        if not (names[w.done] in w.at):
+            win_ix_put(w.at, names[w.done], w.done)
+        w.done += 1
+    if name in w.at:
+        found: int = w.at[name]
+        return found
+    return -1
+# --- end ONO-0471 ---
+
+def win_split(text: str, sep: str, parts: list[str]) -> None:
+    """Append the `sep`-separated pieces of `text` to `parts` (empty pieces
+    included; an empty text gives one empty piece)."""
+    n: int = len(text)
+    start: int = 0
+    i: int = 0
+    while i < n:
+        if text[i] == sep:
+            parts.append(text[start:i])
+            start = i + 1
+        i += 1
+    parts.append(text[start:n])
+
+def win_is_int(text: str) -> bool:
+    """True for a decimal integer whose magnitude fits in 63 bits: an
+    optional '-' followed by 1 to 19 digits, at most 9223372036854775807."""
+    n: int = len(text)
+    first: int = 0
+    if n > 0 and text[0] == "-":
+        first = 1
+    digits: int = n - first
+    if digits < 1 or digits > 19:
+        return False
+    i: int = first
+    while i < n:
+        c: int = ord(text[i])
+        if c < 48 or c > 57:
+            return False
+        i += 1
+    if digits == 19:
+        magnitude: str = text[first:n]
+        return magnitude <= "9223372036854775807"
+    return True
+
+def win_parse_int(text: str) -> int:
+    """Value of a text accepted by win_is_int."""
+    n: int = len(text)
+    i: int = 0
+    negative: bool = False
+    if n > 0 and text[0] == "-":
+        negative = True
+        i = 1
+    value: int = 0
+    while i < n:
+        value = value * 10 + (ord(text[i]) - 48)
+        i += 1
+    if negative:
+        return 0 - value
+    return value
+
+# ----------------------------------------------------------------- program
+
+class WinProgram:
+    """What a first pass over the MIR finds: functions, classes, field
+    names, global variables and string literals."""
+
+    fn_names: list[str]
+    fn_params: list[str]
+    fn_arity: list[int]
+    fn_first: list[int]
+    fn_last: list[int]
+    fn_labels: list[int]
+    top: list[int]
+    class_names: list[str]
+    fields: list[str]
+    globals: list[str]
+    strings: list[str]
+    string_rvas: list[int]
+    globals_rva: int
+    error: str
+    ffi: WinFfi  # ONO-0422
+    # --- ONO-0420: classes --- per class (same order as class_names): base class
+    # name ("" = none) and its index, own fields (`C.f,...`), instance methods (`m,...`),
+    # number of field slots (inherited ones first), class id and the end of the id
+    # range of its subclasses (ids are given in preorder, so `isinstance(x, C)` is
+    # `class_id[C] <= id(x) < class_end[C]`).
+    class_parent: list[str]
+    class_pidx: list[int]
+    class_own: list[str]
+    class_methods: list[str]
+    class_size: list[int]
+    class_id: list[int]
+    class_end: list[int]
+    # --- ONO-0495: step M2 of MEMORY.md --- the reference mask of `class_refs C HEX`
+    # (same order as class_names; 0 when a class has no `class_refs` line, which is
+    # always correct: an unmarked slot is simply never released, the safe default for
+    # a kind that is not counted yet, MEMORY.md section 4).
+    class_refmask: list[int]
+    # --- end ONO-0495 ---
+    # --- ONO-0487: multiple inheritance --- class_mi[c]: the MRO after class c
+    # (`B,C,A`, from `class_def` when c has more than one base), else "". When has_mi:
+    # mro_at / mro_n index mro_flat (the MRO of every class, itself first; a class with
+    # one base has itself then the MRO of its base), field slots are given so that the
+    # fields of every MRO are distinct (win_mi_layout), and `instance_of C` tests the id
+    # ranges rng_lo[k], rng_len[k] for k in rng_at[C] .. rng_at[C] + rng_n[C] - 1.
+    class_mi: list[str]
+    has_mi: bool
+    mro_at: list[int]
+    mro_n: list[int]
+    mro_flat: list[int]
+    rng_at: list[int]
+    rng_n: list[int]
+    rng_lo: list[int]
+    rng_len: list[int]
+    # --- end ONO-0487 ---
+    # Every field `Owner.f` and its slot (0 = the first word after the header).
+    field_names: list[str]
+    field_slots: list[int]
+    # Functions that are instance methods (`C.m`): they stop the program when the
+    # receiver is None.
+    instance_methods: list[str]
+    # `call_virtual C.m N`: one dispatch stub per C.m.
+    virtuals: list[str]
+    virtual_argc: list[int]
+    virtual_labels: list[int]
+    l_none: int
+    # --- ONO-0419: class names in the `exc_match` instructions, all together ---
+    exc_names: int
+    # --- end ONO-0419 ---
+    # --- ONO-0471: the indexes of fn_names, globals, strings, fields, class_names,
+    # field_names, virtuals and instance_methods (win_ix) ---
+    ix_fn: WinIndex
+    ix_global: WinIndex
+    ix_string: WinIndex
+    ix_field: WinIndex
+    ix_class: WinIndex
+    ix_field_name: WinIndex
+    ix_virtual: WinIndex
+    ix_inst: WinIndex
+
+    def __init__(self) -> None:
+        # --- ONO-0471 ---
+        self.ix_fn = WinIndex()
+        self.ix_global = WinIndex()
+        self.ix_string = WinIndex()
+        self.ix_field = WinIndex()
+        self.ix_class = WinIndex()
+        self.ix_field_name = WinIndex()
+        self.ix_virtual = WinIndex()
+        self.ix_inst = WinIndex()
+        # --- end ONO-0471 ---
+        self.ffi = WinFfi()  # ONO-0422
+        self.fn_names = []
+        self.fn_params = []
+        self.fn_arity = []
+        self.fn_first = []
+        self.fn_last = []
+        self.fn_labels = []
+        self.top = []
+        self.class_names = []
+        self.fields = []
+        self.globals = []
+        self.strings = []
+        self.string_rvas = []
+        self.globals_rva = 0
+        self.error = ""
+        self.class_parent = []
+        self.class_pidx = []
+        self.class_own = []
+        self.class_methods = []
+        self.class_size = []
+        self.class_id = []
+        self.class_end = []
+        self.class_refmask = []  # ONO-0495
+        # --- ONO-0487 ---
+        self.class_mi = []
+        self.has_mi = False
+        self.mro_at = []
+        self.mro_n = []
+        self.mro_flat = []
+        self.rng_at = []
+        self.rng_n = []
+        self.rng_lo = []
+        self.rng_len = []
+        # --- end ONO-0487 ---
+        self.field_names = []
+        self.field_slots = []
+        self.instance_methods = []
+        self.virtuals = []
+        self.virtual_argc = []
+        self.virtual_labels = []
+        self.l_none = 0
+        # --- ONO-0419 ---
+        self.exc_names = 0
+        # --- end ONO-0419 ---
+
+def win_scan_error(p: WinProgram, message: str) -> None:
+    if p.error == "":
+        p.error = message
+
+def win_cg_hex_value(text: str) -> int:
+    """The value of upper-case hexadecimal digits (ONO-0495; mirrors win_hex_value,
+    win_pe.tg, duplicated here since win_pe.tg imports this file, not the reverse)."""
+    v: int = 0
+    i: int = 0
+    while i < len(text):
+        c: int = ord(text[i])
+        if c >= 65:
+            v = v * 16 + c - 55
+        else:
+            v = v * 16 + c - 48
+        i += 1
+    return v
+
+# --- ONO-0422: foreign function interface ---
+def win_cg_ffi_scan(p: WinProgram, op: str, arg: str) -> None:
+    """First pass over one MIR line for win_ffi.tg: imports, callbacks and
+    the messages of the run-time errors of the C boundary."""
+    win_ffi_scan(p.ffi, p.strings, op, arg)
+    if p.ffi.error != "":
+        win_scan_error(p, p.ffi.error)
+# --- end ONO-0422 ---
+
+def win_scan(lines: list[str]) -> WinProgram:
+    """First pass. Function i's body is lines[fn_first[i] : fn_last[i]];
+    `top` lists the indices of the module-level lines."""
+    p: WinProgram = WinProgram()
+    current: int = -1
+    n: int = len(lines)
+    i: int = 0
+    while i < n:
+        line: str = lines[i]
+        op: str = win_op(line)
+        arg: str = win_arg(line)
+        if op == "func_begin":
+            name: str = win_op(arg)
+            params: str = win_arg(arg)
+            if current >= 0:
+                win_scan_error(p, "nested function definition: " + name)
+            if win_ix(p.fn_names, p.ix_fn, name) >= 0:
+                win_scan_error(p, "function defined twice: " + name)
+            arity: int = 0
+            if params != "":
+                words: list[str] = []
+                win_split(params, " ", words)
+                arity = len(words)
+            p.fn_names.append(name)
+            p.fn_params.append(params)
+            p.fn_arity.append(arity)
+            p.fn_first.append(i + 1)
+            p.fn_last.append(i + 1)
+            current = len(p.fn_names) - 1
+        elif op == "func_end":
+            if current < 0:
+                win_scan_error(p, "func_end without func_begin")
+            else:
+                p.fn_last[current] = i
+            current = -1
+        else:
+            if current < 0:
+                p.top.append(i)
+                if op == "store":
+                    if win_ix(p.globals, p.ix_global, arg) < 0:
+                        p.globals.append(arg)
+            win_cg_ffi_scan(p, op, arg)  # ONO-0422
+            if op == "sconst":
+                if win_ix(p.strings, p.ix_string, arg) < 0:
+                    p.strings.append(arg)
+            elif op == "get_attr" or op == "set_attr":
+                if win_ix(p.fields, p.ix_field, arg) < 0:
+                    p.fields.append(arg)
+            elif op == "class_def":
+                pieces: list[str] = []
+                win_split(arg, " ", pieces)
+                cls: str = pieces[0]
+                if win_ix(p.class_names, p.ix_class, cls) >= 0:
+                    win_scan_error(p, "class defined twice: " + cls)
+                p.class_names.append(cls)
+                p.class_refmask.append(0)  # ONO-0495: default, until a class_refs line sets it
+                if len(pieces) > 1 and pieces[1] != "":
+                    declared: list[str] = []
+                    win_split(pieces[1], ",", declared)
+                    k: int = 0
+                    while k < len(declared):
+                        if win_ix(p.fields, p.ix_field, declared[k]) < 0:
+                            p.fields.append(declared[k])
+                        k += 1
+                win_scan_class(p, pieces)
+            # --- ONO-0495: class_refs C HEX (step M2 of MEMORY.md) ---
+            elif op == "class_refs":
+                cr_pieces: list[str] = []
+                win_split(arg, " ", cr_pieces)
+                if len(cr_pieces) != 2:
+                    win_scan_error(p, "malformed class_refs: " + arg)
+                else:
+                    cr_ci: int = win_ix(p.class_names, p.ix_class, cr_pieces[0])
+                    if cr_ci < 0:
+                        win_scan_error(p, "class_refs of an unknown class: " + cr_pieces[0])
+                    else:
+                        p.class_refmask[cr_ci] = win_cg_hex_value(cr_pieces[1])
+            # --- end ONO-0495 ---
+            # --- ONO-0419 ---
+            elif op == "exc_match":
+                matched: list[str] = []
+                win_split(arg, ",", matched)
+                p.exc_names += len(matched)
+            # --- end ONO-0419 ---
+        i += 1
+    if current >= 0:
+        win_scan_error(p, "func_begin without func_end")
+    win_layout(p)
+    return p
+
+# --- ONO-0420: classes ---
+def win_scan_class(p: WinProgram, pieces: list[str]) -> None:
+    """Records `class_def C fields methods [Base]` (pieces already split)."""
+    cls: str = pieces[0]
+    own: str = ""
+    methods: str = ""
+    parent: str = ""
+    if len(pieces) > 1:
+        own = pieces[1]
+    if len(pieces) > 2:
+        methods = pieces[2]
+    if len(pieces) > 3:
+        parent = pieces[3]
+    # --- ONO-0487: `B,C,A` = the MRO after the class; the first is the first base ---
+    mi: str = ""
+    if win_has_comma(parent):
+        mi = parent
+        order: list[str] = []
+        win_split(parent, ",", order)
+        parent = order[0]
+        p.has_mi = True
+    p.class_mi.append(mi)
+    # --- end ONO-0487 ---
+    p.class_parent.append(parent)
+    p.class_own.append(own)
+    p.class_methods.append(methods)
+    if methods != "":
+        names: list[str] = []
+        win_split(methods, ",", names)
+        k: int = 0
+        while k < len(names):
+            if names[k] != "__init__":
+                p.instance_methods.append(cls + "." + names[k])
+            k += 1
+
+def win_class_size(p: WinProgram, ci: int, depth: int) -> int:
+    """Number of field slots of class `ci` (its base's first); gives its own fields
+    their slots on the way."""
+    if p.class_size[ci] >= 0:
+        return p.class_size[ci]
+    if depth > len(p.class_names):
+        win_scan_error(p, "the base classes of " + p.class_names[ci] + " form a cycle")
+        return 0
+    base: int = 0
+    if p.class_pidx[ci] >= 0:
+        base = win_class_size(p, p.class_pidx[ci], depth + 1)
+    count: int = 0
+    if p.class_own[ci] != "":
+        own: list[str] = []
+        win_split(p.class_own[ci], ",", own)
+        count = len(own)
+        k: int = 0
+        while k < count:
+            if win_ix(p.field_names, p.ix_field_name, own[k]) >= 0:
+                win_scan_error(p, "field declared twice: " + own[k])
+            p.field_names.append(own[k])
+            p.field_slots.append(base + k)
+            k += 1
+    p.class_size[ci] = base + count
+    return base + count
+
+def win_number_classes(p: WinProgram, ci: int, next_id: int) -> int:
+    """Gives class `ci` and its subclasses consecutive ids (preorder); returns the next
+    free id."""
+    p.class_id[ci] = next_id
+    n: int = next_id + 1
+    c: int = 0
+    while c < len(p.class_names):
+        if p.class_pidx[c] == ci and c != ci:
+            n = win_number_classes(p, c, n)
+        c += 1
+    p.class_end[ci] = n
+    return n
+
+def win_layout(p: WinProgram) -> None:
+    """Base-class indices, per-class layouts and class ids."""
+    c: int = 0
+    while c < len(p.class_names):
+        pidx: int = -1
+        if p.class_parent[c] != "":
+            pidx = win_ix(p.class_names, p.ix_class, p.class_parent[c])
+            if pidx < 0:
+                win_scan_error(p, "base class " + p.class_parent[c] + " of " + p.class_names[c] + " is not defined")
+        p.class_pidx.append(pidx)
+        p.class_size.append(-1)
+        p.class_id.append(-1)
+        p.class_end.append(-1)
+        c += 1
+    if p.has_mi:
+        win_mi_layout(p)  # ONO-0487
+    c = 0
+    while c < len(p.class_names) and p.error == "" and not p.has_mi:
+        win_class_size(p, c, 0)
+        c += 1
+    if p.error != "":
+        return
+    next_id: int = 0
+    c = 0
+    while c < len(p.class_names):
+        if p.class_pidx[c] < 0:
+            next_id = win_number_classes(p, c, next_id)
+        c += 1
+    if p.has_mi:
+        win_mi_ranges(p)  # ONO-0487
+
+# --- ONO-0487: multiple inheritance ---
+def win_has_comma(s: str) -> bool:
+    i: int = 0
+    while i < len(s):
+        if s[i] == ",":
+            return True
+        i += 1
+    return False
+
+def win_mi_mro(p: WinProgram) -> None:
+    """mro_at / mro_n / mro_flat (see WinProgram)."""
+    n: int = len(p.class_names)
+    c: int = 0
+    while c < n:
+        p.mro_at.append(len(p.mro_flat))
+        p.mro_flat.append(c)
+        k: int = c
+        steps: int = 0
+        while k >= 0 and steps <= n:
+            if p.class_mi[k] != "":
+                tail: list[str] = []
+                win_split(p.class_mi[k], ",", tail)
+                t: int = 0
+                while t < len(tail):
+                    tc: int = win_ix(p.class_names, p.ix_class, tail[t])
+                    if tc < 0:
+                        win_scan_error(p, "base class " + tail[t] + " of " + p.class_names[k] + " is not defined")
+                        return
+                    p.mro_flat.append(tc)
+                    t += 1
+                k = -1
+            else:
+                k = p.class_pidx[k]
+                if k >= 0:
+                    p.mro_flat.append(k)
+            steps += 1
+        if steps > n:
+            win_scan_error(p, "the base classes of " + p.class_names[c] + " form a cycle")
+            return
+        p.mro_n.append(len(p.mro_flat) - p.mro_at[c])
+        c += 1
+
+def win_mro_has(p: WinProgram, c: int, base: int) -> bool:
+    """True when `base` is in the MRO of class `c` (has_mi)."""
+    j: int = 0
+    while j < p.mro_n[c]:
+        if p.mro_flat[p.mro_at[c] + j] == base:
+            return True
+        j += 1
+    return False
+
+def win_is_sub(p: WinProgram, d: int, ci: int) -> bool:
+    """True when class `d` is `ci` or derives from it."""
+    if p.has_mi:
+        return win_mro_has(p, d, ci)
+    return p.class_id[d] >= p.class_id[ci] and p.class_id[d] < p.class_end[ci]
+
+def win_mi_layout(p: WinProgram) -> None:
+    """Field slots when a class has more than one base: a class's own fields take, one by
+    one, the lowest slot that no field of a class sharing a subclass with it has (a
+    class's bases first: a shorter MRO first). class_size: one past the highest slot of
+    the fields of its MRO. (With one base everywhere this is the layout of
+    win_class_size: the base's fields first.)"""
+    win_mi_mro(p)
+    if p.error != "":
+        return
+    n: int = len(p.class_names)
+    own_at: list[int] = []  # index of the first field_names entry of each class, -1 = not yet
+    own_n: list[int] = []
+    c: int = 0
+    while c < n:
+        own_at.append(-1)
+        own_n.append(0)
+        c += 1
+    longest: int = 0
+    c = 0
+    while c < n:
+        if p.mro_n[c] > longest:
+            longest = p.mro_n[c]
+        c += 1
+    depth: int = 1
+    while depth <= longest:
+        c = 0
+        while c < n:
+            if p.mro_n[c] == depth:
+                # the slots taken by the fields of the classes that share a subclass with c
+                taken: list[int] = []
+                x: int = 0
+                while x < n:
+                    if win_mro_has(p, x, c):
+                        j: int = 0
+                        while j < p.mro_n[x]:
+                            o: int = p.mro_flat[p.mro_at[x] + j]
+                            if own_at[o] >= 0:
+                                f: int = 0
+                                while f < own_n[o]:
+                                    taken.append(p.field_slots[own_at[o] + f])
+                                    f += 1
+                            j += 1
+                    x += 1
+                own: list[str] = []
+                if p.class_own[c] != "":
+                    win_split(p.class_own[c], ",", own)
+                own_at[c] = len(p.field_names)
+                own_n[c] = len(own)
+                k: int = 0
+                while k < len(own):
+                    if win_ix(p.field_names, p.ix_field_name, own[k]) >= 0:
+                        win_scan_error(p, "field declared twice: " + own[k])
+                    slot: int = 0
+                    while win_int_in(taken, slot):
+                        slot += 1
+                    taken.append(slot)
+                    p.field_names.append(own[k])
+                    p.field_slots.append(slot)
+                    k += 1
+            c += 1
+        depth += 1
+    c = 0
+    while c < n:
+        size: int = 0
+        j2: int = 0
+        while j2 < p.mro_n[c]:
+            o2: int = p.mro_flat[p.mro_at[c] + j2]
+            f2: int = 0
+            while f2 < own_n[o2]:
+                if p.field_slots[own_at[o2] + f2] + 1 > size:
+                    size = p.field_slots[own_at[o2] + f2] + 1
+                f2 += 1
+            j2 += 1
+        p.class_size[c] = size
+        c += 1
+
+def win_int_in(xs: list[int], v: int) -> bool:
+    i: int = 0
+    while i < len(xs):
+        if xs[i] == v:
+            return True
+        i += 1
+    return False
+
+def win_mi_ranges(p: WinProgram) -> None:
+    """The id ranges of instance_of (see WinProgram): the ids of the classes whose MRO
+    holds C, as runs of consecutive ids."""
+    n: int = len(p.class_names)
+    by_id: list[int] = []  # class of each id
+    c: int = 0
+    while c < n:
+        by_id.append(-1)
+        c += 1
+    c = 0
+    while c < n:
+        if p.class_id[c] >= 0 and p.class_id[c] < n:
+            by_id[p.class_id[c]] = c
+        c += 1
+    c = 0
+    while c < n:
+        p.rng_at.append(len(p.rng_lo))
+        run: int = -1
+        i: int = 0
+        while i <= n:
+            inside: bool = False
+            if i < n and by_id[i] >= 0:
+                inside = win_mro_has(p, by_id[i], c)
+            if inside and run < 0:
+                run = i
+            elif not inside and run >= 0:
+                p.rng_lo.append(run)
+                p.rng_len.append(i - run)
+                run = -1
+            i += 1
+        p.rng_n.append(len(p.rng_lo) - p.rng_at[c])
+        c += 1
+# --- end ONO-0487 ---
+
+def win_resolve(p: WinProgram, ci: int, method: str) -> int:
+    """Function index of `method` as class `ci` sees it (its own, else its nearest
+    base's), or -1."""
+    if p.has_mi and ci >= 0:
+        # ONO-0487: in the order of the MRO
+        j: int = 0
+        while j < p.mro_n[ci]:
+            fm: int = win_ix(p.fn_names, p.ix_fn, p.class_names[p.mro_flat[p.mro_at[ci] + j]] + "." + method)
+            if fm >= 0:
+                return fm
+            j += 1
+        return -1
+    c: int = ci
+    steps: int = 0
+    while c >= 0 and steps <= len(p.class_names):
+        fi: int = win_ix(p.fn_names, p.ix_fn, p.class_names[c] + "." + method)
+        if fi >= 0:
+            return fi
+        c = p.class_pidx[c]
+        steps += 1
+    return -1
+
+def win_field_offset(p: WinProgram, cg: WinCg, name: str) -> int:
+    """Byte offset of field `Owner.f` in an object."""
+    at: int = win_ix(p.field_names, p.ix_field_name, name)
+    if at < 0:
+        win_cg_error(cg, "unknown field " + name + " (get_attr / set_attr name `Owner.field`, see MIR.md ONO-0420)")
+        return 16
+    return 16 + 8 * p.field_slots[at]
+
+def win_cg_virtual(a: X64Asm, p: WinProgram, cg: WinCg, key: str, argc: int) -> None:
+    """`call_virtual C.m argc`: a call of the dispatch stub of C.m."""
+    at: int = win_ix(p.virtuals, p.ix_virtual, key)
+    if at < 0:
+        p.virtuals.append(key)
+        p.virtual_argc.append(argc)
+        p.virtual_labels.append(a.new_label())
+        at = len(p.virtuals) - 1
+    elif p.virtual_argc[at] != argc:
+        win_cg_error(cg, "call_virtual " + key + " with different argument counts")
+        return
+    if not win_cg_need(cg, argc, "call_virtual " + key):
+        return
+    win_cg_call(a, cg, argc, 0, 0, p.virtual_labels[at])
+
+def win_emit_stubs(a: X64Asm, p: WinProgram) -> str:
+    """The dispatch stubs. A stub is entered like the method itself (receiver in rcx,
+    the other arguments where the call put them) and jumps to the method of the
+    receiver's class; None stops the program."""
+    v: int = 0
+    while v < len(p.virtuals):
+        key: str = p.virtuals[v]
+        dot: int = 0
+        while dot < len(key) and key[dot] != ".":
+            dot += 1
+        ci: int = win_ix(p.class_names, p.ix_class, key[0:dot])
+        method: str = key[dot + 1:len(key)]
+        if ci < 0:
+            return "call_virtual of an unknown class: " + key
+        own: int = win_resolve(p, ci, method)
+        if own < 0:
+            return "call_virtual of a method the class does not have: " + key
+        a.bind(p.virtual_labels[v])
+        a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+        a.jcc(X64_CC_E, p.l_none)
+        a.load(X64_RAX, X64_RCX, 8)
+        d: int = 0
+        while d < len(p.class_names):
+            if d != ci and win_is_sub(p, d, ci):  # ONO-0487 (was the id range)
+                impl: int = win_resolve(p, d, method)
+                if impl != own:
+                    if p.fn_arity[impl] != p.virtual_argc[v]:
+                        return "wrong number of parameters in " + p.fn_names[impl] + " for call_virtual " + key
+                    a.alu_ri(X64_I_CMP, X64_RAX, p.class_id[d])
+                    a.jcc(X64_CC_E, p.fn_labels[impl])
+            d += 1
+        if p.fn_arity[own] != p.virtual_argc[v]:
+            return "wrong number of parameters in " + p.fn_names[own] + " for call_virtual " + key
+        a.jmp(p.fn_labels[own])
+        v += 1
+    return ""
+
+def win_cg_instance_of(a: X64Asm, p: WinProgram, cg: WinCg, cls: str) -> None:
+    """`instance_of C`: obj -> bool; False for None."""
+    ci: int = win_ix(p.class_names, p.ix_class, cls)
+    if ci < 0:
+        win_cg_error(cg, "instance_of an unknown class: " + cls)
+        return
+    if not win_cg_need(cg, 1, "instance_of"):
+        return
+    done: int = a.new_label()
+    a.pop(X64_RAX)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, done)
+    a.load(X64_RAX, X64_RAX, 8)
+    if p.has_mi:
+        # --- ONO-0487: the class ids are runs: one test per run ---
+        yes: int = a.new_label()
+        k: int = 0
+        while k < p.rng_n[ci]:
+            a.mov_rr(X64_RCX, X64_RAX)
+            a.alu_ri(X64_I_SUB, X64_RCX, p.rng_lo[p.rng_at[ci] + k])
+            a.alu_ri(X64_I_CMP, X64_RCX, p.rng_len[p.rng_at[ci] + k])
+            a.jcc(X64_CC_B, yes)
+            k += 1
+        a.mov_ri(X64_RAX, 0)
+        a.jmp(done)
+        a.bind(yes)
+        a.mov_ri(X64_RAX, 1)
+        a.bind(done)
+        a.push(X64_RAX)
+        return
+    a.alu_ri(X64_I_SUB, X64_RAX, p.class_id[ci])
+    a.alu_ri(X64_I_CMP, X64_RAX, p.class_end[ci] - p.class_id[ci])
+    a.setcc(X64_CC_B, X64_RAX)
+    a.bind(done)
+    a.push(X64_RAX)
+
+def win_cg_null_check(a: X64Asm, p: WinProgram, r: int) -> None:
+    """Stop the program when register `r` holds None."""
+    a.alu_rr(X64_TEST, r, r)
+    a.jcc(X64_CC_E, p.l_none)
+# --- end ONO-0420 ---
+
+# ----------------------------------------------------------------- codegen
+
+class WinCg:
+    """Code generation state: the operand-stack depth and the names and
+    labels of the function being compiled. `label_depths[i]` is the
+    operand-stack depth at label `label_names[i]` (-1 until it is known)."""
+
+    depth: int
+    is_top: bool
+    params: list[str]
+    locals: list[str]
+    label_names: list[str]
+    label_ids: list[int]
+    label_depths: list[int]
+    where: str
+    error: str
+    # --- ONO-0419: bytes of the locals of the function (rsp = rbp - frame when the
+    # operand stack is empty) ---
+    frame: int
+    # --- end ONO-0419 ---
+    # ONO-0471: the indexes of label_names and locals (win_ix), new for every function
+    ix_label: WinIndex
+    ix_local: WinIndex
+
+    def __init__(self) -> None:
+        self.ix_label = WinIndex()  # ONO-0471
+        self.ix_local = WinIndex()
+        self.frame = 0  # ONO-0419
+        self.depth = 0
+        self.is_top = True
+        self.params = []
+        self.locals = []
+        self.label_names = []
+        self.label_ids = []
+        self.label_depths = []
+        self.where = ""
+        self.error = ""
+
+def win_cg_error(cg: WinCg, message: str) -> None:
+    if cg.error == "":
+        cg.error = message + " (in " + cg.where + ")"
+
+def win_arg_reg(j: int) -> int:
+    if j == 0:
+        return X64_RCX
+    if j == 1:
+        return X64_RDX
+    if j == 2:
+        return X64_R8
+    return X64_R9
+
+def win_cg_label(a: X64Asm, cg: WinCg, name: str) -> int:
+    """The assembler label of a MIR label of the current function."""
+    at: int = win_ix(cg.label_names, cg.ix_label, name)
+    if at >= 0:
+        return cg.label_ids[at]
+    fresh: int = a.new_label()
+    cg.label_names.append(name)
+    cg.label_ids.append(fresh)
+    cg.label_depths.append(-1)
+    return fresh
+
+def win_cg_label_at(a: X64Asm, cg: WinCg, name: str) -> int:
+    """The assembler label of MIR label `name`, reached (by a jump, a branch
+    or by falling into it) with the current operand-stack depth. Every path
+    to a label must arrive with the same depth."""
+    target: int = win_cg_label(a, cg, name)
+    at: int = win_ix(cg.label_names, cg.ix_label, name)
+    if cg.label_depths[at] < 0:
+        cg.label_depths[at] = cg.depth
+    elif cg.label_depths[at] != cg.depth:
+        win_cg_error(cg, "operand stack depth differs between the paths to label " + name)
+    return target
+
+def win_cg_call(a: X64Asm, cg: WinCg, argc: int, shift: int, mode: int, target: int) -> None:
+    """Call `target` with the top `argc` operands as arguments.
+
+    Operand k (0 = pushed first) becomes argument j where
+    k = (j + shift) % argc. mode 0 pushes the result, mode 1 drops it,
+    mode 2 pushes the operand that was on top instead (constructors)."""
+    if cg.depth < argc:
+        win_cg_error(cg, "operand stack underflow at a call")
+        return
+    rest: int = cg.depth - argc
+    slots: int = 4
+    if argc > 4:
+        slots = argc
+    area: int = slots * 8
+    if (rest + argc + slots) % 2 == 1:
+        area += 8
+    win_rt_stack_sub(a, area, X64_RAX, X64_R10)  # ONO-0439: probe a large area
+    j: int = 0
+    while j < argc:
+        k: int = (j + shift) % argc
+        off: int = area + 8 * (argc - 1 - k)
+        if j < 4:
+            a.load(win_arg_reg(j), X64_RSP, off)
+        else:
+            a.load(X64_RAX, X64_RSP, off)
+            a.store(X64_RSP, 8 * j, X64_RAX)
+        j += 1
+    a.call(target)
+    if mode == 2:
+        a.load(X64_RAX, X64_RSP, area)
+    a.alu_ri(X64_I_ADD, X64_RSP, area + 8 * argc)
+    cg.depth = rest
+    if mode != 1:
+        a.push(X64_RAX)
+        cg.depth += 1
+
+def win_cg_call_regs(a: X64Asm, cg: WinCg, target: int) -> None:
+    """Call `target` whose arguments the caller already put in registers;
+    the operand stack is left alone. The result is in rax."""
+    area: int = 32
+    if cg.depth % 2 == 1:
+        area = 40
+    a.alu_ri(X64_I_SUB, X64_RSP, area)
+    a.call(target)
+    a.alu_ri(X64_I_ADD, X64_RSP, area)
+
+def win_cg_need(cg: WinCg, count: int, what: str) -> bool:
+    if cg.depth < count:
+        win_cg_error(cg, "operand stack underflow at " + what)
+        return False
+    return True
+
+def win_cg_load_name(a: X64Asm, p: WinProgram, cg: WinCg, name: str) -> None:
+    if not cg.is_top:
+        pi: int = win_find(cg.params, name)
+        if pi >= 0:
+            a.push_m(X64_RBP, 16 + 8 * pi)
+            cg.depth += 1
+            return
+        li: int = win_ix(cg.locals, cg.ix_local, name)
+        if li >= 0:
+            a.push_m(X64_RBP, 0 - 8 * (li + 1))
+            cg.depth += 1
+            return
+    gi: int = win_ix(p.globals, p.ix_global, name)
+    if gi < 0:
+        win_cg_error(cg, "undefined name: " + name)
+        return
+    a.push_rip(p.globals_rva + 8 * gi)
+    cg.depth += 1
+
+def win_cg_store_name(a: X64Asm, p: WinProgram, cg: WinCg, name: str) -> None:
+    if not win_cg_need(cg, 1, "store"):
+        return
+    cg.depth -= 1
+    if not cg.is_top:
+        pi: int = win_find(cg.params, name)
+        if pi >= 0:
+            a.pop_m(X64_RBP, 16 + 8 * pi)
+            return
+        li: int = win_ix(cg.locals, cg.ix_local, name)
+        if li >= 0:
+            a.pop_m(X64_RBP, 0 - 8 * (li + 1))
+            return
+    gi: int = win_ix(p.globals, p.ix_global, name)
+    if gi < 0:
+        win_cg_error(cg, "store to an unknown name: " + name)
+        return
+    a.pop_rip(p.globals_rva + 8 * gi)
+
+def win_cg_shift(a: X64Asm, e: TargetEnv, op: str) -> None:
+    """rax = rax << rcx (`ishl`) or rax >> rcx (`ishr`), with Tigr's rules: a negative
+    count is a run-time error; `<<` is a run-time error when the result does not fit
+    an int (a zero stays zero for any count); `>>` rounds down (arithmetic shift), and
+    a count past 63 gives 0 or -1."""
+    count_ok: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_NS, count_ok)
+    # (ONO-0419: a ValueError that nobody catches; see win_cg_exc.)
+    win_rt_raise_with(a, e, e.msg_shift)
+    a.bind(count_ok)
+    if op == "ishr":
+        small: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RCX, 63)
+        a.jcc(X64_CC_LE, small)
+        a.mov_ri(X64_RCX, 63)
+        a.bind(small)
+        a.shift_cl(X64_S_SAR, X64_RAX)
+    else:
+        overflow: int = a.new_label()
+        in_range: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RCX, 63)
+        a.jcc(X64_CC_LE, in_range)
+        # A count of 64 or more: only zero can be shifted that far.
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        a.jcc(X64_CC_E, done)
+        a.bind(overflow)
+        win_rt_fail_with(a, e, e.msg_shl)
+        a.bind(in_range)
+        # The result fits when shifting it back gives the value again.
+        a.mov_rr(X64_RDX, X64_RAX)
+        a.shift_cl(X64_S_SHL, X64_RAX)
+        a.mov_rr(X64_R8, X64_RAX)
+        a.shift_cl(X64_S_SAR, X64_R8)
+        a.alu_rr(X64_CMP, X64_R8, X64_RDX)
+        a.jcc(X64_CC_NE, overflow)
+    a.bind(done)
+
+def win_cg_width_check(a: X64Asm, e: TargetEnv, cg: WinCg, op: str) -> None:
+    """The checked conversions between int and the fixed-width types: the value stays
+    as it is, or the program stops. `u32_from_int`: 0..4294967295 (also right for a
+    u64 operand); `u64_from_int` and `u64_to_int`: bit 63 must be clear."""
+    if not win_cg_need(cg, 1, op):
+        return
+    fits: int = a.new_label()
+    a.pop(X64_RAX)
+    if op == "u32_from_int":
+        a.mov_rr(X64_RCX, X64_RAX)
+        a.shift_ri(X64_S_SHR, X64_RCX, 32)
+        a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+        a.jcc(X64_CC_E, fits)
+        win_rt_fail_with(a, e, e.msg_u32)
+    else:
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        a.jcc(X64_CC_NS, fits)
+        if op == "u64_from_int":
+            win_rt_fail_with(a, e, e.msg_u64)
+        else:
+            win_rt_fail_with(a, e, e.msg_to_int)
+    a.bind(fits)
+    a.push(X64_RAX)
+
+def win_cg_wrapping_shift(a: X64Asm, e: TargetEnv, cg: WinCg, op: str) -> None:
+    """`u32_wshl` `u32_wshr` `u64_wshl` `u64_wshr`: value and count -> value. The count
+    is taken modulo the width (a negative count is a run-time error), the right shift
+    is logical, and a u32 result is cut to 32 bits."""
+    if not win_cg_need(cg, 2, op):
+        return
+    count_ok: int = a.new_label()
+    a.pop(X64_RCX)
+    a.pop(X64_RAX)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_NS, count_ok)
+    # (ONO-0419: a ValueError that nobody catches; see win_cg_exc.)
+    win_rt_raise_with(a, e, e.msg_shift)
+    a.bind(count_ok)
+    if op == "u32_wshl" or op == "u32_wshr":
+        a.alu_ri(X64_I_AND, X64_RCX, 31)
+    # (A 64-bit shift takes its count modulo 64 by itself.)
+    if op == "u32_wshl" or op == "u64_wshl":
+        a.shift_cl(X64_S_SHL, X64_RAX)
+    else:
+        a.shift_cl(X64_S_SHR, X64_RAX)
+    if op == "u32_wshl":
+        a.shift_ri(X64_S_SHL, X64_RAX, 32)
+        a.shift_ri(X64_S_SHR, X64_RAX, 32)
+    a.push(X64_RAX)
+    cg.depth -= 1
+
+def win_cg_binary(a: X64Asm, e: TargetEnv, cg: WinCg, op: str) -> None:
+    """Integer arithmetic: left and right operands -> one result."""
+    if not win_cg_need(cg, 2, op):
+        return
+    a.pop(X64_RCX)
+    a.pop(X64_RAX)
+    # (ONO-0424: `+ - *` on int trap on overflow, as under the interpreter.)
+    if op == "iadd":
+        a.alu_rr(X64_ADD, X64_RAX, X64_RCX)
+        win_sx_trap_if(a, e, WIN_SX_CC_O, WIN_SX_M_ADD)
+    elif op == "isub":
+        a.alu_rr(X64_SUB, X64_RAX, X64_RCX)
+        win_sx_trap_if(a, e, WIN_SX_CC_O, WIN_SX_M_SUB)
+    elif op == "imul":
+        a.imul_rr(X64_RAX, X64_RCX)
+        win_sx_trap_if(a, e, WIN_SX_CC_O, WIN_SX_M_MUL)
+    elif op == "iand":
+        a.alu_rr(X64_AND, X64_RAX, X64_RCX)
+    elif op == "ior":
+        a.alu_rr(X64_OR, X64_RAX, X64_RCX)
+    elif op == "ixor":
+        a.alu_rr(X64_XOR, X64_RAX, X64_RCX)
+    elif op == "ishl" or op == "ishr":
+        win_cg_shift(a, e, op)
+    else:
+        # Python floor division / modulo. A zero divisor is the ZeroDivisionError that
+        # nobody catches (ONO-0419; see win_cg_exc). INT_MIN // -1 is a run-time error and
+        # INT_MIN % -1 is 0 (ONO-0424, win_sx_divmod; its own zero test never fires here).
+        nonzero: int = a.new_label()
+        a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+        a.jcc(X64_CC_NE, nonzero)
+        if op == "imod":
+            win_rt_raise_with(a, e, e.msg_mod)
+        else:
+            win_rt_raise_with(a, e, e.msg_div)
+        a.bind(nonzero)
+        win_sx_divmod(a, e, op == "ifloordiv", True)
+    a.push(X64_RAX)
+    cg.depth -= 1
+
+def win_cg_compare(a: X64Asm, cg: WinCg, op: str) -> None:
+    if not win_cg_need(cg, 2, op):
+        return
+    cc: int = X64_CC_E
+    if op == "cmp_ne":
+        cc = X64_CC_NE
+    elif op == "cmp_lt":
+        cc = X64_CC_L
+    elif op == "cmp_le":
+        cc = X64_CC_LE
+    elif op == "cmp_gt":
+        cc = X64_CC_G
+    elif op == "cmp_ge":
+        cc = X64_CC_GE
+    a.pop(X64_RCX)
+    a.pop(X64_RAX)
+    a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
+    a.setcc(cc, X64_RAX)
+    a.push(X64_RAX)
+    cg.depth -= 1
+
+def win_cg_collection(a: X64Asm, e: TargetEnv, cg: WinCg, count: int, words: int, target: int) -> None:
+    """list_new / new_dict: allocate, then pop the `count * words` operands
+    into the backing store, last one first."""
+    total: int = count * words
+    if not win_cg_need(cg, total, "a collection literal"):
+        return
+    a.mov_ri(X64_RCX, count)
+    win_cg_call_regs(a, cg, target)
+    if total > 0:
+        a.load(X64_RDX, X64_RAX, 24)
+        k: int = total - 1
+        while k >= 0:
+            a.pop_m(X64_RDX, 8 * k)
+            k -= 1
+    a.push(X64_RAX)
+    cg.depth = cg.depth - total + 1
+
+# --- ONO-0422: foreign function interface ---
+# The glue between the operand stack and win_ffi.tg (compiler/MIR.md,
+# "Added by ONO-0422").
+
+def win_cg_ffi_mem(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, name: str, argc: int) -> bool:
+    """`call mem.<function> argc`. False when `name` is not in module `mem`."""
+    if not win_ffi_is_mem(name):
+        return False
+    read_width: str = win_ffi_width(name, "mem.read_")
+    write_width: str = win_ffi_width(name, "mem.write_")
+    null_text: str = win_ffi_msg_null(name)
+    if read_width != "" and argc == 1:
+        r_msg: int = win_ffi_msg_rva(p.strings, p.string_rvas, null_text)
+        win_ffi_emit_read(a, e, r_msg, read_width)
+    elif write_width != "" and argc == 2:
+        w_msg: int = win_ffi_msg_rva(p.strings, p.string_rvas, null_text)
+        win_ffi_emit_write(a, e, w_msg, write_width)
+        cg.depth -= 1
+    elif name == "mem.alloc" and argc == 1:
+        win_cg_call(a, cg, 1, 0, 0, p.ffi.l_alloc)
+    elif name == "mem.free" and argc == 1:
+        win_cg_call(a, cg, 1, 0, 0, p.ffi.l_free)
+    elif name == "mem.copy" and argc == 3:
+        win_cg_call(a, cg, 3, 0, 0, p.ffi.l_copy)
+    elif name == "mem.fill" and argc == 3:
+        win_cg_call(a, cg, 3, 0, 0, p.ffi.l_fill)
+    else:
+        bulk: int = win_ffi_find(p.ffi.bulk_names, name)
+        if bulk >= 0 and argc == 4:
+            win_cg_call(a, cg, 4, 0, 0, p.ffi.bulk_labels[bulk])
+        else:
+            win_cg_error(cg, "call of an unknown function: " + name)
+    return True
+
+def win_cg_ffi_call(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, op: str, arg: str) -> None:
+    """`call_c NAME N RET` and `call_c_indirect NAME N RET`."""
+    parts: list[str] = []
+    win_split(arg, " ", parts)
+    if len(parts) != 3 or not win_is_int(parts[1]):
+        win_cg_error(cg, "malformed " + op + ": " + arg)
+        return
+    argc: int = win_parse_int(parts[1])
+    indirect: bool = op == "call_c_indirect"
+    total: int = argc
+    if indirect:
+        total = argc + 1
+    if not win_cg_need(cg, total, op + " " + parts[0]):
+        return
+    iat: int = 0
+    msg: int = 0
+    if indirect:
+        code_text: str = win_ffi_msg_code(parts[0])
+        msg = win_ffi_msg_rva(p.strings, p.string_rvas, code_text)
+    else:
+        at: int = win_ffi_find(p.ffi.ext_names, parts[0])
+        if at < 0 or at >= len(p.ffi.ext_iat):
+            win_cg_error(cg, "call_c of a function without extern_c: " + parts[0])
+            return
+        iat = p.ffi.ext_iat[at]
+    win_ffi_emit_call(a, e, iat, msg, argc, parts[2], indirect, cg.depth)
+    cg.depth = cg.depth - total + 1
+
+def win_cg_ffi(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, op: str, arg: str) -> bool:
+    """One instruction of the C boundary. False when `op` is not one."""
+    if op == "extern_c" or op == "callback_c":
+        # Declarations: read by win_ffi_scan.
+        return True
+    if op == "c_list_addr":
+        # list -> the address of its element block; 0 for a list without
+        # elements (docs/ffi.md: an empty list passes a null pointer).
+        if win_cg_need(cg, 1, op):
+            filled: int = a.new_label()
+            a.pop(X64_RAX)
+            a.load(X64_RCX, X64_RAX, 8)
+            a.load(X64_RAX, X64_RAX, 24)
+            a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+            a.jcc(X64_CC_NE, filled)
+            a.mov_ri(X64_RAX, 0)
+            a.bind(filled)
+            a.push(X64_RAX)
+        return True
+    if op == "c_str_args":
+        # str -> the address of its bytes, its byte length.
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.lea(X64_RCX, X64_RAX, 16)
+            a.push(X64_RCX)
+            a.push_m(X64_RAX, 8)
+            cg.depth += 1
+        return True
+    if op == "callback_addr":
+        cb: int = win_ffi_find(p.ffi.cb_names, arg)
+        if cb < 0:
+            win_cg_error(cg, "callback_addr of a function without callback_c: " + arg)
+        else:
+            win_ffi_lea_label(a, X64_RAX, p.ffi.cb_labels[cb])
+            a.push(X64_RAX)
+            cg.depth += 1
+        return True
+    if op == "call_c" or op == "call_c_indirect":
+        win_cg_ffi_call(a, e, p, cg, op, arg)
+        return True
+    return False
+
+def win_cg_ffi_emit(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg) -> None:
+    """After the runtime: the `mem` routines and the callback entry thunks."""
+    win_ffi_emit(a, e, p.ffi, p.strings, p.string_rvas, p.fn_names, p.fn_labels)
+    if p.ffi.error != "":
+        win_cg_error(cg, p.ffi.error)
+# --- end ONO-0422 ---
+
+# --- ONO-0467: --mem-stats ---
+def win_mem_class_code(p: WinProgram, ci: int) -> int:
+    """The --mem-stats kind code of an object of class `ci`: 16 + 2 * class id, + 1 when
+    the class derives from BaseException (an exception object)."""
+    c: int = ci
+    steps: int = 0
+    while p.class_pidx[c] >= 0 and steps <= len(p.class_names):
+        c = p.class_pidx[c]
+        steps += 1
+    root: str = p.class_names[c]
+    exc: int = 0
+    if len(root) >= 13 and root[len(root) - 13:len(root)] == "BaseException":
+        exc = 1
+    if p.has_mi:
+        # ONO-0487: BaseException may be on the MRO without being the first base's root.
+        j: int = 0
+        while j < p.mro_n[ci]:
+            other: str = p.class_names[p.mro_flat[p.mro_at[ci] + j]]
+            if len(other) >= 13 and other[len(other) - 13:len(other)] == "BaseException":
+                exc = 1
+            j += 1
+    return WIN_MK_COUNT + 2 * p.class_id[ci] + exc
+# --- end ONO-0467 ---
+
+def win_cg_call_named(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, name: str, argc: int) -> None:
+    """`call name argc`: a user function or method (`Class.method`, receiver
+    first), a class constructor, a function of the modules `fs` / `sys`, or one
+    of the built-ins `print` (of an int) and `str` (of an int)."""
+    if not win_cg_need(cg, argc, "call " + name):
+        return
+    fi: int = win_ix(p.fn_names, p.ix_fn, name)
+    if fi >= 0:
+        if p.fn_arity[fi] != argc:
+            win_cg_error(cg, "wrong number of arguments in a call of " + name)
+            return
+        win_cg_call(a, cg, argc, 0, 0, p.fn_labels[fi])
+        return
+    ci: int = win_ix(p.class_names, p.ix_class, name)
+    if ci >= 0:
+        # ONO-0420: the class's own size and id; __init__ may be inherited.
+        a.mov_ri(X64_RCX, 16 + 8 * p.class_size[ci])
+        win_mem_kind(a, e.ms, win_mem_class_code(p, ci))  # ONO-0467
+        win_cg_call_regs(a, cg, e.l_alloc_obj)  # ONO-0494: count word at p - 8
+        a.store_imm(X64_RAX, 0, 4)
+        a.store_imm(X64_RAX, 8, p.class_id[ci])
+        a.push(X64_RAX)
+        cg.depth += 1
+        init: int = win_resolve(p, ci, "__init__")
+        if init >= 0:
+            if p.fn_arity[init] != argc + 1:
+                win_cg_error(cg, "wrong number of arguments for the constructor of " + name)
+                return
+            win_cg_call(a, cg, argc + 1, argc, 2, p.fn_labels[init])
+        elif argc != 0:
+            win_cg_error(cg, "class " + name + " has no __init__ but was given arguments")
+        return
+    if name == "__rt_host_platform" and argc == 0:
+        a.mov_ri(X64_RAX, e.host_platform)
+        a.push(X64_RAX)
+        cg.depth += 1
+    elif name == "fs.exists" and argc == 1:
+        win_cg_call(a, cg, 1, 0, 0, e.l_fs_exists)
+    elif name == "fs.read_text" and argc == 1:
+        win_cg_call(a, cg, 1, 0, 0, e.l_fs_read_text)
+    elif name == "fs.read_bytes" and argc == 1:
+        win_cg_call(a, cg, 1, 0, 0, e.l_fs_read_bytes)
+    elif name == "fs.write_text" and argc == 2:
+        win_cg_call(a, cg, 2, 0, 0, e.l_fs_write_text)
+    elif name == "__rt_host_replace" and argc == 3 and e.l_host_replace != 0:
+        win_cg_call(a, cg, 3, 0, 0, e.l_host_replace)
+    elif name == "__rt_worker_spawn" and argc == 3 and e.l_worker_spawn != 0:
+        win_cg_call(a, cg, 3, 0, 0, e.l_worker_spawn)
+    elif name == "__rt_worker_wait" and argc == 1 and e.l_worker_wait != 0:
+        win_cg_call(a, cg, 1, 0, 0, e.l_worker_wait)
+    elif name == "__rt_host_cwd" and argc == 0 and e.l_host_cwd != 0:
+        win_cg_call(a, cg, 0, 0, 0, e.l_host_cwd)
+    elif name == "__rt_host_stdout_ansi" and argc == 0 and e.l_host_stdout_ansi != 0:
+        win_cg_call(a, cg, 0, 0, 0, e.l_host_stdout_ansi)
+    elif (name == "fs.write_bytes" or name == "__rt_host_write_executable") and argc == 2:
+        win_cg_call(a, cg, 2, 0, 0, e.l_fs_write_bytes)
+    elif name == "sys.exit" and argc == 1:
+        win_cg_call(a, cg, 1, 0, 0, e.l_sys_exit)
+    elif name == "print" and argc == 1:
+        win_cg_call(a, cg, 1, 0, 0, e.l_print_int)
+    elif name == "str" and argc == 1:
+        win_cg_call(a, cg, 1, 0, 0, e.l_int_to_str)
+    elif win_cg_ffi_mem(a, e, p, cg, name, argc):  # ONO-0422
+        pass
+    else:
+        win_cg_error(cg, "call of an unknown function: " + name)
+
+def win_cg_runtime2(a: X64Asm, cg: WinCg, op: str, target: int) -> None:
+    """An instruction that is a runtime call taking two operands and pushing one result."""
+    if win_cg_need(cg, 2, op):
+        win_cg_call(a, cg, 2, 0, 0, target)
+
+# --- ONO-0419: exceptions ---
+def win_cg_exc(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, op: str, arg: str) -> bool:
+    """The instructions of compiler/MIR.md, section ONO-0419. False when `op` is
+    not one of them.
+
+    The pending exception is one global word (e.g_exc), 0 when there is none. An
+    exception is an object like any other: [4][class id][fields], made by `call C N`
+    (ONO-0429: the exception classes are ordinary classes). A pad (`exc_label`)
+    is reached with whatever was on the operand stack at the raise or the call, so it
+    starts by making the stack empty again: rsp = rbp - frame.
+
+    The run-time errors that are exceptions (`//` and `%` by zero, a negative shift
+    count) need nothing here: where one can be caught, the front end tests the
+    operands before the instruction and raises; the test inside the instruction is
+    then only reached where nobody can catch, and ends the program with status 1."""
+    if op == "exc_throw":
+        if win_cg_need(cg, 1, op):
+            a.pop_rip(e.g_exc)
+            cg.depth -= 1
+            a.jmp(win_cg_label(a, cg, arg))
+    elif op == "exc_check":
+        a.load_rip(X64_RAX, e.g_exc)
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        a.jcc(X64_CC_NE, win_cg_label(a, cg, arg))
+    elif op == "exc_label":
+        a.bind(win_cg_label(a, cg, arg))
+        a.lea(X64_RSP, X64_RBP, 0 - cg.frame)
+        cg.depth = 0
+    elif op == "exc_take":
+        a.push_rip(e.g_exc)
+        a.mov_ri(X64_RAX, 0)
+        a.store_rip(e.g_exc, X64_RAX)
+        cg.depth += 1
+    elif op == "exc_match":
+        if win_cg_need(cg, 1, op):
+            names: list[str] = []
+            win_split(arg, ",", names)
+            yes: int = a.new_label()
+            a.pop(X64_RCX)
+            a.load(X64_RCX, X64_RCX, 8)
+            a.mov_ri(X64_RAX, 1)
+            k: int = 0
+            while k < len(names):
+                ci: int = win_ix(p.class_names, p.ix_class, names[k])
+                if ci < 0:
+                    win_cg_error(cg, "exc_match names an unknown class: " + names[k])
+                    return True
+                # (ONO-0429: the word at offset 8 is the class id of ONO-0420.)
+                a.alu_ri(X64_I_CMP, X64_RCX, p.class_id[ci])
+                a.jcc(X64_CC_E, yes)
+                k += 1
+            a.mov_ri(X64_RAX, 0)
+            a.bind(yes)
+            a.push(X64_RAX)
+    else:
+        return False
+    return True
+# --- end ONO-0419 ---
+
+# --- ONO-0416: floats ---
+# A float is the 64 bits of a binary64 in an ordinary value slot. The instructions pop
+# their operands into rax / rcx, move them to xmm0 / xmm1, compute with SSE2 scalar
+# instructions and push the bits of the result. Nothing is kept in an xmm register
+# between two instructions.
+
+def win_cg_float_cmp(a: X64Asm, op: str) -> None:
+    """rax = 1 when (xmm0 = left) `op` (xmm1 = right) holds, else 0. A NaN operand
+    makes every comparison false except `fcmp_ne`."""
+    if op == "fcmp_eq":
+        a.cmpsd(0, 1, 0)
+        a.movq_rx(X64_RAX, 0)
+    elif op == "fcmp_ne":
+        a.cmpsd(0, 1, 4)
+        a.movq_rx(X64_RAX, 0)
+    elif op == "fcmp_lt":
+        a.cmpsd(0, 1, 1)
+        a.movq_rx(X64_RAX, 0)
+    elif op == "fcmp_le":
+        a.cmpsd(0, 1, 2)
+        a.movq_rx(X64_RAX, 0)
+    elif op == "fcmp_gt":
+        # left > right is right < left.
+        a.cmpsd(1, 0, 1)
+        a.movq_rx(X64_RAX, 1)
+    else:
+        a.cmpsd(1, 0, 2)
+        a.movq_rx(X64_RAX, 1)
+    a.alu_ri(X64_I_AND, X64_RAX, 1)
+
+def win_cg_float(a: X64Asm, e: TargetEnv, cg: WinCg, op: str, arg: str) -> bool:
+    """Code for one of the float instructions (MIR.md, section ONO-0416); False when
+    `op` is not one of them."""
+    if op == "fconst":
+        # The bits, 0 .. 9223372036854775807 (a negative float is written with fneg).
+        if not win_is_int(arg):
+            win_cg_error(cg, "unsupported float constant: " + arg)
+            return True
+        bits: int = win_parse_int(arg)
+        if bits >= -2147483648 and bits <= 2147483647:
+            a.push_i(bits)
+        else:
+            a.mov_ri(X64_RAX, bits)
+            a.push(X64_RAX)
+        cg.depth += 1
+    elif op == "fadd" or op == "fsub" or op == "fmul" or op == "fdiv":
+        if not win_cg_need(cg, 2, op):
+            return True
+        a.pop(X64_RCX)
+        a.pop(X64_RAX)
+        if op == "fdiv":
+            # A zero divisor (either sign) is a run-time error.
+            nonzero: int = a.new_label()
+            a.mov_rr(X64_RDX, X64_RCX)
+            a.shift_ri(X64_S_SHL, X64_RDX, 1)
+            a.jcc(X64_CC_NE, nonzero)
+            win_rt_raise_with(a, e, e.fl.msg_div)  # ONO-0465: status 1, as an uncaught ZeroDivisionError
+            a.bind(nonzero)
+        a.movq_xr(0, X64_RAX)
+        a.movq_xr(1, X64_RCX)
+        if op == "fadd":
+            a.sse_rr(X64_SD_ADD, 0, 1)
+        elif op == "fsub":
+            a.sse_rr(X64_SD_SUB, 0, 1)
+        elif op == "fmul":
+            a.sse_rr(X64_SD_MUL, 0, 1)
+        else:
+            a.sse_rr(X64_SD_DIV, 0, 1)
+        a.movq_rx(X64_RAX, 0)
+        a.push(X64_RAX)
+        cg.depth -= 1
+    elif op == "fcmp_eq" or op == "fcmp_ne" or op == "fcmp_lt" or op == "fcmp_le" or op == "fcmp_gt" or op == "fcmp_ge":
+        if not win_cg_need(cg, 2, op):
+            return True
+        a.pop(X64_RCX)
+        a.pop(X64_RAX)
+        a.movq_xr(0, X64_RAX)
+        a.movq_xr(1, X64_RCX)
+        win_cg_float_cmp(a, op)
+        a.push(X64_RAX)
+        cg.depth -= 1
+    elif op == "fneg":
+        # Flip the sign bit (also of a zero, an infinity, a NaN).
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.mov_ri(X64_RCX, 1)
+            a.shift_ri(X64_S_SHL, X64_RCX, 63)
+            a.alu_rr(X64_XOR, X64_RAX, X64_RCX)
+            a.push(X64_RAX)
+    elif op == "fabs":
+        # Clear the sign bit.
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.shift_ri(X64_S_SHL, X64_RAX, 1)
+            a.shift_ri(X64_S_SHR, X64_RAX, 1)
+            a.push(X64_RAX)
+    elif op == "itof":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.cvtsi2sd(0, X64_RAX)
+            a.movq_rx(X64_RAX, 0)
+            a.push(X64_RAX)
+    elif op == "fcall":
+        # A C run-time function double -> double: argument and result in xmm0.
+        if not win_cg_need(cg, 1, op):
+            return True
+        slot: int = win_find(e.fl.names, arg)
+        if slot < 0:
+            win_cg_error(cg, "fcall of a function that was not imported: " + arg)
+            return True
+        a.pop(X64_RAX)
+        a.movq_xr(0, X64_RAX)
+        area: int = 32
+        if (cg.depth - 1) % 2 == 1:
+            area = 40
+        a.alu_ri(X64_I_SUB, X64_RSP, area)
+        a.call_rip(e.fl.rvas[slot])
+        a.alu_ri(X64_I_ADD, X64_RSP, area)
+        a.movq_rx(X64_RAX, 0)
+        a.push(X64_RAX)
+    else:
+        return False
+    return True
+# --- end ONO-0416 ---
+
+def win_cg_line(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, line: str) -> None:
+    """Code for one MIR instruction."""
+    op: str = win_op(line)
+    arg: str = win_arg(line)
+    if op == "iconst":
+        if not win_is_int(arg):
+            win_cg_error(cg, "unsupported integer literal: " + arg)
+            return
+        value: int = win_parse_int(arg)
+        if value >= -2147483648 and value <= 2147483647:
+            a.push_i(value)
+        else:
+            a.mov_ri(X64_RAX, value)
+            a.push(X64_RAX)
+        cg.depth += 1
+    elif op == "bconst":
+        if arg == "true":
+            a.push_i(1)
+        else:
+            a.push_i(0)
+        cg.depth += 1
+    elif op == "none":
+        a.push_i(0)
+        cg.depth += 1
+    elif op == "sconst":
+        si: int = win_ix(p.strings, p.ix_string, arg)
+        a.lea_rip(X64_RAX, p.string_rvas[si])
+        a.push(X64_RAX)
+        cg.depth += 1
+    elif op == "load":
+        win_cg_load_name(a, p, cg, arg)
+    elif op == "store":
+        win_cg_store_name(a, p, cg, arg)
+    elif op == "pop":
+        if win_cg_need(cg, 1, op):
+            a.alu_ri(X64_I_ADD, X64_RSP, 8)
+            cg.depth -= 1
+    elif op == "iadd" or op == "isub" or op == "imul" or op == "ifloordiv" or op == "imod":
+        win_cg_binary(a, e, cg, op)
+    elif op == "iand" or op == "ior" or op == "ixor" or op == "ishl" or op == "ishr":
+        win_cg_binary(a, e, cg, op)
+    elif op == "ineg":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.unary(X64_U_NEG, X64_RAX)
+            win_sx_trap_if(a, e, WIN_SX_CC_O, WIN_SX_M_SUB)
+            a.push(X64_RAX)
+    elif op == "u32_from_int" or op == "u64_from_int" or op == "u64_to_int":
+        win_cg_width_check(a, e, cg, op)
+    elif op == "u32_wshl" or op == "u32_wshr" or op == "u64_wshl" or op == "u64_wshr":
+        win_cg_wrapping_shift(a, e, cg, op)
+    elif op == "inot":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.unary(X64_U_NOT, X64_RAX)
+            a.push(X64_RAX)
+    elif op == "list_clear":
+        # The elements stay allocated (nothing is freed in this runtime); length 0.
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.store_imm(X64_RAX, 8, 0)
+            a.push_i(0)
+    elif op == "cmp_eq" or op == "cmp_ne" or op == "cmp_lt" or op == "cmp_le" or op == "cmp_gt" or op == "cmp_ge":
+        win_cg_compare(a, cg, op)
+    elif op == "bool_not":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+            a.setcc(X64_CC_E, X64_RAX)
+            a.push(X64_RAX)
+    elif op == "label":
+        a.bind(win_cg_label_at(a, cg, arg))
+    elif op == "jump":
+        a.jmp(win_cg_label_at(a, cg, arg))
+    elif op == "branch_false" or op == "branch_true":
+        if not win_cg_need(cg, 1, op):
+            return
+        a.pop(X64_RAX)
+        cg.depth -= 1
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        if op == "branch_false":
+            a.jcc(X64_CC_E, win_cg_label_at(a, cg, arg))
+        else:
+            a.jcc(X64_CC_NE, win_cg_label_at(a, cg, arg))
+    elif op == "return":
+        if cg.depth >= 1:
+            a.pop(X64_RAX)
+        else:
+            a.mov_ri(X64_RAX, 0)
+        if not cg.is_top:
+            win_rt_depth_leave(a, e, X64_RCX)  # ONO-0439
+        a.leave()
+        a.ret()
+        cg.depth = 0
+    elif op == "call":
+        callee: str = win_op(arg)
+        count_text: str = win_arg(arg)
+        if not win_is_int(count_text):
+            win_cg_error(cg, "malformed call: " + line)
+            return
+        win_cg_call_named(a, e, p, cg, callee, win_parse_int(count_text))
+    elif op == "get_attr":
+        # ONO-0420: per-class layout; None stops the program.
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            win_cg_null_check(a, p, X64_RAX)
+            a.push_m(X64_RAX, win_field_offset(p, cg, arg))
+    elif op == "set_attr":
+        if win_cg_need(cg, 2, op):
+            a.pop(X64_RAX)
+            win_cg_null_check(a, p, X64_RAX)
+            a.pop_m(X64_RAX, win_field_offset(p, cg, arg))
+            cg.depth -= 2
+    elif op == "call_virtual":
+        v_count: str = win_arg(arg)
+        if not win_is_int(v_count):
+            win_cg_error(cg, "malformed call_virtual: " + line)
+            return
+        win_cg_virtual(a, p, cg, win_op(arg), win_parse_int(v_count))
+    elif op == "instance_of":
+        win_cg_instance_of(a, p, cg, arg)
+    elif op == "str_len":
+        # --- ONO-0439: code points; ASCII inline, else the leaf rt str_len ---
+        if win_cg_need(cg, 1, op):
+            sl_slow: int = a.new_label()
+            sl_done: int = a.new_label()
+            a.pop(X64_RCX)
+            win_str_test_ascii(a, X64_RCX, X64_RAX, sl_slow)
+            a.load(X64_RAX, X64_RCX, 8)
+            a.jmp(sl_done)
+            a.bind(sl_slow)
+            a.call(e.rf.l_str_len)
+            a.bind(sl_done)
+            a.push(X64_RAX)
+        # --- end ONO-0439 ---
+    elif op == "list_len" or op == "dict_len":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.push_m(X64_RAX, 8)
+    elif op == "str_concat":
+        win_cg_runtime2(a, cg, op, e.l_str_concat)
+    elif op == "str_repeat":
+        win_cg_runtime2(a, cg, op, e.l_str_repeat)
+    elif op == "str_index":
+        win_cg_runtime2(a, cg, op, e.l_str_index)
+    elif op == "str_eq" or op == "str_ne":
+        if win_cg_need(cg, 2, op):
+            win_cg_call(a, cg, 2, 0, 0, e.l_str_eq)
+            if op == "str_ne":
+                a.pop(X64_RAX)
+                a.alu_ri(X64_I_XOR, X64_RAX, 1)
+                a.push(X64_RAX)
+    elif op == "str_lt" or op == "str_le" or op == "str_gt" or op == "str_ge":
+        if win_cg_need(cg, 2, op):
+            # str_cmp gives -1, 0 or 1; the instruction is that number against 0.
+            win_cg_call(a, cg, 2, 0, 0, e.l_str_cmp)
+            cc: int = X64_CC_L
+            if op == "str_le":
+                cc = X64_CC_LE
+            elif op == "str_gt":
+                cc = X64_CC_G
+            elif op == "str_ge":
+                cc = X64_CC_GE
+            a.pop(X64_RAX)
+            a.alu_ri(X64_I_CMP, X64_RAX, 0)
+            a.setcc(cc, X64_RAX)
+            a.push(X64_RAX)
+    elif op == "str_contains":
+        win_cg_runtime2(a, cg, op, e.l_str_contains)
+    elif op == "str_ord":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_str_ord)
+    elif op == "str_chr":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_str_chr)
+    elif op == "print_str":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_print_str)
+    elif op == "print_bool":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_print_bool)
+    elif op == "str_slice" or op == "list_slice":
+        if win_cg_need(cg, 3, op):
+            if op == "str_slice":
+                win_cg_call(a, cg, 3, 0, 0, e.l_str_slice)
+            else:
+                win_cg_call(a, cg, 3, 0, 0, e.l_list_slice)
+    elif op == "str_slice_from" or op == "list_slice_from":
+        # No upper bound: the routines clamp a bound to the length, so any
+        # number that is at least the length means "to the end".
+        if win_cg_need(cg, 2, op):
+            a.mov_ri(X64_RAX, 4611686018427387904)
+            a.push(X64_RAX)
+            cg.depth += 1
+            if op == "str_slice_from":
+                win_cg_call(a, cg, 3, 0, 0, e.l_str_slice)
+            else:
+                win_cg_call(a, cg, 3, 0, 0, e.l_list_slice)
+    elif op == "list_new" or op == "new_dict":
+        if not win_is_int(arg):
+            win_cg_error(cg, "malformed collection literal: " + line)
+            return
+        if op == "list_new":
+            win_cg_collection(a, e, cg, win_parse_int(arg), 1, e.l_list_new)
+        else:
+            win_cg_collection(a, e, cg, win_parse_int(arg), 2, e.l_dict_new)
+    elif op == "list_index":
+        win_cg_runtime2(a, cg, op, e.l_list_get)
+    elif op == "list_append":
+        win_cg_runtime2(a, cg, op, e.l_list_append)
+    elif op == "list_pop":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_list_pop_string if arg == "string" else e.l_list_pop)
+    elif op == "list_contains":
+        win_cg_runtime2(a, cg, op, e.l_list_contains)
+    elif op == "list_contains_str":
+        win_cg_runtime2(a, cg, op, e.l_list_contains_str)
+    elif op == "dict_get":
+        win_cg_runtime2(a, cg, op, e.l_dict_get)
+    elif op == "dict_contains":
+        win_cg_runtime2(a, cg, op, e.l_dict_contains)
+    elif op == "list_set":
+        # Operands: value, list, index -> (list, index, value); nothing is pushed.
+        if win_cg_need(cg, 3, op):
+            win_cg_call(a, cg, 3, 1, 1, e.l_list_set)
+    elif op == "dict_set":
+        if win_cg_need(cg, 3, op):
+            win_cg_call(a, cg, 3, 1, 1, e.l_dict_set)
+    elif op == "sys_argv":
+        win_cg_call(a, cg, 0, 0, 0, e.l_argv)
+    elif op == "class_def" or op == "class_refs":
+        pass  # scan-time declarations (win_scan); class_refs: ONO-0495
+    # --- ONO-0495: retain / release / destroy, mark_refs, swap_attr, list_swap
+    # (MEMORY.md 5.1, step M2) ---
+    elif op == "retain":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.gc.l_retain)
+    elif op == "release":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 1, e.gc.l_release)
+    elif op == "destroy":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 1, e.gc.l_destroy)
+    elif op == "mark_refs":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.load(X64_RCX, X64_RAX, 0)
+            a.alu_ri(X64_I_OR, X64_RCX, 1024)  # WIN_FLAG_REFS
+            a.store(X64_RAX, 0, X64_RCX)
+            a.push(X64_RAX)
+    elif op == "swap_attr":
+        # `v obj -> old`: set_attr that returns the displaced value.
+        if win_cg_need(cg, 2, op):
+            a.pop(X64_RAX)
+            win_cg_null_check(a, p, X64_RAX)
+            sa_off: int = win_field_offset(p, cg, arg)
+            a.load(X64_RCX, X64_RAX, sa_off)
+            a.pop_m(X64_RAX, sa_off)
+            a.push(X64_RCX)
+            cg.depth -= 1
+    elif op == "list_swap":
+        # `v list int -> old`: list_set that returns the displaced element (same operand
+        # order as list_set, win_cg_line above: value, list, index -> old, shift 1).
+        if win_cg_need(cg, 3, op):
+            win_cg_call(a, cg, 3, 1, 0, e.gc.l_list_swap)
+    # --- end ONO-0495 ---
+    elif win_cg_ffi(a, e, p, cg, op, arg):  # ONO-0422
+        pass
+    elif op == "tuple_new" or op == "tuple_get" or op == "store_global":
+        win_cg_tuple_line(a, e, p, cg, op, arg, line)
+    # --- ONO-0418: strings ---
+    elif op == "str_byte" or op == "str_concat_list" or op == "str_trap" or op == "eprint_str" or op == "print_raw":
+        win_cg_str_ono0418(a, e, cg, op)
+    elif op == "fn_make" or op == "fn_env" or op == "fn_call":
+        win_cg_function_value(a, e, p, cg, op, arg)
+    # --- ONO-0419: exceptions ---
+    elif win_cg_exc(a, e, p, cg, op, arg):
+        pass
+    # --- end ONO-0419 ---
+    elif win_cg_float(a, e, cg, op, arg):  # ONO-0416
+        pass
+    elif win_cg_coll_line(a, e, cg, op):
+        pass
+    elif win_sx_arity(op) >= 0:
+        # --- ONO-0424: fixed-width integers, byte buffers, bytes (win_sized.tg) ---
+        sx_count: int = win_sx_arity(op)
+        if win_cg_need(cg, sx_count, op):
+            sx_problem: str = win_sx_emit(a, e, op, arg, cg.depth)
+            if sx_problem != "":
+                win_cg_error(cg, sx_problem)
+            cg.depth = cg.depth - sx_count + 1
+    else:
+        win_cg_error(cg, "unsupported MIR instruction: " + line)
+
+# --- ONO-0423: collections ---
+def win_cg_coll_line(a: X64Asm, e: TargetEnv, cg: WinCg, op: str) -> bool:
+    """The instructions added by ONO-0423 (MIR.md); False for any other."""
+    if op == "dict_get_int":
+        win_cg_runtime2(a, cg, op, e.l_dict_get_int)
+        return True
+    if op == "dict_contains_int":
+        win_cg_runtime2(a, cg, op, e.l_dict_contains_int)
+        return True
+    if op == "dict_key_at":
+        win_cg_runtime2(a, cg, op, e.l_dict_key_at)
+        return True
+    if op == "dict_value_at":
+        win_cg_runtime2(a, cg, op, e.l_dict_value_at)
+        return True
+    if op == "dict_set_int":
+        # Operands: value, dict, key -> (dict, key, value); nothing is pushed.
+        if win_cg_need(cg, 3, op):
+            win_cg_call(a, cg, 3, 1, 1, e.l_dict_set_int)
+        return True
+    if op == "dict_del" or op == "dict_del_int":
+        if win_cg_need(cg, 2, op):
+            if op == "dict_del":
+                win_cg_call(a, cg, 2, 0, 1, e.l_dict_del)
+            else:
+                win_cg_call(a, cg, 2, 0, 1, e.l_dict_del_int)
+        return True
+    if op == "dict_clear":
+        # The entries stay allocated; length 0. Pushes None.
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.store_imm(X64_RAX, 8, 0)
+            a.push_i(0)
+        return True
+    return False
+# --- end ONO-0423 ---
+
+# --- ONO-0417: tuples and `global` ---
+
+def win_cg_tuple_line(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, op: str, arg: str, line: str) -> None:
+    """`tuple_new N`: a heap block [5][N][v1 .. vN]; `tuple_get K`: element K of
+    it; `store_global NAME`: a store into the module-level variable NAME."""
+    if op == "store_global":
+        if not win_cg_need(cg, 1, op):
+            return
+        gi: int = win_ix(p.globals, p.ix_global, arg)
+        if gi < 0:
+            win_cg_error(cg, "store_global to an unknown global: " + arg)
+            return
+        cg.depth -= 1
+        a.pop_rip(p.globals_rva + 8 * gi)
+        return
+    if op == "tuple_get":
+        if not win_is_int(arg):
+            win_cg_error(cg, "malformed tuple instruction: " + line)
+            return
+        k_get: int = win_parse_int(arg)
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.push_m(X64_RAX, 16 + 8 * k_get)
+        return
+    # tuple_new N [MASK] (ONO-0495: MASK is decimal, optional, default 0; MEMORY.md 5.1).
+    tn_pieces: list[str] = []
+    win_split(arg, " ", tn_pieces)
+    if len(tn_pieces) < 1 or len(tn_pieces) > 2 or not win_is_int(tn_pieces[0]):
+        win_cg_error(cg, "malformed tuple instruction: " + line)
+        return
+    k: int = win_parse_int(tn_pieces[0])
+    mask: int = 0
+    if len(tn_pieces) == 2:
+        if not win_is_int(tn_pieces[1]):
+            win_cg_error(cg, "malformed tuple_new mask: " + line)
+            return
+        mask = win_parse_int(tn_pieces[1])
+    if not win_cg_need(cg, k, op):
+        return
+    a.mov_ri(X64_RCX, 16 + 8 * k)
+    win_mem_kind(a, e.ms, WIN_MK_TUPLE)  # ONO-0467
+    win_cg_call_regs(a, cg, e.l_alloc_obj)  # ONO-0494: count word at p - 8
+    a.mov_ri(X64_RCX, 5 + mask * 4294967296)  # ONO-0495: mask in bits 32..63 (MEMORY.md 5.1)
+    a.store(X64_RAX, 0, X64_RCX)
+    a.store_imm(X64_RAX, 8, k)
+    j: int = k - 1
+    while j >= 0:
+        a.pop_m(X64_RAX, 16 + 8 * j)
+        j -= 1
+    a.push(X64_RAX)
+    cg.depth = cg.depth - k + 1
+
+# --- end ONO-0417 ---
+# --- ONO-0418: strings ---
+def win_cg_str_ono0418(a: X64Asm, e: TargetEnv, cg: WinCg, op: str) -> None:
+    """`str_byte` (str int -> int, the byte at a valid index), `str_concat_list`
+    (list[str] -> str) and `str_trap` (str -> None, never returns): the primitives the
+    run-time support written in Tigr (compiler/rt/str.tg) is built on."""
+    if op == "str_byte":
+        if win_cg_need(cg, 2, op):
+            # ONO-0439: the code point at a code-point index; ASCII inline.
+            sb_slow: int = a.new_label()
+            sb_done: int = a.new_label()
+            a.pop(X64_RDX)
+            a.pop(X64_RCX)
+            win_str_test_ascii(a, X64_RCX, X64_RAX, sb_slow)
+            a.load_bytex(X64_RAX, X64_RCX, X64_RDX, 16)
+            a.jmp(sb_done)
+            a.bind(sb_slow)
+            a.call(e.rf.l_str_cp_at)
+            a.bind(sb_done)
+            a.push(X64_RAX)
+            cg.depth -= 1
+    elif op == "str_concat_list":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_str_concat_list)
+    elif op == "eprint_str":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_eprint_str)
+    elif op == "print_raw":  # ONO-0456
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_print_raw)
+    else:
+        if win_cg_need(cg, 1, op):
+            # The message is the complete text, "trap: ...\n".
+            a.pop(X64_RCX)
+            a.jmp(e.l_fail)
+            # Not reached; keeps the operand stack the shape the MIR says.
+            a.push_i(0)
+# --- ONO-0421: function values ---
+#
+# A function value is a pointer to a closure object
+#     [6][code address][capture count][capture 0][capture 1]...
+# Its code takes the closure itself as hidden first argument (`__env`), then the
+# arguments of the call. Top-level functions and methods are reached through small
+# adapter functions that the front end generates (`__fnval.F`, `__bound.C.m`).
+
+def win_cg_function_value(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, op: str, arg: str) -> None:
+    if op == "fn_make":
+        # fn_make F K [MASK]: c1 .. cK -> closure (ONO-0495: MASK decimal, optional,
+        # default 0, MEMORY.md 5.1).
+        name: str = win_op(arg)
+        fm_rest: str = win_arg(arg)
+        fm_pieces: list[str] = []
+        win_split(fm_rest, " ", fm_pieces)
+        if len(fm_pieces) < 1 or len(fm_pieces) > 2 or not win_is_int(fm_pieces[0]):
+            win_cg_error(cg, "malformed fn_make: " + arg)
+            return
+        k: int = win_parse_int(fm_pieces[0])
+        fm_mask: int = 0
+        if len(fm_pieces) == 2:
+            if not win_is_int(fm_pieces[1]):
+                win_cg_error(cg, "malformed fn_make mask: " + arg)
+                return
+            fm_mask = win_parse_int(fm_pieces[1])
+        fi: int = win_ix(p.fn_names, p.ix_fn, name)
+        if fi < 0:
+            win_cg_error(cg, "fn_make of an unknown function: " + name)
+            return
+        if not win_cg_need(cg, k, "fn_make"):
+            return
+        a.mov_ri(X64_RCX, 24 + 8 * k)
+        win_mem_kind(a, e.ms, WIN_MK_CLOSURE)  # ONO-0467
+        win_cg_call_regs(a, cg, e.l_alloc_obj)  # ONO-0494: count word at p - 8
+        a.mov_ri(X64_RCX, 6 + fm_mask * 4294967296)  # ONO-0495: mask in bits 32..63
+        a.store(X64_RAX, 0, X64_RCX)
+        a.lea_label(X64_RCX, p.fn_labels[fi])
+        a.store(X64_RAX, 8, X64_RCX)
+        a.store_imm(X64_RAX, 16, k)
+        j: int = k - 1
+        while j >= 0:
+            a.pop_m(X64_RAX, 24 + 8 * j)
+            j -= 1
+        a.push(X64_RAX)
+        cg.depth = cg.depth - k + 1
+    elif op == "fn_env":
+        # fn_env K: closure -> capture K
+        if not win_is_int(arg):
+            win_cg_error(cg, "malformed fn_env: " + arg)
+            return
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.push_m(X64_RAX, 24 + 8 * win_parse_int(arg))
+    else:
+        # fn_call N: closure a1 .. aN -> result; the closure is argument 0.
+        if not win_is_int(arg):
+            win_cg_error(cg, "malformed fn_call: " + arg)
+            return
+        argc: int = win_parse_int(arg) + 1
+        if not win_cg_need(cg, argc, op):
+            return
+        rest: int = cg.depth - argc
+        slots: int = 4
+        if argc > 4:
+            slots = argc
+        area: int = slots * 8
+        if (rest + argc + slots) % 2 == 1:
+            area += 8
+        win_rt_stack_sub(a, area, X64_RAX, X64_R10)  # ONO-0439: probe a large area
+        i: int = 0
+        while i < argc:
+            off: int = area + 8 * (argc - 1 - i)
+            if i < 4:
+                a.load(win_arg_reg(i), X64_RSP, off)
+            else:
+                a.load(X64_RAX, X64_RSP, off)
+                a.store(X64_RSP, 8 * i, X64_RAX)
+            i += 1
+        # ONO-0427: a function value that is None (a field never assigned) is the trap
+        # of ONO-0420, not an access violation.
+        a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+        a.jcc(X64_CC_E, p.l_none)
+        a.load(X64_RAX, X64_RCX, 8)
+        a.call_r(X64_RAX)
+        a.alu_ri(X64_I_ADD, X64_RSP, area + 8 * argc)
+        cg.depth = rest
+        a.push(X64_RAX)
+        cg.depth += 1
+
+# --- end ONO-0421 ---
+
+def win_cg_body(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, lines: list[str], idx: list[int], params: str, is_top: bool, where: str) -> None:
+    """One function (or the module's top-level code) from prologue to the
+    implicit `return None`."""
+    cg.depth = 0
+    cg.is_top = is_top
+    cg.where = where
+    # (A bare `cg.params = []` outside __init__ is rejected with E0651:
+    # tests/repro_win_empty_list_field.tg.)
+    no_params: list[str] = []
+    no_locals: list[str] = []
+    no_label_names: list[str] = []
+    no_label_ids: list[int] = []
+    no_label_depths: list[int] = []
+    cg.params = no_params
+    cg.locals = no_locals
+    cg.label_names = no_label_names
+    cg.label_ids = no_label_ids
+    cg.label_depths = no_label_depths
+    cg.ix_label = WinIndex()  # ONO-0471
+    cg.ix_local = WinIndex()
+    if params != "":
+        win_split(params, " ", cg.params)
+    n: int = len(idx)
+    i: int = 0
+    if not is_top:
+        # Python scoping: a name stored anywhere in the body is a local.
+        while i < n:
+            line: str = lines[idx[i]]
+            if win_op(line) == "store":
+                stored: str = win_arg(line)
+                if win_find(cg.params, stored) < 0 and win_ix(cg.locals, cg.ix_local, stored) < 0:
+                    cg.locals.append(stored)
+            i += 1
+
+    frame: int = ((len(cg.locals) + 1) // 2) * 16
+    # --- ONO-0419 ---
+    cg.frame = frame
+    # --- end ONO-0419 ---
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    # ONO-0439: count the nested call (WIN_MAX_DEPTH); a frame of a page or more probes
+    # each page (both keep rcx, rdx, r8, r9).
+    if not is_top:
+        win_rt_depth_enter(a, e, X64_RAX)
+    win_rt_stack_sub(a, frame, X64_RAX, X64_R10)
+    j: int = 0
+    while j < len(cg.params) and j < 4:
+        a.store(X64_RBP, 16 + 8 * j, win_arg_reg(j))
+        j += 1
+    # ONO-0420: a method called on None stops the program.
+    if not is_top and win_ix(p.instance_methods, p.ix_inst, where[9:len(where)]) >= 0:
+        win_cg_null_check(a, p, X64_RCX)
+
+    i = 0
+    while i < n and cg.error == "":
+        win_cg_line(a, e, p, cg, lines[idx[i]])
+        i += 1
+    if cg.error == "" and cg.depth != 0:
+        win_cg_error(cg, "operands left on the stack at the end of the body")
+    a.mov_ri(X64_RAX, 0)
+    if not is_top:
+        win_rt_depth_leave(a, e, X64_RCX)  # ONO-0439
+    a.leave()
+    a.ret()
+
+# --- ONO-0431: SSA back end ---
+def win_cg_ssa_begin(p: WinProgram, ssa: SsaBackend) -> None:
+    """Hands the SSA back end (`tigrc --backend=ssa`, native/ssa_driver.tg) the tables of
+    the scan. It then compiles the functions it can; win_cg_program keeps the rest."""
+    if ssa.enabled != 0:
+        ssa_backend_functions(ssa, p.fn_names, p.fn_arity, p.fn_labels, p.l_none)
+        ssa_backend_data(ssa, p.globals, p.globals_rva, p.strings, p.string_rvas)
+        ssa_backend_classes(ssa, p.class_names, p.class_pidx, p.class_size, p.class_id, p.class_end, p.field_names, p.field_slots, p.instance_methods)
+        if p.has_mi:
+            ssa_backend_mro(ssa, p.mro_at, p.mro_n, p.mro_flat, p.rng_at, p.rng_n, p.rng_lo, p.rng_len)  # ONO-0487
+        # --- ONO-0441 (opt): every function's MIR lines and parameter names, for inlining ---
+        ssa_inline_tables(ssa, p.fn_first, p.fn_last, p.fn_params)
+        # --- end ONO-0441 (opt) ---
+# --- end ONO-0431 ---
+
+# --- ONO-0441: SSA back end, coverage ---
+def win_cg_ssa_cover(a: X64Asm, p: WinProgram, ssa: SsaBackend, lines: list[str]) -> None:
+    """Before the first function is compiled with `--backend=ssa`: the dispatch stub of
+    every `call_virtual` gets its label (win_cg_virtual makes one on demand, the SSA
+    back end cannot), and the back end is handed those and the tables of the C boundary."""
+    if ssa.enabled == 0:
+        return
+    i: int = 0
+    n: int = len(lines)
+    while i < n:
+        line: str = lines[i]
+        if len(line) > 13 and line[0:13] == "call_virtual ":
+            arg: str = win_arg(line)
+            key: str = win_op(arg)
+            count_text: str = win_arg(arg)
+            if win_is_int(count_text) and win_ix(p.virtuals, p.ix_virtual, key) < 0:  # ONO-0481: ONO-0471 index
+                p.virtuals.append(key)
+                p.virtual_argc.append(win_parse_int(count_text))
+                p.virtual_labels.append(a.new_label())
+        i += 1
+    ssa_backend_cover(ssa, p.virtuals, p.virtual_argc, p.virtual_labels, p.ffi.ext_names, p.ffi.ext_iat, p.ffi.cb_names, p.ffi.cb_labels, p.ffi.l_alloc, p.ffi.l_free, p.ffi.l_copy, p.ffi.l_fill, p.ffi.bulk_names, p.ffi.bulk_labels)
+# --- end ONO-0441 ---
+
+def win_cg_program(a: X64Asm, e: TargetEnv, p: WinProgram, lines: list[str], ssa: SsaBackend) -> str:
+    """Emit the whole image's code: entry point (offset 0), top-level code,
+    functions, runtime. Returns "" or the first error."""
+    cg: WinCg = WinCg()
+    win_rt_declare(a, e)
+    win_worker_declare(a, e)
+    if e.iat_host_cwd != 0:
+        e.l_host_cwd = a.new_label()
+    if e.iat_console_mode != 0:
+        e.l_host_stdout_ansi = a.new_label()
+    win_sx_declare(a, e)  # ONO-0424
+    win_ffi_declare(a, p.ffi)  # ONO-0422
+    p.l_none = a.new_label()
+    f: int = 0
+    while f < len(p.fn_names):
+        p.fn_labels.append(a.new_label())
+        f += 1
+    toplevel: int = a.new_label()
+    if e.library:
+        detach: int = -1
+        for i in range(len(p.fn_names)):
+            if p.fn_names[i] == "__library_detach":
+                detach = p.fn_labels[i]
+                break
+        if detach < 0:
+            return "DLL cleanup routine is missing"
+        win_rt_emit_library_entry(a, e, toplevel, detach)
+    else:
+        win_rt_emit_entry(a, e, toplevel)
+    win_cg_ssa_begin(p, ssa)  # ONO-0431
+    win_cg_ssa_cover(a, p, ssa, lines)  # ONO-0441
+
+    a.bind(toplevel)
+    win_gc_emit_class_table(a, e.gc, p.fn_labels)  # ONO-0495, ONO-0504 (M6): before any module-level statement runs
+    # --- ONO-0441: the module-level code through the SSA back end (False = not compiled there) ---
+    top_lines: list[str] = []
+    if ssa.enabled != 0:
+        t: int = 0
+        while t < len(p.top):
+            top_lines.append(lines[p.top[t]])
+            t += 1
+    if not ssa_backend_toplevel(ssa, a, e, top_lines):
+        win_cg_body(a, e, p, cg, lines, p.top, "", True, "module level")
+    # --- end ONO-0441 ---
+    f = 0
+    while f < len(p.fn_names) and cg.error == "":
+        idx: list[int] = []
+        k: int = p.fn_first[f]
+        while k < p.fn_last[f]:
+            idx.append(k)
+            k += 1
+        a.bind(p.fn_labels[f])
+        if p.fn_first[f] < p.fn_last[f] and lines[p.fn_first[f]] == "label __native_str_count":
+            win_rt_emit_ascii_pattern_count(a)
+        # --- ONO-0431: SSA back end --- (False = not compiled there: the stack back end does it)
+        if not ssa_backend_function(ssa, a, e, lines, p.fn_first[f], p.fn_last[f], p.fn_names[f], p.fn_params[f]):
+            win_cg_body(a, e, p, cg, lines, idx, p.fn_params[f], False, "function " + p.fn_names[f])
+        f += 1
+    # ONO-0420: dispatch stubs and the None trap.
+    if cg.error == "":
+        stub_error: str = win_emit_stubs(a, p)
+        if stub_error != "":
+            return stub_error
+    a.bind(p.l_none)
+    win_rt_fail_with(a, e, e.msg_none)
+    win_rt_emit(a, e)
+    win_sx_emit_runtime(a, e)  # ONO-0424
+    win_cg_ffi_emit(a, e, p, cg)  # ONO-0422
+    win_worker_emit(a, e)
+    win_host_environment_emit(a, e)
+    if cg.error != "":
+        return cg.error
+    if ssa.emit_error != "":  # ONO-0441
+        return ssa.emit_error
+    a.resolve()
+    return a.error

@@ -1,0 +1,1239 @@
+# DaomaiUI renderer: software rasterizer. Turns a `UiDrawList` into pixels
+# in a `UiFramebuffer`. Pure Tigr, no platform calls.
+#
+# Pixel format: one int per pixel, 0xAARRGGBB, row-major, top row first.
+# That is the byte layout of a Win32 32-bit BI_RGB DIB (B, G, R, X in memory)
+# and of X11 ZPixmap depth-24 on little-endian, so a back end can hand the
+# buffer to the OS without a per-pixel conversion once it is a `list[u32]`.
+#
+# Shapes: [ONO-0403] anti-aliased through the painter (dui_paint.tg): a
+# rounded RECT (p1 > 0) and every LINE that is not axis-aligned, and all the
+# painter commands (RRECT, RRECT_STROKE, SHADOW, ELLIPSE, ARC, SWEEP, PATH,
+# 24.8 geometry). Square RECTs and axis-aligned LINEs keep the plain integer
+# loops (the painter gives the same pixels for them; the loop is cheaper).
+# Text: the built-in bitmap font (font id 0) or an anti-aliased TrueType face
+# from the font registry (font id >= 1, dui_fonts). [ONO-0407] IMAGE
+# commands are drawn by `dui_render_images` from an application-owned
+# `UiImages` (dui_image.tg); plain `dui_render` has no registry and counts
+# them in `skipped`. `dui_render_region` repaints one rectangle only (dirty
+# rectangles, dui_damage.tg), with the same pixels a full render gives
+# there. See DESIGN.md 6. Importing this module runs nothing of its own.
+#
+# GPU opt-in flag (planning/design GPUI-style/D3D11 renderer direction,
+# not yet built -- see WIDGET_PLAN.md and CHANGELOG.md for the honest
+# status): `dui_render`, `dui_render_images` and `dui_render_region` each
+# take a `gpu: bool = False` parameter. Today it is pure scaffolding: every
+# call, whatever `gpu` is, runs this same software rasterizer -- there is
+# no GPU back end to opt into yet. The flag exists so the public draw-call
+# surface (and `UiWindow.render_and_present` / `render_images_and_present`
+# in dui_win32.tg, and `UiDamage.render` in dui_damage.tg, which all thread
+# it through to here) already has the shape a real GPU path will slot into
+# later without a breaking signature change, and callers can start writing
+# `gpu=True` now with CPU-identical output while that back end is being
+# built. `fb.gpu_requested` records the last value a render* call was
+# asked for, for tests to check the flag threads correctly -- it does not
+# change what gets drawn.
+
+from dui_types import UiDrawList, DUI_CMD_STRIDE, DUI_CMD_CLIP, DUI_CMD_RECT, DUI_CMD_LINE, DUI_CMD_TEXT, DUI_CMD_IMAGE, DUI_CMD_RRECT, DUI_CMD_RRECT_STROKE, DUI_CMD_SHADOW, DUI_CMD_ELLIPSE, DUI_CMD_ARC, DUI_CMD_SWEEP, DUI_CMD_PATH
+from dui_text import dui_builtin_scale, DUI_BUILTIN_CELL_W, DUI_BUILTIN_GLYPH_W, DUI_BUILTIN_GLYPH_H
+from dui_font5x7 import dui_font5x7_columns, DUI_FONT5X7_FIRST, DUI_FONT5X7_LAST
+from dui_fonts import dui_fonts_draw_text, dui_fonts_text_advance, dui_fonts_text_height
+from dui_paint import DuiPainter, dui_paint_target, dui_paint_clip, dui_paint_rrect, dui_paint_rrect4, dui_paint_rrect_stroke, dui_paint_rrect4_stroke, dui_paint_shadow4, dui_paint_ellipse, dui_paint_ellipse_stroke, dui_paint_arc, dui_paint_rrect_sweep, dui_paint_line, dui_paint_polyline, dui_paint_polygon, dui_paint_gradient, dui_paint_solid, DUI_STROKE_INSIDE, DUI_CAP_BUTT, DUI_CAP_ROUND
+from dui_image import UiImages, DuiImgMap, dui_img_map_setup, dui_img_draw, DUI_IMG_EXT
+# --- ONO-0444: transforms and radial gradients ---
+from dui_paint import DUI_CMD_XFORM, DUI_GRAD_RADIAL, dui_paint_xform, dui_paint_xform_reset, dui_paint_xform_enable, dui_paint_gradient_radial, dui_paint_rect, dui_paint_isqrt
+# --- end ONO-0444 ---
+
+
+class UiFramebuffer:
+    w: int
+    h: int
+    pix: list[int]
+    # Current clip rectangle, half-open [cx0, cx1) x [cy0, cy1).
+    cx0: int
+    cy0: int
+    cx1: int
+    cy1: int
+    font: list[int]
+    skipped: int             # commands the rasterizer could not draw
+    paint: DuiPainter        # anti-aliased shapes; follows `resize` and `set_clip`
+    gpos: list[int]          # scratch: stops of the gradient being drawn
+    gcol: list[int]
+    pxs: list[int]           # scratch: points of the path being drawn
+    pys: list[int]
+    # [ONO-0407] Region being repainted (dui_render_region): every clip is
+    # intersected with it. The whole surface outside a region render.
+    rx0: int
+    ry0: int
+    rx1: int
+    ry1: int
+    imap: DuiImgMap          # scratch: mapping of the IMAGE command being drawn
+    images_drawn: int        # IMAGE commands drawn (statistics)
+    # --- ONO-0444: the transform in force (an XFORM command) ---
+    xf_on: bool
+    xf_int: bool             # it is a translation by whole pixels (xf_dx, xf_dy)
+    xf_dx: int
+    xf_dy: int
+    xm_a: int                # the matrix (a..d 16.16, e, f 24.8) ...
+    xm_b: int
+    xm_c: int
+    xm_d: int
+    xm_e: int
+    xm_f: int
+    xm_ia: int               # ... and its inverse
+    xm_ib: int
+    xm_ic: int
+    xm_id: int
+    xm_ie: int
+    xm_if: int
+    xc_x0: int               # device clip where the outermost transform began
+    xc_y0: int
+    xc_x1: int
+    xc_y1: int
+    tb_x0: int               # result of _xf_box, 24.8
+    tb_y0: int
+    tb_x1: int
+    tb_y1: int
+    xt: list[int]            # scratch surface: coverage of transformed text / shadows
+    xp: DuiPainter           # painter aimed at `xt`
+    xf_masks: int            # text runs and shadows drawn through the scratch surface (statistics)
+    xf_at: int               # ext offset of the matrix in force, 0 = none
+    # --- end ONO-0444 ---
+    # --- GPU opt-in flag (scaffolding only, see dui_render below) ---
+    gpu_requested: bool      # last `gpu=` value a render* call was asked for
+    # --- end GPU opt-in flag ---
+
+    def __init__(self):
+        # --- ONO-0444 ---
+        self.xf_on = False
+        self.xf_int = False
+        self.xf_dx = 0
+        self.xf_dy = 0
+        self.xm_a = 65536
+        self.xm_b = 0
+        self.xm_c = 0
+        self.xm_d = 65536
+        self.xm_e = 0
+        self.xm_f = 0
+        self.xm_ia = 65536
+        self.xm_ib = 0
+        self.xm_ic = 0
+        self.xm_id = 65536
+        self.xm_ie = 0
+        self.xm_if = 0
+        self.xc_x0 = 0
+        self.xc_y0 = 0
+        self.xc_x1 = 0
+        self.xc_y1 = 0
+        self.tb_x0 = 0
+        self.tb_y0 = 0
+        self.tb_x1 = 0
+        self.tb_y1 = 0
+        self.xt = []
+        self.xp = DuiPainter()
+        self.xf_masks = 0
+        self.xf_at = 0
+        # --- end ONO-0444 ---
+        self.gpu_requested = False
+        self.rx0 = 0
+        self.ry0 = 0
+        self.rx1 = 1073741824
+        self.ry1 = 1073741824
+        self.imap = DuiImgMap()
+        self.images_drawn = 0
+        self.w = 0
+        self.h = 0
+        self.pix = []
+        self.cx0 = 0
+        self.cy0 = 0
+        self.cx1 = 0
+        self.cy1 = 0
+        self.font = []
+        self.skipped = 0
+        self.paint = DuiPainter()
+        self.gpos = []
+        self.gcol = []
+        self.pxs = []
+        self.pys = []
+
+    def resize(self, w: int, h: int):
+        """Allocate w x h pixels, all 0 (transparent black), and load the font."""
+        p: list[int] = []
+        n = w * h
+        i = 0
+        while i < n:
+            p.append(0)
+            i += 1
+        self.pix = p
+        self.w = w
+        self.h = h
+        dui_paint_target(self.paint, w, h)
+        self.set_clip(0, 0, w, h)
+        if len(self.font) == 0:
+            cols = dui_font5x7_columns()
+            for c in cols:
+                self.font.append(c)
+
+    def add_skipped(self):
+        self.skipped += 1
+
+    def set_clip(self, x: int, y: int, w: int, h: int):
+        x0 = x
+        y0 = y
+        x1 = x + w
+        y1 = y + h
+        if x0 < self.rx0:
+            x0 = self.rx0
+        if y0 < self.ry0:
+            y0 = self.ry0
+        if x1 > self.rx1:
+            x1 = self.rx1
+        if y1 > self.ry1:
+            y1 = self.ry1
+        if x0 < 0:
+            x0 = 0
+        if y0 < 0:
+            y0 = 0
+        if x1 > self.w:
+            x1 = self.w
+        if y1 > self.h:
+            y1 = self.h
+        if x1 < x0:
+            x1 = x0
+        if y1 < y0:
+            y1 = y0
+        self.cx0 = x0
+        self.cy0 = y0
+        self.cx1 = x1
+        self.cy1 = y1
+        dui_paint_clip(self.paint, x0, y0, x1 - x0, y1 - y0)
+
+    def pixel(self, x: int, y: int) -> int:
+        return self.pix[y * self.w + x]
+
+    def span(self, y: int, x0: int, x1: int, color: int):
+        """Blend `color` over the pixels [x0, x1) of row y, clipped."""
+        if y < self.cy0 or y >= self.cy1:
+            return
+        if x0 < self.cx0:
+            x0 = self.cx0
+        if x1 > self.cx1:
+            x1 = self.cx1
+        if x1 <= x0:
+            return
+        a = (color >> 24) & 255
+        if a == 0:
+            return
+        i = y * self.w + x0
+        end = y * self.w + x1
+        if a == 255:
+            while i < end:
+                self.pix[i] = color
+                i += 1
+            return
+        # [ONO-0403] Red and blue blended together in two 16-bit lanes, green
+        # alone; (v + 128 + ((v + 128) >> 8)) >> 8 is (v + 127) // 255 exactly
+        # for v <= 255 * 255 (the same pixels as the per-channel division,
+        # about three times faster: a modal's scrim is a full-surface blend).
+        srb = (color & 0xFF00FF) * a + 0x800080
+        sgg = (color & 0xFF00) * a + 0x8000
+        na = 255 - a
+        while i < end:
+            d = self.pix[i]
+            rb = (d & 0xFF00FF) * na + srb
+            rb = ((rb + ((rb >> 8) & 0xFF00FF)) >> 8) & 0xFF00FF
+            g = (d & 0xFF00) * na + sgg
+            g = ((g + ((g >> 8) & 0xFF00)) >> 8) & 0xFF00
+            self.pix[i] = 0xFF000000 | rb | g
+            i += 1
+
+    def fill_rect(self, x: int, y: int, w: int, h: int, color: int):
+        j = y
+        if j < self.cy0:
+            j = self.cy0
+        end = y + h
+        if end > self.cy1:
+            end = self.cy1
+        while j < end:
+            self.span(j, x, x + w, color)
+            j += 1
+
+    def round_rect(self, x: int, y: int, w: int, h: int, color: int, radius: int, stroke: int):
+        """Filled (stroke == 0) or outlined rounded rectangle. The outline is
+        `stroke` pixels wide and lies inside the rectangle."""
+        if w <= 0 or h <= 0:
+            return
+        r = radius
+        if 2 * r > w:
+            r = w // 2
+        if 2 * r > h:
+            r = h // 2
+        if r < 0:
+            r = 0
+        # Inner shape of an outline: inset by `stroke`, radius reduced.
+        t = stroke
+        ir = r - t
+        if ir < 0:
+            ir = 0
+        ix = x + t
+        iy = y + t
+        iw = w - 2 * t
+        ih = h - 2 * t
+        j = 0
+        while j < h:
+            ins = _dui_corner_inset(r, j, h)
+            if t == 0 or iw <= 0 or ih <= 0 or j < t or j >= h - t:
+                self.span(y + j, x + ins, x + w - ins, color)
+            else:
+                iins = _dui_corner_inset(ir, j - t, ih)
+                self.span(y + j, x + ins, ix + iins, color)
+                self.span(y + j, ix + iw - iins, x + w - ins, color)
+            j += 1
+
+    def line(self, x0: int, y0: int, x1: int, y1: int, color: int, thickness: int):
+        """Bresenham line stamped with a thickness x thickness square."""
+        t = thickness
+        if t < 1:
+            t = 1
+        o = t // 2
+        dx = x1 - x0
+        if dx < 0:
+            dx = 0 - dx
+        dy = y1 - y0
+        if dy < 0:
+            dy = 0 - dy
+        sx = 1
+        if x0 > x1:
+            sx = -1
+        sy = 1
+        if y0 > y1:
+            sy = -1
+        err = dx - dy
+        x = x0
+        y = y0
+        going = True
+        while going:
+            self.fill_rect(x - o, y - o, t, t, color)
+            if x == x1 and y == y1:
+                going = False
+            else:
+                e2 = 2 * err
+                if e2 > 0 - dy:
+                    err -= dy
+                    x += sx
+                if e2 < dx:
+                    err += dx
+                    y += sy
+
+    def aa_round_rect(self, x: int, y: int, w: int, h: int, color: int, radius: int, stroke: int):
+        """A rounded RECT command through the painter: anti-aliased corners,
+        hard straight edges (they are pixel-aligned). Same geometry as
+        `round_rect`: the outline lies inside the rectangle."""
+        if w <= 0 or h <= 0:
+            return
+        if stroke <= 0:
+            dui_paint_rrect(self.paint, self.pix, x * 256, y * 256, w * 256, h * 256, radius * 256, color)
+        else:
+            dui_paint_rrect_stroke(self.paint, self.pix, x * 256, y * 256, w * 256, h * 256, radius * 256, stroke * 256, DUI_STROKE_INSIDE, color)
+
+    def aa_line(self, x0: int, y0: int, x1: int, y1: int, color: int, thickness: int):
+        """A LINE command. Axis-aligned: the pixels `line` stamps, as one
+        rectangle. Otherwise an anti-aliased capsule through the centres of
+        the squares `line` would stamp, round caps."""
+        t = thickness
+        if t < 1:
+            t = 1
+        o = t // 2
+        if x0 == x1 or y0 == y1:
+            ax = x0
+            bx = x1
+            if bx < ax:
+                ax = x1
+                bx = x0
+            ay = y0
+            by = y1
+            if by < ay:
+                ay = y1
+                by = y0
+            self.fill_rect(ax - o, ay - o, bx - ax + t, by - ay + t, color)
+            return
+        c = t * 128 - o * 256
+        dui_paint_line(self.paint, self.pix, x0 * 256 + c, y0 * 256 + c, x1 * 256 + c, y1 * 256 + c, t * 256, DUI_CAP_ROUND, color)
+
+    def _arm_gradient(self, draw: UiDrawList, g: int):
+        """Arm the gradient block at ext offset `g` for the next shape."""
+        if g <= 0 or g + 6 > len(draw.ext):
+            return
+        n = draw.ext[g + 5]
+        gp: list[int] = []
+        gc: list[int] = []
+        i = 0
+        while i < n:
+            k = g + 6 + 2 * i
+            gp.append(draw.ext[k])
+            gc.append(draw.ext[k + 1])
+            i += 1
+        self.gpos = gp
+        self.gcol = gc
+        bx = draw.ext[g]
+        by = draw.ext[g + 1]
+        bw = draw.ext[g + 2]
+        bh = draw.ext[g + 3]
+        deg = draw.ext[g + 4]
+        if deg == DUI_GRAD_RADIAL:       # --- ONO-0444 ---
+            dui_paint_gradient_radial(self.paint, bx, by, bw, bh, self.gpos, self.gcol)
+            return
+        dui_paint_gradient(self.paint, bx, by, bw, bh, deg, self.gpos, self.gcol)
+
+    def paint_cmd(self, draw: UiDrawList, kind: int, x: int, y: int, w: int, h: int, color: int, p1: int, p2: int):
+        """Draw one painter command (DUI_CMD_RRECT .. DUI_CMD_PATH); 24.8
+        geometry, parameter blocks in `draw.ext`."""
+        if kind == DUI_CMD_RRECT:
+            tl = draw.ext[p1]
+            tr = draw.ext[p1 + 1]
+            br = draw.ext[p1 + 2]
+            bl = draw.ext[p1 + 3]
+            self._arm_gradient(draw, p2)
+            dui_paint_rrect4(self.paint, self.pix, x, y, w, h, tl, tr, br, bl, color)
+        elif kind == DUI_CMD_RRECT_STROKE:
+            tl = draw.ext[p1]
+            tr = draw.ext[p1 + 1]
+            br = draw.ext[p1 + 2]
+            bl = draw.ext[p1 + 3]
+            sw = draw.ext[p1 + 4]
+            al = draw.ext[p1 + 5]
+            self._arm_gradient(draw, p2)
+            dui_paint_rrect4_stroke(self.paint, self.pix, x, y, w, h, tl, tr, br, bl, sw, al, color)
+        elif kind == DUI_CMD_SHADOW:
+            tl = draw.ext[p1]
+            tr = draw.ext[p1 + 1]
+            br = draw.ext[p1 + 2]
+            bl = draw.ext[p1 + 3]
+            dx = draw.ext[p1 + 4]
+            dy = draw.ext[p1 + 5]
+            blur = draw.ext[p1 + 6]
+            spread = draw.ext[p1 + 7]
+            occ = (p2 & 1) != 0
+            dui_paint_shadow4(self.paint, self.pix, x, y, w, h, tl, tr, br, bl, dx, dy, blur, spread, color, occ)
+        elif kind == DUI_CMD_ELLIPSE:
+            rx = w // 2
+            ry = h // 2
+            self._arm_gradient(draw, p2)
+            if p1 <= 0:
+                dui_paint_ellipse(self.paint, self.pix, x + rx, y + ry, rx, ry, color)
+            else:
+                dui_paint_ellipse_stroke(self.paint, self.pix, x + rx, y + ry, rx, ry, p1, color)
+        elif kind == DUI_CMD_ARC:
+            a0 = draw.ext[p1]
+            a1 = draw.ext[p1 + 1]
+            cap = draw.ext[p1 + 2]
+            dui_paint_arc(self.paint, self.pix, x, y, w, h, a0, a1, cap, color)
+        elif kind == DUI_CMD_SWEEP:
+            r = draw.ext[p1]
+            sw = draw.ext[p1 + 1]
+            t0 = draw.ext[p1 + 2]
+            t1 = draw.ext[p1 + 3]
+            cap = draw.ext[p1 + 4]
+            dui_paint_rrect_sweep(self.paint, self.pix, x, y, w, h, r, sw, t0, t1, cap, color)
+        elif kind == DUI_CMD_PATH:
+            flags = draw.ext[p1]
+            width = draw.ext[p1 + 1]
+            n = draw.ext[p1 + 2]
+            if (flags & 4) != 0 and n == 2:
+                ax = draw.ext[p1 + 3]
+                ay = draw.ext[p1 + 4]
+                bx = draw.ext[p1 + 5]
+                by = draw.ext[p1 + 6]
+                dui_paint_line(self.paint, self.pix, ax, ay, bx, by, width, DUI_CAP_BUTT, color)
+                return
+            xs: list[int] = []
+            ys: list[int] = []
+            i = 0
+            while i < n:
+                k = p1 + 3 + 2 * i
+                xs.append(draw.ext[k])
+                ys.append(draw.ext[k + 1])
+                i += 1
+            self.pxs = xs
+            self.pys = ys
+            if (flags & 1) != 0:
+                dui_paint_polygon(self.paint, self.pix, self.pxs, self.pys, color)
+            else:
+                dui_paint_polyline(self.paint, self.pix, self.pxs, self.pys, width, (flags & 2) != 0, color)
+        else:
+            self.skipped += 1
+
+    def image_cmd(self, draw: UiDrawList, images: UiImages, x: int, y: int, w: int, h: int, tint: int, p1: int):
+        """[ONO-0407] Draw one IMAGE command (24.8 box, parameter block at
+        `draw.ext[p1]`) from `images`. An unknown image id draws nothing and
+        is counted in `skipped`."""
+        if p1 <= 0 or p1 + DUI_IMG_EXT > len(draw.ext):
+            self.skipped += 1
+            return
+        img = draw.ext[p1]
+        s = images.slot_of(img)
+        if s < 0:
+            self.skipped += 1
+            return
+        sx = draw.ext[p1 + 2]
+        sy = draw.ext[p1 + 3]
+        sw = draw.ext[p1 + 4]
+        sh = draw.ext[p1 + 5]
+        tl = draw.ext[p1 + 6]
+        tr = draw.ext[p1 + 7]
+        br = draw.ext[p1 + 8]
+        bl = draw.ext[p1 + 9]
+        mode = draw.ext[p1 + 10]
+        self.images_drawn += 1
+        if dui_img_map_setup(self.imap, images, s, x, y, w, h, sx, sy, sw, sh, tint, mode):
+            dui_img_draw(self.paint, self.pix, images.pool, self.imap, x, y, w, h, tl, tr, br, bl)
+
+    def text(self, x: int, y: int, s: str, color: int, font: int):
+        """Draw a single-line run whose box has its top-left at (x, y).
+
+        Font id 0 (handle < 65536): the built-in font at pixel scale k; code
+        points outside ASCII 32..126 are drawn as a hollow box. Font id >= 1:
+        the TrueType face of that id in the registry (dui_fonts), anti-aliased,
+        with the baseline `ascent` below y. A handle whose font is not
+        registered draws nothing and is counted in `skipped`."""
+        if font >= 65536:
+            adv = dui_fonts_draw_text(self.pix, self.w, self.h, self.cx0, self.cy0, self.cx1, self.cy1, x, y, s, font, color)
+            if adv < 0:
+                self.skipped += 1
+            return
+        k = dui_builtin_scale(font)
+        pen = x
+        for ch in s:
+            cp = ord(ch)
+            if cp >= DUI_FONT5X7_FIRST and cp <= DUI_FONT5X7_LAST:
+                base = (cp - DUI_FONT5X7_FIRST) * DUI_BUILTIN_GLYPH_W
+                col = 0
+                while col < DUI_BUILTIN_GLYPH_W:
+                    bits = self.font[base + col]
+                    row = 0
+                    while bits != 0:
+                        if (bits & 1) != 0:
+                            self.fill_rect(pen + col * k, y + row * k, k, k, color)
+                        bits = bits >> 1
+                        row += 1
+                    col += 1
+            else:
+                self.round_rect(pen, y, DUI_BUILTIN_GLYPH_W * k, DUI_BUILTIN_GLYPH_H * k, color, 0, k)
+            pen += DUI_BUILTIN_CELL_W * k
+
+    # --- ONO-0444: drawing under a transform (DESIGN.md 3.13) ---
+
+    def set_xform(self, draw: UiDrawList, at: int, x: int, y: int, w: int, h: int):
+        """Make the matrix at `draw.ext[at]` (an XFORM command's `p1`: twelve
+        ints, the matrix then its inverse) the transform in force; `at` = 0
+        ends it. (x, y, w, h) is the device clip rectangle that was in force
+        where the outermost transform began: every CLIP inside is a rectangle
+        of the transformed space and is intersected with it."""
+        if at <= 0 or at + 12 > len(draw.ext):
+            if self.xf_on:
+                self.xf_on = False
+                self.xf_int = False
+                dui_paint_xform_reset(self.paint)
+            self.xf_at = 0
+            return
+        self.xf_at = at
+        self.xf_on = True
+        a = draw.ext[at]
+        b = draw.ext[at + 1]
+        c = draw.ext[at + 2]
+        d = draw.ext[at + 3]
+        e = draw.ext[at + 4]
+        f = draw.ext[at + 5]
+        self.xm_a = a
+        self.xm_b = b
+        self.xm_c = c
+        self.xm_d = d
+        self.xm_e = e
+        self.xm_f = f
+        self.xm_ia = draw.ext[at + 6]
+        self.xm_ib = draw.ext[at + 7]
+        self.xm_ic = draw.ext[at + 8]
+        self.xm_id = draw.ext[at + 9]
+        self.xm_ie = draw.ext[at + 10]
+        self.xm_if = draw.ext[at + 11]
+        self.xc_x0 = x
+        self.xc_y0 = y
+        self.xc_x1 = x + w
+        self.xc_y1 = y + h
+        whole = False
+        if a == 65536 and d == 65536 and b == 0 and c == 0:
+            if (e & 255) == 0 and (f & 255) == 0:
+                whole = True
+        self.xf_int = whole
+        self.xf_dx = e >> 8
+        self.xf_dy = f >> 8
+        dui_paint_xform(self.paint, a, b, c, d, e, f, self.xm_ia, self.xm_ib, self.xm_ic, self.xm_id, self.xm_ie, self.xm_if)
+
+    def _xf_box(self, lx0: int, ly0: int, lx1: int, ly1: int):
+        """Device bounding box (24.8, into tb_*) of the local 24.8 rectangle."""
+        a = self.xm_a
+        b = self.xm_b
+        c = self.xm_c
+        d = self.xm_d
+        x0 = (a * lx0 + c * ly0) >> 16
+        y0 = (b * lx0 + d * ly0) >> 16
+        x1 = x0
+        y1 = y0
+        k = 1
+        while k < 4:
+            px = lx1
+            py = ly0
+            if k == 2:
+                py = ly1
+            elif k == 3:
+                px = lx0
+                py = ly1
+            tx = (a * px + c * py) >> 16
+            ty = (b * px + d * py) >> 16
+            if tx < x0:
+                x0 = tx
+            if tx > x1:
+                x1 = tx
+            if ty < y0:
+                y0 = ty
+            if ty > y1:
+                y1 = ty
+            k += 1
+        self.tb_x0 = x0 + self.xm_e
+        self.tb_y0 = y0 + self.xm_f
+        self.tb_x1 = x1 + self.xm_e
+        self.tb_y1 = y1 + self.xm_f
+
+    def xf_clip(self, x: int, y: int, w: int, h: int):
+        """A CLIP command under a transform: the bounding box of the
+        transformed rectangle (exact for translation and scaling,
+        conservative under rotation or skew), never larger than the clip the
+        transform began in."""
+        self._xf_box(x * 256, y * 256, (x + w) * 256, (y + h) * 256)
+        x0 = self.tb_x0 >> 8
+        y0 = self.tb_y0 >> 8
+        x1 = (self.tb_x1 + 255) >> 8
+        y1 = (self.tb_y1 + 255) >> 8
+        if x0 < self.xc_x0:
+            x0 = self.xc_x0
+        if y0 < self.xc_y0:
+            y0 = self.xc_y0
+        if x1 > self.xc_x1:
+            x1 = self.xc_x1
+        if y1 > self.xc_y1:
+            y1 = self.xc_y1
+        if x1 < x0:
+            x1 = x0
+        if y1 < y0:
+            y1 = y0
+        self.set_clip(x0, y0, x1 - x0, y1 - y0)
+
+    def _xt_clear(self, n: int):
+        """Make the scratch surface at least n pixels and zero the first n."""
+        have = len(self.xt)
+        i = 0
+        lim = n
+        if lim > have:
+            lim = have
+        while i < lim:
+            self.xt[i] = 0
+            i += 1
+        while i < n:
+            self.xt.append(0)
+            i += 1
+
+    def _xf_blit(self, ox16: int, oy16: int, ks: int, mw: int, mh: int, color: int):
+        """Blend `color` through the coverage held in the blue channel of the
+        scratch surface (mw x mh texels; texel (0, 0) has its corner at the
+        local point (ox16, oy16), 16.16 pixels; `ks` texels per local pixel,
+        16.16) onto the device, through the transform in force: every device
+        pixel is mapped back and sampled bilinearly."""
+        if mw <= 0 or mh <= 0 or ks <= 0:
+            return
+        lx1 = ox16 + (mw * 65536 * 65536) // ks
+        ly1 = oy16 + (mh * 65536 * 65536) // ks
+        self._xf_box(ox16 >> 8, oy16 >> 8, (lx1 >> 8) + 1, (ly1 >> 8) + 1)
+        x0 = (self.tb_x0 >> 8) - 1
+        y0 = (self.tb_y0 >> 8) - 1
+        x1 = ((self.tb_x1 + 255) >> 8) + 1
+        y1 = ((self.tb_y1 + 255) >> 8) + 1
+        if x0 < self.cx0:
+            x0 = self.cx0
+        if y0 < self.cy0:
+            y0 = self.cy0
+        if x1 > self.cx1:
+            x1 = self.cx1
+        if y1 > self.cy1:
+            y1 = self.cy1
+        if x1 <= x0 or y1 <= y0:
+            return
+        ia = self.xm_ia
+        ib = self.xm_ib
+        ic = self.xm_ic
+        jd = self.xm_id
+        du = (ia * ks) >> 16
+        dv = (ib * ks) >> 16
+        ca = (color >> 24) & 255
+        crb = color & 0xFF00FF
+        cg = color & 0xFF00
+        mw1 = mw - 1
+        mh1 = mh - 1
+        fw = self.w
+        self.xf_masks += 1
+        yy = y0
+        while yy < y1:
+            lx = ia * x0 + ic * yy + (ia + ic) // 2 + self.xm_ie * 256
+            ly = ib * x0 + jd * yy + (ib + jd) // 2 + self.xm_if * 256
+            u = (((lx - ox16) * ks) >> 16) - 32768
+            v = (((ly - oy16) * ks) >> 16) - 32768
+            i = yy * fw + x0
+            end = yy * fw + x1
+            while i < end:
+                ui = u >> 16
+                vi = v >> 16
+                if ui >= -1 and ui < mw and vi >= -1 and vi < mh:
+                    t00 = 0
+                    t10 = 0
+                    t01 = 0
+                    t11 = 0
+                    k = vi * mw + ui
+                    if ui >= 0 and vi >= 0 and ui < mw1 and vi < mh1:
+                        t00 = self.xt[k] & 255
+                        t10 = self.xt[k + 1] & 255
+                        t01 = self.xt[k + mw] & 255
+                        t11 = self.xt[k + mw + 1] & 255
+                    else:
+                        if ui >= 0 and vi >= 0:
+                            t00 = self.xt[k] & 255
+                        if ui < mw1 and vi >= 0:
+                            t10 = self.xt[k + 1] & 255
+                        if ui >= 0 and vi < mh1:
+                            t01 = self.xt[k + mw] & 255
+                        if ui < mw1 and vi < mh1:
+                            t11 = self.xt[k + mw + 1] & 255
+                    if t00 + t10 + t01 + t11 > 0:
+                        fu = (u >> 8) & 255
+                        fv = (v >> 8) & 255
+                        top = t00 * (256 - fu) + t10 * fu
+                        bot = t01 * (256 - fu) + t11 * fu
+                        cov = (top * (256 - fv) + bot * fv + 32768) >> 16
+                        al = (ca * cov + 127) // 255
+                        if al > 0:
+                            dp = self.pix[i]
+                            na = 255 - al
+                            rb = (dp & 0xFF00FF) * na + crb * al + 0x800080
+                            rb = ((rb + ((rb >> 8) & 0xFF00FF)) >> 8) & 0xFF00FF
+                            g = (dp & 0xFF00) * na + cg * al + 0x8000
+                            g = ((g + ((g >> 8) & 0xFF00)) >> 8) & 0xFF00
+                            self.pix[i] = 0xFF000000 | rb | g
+                u += du
+                v += dv
+                i += 1
+            yy += 1
+
+    def xf_text(self, x: int, y: int, s: str, color: int, font: int):
+        """A TEXT command under a transform that is not a whole-pixel
+        translation. Built-in font: every lit run of a glyph column is a
+        transformed rectangle (exact edges). TrueType: the run is rendered at
+        the size nearest to its size times the transform's scale into the
+        scratch surface and resampled through the transform (smooth; slightly
+        softer than upright text)."""
+        if font < 65536:
+            k = dui_builtin_scale(font)
+            pen = x
+            for ch in s:
+                cp = ord(ch)
+                if cp >= DUI_FONT5X7_FIRST and cp <= DUI_FONT5X7_LAST:
+                    base = (cp - DUI_FONT5X7_FIRST) * DUI_BUILTIN_GLYPH_W
+                    col = 0
+                    while col < DUI_BUILTIN_GLYPH_W:
+                        bits = self.font[base + col]
+                        row = 0
+                        run = -1
+                        while bits != 0 or run >= 0:
+                            if (bits & 1) != 0:
+                                if run < 0:
+                                    run = row
+                            elif run >= 0:
+                                dui_paint_rect(self.paint, self.pix, (pen + col * k) * 256, (y + run * k) * 256, k * 256, (row - run) * k * 256, color)
+                                run = -1
+                            bits = bits >> 1
+                            row += 1
+                        col += 1
+                else:
+                    self.aa_round_rect(pen, y, DUI_BUILTIN_GLYPH_W * k, DUI_BUILTIN_GLYPH_H * k, color, 0, k)
+                pen += DUI_BUILTIN_CELL_W * k
+            return
+        px = font & 65535
+        if px < 1:
+            px = 1
+        sc = self.paint.xf_scale
+        spx = (px * sc + 32768) >> 16
+        if spx < 4:
+            spx = 4
+        if spx > 400:
+            spx = 400
+        sfont = (font >> 16) * 65536 + spx
+        ks = (spx * 65536) // px
+        adv = dui_fonts_text_advance(s, sfont)
+        if adv < 0:
+            self.skipped += 1
+            return
+        m = spx // 2 + 2
+        mw = adv + 2 * m
+        mh = dui_fonts_text_height(sfont) + 2 * m
+        self._xt_clear(mw * mh)
+        dui_fonts_draw_text(self.xt, mw, mh, 0, 0, mw, mh, m, m, s, sfont, 0xFFFFFFFF)
+        pad16 = (m * 65536 * 65536) // ks
+        self._xf_blit(x * 65536 - pad16, y * 65536 - pad16, ks, mw, mh, color)
+
+    def xf_shadow(self, draw: UiDrawList, x: int, y: int, w: int, h: int, color: int, p1: int, p2: int):
+        """A SHADOW command under a transform. Translation and scaling: the
+        shadow of the transformed box (exact when the scale is uniform).
+        Rotation or skew: the whole local shadow is painted into the scratch
+        surface and resampled through the transform."""
+        tl = draw.ext[p1]
+        tr = draw.ext[p1 + 1]
+        br = draw.ext[p1 + 2]
+        bl = draw.ext[p1 + 3]
+        dx = draw.ext[p1 + 4]
+        dy = draw.ext[p1 + 5]
+        blur = draw.ext[p1 + 6]
+        spread = draw.ext[p1 + 7]
+        a = self.xm_a
+        d = self.xm_d
+        if self.xm_b == 0 and self.xm_c == 0 and a > 0 and d > 0:
+            sc = self.paint.xf_scale
+            nx = ((a * x) >> 16) + self.xm_e
+            ny = ((d * y) >> 16) + self.xm_f
+            nw = (a * w) >> 16
+            nh = (d * h) >> 16
+            occ = (p2 & 1) != 0
+            dui_paint_xform_enable(self.paint, False)
+            dui_paint_shadow4(self.paint, self.pix, nx, ny, nw, nh, (tl * sc) >> 16, (tr * sc) >> 16, (br * sc) >> 16, (bl * sc) >> 16, (dx * a) >> 16, (dy * d) >> 16, (blur * sc) >> 16, (spread * sc) >> 16, color, occ)
+            dui_paint_xform_enable(self.paint, True)
+            return
+        grow = spread
+        if grow < 0:
+            grow = 0
+        ext = (((blur + 255) >> 8) * 2 + 4) * 256 + grow
+        ox = (x + dx - ext) >> 8
+        oy = (y + dy - ext) >> 8
+        mw = ((x + dx + w + ext + 255) >> 8) - ox
+        mh = ((y + dy + h + ext + 255) >> 8) - oy
+        if mw <= 0 or mh <= 0 or mw * mh > 4000000:
+            return
+        self._xt_clear(mw * mh)
+        dui_paint_target(self.xp, mw, mh)
+        dui_paint_shadow4(self.xp, self.xt, x - ox * 256, y - oy * 256, w, h, tl, tr, br, bl, dx, dy, blur, spread, 0xFFFFFFFF, False)
+        self._xf_blit(ox * 65536, oy * 65536, 65536, mw, mh, color)
+
+    def xf_image(self, draw: UiDrawList, images: UiImages, x: int, y: int, w: int, h: int, tint: int, p1: int):
+        """An IMAGE command under a transform: the picture follows
+        translation and scaling exactly; under rotation or skew it is drawn
+        upright, scaled, centred where its centre lands (images are not
+        rotated)."""
+        if p1 <= 0 or p1 + DUI_IMG_EXT > len(draw.ext):
+            self.skipped += 1
+            return
+        img = draw.ext[p1]
+        s = images.slot_of(img)
+        if s < 0:
+            self.skipped += 1
+            return
+        sc = self.paint.xf_scale
+        ax = self.xm_a
+        dy = self.xm_d
+        if self.xm_b != 0 or self.xm_c != 0 or ax <= 0 or dy <= 0:
+            ax = sc
+            dy = sc
+        nw = (ax * w) >> 16
+        nh = (dy * h) >> 16
+        mx = x + w // 2
+        my = y + h // 2
+        nx = ((self.xm_a * mx + self.xm_c * my) >> 16) + self.xm_e - nw // 2
+        ny = ((self.xm_b * mx + self.xm_d * my) >> 16) + self.xm_f - nh // 2
+        sx = draw.ext[p1 + 2]
+        sy = draw.ext[p1 + 3]
+        sw = draw.ext[p1 + 4]
+        sh = draw.ext[p1 + 5]
+        tl = (draw.ext[p1 + 6] * sc) >> 16
+        tr = (draw.ext[p1 + 7] * sc) >> 16
+        br = (draw.ext[p1 + 8] * sc) >> 16
+        bl = (draw.ext[p1 + 9] * sc) >> 16
+        mode = draw.ext[p1 + 10]
+        self.images_drawn += 1
+        # Never outside the box's transformed bounds (what `dui_xform_bounds`
+        # promises to the dirty-rectangle repaint).
+        self._xf_box(x, y, x + w, y + h)
+        kx0 = self.tb_x0 >> 8
+        ky0 = self.tb_y0 >> 8
+        kx1 = (self.tb_x1 + 255) >> 8
+        ky1 = (self.tb_y1 + 255) >> 8
+        if kx0 < self.cx0:
+            kx0 = self.cx0
+        if ky0 < self.cy0:
+            ky0 = self.cy0
+        if kx1 > self.cx1:
+            kx1 = self.cx1
+        if ky1 > self.cy1:
+            ky1 = self.cy1
+        if kx1 <= kx0 or ky1 <= ky0:
+            return
+        dui_paint_xform_enable(self.paint, False)
+        dui_paint_clip(self.paint, kx0, ky0, kx1 - kx0, ky1 - ky0)
+        if dui_img_map_setup(self.imap, images, s, nx, ny, nw, nh, sx, sy, sw, sh, tint, mode):
+            dui_img_draw(self.paint, self.pix, images.pool, self.imap, nx, ny, nw, nh, tl, tr, br, bl)
+        dui_paint_clip(self.paint, self.cx0, self.cy0, self.cx1 - self.cx0, self.cy1 - self.cy0)
+        dui_paint_xform_enable(self.paint, True)
+
+    def xf_cmd(self, draw: UiDrawList, images: UiImages, with_images: bool, kind: int, x: int, y: int, w: int, h: int, color: int, p1: int, p2: int):
+        """Draw one command under the transform in force."""
+        if kind == DUI_CMD_RECT:
+            if p1 == 0 and p2 == 0:
+                if self.xf_int:
+                    self.fill_rect(x + self.xf_dx, y + self.xf_dy, w, h, color)
+                else:
+                    dui_paint_rect(self.paint, self.pix, x * 256, y * 256, w * 256, h * 256, color)
+            else:
+                self.aa_round_rect(x, y, w, h, color, p1, p2)
+        elif kind == DUI_CMD_LINE:
+            t = p1
+            if t < 1:
+                t = 1
+            o = t // 2
+            if x == w or y == h:
+                ax = x
+                bx = w
+                if bx < ax:
+                    ax = w
+                    bx = x
+                ay = y
+                by = h
+                if by < ay:
+                    ay = h
+                    by = y
+                if self.xf_int:
+                    self.fill_rect(ax - o + self.xf_dx, ay - o + self.xf_dy, bx - ax + t, by - ay + t, color)
+                else:
+                    dui_paint_rect(self.paint, self.pix, (ax - o) * 256, (ay - o) * 256, (bx - ax + t) * 256, (by - ay + t) * 256, color)
+            else:
+                c = t * 128 - o * 256
+                dui_paint_line(self.paint, self.pix, x * 256 + c, y * 256 + c, w * 256 + c, h * 256 + c, t * 256, DUI_CAP_ROUND, color)
+        elif kind == DUI_CMD_TEXT:
+            if self.xf_int:
+                self.text(x + self.xf_dx, y + self.xf_dy, draw.strs[p1], color, p2)
+            else:
+                self.xf_text(x, y, draw.strs[p1], color, p2)
+        elif kind == DUI_CMD_SHADOW:
+            self.xf_shadow(draw, x, y, w, h, color, p1, p2)
+        elif kind >= DUI_CMD_RRECT and kind <= DUI_CMD_PATH:
+            self.paint_cmd(draw, kind, x, y, w, h, color, p1, p2)
+        elif kind == DUI_CMD_IMAGE and with_images:
+            self.xf_image(draw, images, x, y, w, h, color, p1)
+        else:
+            self.skipped += 1
+
+    # --- end ONO-0444 ---
+
+
+def _dui_corner_inset(r: int, j: int, h: int) -> int:
+    """How many pixels row j (0 = top) of an h-row shape with corner radius r
+    is inset from the left/right edge. Pixel centres are tested against the
+    corner circle (2x coordinates keep it in integers)."""
+    if r <= 0:
+        return 0
+    row = j
+    if j >= h - r:
+        row = h - 1 - j
+    if row >= r:
+        return 0
+    dy = 2 * (r - row) - 1
+    rr = 4 * r * r
+    ins = 0
+    while ins < r:
+        dx = 2 * (r - ins) - 1
+        if dx * dx + dy * dy <= rr:
+            return ins
+        ins += 1
+    return r
+
+
+_DUI_NO_IMAGES = UiImages()
+
+
+def dui_render(fb: UiFramebuffer, draw: UiDrawList, gpu: bool = False):
+    """Paint every command of `draw` into `fb`, in order. IMAGE commands
+    need a registry (`dui_render_images`); here they are counted in
+    `fb.skipped`.
+
+    `gpu`: opt-in flag only, see the module-level note above `dui_render`'s
+    sibling entry points for what it does and does not do today. Defaults
+    to `False` (the CPU/software rasterizer, the only real path)."""
+    fb.gpu_requested = gpu
+    _dui_render_cmds(fb, draw, _DUI_NO_IMAGES, False, False)
+
+
+def dui_render_images(fb: UiFramebuffer, draw: UiDrawList, images: UiImages, gpu: bool = False):
+    """[ONO-0407] `dui_render` with the images of `images`.
+
+    `gpu`: see `dui_render`'s note. Scaffolding only -- both `True` and
+    `False` run the identical software rasterizer below; no GPU back end
+    exists yet to opt into."""
+    fb.gpu_requested = gpu
+    _dui_render_cmds(fb, draw, images, True, False)
+
+
+def dui_render_region(fb: UiFramebuffer, draw: UiDrawList, images: UiImages, x: int, y: int, w: int, h: int, gpu: bool = False):
+    """[ONO-0407] Repaint only the pixels of the rectangle (x, y, w, h):
+    every clip is intersected with it and commands whose painted bounds
+    (`dui_cmd_bounds`) miss it are not even started. Inside the rectangle
+    the pixels are exactly those of a full render, provided the frame's
+    first command fills the surface opaquely (it does: the window
+    background), because every pixel there is then rebuilt from scratch.
+
+    `gpu`: see `dui_render`'s note. Scaffolding only, no behavioural
+    effect yet."""
+    fb.gpu_requested = gpu
+    fb.rx0 = x
+    fb.ry0 = y
+    fb.rx1 = x + w
+    fb.ry1 = y + h
+    _dui_render_cmds(fb, draw, images, True, True)
+    fb.rx0 = 0
+    fb.ry0 = 0
+    fb.rx1 = 1073741824
+    fb.ry1 = 1073741824
+    fb.set_clip(0, 0, fb.w, fb.h)
+
+
+class DuiBox:
+    """A rectangle as edges, half-open: [x0, x1) x [y0, y1), pixels."""
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+    def __init__(self):
+        self.x0 = 0
+        self.y0 = 0
+        self.x1 = 0
+        self.y1 = 0
+
+    def set(self, x0: int, y0: int, x1: int, y1: int):
+        self.x0 = x0
+        self.y0 = y0
+        self.x1 = x1
+        self.y1 = y1
+
+
+def _dui_fx_lo(v: int) -> int:
+    return v >> 8
+
+
+def _dui_fx_hi(v: int) -> int:
+    return (v + 255) >> 8
+
+
+def dui_cmd_bounds(draw: UiDrawList, i: int, b: DuiBox):
+    """[ONO-0407] Pixels the command at offset `i` of `draw.cmds` may touch,
+    before clipping, into `b` (empty for CLIP). Generous where the exact
+    extent is costly to know (text: half a line on every side for glyph
+    overhang; shadows: twice the blur), never too small: the dirty-rectangle
+    repaint relies on it."""
+    kind = draw.cmds[i]
+    x = draw.cmds[i + 1]
+    y = draw.cmds[i + 2]
+    w = draw.cmds[i + 3]
+    h = draw.cmds[i + 4]
+    p1 = draw.cmds[i + 6]
+    if kind == DUI_CMD_CLIP or kind == DUI_CMD_XFORM:    # (ONO-0444: XFORM is state, like CLIP)
+        b.set(0, 0, 0, 0)
+    elif kind == DUI_CMD_RECT:
+        b.set(x, y, x + w, y + h)
+    elif kind == DUI_CMD_LINE:
+        t = p1
+        if t < 1:
+            t = 1
+        ax = x
+        bx = w
+        if bx < ax:
+            ax = w
+            bx = x
+        ay = y
+        by = h
+        if by < ay:
+            ay = h
+            by = y
+        b.set(ax - t - 1, ay - t - 1, bx + t + 2, by + t + 2)
+    elif kind == DUI_CMD_TEXT:
+        m = h // 2 + 2
+        b.set(x - m, y - m, x + w + m, y + h + m)
+    elif kind == DUI_CMD_IMAGE or kind == DUI_CMD_RRECT:
+        b.set(_dui_fx_lo(x), _dui_fx_lo(y), _dui_fx_hi(x + w), _dui_fx_hi(y + h))
+    elif kind == DUI_CMD_RRECT_STROKE:
+        g = 256
+        if p1 > 0 and p1 + 4 < len(draw.ext):
+            g = draw.ext[p1 + 4] + 256
+        b.set(_dui_fx_lo(x - g), _dui_fx_lo(y - g), _dui_fx_hi(x + w + g), _dui_fx_hi(y + h + g))
+    elif kind == DUI_CMD_SHADOW:
+        dx = 0
+        dy = 0
+        blur = 0
+        spread = 0
+        if p1 > 0 and p1 + 7 < len(draw.ext):
+            dx = draw.ext[p1 + 4]
+            dy = draw.ext[p1 + 5]
+            blur = draw.ext[p1 + 6]
+            spread = draw.ext[p1 + 7]
+        if spread < 0:
+            spread = 0
+        e = (((blur + 255) >> 8) * 2 + 4) * 256 + spread
+        b.set(_dui_fx_lo(x + dx - e), _dui_fx_lo(y + dy - e), _dui_fx_hi(x + dx + w + e), _dui_fx_hi(y + dy + h + e))
+    elif kind == DUI_CMD_ELLIPSE:
+        g = p1 // 2 + 256
+        b.set(_dui_fx_lo(x - g), _dui_fx_lo(y - g), _dui_fx_hi(x + w + g), _dui_fx_hi(y + h + g))
+    elif kind == DUI_CMD_ARC:
+        g = w + h + 256
+        b.set(_dui_fx_lo(x - g), _dui_fx_lo(y - g), _dui_fx_hi(x + g), _dui_fx_hi(y + g))
+    elif kind == DUI_CMD_SWEEP:
+        g = 512
+        if p1 > 0 and p1 + 1 < len(draw.ext):
+            g = draw.ext[p1 + 1] + 512
+        b.set(_dui_fx_lo(x - g), _dui_fx_lo(y - g), _dui_fx_hi(x + w + g), _dui_fx_hi(y + h + g))
+    elif kind == DUI_CMD_PATH:
+        b.set(_dui_fx_lo(x - 256), _dui_fx_lo(y - 256), _dui_fx_hi(x + w + 256), _dui_fx_hi(y + h + 256))
+    else:
+        b.set(-1073741824, -1073741824, 1073741824, 1073741824)
+
+
+# --- ONO-0444: bounds of a command under a transform ---
+
+def dui_xform_bounds(draw: UiDrawList, at: int, b: DuiBox):
+    """Replace the pixel box `b` (what a command touches in its own
+    coordinates, `dui_cmd_bounds`) by the box of its image under the matrix
+    stored at `draw.ext[at]` (the `p1` of the XFORM command in force; 0 or an
+    offset outside `ext` leaves `b` alone). One pixel generous on every
+    side."""
+    if at <= 0 or at + 12 > len(draw.ext) or b.x1 <= b.x0 or b.y1 <= b.y0:
+        return
+    a = draw.ext[at]
+    bb = draw.ext[at + 1]
+    c = draw.ext[at + 2]
+    d = draw.ext[at + 3]
+    e = draw.ext[at + 4]
+    f = draw.ext[at + 5]
+    lx0 = b.x0 * 256
+    ly0 = b.y0 * 256
+    lx1 = b.x1 * 256
+    ly1 = b.y1 * 256
+    x0 = (a * lx0 + c * ly0) >> 16
+    y0 = (bb * lx0 + d * ly0) >> 16
+    x1 = x0
+    y1 = y0
+    k = 1
+    while k < 4:
+        px = lx1
+        py = ly0
+        if k == 2:
+            py = ly1
+        elif k == 3:
+            px = lx0
+            py = ly1
+        tx = (a * px + c * py) >> 16
+        ty = (bb * px + d * py) >> 16
+        if tx < x0:
+            x0 = tx
+        if tx > x1:
+            x1 = tx
+        if ty < y0:
+            y0 = ty
+        if ty > y1:
+            y1 = ty
+        k += 1
+    b.set(((x0 + e) >> 8) - 1, ((y0 + f) >> 8) - 1, ((x1 + e + 255) >> 8) + 1, ((y1 + f + 255) >> 8) + 1)
+
+# --- end ONO-0444 ---
+
+
+def _dui_render_cmds(fb: UiFramebuffer, draw: UiDrawList, images: UiImages, with_images: bool, cull: bool):
+    fb.set_clip(0, 0, fb.w, fb.h)
+    fb.set_xform(draw, 0, 0, 0, 0, 0)        # (ONO-0444: every list starts untransformed)
+    n = len(draw.cmds)
+    bx = DuiBox()
+    i = 0
+    while i < n:
+        kind = draw.cmds[i]
+        x = draw.cmds[i + 1]
+        y = draw.cmds[i + 2]
+        w = draw.cmds[i + 3]
+        h = draw.cmds[i + 4]
+        color = draw.cmds[i + 5]
+        p1 = draw.cmds[i + 6]
+        p2 = draw.cmds[i + 7]
+        go = True
+        if cull and kind != DUI_CMD_CLIP and kind != DUI_CMD_XFORM:
+            if fb.cx1 <= fb.cx0 or fb.cy1 <= fb.cy0:
+                go = False
+            else:
+                dui_cmd_bounds(draw, i, bx)
+                if fb.xf_on:             # (ONO-0444)
+                    dui_xform_bounds(draw, fb.xf_at, bx)
+                if bx.x0 >= fb.cx1 or bx.y0 >= fb.cy1 or bx.x1 <= fb.cx0 or bx.y1 <= fb.cy0:
+                    go = False
+        if not go:
+            pass
+        # --- ONO-0444: the transform in force ---
+        elif kind == DUI_CMD_XFORM:
+            fb.set_xform(draw, p1, x, y, w, h)
+        elif fb.xf_on:
+            if kind == DUI_CMD_CLIP:
+                fb.xf_clip(x, y, w, h)
+            else:
+                fb.xf_cmd(draw, images, with_images, kind, x, y, w, h, color, p1, p2)
+        # --- end ONO-0444 ---
+        elif kind == DUI_CMD_CLIP:
+            fb.set_clip(x, y, w, h)
+        elif kind == DUI_CMD_RECT:
+            if p1 == 0 and p2 == 0:
+                fb.fill_rect(x, y, w, h, color)
+            elif p1 == 0:
+                fb.round_rect(x, y, w, h, color, 0, p2)
+            else:
+                fb.aa_round_rect(x, y, w, h, color, p1, p2)
+        elif kind == DUI_CMD_LINE:
+            fb.aa_line(x, y, w, h, color, p1)
+        elif kind == DUI_CMD_TEXT:
+            fb.text(x, y, draw.strs[p1], color, p2)
+        elif kind >= DUI_CMD_RRECT and kind <= DUI_CMD_PATH:
+            fb.paint_cmd(draw, kind, x, y, w, h, color, p1, p2)
+        elif kind == DUI_CMD_IMAGE and with_images:
+            fb.image_cmd(draw, images, x, y, w, h, color, p1)
+        else:
+            fb.add_skipped()
+        i += DUI_CMD_STRIDE
+    fb.set_xform(draw, 0, 0, 0, 0, 0)        # (ONO-0444)
+
+
+def dui_fb_to_ppm(fb: UiFramebuffer) -> str:
+    """The framebuffer as a plain-text PPM (P3) image, alpha dropped. For
+    looking at headless test output; write it with `fs.write_text`."""
+    parts: list[str] = []
+    parts.append("P3")
+    parts.append(str(fb.w) + " " + str(fb.h))
+    parts.append("255")
+    y = 0
+    while y < fb.h:
+        row: list[str] = []
+        x = 0
+        while x < fb.w:
+            p = fb.pix[y * fb.w + x]
+            row.append(str((p >> 16) & 255))
+            row.append(str((p >> 8) & 255))
+            row.append(str(p & 255))
+            x += 1
+        line = " ".join(row)
+        parts.append(line)
+        y += 1
+    out = "\n".join(parts)
+    return out + "\n"

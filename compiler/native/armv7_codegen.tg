@@ -1,0 +1,577 @@
+"""Internal ARMv7 scalar backend for Android Bionic and Linux test execution."""
+
+from armv7_asm import Armv7Asm, ARM32_AL
+from armv7_int64 import armv7_emit_checked_mul, armv7_emit_floor_divmod
+from armv7_int64 import armv7_emit_left_shift, armv7_emit_right_shift
+from armv7_int64 import armv7_emit_wrapping_shift
+from armv7_ssa import armv7_lower_ssa
+from armv7_output import Armv7Output, armv7_emit_output
+from armv7_heap import Armv7Heap, armv7_emit_heap
+from armv7_files import Armv7Files, armv7_emit_files, armv7_emit_path_copy
+from armv7_host import armv7_emit_host_clock, armv7_emit_host_cwd, armv7_emit_host_pid
+from armv7_host import armv7_emit_host_stdout_ansi, armv7_emit_host_replace
+from armv7_worker import armv7_emit_worker_spawn, armv7_emit_worker_wait
+from armv7_list import armv7_emit_lists, armv7_emit_list_contains, armv7_emit_list_slice
+from armv7_string import armv7_emit_string_concat, armv7_emit_string_compare, armv7_emit_string_len
+from armv7_string import armv7_emit_string_copy, armv7_emit_string_index
+from armv7_string import armv7_emit_string_build, armv7_emit_string_ord, armv7_emit_string_chr
+from armv7_string import armv7_emit_string_slice, armv7_emit_string_offset
+from armv7_string import armv7_emit_string_locate, armv7_emit_string_cp_at, armv7_emit_string_decode
+from armv7_string import armv7_emit_string_contains, armv7_emit_string_join
+from armv7_argv import armv7_capture_argv, armv7_emit_argv
+from armv7_ffi import Armv7Ffi
+from elf32_arm import ARM32_RODATA, Elf32Bionic, elf32_bionic_emit, elf32_arm_static_emit
+from linux_elf import elf_put_uint, elf_append
+from ssa_driver import ssa_backend_classes, ssa_backend_data, ssa_backend_functions, ssa_backend_mro
+from ssa_front import ssa_front
+from ssa_ir import SsaBackend, SsaFn
+from ssa_opt import ssa_optimise
+from host_platform import HOST_ANDROID_ARMV7, HOST_LINUX_ARMV7
+from win_codegen import WinProgram, win_scan, win_op, win_arg
+from win_sized import win_sx_type_names
+from win_pe import win_append_utf8
+from win_runtime import TargetEnv, WIN_OBJ_HEADER, win_obj_append_immortal, win_str_chars_table, win_str_tag_of
+
+
+class Armv7Build:
+    """Capture a diagnostic from internal ARMv7 code generation."""
+
+    error: str
+    host_compiler: bool
+    opt_off: int
+
+    def __init__(self) -> None:
+        """Initialize the result before building an image."""
+        self.error = ""
+        self.host_compiler = False
+        self.opt_off = 0
+
+
+def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> list[int]:
+    """Emit an ARMv7 image from scalar MIR and reject unsupported instructions."""
+    p: WinProgram = win_scan(lines)
+    if p.error != "":
+        result.error = p.error
+        return []
+    list_runtime: bool = False
+    file_runtime: bool = False
+    write_executable: bool = "call __rt_host_write_executable 2" in lines
+    int_to_str: bool = False
+    host_clock: bool = False
+    host_cwd: bool = False
+    host_pid: bool = False
+    host_ansi: bool = False
+    host_replace: bool = False
+    worker_spawn: bool = False
+    worker_wait: bool = False
+    checked_sized: bool = False
+    list_contains: bool = False
+    list_contains_str: bool = False
+    list_slice: bool = False
+    argv_runtime: bool = False
+    str_concat: bool = False
+    str_join: bool = False
+    str_equal: bool = False
+    str_order: bool = False
+    str_length: bool = False
+    str_index: bool = False
+    str_cp: bool = False
+    str_slice: bool = False
+    str_ord: bool = False
+    str_chr: bool = False
+    str_contains: bool = False
+    ownership_runtime: bool = len(p.class_names) > 0
+    for line in lines:
+        op: str = win_op(line)
+        if op == "call":
+            call: str = win_arg(line)
+            if call.startswith("fs.") or call == "__rt_host_write_executable 2":
+                file_runtime = True
+            elif call == "str 1":
+                int_to_str = True
+            elif call == "__rt_host_monotonic_ms 0" or call == "__rt_linux_monotonic_ms 0":
+                host_clock = True
+            elif call == "__rt_host_cwd 0":
+                host_cwd = True
+            elif call == "__rt_host_pid 0":
+                host_pid = True
+            elif call == "__rt_host_stdout_ansi 0":
+                host_ansi = True
+            elif call == "__rt_host_replace 3":
+                host_replace = True
+            elif call == "__rt_worker_spawn 3":
+                worker_spawn = True
+            elif call == "__rt_worker_wait 1":
+                worker_wait = True
+        elif op == "fx_from":
+            checked_sized = True
+        if op == "list_new" or op == "list_index" or op == "list_append" or op == "list_set" or op == "list_swap" or op == "list_pop":
+            list_runtime = True
+        elif op == "list_contains":
+            list_contains = True
+        elif op == "list_contains_str":
+            list_contains_str = True
+        elif op == "list_slice" or op == "list_slice_from":
+            list_slice = True
+            list_runtime = True
+        if op == "sys_argv":
+            argv_runtime = True
+            list_runtime = True
+        if op == "retain" or op == "release" or op == "destroy" or op == "tuple_new":
+            ownership_runtime = True
+        if op == "str_concat":
+            str_concat = True
+        elif op == "str_concat_list":
+            str_join = True
+        elif op == "str_eq" or op == "str_ne":
+            str_equal = True
+        elif op == "str_lt" or op == "str_le" or op == "str_gt" or op == "str_ge":
+            str_order = True
+        elif op == "str_len":
+            str_length = True
+        elif op == "str_index":
+            str_index = True
+        elif op == "str_byte":
+            str_cp = True
+        elif op == "str_slice" or op == "str_slice_from":
+            str_slice = True
+        elif op == "str_ord":
+            str_ord = True
+        elif op == "str_chr":
+            str_chr = True
+        elif op == "str_contains":
+            str_contains = True
+    for callback in p.ffi.cb_names:
+        if not _windows_memrun(result, callback):
+            result.error = "ARMv7 C callbacks are not implemented: " + callback
+            return []
+    str_character: bool = str_index or str_cp
+    str_offset: bool = str_character or str_slice
+    str_builder: bool = str_index or str_slice or str_chr or int_to_str or host_cwd
+    path_runtime: bool = file_runtime or host_replace or worker_spawn
+    heap_runtime: bool = list_runtime or ownership_runtime or str_concat or str_join or str_builder or path_runtime
+
+    rodata: list[int] = [10]
+    newline: int = ARM32_RODATA
+    true_value: int = _add_string(rodata, "True")
+    false_value: int = _add_string(rodata, "False")
+    strings: list[int] = []
+    for value in p.strings:
+        strings.append(_add_string(rodata, value))
+    while len(rodata) % 8 != 0:
+        rodata.append(0)
+    class_table: int = ARM32_RODATA + len(rodata)
+    masks: list[int] = [0] * len(p.class_names)
+    for i in range(len(masks)):
+        masks[p.class_id[i]] = p.class_refmask[i]
+    for mask in masks:
+        elf_put_uint(rodata, mask, 8)
+    chars: int = ARM32_RODATA + len(rodata) + WIN_OBJ_HEADER
+    if str_index or str_slice or str_chr:
+        elf_append(rodata, win_str_chars_table())
+    worker_command: int = ARM32_RODATA + len(rodata)
+    worker_executable: int = 0
+    if worker_spawn:
+        win_append_utf8(rodata, "__build-worker")
+        rodata.append(0)
+        worker_executable = ARM32_RODATA + len(rodata)
+        win_append_utf8(rodata, "/proc/self/exe")
+        rodata.append(0)
+    messages: list[str] = ["trap: integer overflow\n", "ZeroDivisionError: integer division or modulo by zero\n",
+                          "ZeroDivisionError: integer modulo by zero\n", "trap: null string\n",
+                          "trap: index out of range\n", "trap: allocation or ownership failure\n",
+                          "trap: C argument does not fit the ARMv7 pointer width\n", "trap: field or method of None\n",
+                          "TypeError: ord() expected a character\n", "ValueError: chr() arg not in range(0x110000)\n",
+                          "ValueError: negative shift count\n", "trap: file I/O failed\n",
+                          "trap: integer out of range in u32()\n", "trap: integer out of range in u64()\n",
+                          "trap: integer out of range in int()\n"]
+    sized_types: list[str] = win_sx_type_names() if checked_sized else []
+    for name in sized_types:
+        messages.append("trap: integer out of range in " + name + "()\n")
+    if result.host_compiler:
+        messages.append("run --native: the Windows in-memory loader is unavailable on this host\n")
+    message_offsets: list[int] = []
+    for message in messages:
+        message_offsets.append(ARM32_RODATA + len(rodata))
+        win_append_utf8(rodata, message)
+    imports: list[str] = ["_exit", "write", "__errno"]
+    if android and heap_runtime:
+        imports.append("calloc")
+        imports.append("free")
+    file_imports: int = len(imports)
+    if android and file_runtime:
+        for symbol in ["openat", "close", "read", "lseek64"]:
+            imports.append(symbol)
+    if android and write_executable:
+        imports.append("fchmod")
+    host_symbols: list[str] = ["clock_gettime", "getcwd", "getpid", "isatty", "rename", "unlink"]
+    host_uses: list[bool] = [host_clock, host_cwd, host_pid, host_ansi, host_replace, host_replace]
+    host_imports: list[int] = [-1] * len(host_symbols)
+    if android:
+        for i in range(len(host_symbols)):
+            if host_uses[i]:
+                host_imports[i] = len(imports)
+                imports.append(host_symbols[i])
+    ffi: Armv7Ffi = Armv7Ffi(p.ffi, imports, android, result.host_compiler)
+    if ffi.error != "":
+        result.error = ffi.error
+        return []
+    # The per-MIR-line estimate reserves virtual addresses. Actual emitted
+    # code size is validated by the writer after lowering.
+    capacity: int = min(16777216, 16384 + 256 * len(lines))
+    image: Elf32Bionic = Elf32Bionic(capacity, imports, len(rodata))
+    if image.error != "":
+        result.error = image.error
+        return []
+    code: int = image.text_address()
+    host_slots: list[int] = [0] * len(host_symbols)
+    for i in range(len(host_symbols)):
+        if host_imports[i] >= 0:
+            host_slots[i] = image.import_address(host_imports[i])
+    globals: int = image.globals_address()
+    argv_address: int = globals + len(p.globals) * 8
+    save_argv: bool = argv_runtime or worker_spawn
+    globals_size: int = len(p.globals) * 8 + (8 if save_argv else 0)
+    a: Armv7Asm = Armv7Asm()
+    a.new_label()  # TargetEnv uses zero for unavailable runtime services.
+    top: int = a.new_label()
+    exit: int = a.new_label()
+    trap: int = a.new_label()
+    multiply: int = a.new_label()
+    unsigned_multiply: int = a.new_label()
+    products: list[int] = [multiply, unsigned_multiply]
+    divide: int = a.new_label()
+    left_shift: int = a.new_label()
+    right_shift: int = a.new_label()
+    wrapping_shift: int = a.new_label()
+    negative_shift: int = a.new_label()
+    shifts: list[int] = [left_shift, right_shift, wrapping_shift]
+    width_traps: list[int] = [a.new_label(), a.new_label(), a.new_label()]
+    for name in sized_types:
+        width_traps.append(a.new_label())
+    div_zero: int = a.new_label()
+    mod_zero: int = a.new_label()
+    null_string: int = a.new_label()
+    fail: int = a.new_label()
+    bounds: int = a.new_label()
+    null_object: int = a.new_label()
+    heap_fail: int = a.new_label()
+    file_fail: int = a.new_label()
+    path_copy: int = a.new_label() if path_runtime else 0
+    bad_ord: int = a.new_label()
+    bad_chr: int = a.new_label()
+    ffi.range_fail = a.new_label()
+    windows_loader: int = a.new_label() if result.host_compiler else 0
+    heap: Armv7Heap = Armv7Heap(a, code, heap_fail)
+    heap.class_table = class_table
+    heap.class_count = len(masks)
+    if android and heap_runtime:
+        heap.calloc_slot = image.import_address(3)
+        heap.free_slot = image.import_address(4)
+    functions: list[int] = []
+    callees: list[int] = [exit]
+    for name in p.fn_names:
+        if name.endswith(".__del__"):
+            result.error = "ARMv7 class finalizers are not supported: " + name
+            return []
+        label: int = a.new_label()
+        functions.append(label)
+        callees.append(label)
+    if save_argv:
+        armv7_capture_argv(a, code, argv_address)
+    a.branch(top, ARM32_AL, True)
+    a.mov_byte(0, 0)
+    a.branch(exit)
+
+    ctx: SsaBackend = SsaBackend()
+    ctx.opt_off = result.opt_off
+    ctx.inline_lists = 0
+    for i in range(len(ffi.calls)):
+        ffi.calls[i].slot = image.import_address(ffi.calls[i].import_index)
+        ctx.ffi_ext_names.append(ffi.calls[i].name)
+        # The descriptor holds both the relocated slot and argument locations.
+        ctx.ffi_ext_iat.append(i)
+    env: TargetEnv = TargetEnv()
+    env.host_platform = HOST_ANDROID_ARMV7 if android else HOST_LINUX_ARMV7
+    env.l_sys_exit = exit
+    env.l_print_int = a.new_label()
+    env.l_print_str = a.new_label()
+    env.l_eprint_str = a.new_label()
+    env.l_print_bool = a.new_label()
+    env.l_print_raw = a.new_label()
+    env.l_write = a.new_label()
+    str_copy: int = a.new_label() if str_concat or str_join or str_builder else 0
+    str_build: int = a.new_label() if str_builder else 0
+    str_locate: int = a.new_label() if str_character else 0
+    str_find_offset: int = a.new_label() if str_offset else 0
+    str_decode: int = a.new_label() if str_ord or str_cp else 0
+    elf_append(callees, [env.l_print_int, env.l_print_str, env.l_eprint_str, env.l_print_bool, env.l_print_raw])
+    if int_to_str:
+        env.l_int_to_str = a.new_label()
+        callees.append(env.l_int_to_str)
+    if str_concat:
+        env.l_str_concat = a.new_label()
+        callees.append(env.l_str_concat)
+    if str_join:
+        env.l_str_concat_list = a.new_label()
+        callees.append(env.l_str_concat_list)
+    if str_equal or list_contains_str:
+        env.l_str_eq = a.new_label()
+        callees.append(env.l_str_eq)
+    if str_order:
+        env.l_str_cmp = a.new_label()
+        callees.append(env.l_str_cmp)
+    if str_length or str_offset or str_ord:
+        env.rf.l_str_len = a.new_label()
+        callees.append(env.rf.l_str_len)
+    if str_index:
+        env.l_str_index = a.new_label()
+        callees.append(env.l_str_index)
+    if str_cp:
+        env.rf.l_str_cp_at = a.new_label()
+        callees.append(env.rf.l_str_cp_at)
+    if str_slice:
+        env.l_str_slice = a.new_label()
+        callees.append(env.l_str_slice)
+    if str_ord:
+        env.l_str_ord = a.new_label()
+        callees.append(env.l_str_ord)
+    if str_chr:
+        env.l_str_chr = a.new_label()
+        callees.append(env.l_str_chr)
+    if str_contains:
+        env.l_str_contains = a.new_label()
+        callees.append(env.l_str_contains)
+    if argv_runtime:
+        env.l_argv = a.new_label()
+        callees.append(env.l_argv)
+    if file_runtime:
+        env.l_fs_exists = a.new_label()
+        env.l_fs_read_text = a.new_label()
+        env.l_fs_write_text = a.new_label()
+        env.l_fs_read_bytes = a.new_label()
+        env.l_fs_write_bytes = a.new_label()
+        elf_append(callees, [env.l_fs_exists, env.l_fs_read_text, env.l_fs_write_text,
+                             env.l_fs_read_bytes, env.l_fs_write_bytes])
+        if write_executable:
+            env.l_fs_write_executable = a.new_label()
+            callees.append(env.l_fs_write_executable)
+    if host_clock:
+        env.l_linux_monotonic_ms = a.new_label()
+        callees.append(env.l_linux_monotonic_ms)
+    if host_cwd:
+        env.l_host_cwd = a.new_label()
+        callees.append(env.l_host_cwd)
+    if host_pid:
+        env.l_host_pid = a.new_label()
+        callees.append(env.l_host_pid)
+    if host_ansi:
+        env.l_host_stdout_ansi = a.new_label()
+        callees.append(env.l_host_stdout_ansi)
+    if host_replace:
+        env.l_host_replace = a.new_label()
+        callees.append(env.l_host_replace)
+    if worker_spawn:
+        env.l_worker_spawn = a.new_label()
+        callees.append(env.l_worker_spawn)
+    if worker_wait:
+        env.l_worker_wait = a.new_label()
+        callees.append(env.l_worker_wait)
+    if list_runtime:
+        env.l_list_new = a.new_label()
+        env.l_list_get = a.new_label()
+        env.l_list_set = a.new_label()
+        env.l_list_append = a.new_label()
+        env.l_list_pop = a.new_label()
+        env.l_list_pop_string = a.new_label()
+        env.gc.l_list_swap = a.new_label()
+        elf_append(callees, [env.l_list_new, env.l_list_get, env.l_list_set, env.l_list_append,
+                             env.l_list_pop, env.l_list_pop_string, env.gc.l_list_swap])
+    if list_contains:
+        env.l_list_contains = a.new_label()
+        callees.append(env.l_list_contains)
+    if list_contains_str:
+        env.l_list_contains_str = a.new_label()
+        callees.append(env.l_list_contains_str)
+    if list_slice:
+        env.l_list_slice = a.new_label()
+        callees.append(env.l_list_slice)
+    if heap_runtime:
+        env.l_alloc_obj = heap.alloc
+        env.gc.l_retain = a.new_label()
+        env.gc.l_release = a.new_label()
+        env.gc.l_destroy = a.new_label()
+        elf_append(callees, [env.l_alloc_obj, env.gc.l_retain, env.gc.l_release, env.gc.l_destroy])
+    ssa_backend_functions(ctx, p.fn_names, p.fn_arity, functions, null_object)
+    ssa_backend_data(ctx, p.globals, globals, p.strings, strings)
+    ssa_backend_classes(ctx, p.class_names, p.class_pidx, p.class_size, p.class_id, p.class_end,
+                        p.field_names, p.field_slots, p.instance_methods)
+    if p.has_mi:
+        ssa_backend_mro(ctx, p.mro_at, p.mro_n, p.mro_flat, p.rng_at, p.rng_n, p.rng_lo, p.rng_len)
+    top_lines: list[str] = []
+    for i in p.top:
+        top_lines.append(lines[i])
+    a.bind(top)
+    f: SsaFn = ssa_front(ctx, env, top_lines, 0, len(top_lines), "@top", "", True)
+    result.error = _emit(a, f, code, globals, trap, products, divide, callees, strings, fail, bounds, ffi, ctx, env.l_alloc_obj,
+                         shifts, width_traps)
+    if result.error != "":
+        return []
+    for i in range(len(functions)):
+        a.bind(functions[i])
+        name: str = p.fn_names[i]
+        if _windows_memrun(result, name):
+            a.branch(windows_loader)
+            continue
+        fn: SsaFn = ssa_front(ctx, env, lines, p.fn_first[i], p.fn_last[i], name, p.fn_params[i], False)
+        result.error = _emit(a, fn, code, globals, trap, products, divide, callees, strings, fail, bounds, ffi, ctx,
+                             env.l_alloc_obj, shifts, width_traps)
+        if result.error != "":
+            return []
+
+    a.bind(multiply)
+    armv7_emit_checked_mul(a, trap, True)
+    a.bind(unsigned_multiply)
+    armv7_emit_checked_mul(a, trap, False)
+    a.bind(divide)
+    armv7_emit_floor_divmod(a, trap, div_zero, mod_zero)
+    armv7_emit_left_shift(a, left_shift, right_shift, negative_shift, trap)
+    armv7_emit_right_shift(a, right_shift, negative_shift)
+    armv7_emit_wrapping_shift(a, wrapping_shift, negative_shift)
+    output: Armv7Output = Armv7Output(code, newline, true_value, false_value, null_string)
+    if android:
+        output.write_slot = image.import_address(1)
+        output.errno_slot = image.import_address(2)
+    armv7_emit_output(a, env, output, fail, str_build)
+    if str_concat:
+        armv7_emit_string_concat(a, env.l_str_concat, heap, null_string, str_copy)
+    if str_join:
+        armv7_emit_string_join(a, env.l_str_concat_list, heap, null_string, str_copy)
+    if str_equal or list_contains_str:
+        armv7_emit_string_compare(a, env.l_str_eq, True, null_string)
+    if str_order:
+        armv7_emit_string_compare(a, env.l_str_cmp, False, null_string)
+    if str_length or str_offset or str_ord:
+        armv7_emit_string_len(a, env.rf.l_str_len, null_string)
+    if str_index:
+        armv7_emit_string_index(a, env.l_str_index, code, chars, str_build, str_locate)
+    if str_cp:
+        armv7_emit_string_cp_at(a, env.rf.l_str_cp_at, str_locate, str_decode)
+    if str_character:
+        armv7_emit_string_locate(a, str_locate, null_string, bounds, env.rf.l_str_len, str_find_offset)
+    if str_slice:
+        armv7_emit_string_slice(a, env.l_str_slice, code, chars, env.rf.l_str_len, str_find_offset, str_build)
+    if str_offset:
+        armv7_emit_string_offset(a, str_find_offset)
+    if str_ord:
+        armv7_emit_string_ord(a, env.l_str_ord, env.rf.l_str_len, null_string, bad_ord, str_decode)
+    if str_decode != 0:
+        armv7_emit_string_decode(a, str_decode)
+    if str_chr:
+        armv7_emit_string_chr(a, env.l_str_chr, code, chars, str_build, bad_chr)
+    if str_contains:
+        armv7_emit_string_contains(a, env.l_str_contains, null_string)
+    if str_builder:
+        armv7_emit_string_build(a, str_build, heap, str_copy)
+    if str_copy != 0:
+        armv7_emit_string_copy(a, str_copy)
+    if list_runtime:
+        armv7_emit_lists(a, env, heap, bounds)
+    if list_contains:
+        armv7_emit_list_contains(a, env.l_list_contains, 0, null_object)
+    if list_contains_str:
+        armv7_emit_list_contains(a, env.l_list_contains_str, env.l_str_eq, null_object)
+    if list_slice:
+        armv7_emit_list_slice(a, env, null_object)
+    if argv_runtime:
+        armv7_emit_argv(a, env, heap, argv_address)
+    if path_runtime:
+        armv7_emit_path_copy(a, path_copy, heap)
+    if file_runtime:
+        slots: list[int] = []
+        errno: int = 0
+        if android:
+            for index in [file_imports, file_imports + 1, file_imports + 2, 1, file_imports + 3]:
+                slots.append(image.import_address(index))
+            if write_executable:
+                slots.append(image.import_address(file_imports + 4))
+            errno = image.import_address(2)
+        files: Armv7Files = Armv7Files(a, code, slots, errno, file_fail, path_copy)
+        armv7_emit_files(a, env, files, heap)
+    if host_clock:
+        armv7_emit_host_clock(a, env.l_linux_monotonic_ms, code, host_slots[0], divide)
+    if host_cwd:
+        armv7_emit_host_cwd(a, env.l_host_cwd, code, host_slots[1], str_build)
+    if host_pid:
+        armv7_emit_host_pid(a, env.l_host_pid, code, host_slots[2])
+    if host_ansi:
+        armv7_emit_host_stdout_ansi(a, env.l_host_stdout_ansi, code, host_slots[3])
+    if host_replace:
+        armv7_emit_host_replace(a, env.l_host_replace, heap, path_copy, host_slots[4], host_slots[5])
+    if worker_spawn:
+        armv7_emit_worker_spawn(a, env.l_worker_spawn, heap, path_copy, argv_address, worker_executable, worker_command)
+    if worker_wait:
+        armv7_emit_worker_wait(a, env.l_worker_wait)
+    if heap_runtime:
+        armv7_emit_heap(a, env, heap)
+    diagnostics: list[int] = [trap, div_zero, mod_zero, null_string, bounds, heap_fail, ffi.range_fail, null_object,
+                              bad_ord, bad_chr, negative_shift, file_fail]
+    statuses: list[int] = [70, 1, 1, 70, 70, 70, 70, 70, 1, 1, 1, 70]
+    elf_append(diagnostics, width_traps)
+    elf_append(statuses, [70] * len(width_traps))
+    if result.host_compiler:
+        diagnostics.append(windows_loader)
+        statuses.append(2)
+    for i in range(len(diagnostics)):
+        a.bind(diagnostics[i])
+        a.mov_byte(0, 2)
+        a.address(1, code, message_offsets[i])
+        a.mov_byte(2, len(messages[i]))
+        a.branch(env.l_write, ARM32_AL, True)
+        a.mov_byte(0, statuses[i])
+        a.branch(exit)
+    a.bind(exit)
+    if android:
+        a.call_slot(code, image.import_address(0))
+        a.mov_byte(0, 125)  # _exit is nonreturning.
+    a.mov_byte(7, 1)
+    a.svc(0)
+
+    bytes: list[int] = a.finish()
+    if a.error != "":
+        result.error = a.error
+        return []
+    out: list[int] = []
+    if android:
+        out = elf32_bionic_emit(image, bytes, rodata, globals_size)
+    else:
+        out = elf32_arm_static_emit(image, bytes, rodata, globals_size)
+    result.error = image.error
+    return out
+
+
+def _windows_memrun(result: Armv7Build, name: str) -> bool:
+    return result.host_compiler and name.startswith("win_memrun::")
+
+
+def _add_string(rodata: list[int], value: str) -> int:
+    payload: list[int] = []
+    win_append_utf8(payload, value)
+    while len(rodata) % 8 != 0:
+        rodata.append(0)
+    win_obj_append_immortal(rodata)
+    address: int = ARM32_RODATA + len(rodata)
+    elf_put_uint(rodata, win_str_tag_of(payload), 8)
+    elf_put_uint(rodata, len(payload), 8)
+    elf_append(rodata, payload)
+    return address
+
+
+def _emit(a: Armv7Asm, f: SsaFn, code: int, globals: int, trap: int, products: list[int],
+          divide: int, callees: list[int], strings: list[int], fail: int, bounds: int, ffi: Armv7Ffi, ctx: SsaBackend,
+          alloc: int, shifts: list[int], width_traps: list[int]) -> str:
+    if f.error != "":
+        return f.name + ": " + f.error
+    ssa_optimise(f, ctx.opt_off == 0)
+    return armv7_lower_ssa(a, f, code, globals, trap, products, divide, callees, strings, fail, bounds, ffi, ctx,
+                           alloc, shifts, width_traps)

@@ -1,0 +1,1632 @@
+# DaomaiUI motion and effects (prefix `dfx_`): easing curves, transitions,
+# keyframe timing, a spring, timelines (sequences and parallel groups),
+# transforms and ready-made effects. DESIGN.md 3.13.
+#
+# Precision. Progress and eased values are 16.16 fixed point: DFX_ONE =
+# 65536 is 1.0. The permille of dui_anim.tg (1/1000) is too coarse here: a
+# 600 px slide moves in 0.6 px steps, an overshooting curve (back, elastic)
+# loses its shape, and a cubic-bezier cannot be solved to better than its
+# input. 16.16 is the painter's own trig and gradient-stop unit, a 24.8
+# geometry value times a 16.16 factor stays far inside 64 bits, and every
+# result is the same on every machine (no floats). Angles are 24.8 degrees
+# (256 = one degree, clockwise, as the paint emitters use), geometry is 24.8
+# pixels, times are milliseconds of the `Ui` frame clock (`ui.time_ms`).
+#
+# State. Everything that moves by itself is keyed by an id the caller gives
+# (derive one per animated thing with `ui.anim_id(wid, slot)`), lives in one
+# module table and is forgotten a frame after its last use. A value that has
+# arrived asks for no frame: only a value on its way calls
+# `ui.request_repaint`. Importing this module runs nothing.
+
+from dui_ui import Ui
+from dui_types import UiDrawList, DUI_CMD_STRIDE, DUI_CMD_CLIP, DUI_CMD_RRECT, DUI_CMD_RRECT_STROKE, DUI_CMD_ELLIPSE
+from dui_text import dui_hash_int
+from dui_paint import DUI_CMD_XFORM, dui_paint_isqrt
+
+DFX_ONE = 65536
+DFX_HALF = 32768
+
+# Easing curves. 0..5 are the kinds of dui_anim.tg (DUI_EASE_*), so a style's
+# kind can be passed on. Every family has four modes: in, out, in-out and
+# out-in; they are all derived from the family's `in` curve f:
+#   out(t) = 1 - f(1 - t);  in-out = f then out, each at double speed;
+#   out-in = out then f. So every curve is exactly 0 at 0 and 1 at 1 and every
+# in-out / out-in curve is exactly 1/2 at 1/2. (Back and elastic therefore
+# use one constant for all four modes: overshoot 1.70158, period 0.3.)
+DFX_LINEAR = 0
+DFX_EASE_IN = 1          # = DFX_IN_QUAD   (DUI_EASE_IN)
+DFX_EASE_OUT = 2         # = DFX_OUT_QUAD  (DUI_EASE_OUT)
+DFX_EASE_IN_OUT = 3      # = DFX_IN_OUT_QUAD
+DFX_EASE_OUT_CUBIC = 4   # = DFX_OUT_CUBIC
+DFX_EASE_IN_OUT_CUBIC = 5
+
+DFX_FAM_QUAD = 0
+DFX_FAM_CUBIC = 1
+DFX_FAM_QUART = 2
+DFX_FAM_QUINT = 3
+DFX_FAM_SINE = 4
+DFX_FAM_EXPO = 5
+DFX_FAM_CIRC = 6
+DFX_FAM_BACK = 7
+DFX_FAM_ELASTIC = 8
+DFX_FAM_BOUNCE = 9
+DFX_FAMILIES = 10
+
+DFX_MODE_IN = 0
+DFX_MODE_OUT = 1
+DFX_MODE_IN_OUT = 2
+DFX_MODE_OUT_IN = 3
+
+# kind = 8 + 4 * family + mode
+DFX_IN_QUAD = 8
+DFX_OUT_QUAD = 9
+DFX_IN_OUT_QUAD = 10
+DFX_OUT_IN_QUAD = 11
+DFX_IN_CUBIC = 12
+DFX_OUT_CUBIC = 13
+DFX_IN_OUT_CUBIC = 14
+DFX_OUT_IN_CUBIC = 15
+DFX_IN_QUART = 16
+DFX_OUT_QUART = 17
+DFX_IN_OUT_QUART = 18
+DFX_OUT_IN_QUART = 19
+DFX_IN_QUINT = 20
+DFX_OUT_QUINT = 21
+DFX_IN_OUT_QUINT = 22
+DFX_OUT_IN_QUINT = 23
+DFX_IN_SINE = 24
+DFX_OUT_SINE = 25
+DFX_IN_OUT_SINE = 26
+DFX_OUT_IN_SINE = 27
+DFX_IN_EXPO = 28
+DFX_OUT_EXPO = 29
+DFX_IN_OUT_EXPO = 30
+DFX_OUT_IN_EXPO = 31
+DFX_IN_CIRC = 32
+DFX_OUT_CIRC = 33
+DFX_IN_OUT_CIRC = 34
+DFX_OUT_IN_CIRC = 35
+DFX_IN_BACK = 36
+DFX_OUT_BACK = 37
+DFX_IN_OUT_BACK = 38
+DFX_OUT_IN_BACK = 39
+DFX_IN_ELASTIC = 40
+DFX_OUT_ELASTIC = 41
+DFX_IN_OUT_ELASTIC = 42
+DFX_OUT_IN_ELASTIC = 43
+DFX_IN_BOUNCE = 44
+DFX_OUT_BOUNCE = 45
+DFX_IN_OUT_BOUNCE = 46
+DFX_OUT_IN_BOUNCE = 47
+DFX_EASE_KINDS = 48          # kinds 0 .. 47 are curves; larger values are
+                             #   `dfx_bezier` / `dfx_steps` results
+
+_DFX_BEZIER = 288230376151711744     # 1 << 58
+_DFX_STEPS = 144115188075855872      # 1 << 57
+_DFX_Q30 = 1073741824
+
+# Keyframe animation (CSS `animation-direction` / `animation-fill-mode`).
+DFX_DIR_NORMAL = 0
+DFX_DIR_REVERSE = 1
+DFX_DIR_ALTERNATE = 2
+DFX_DIR_ALTERNATE_REVERSE = 3
+DFX_FILL_NONE = 0
+DFX_FILL_FORWARDS = 1
+DFX_FILL_BACKWARDS = 2
+DFX_FILL_BOTH = 3
+DFX_INFINITE = -1            # iteration count; finite counts are x 1000 (1500 = 1.5)
+
+# `dfx_enter_begin`: what moves while something appears or disappears.
+DFX_ENTER_FADE = 1
+DFX_ENTER_SLIDE_X = 2        # from `dist` pixels to the right (negative: left)
+DFX_ENTER_SLIDE_Y = 4        # from `dist` pixels below (negative: above)
+DFX_ENTER_SCALE = 8          # from 90 % about the centre
+
+_DFX_ROW = 8                 # id, a, b, c, t0, dur, ease, frame last used
+
+
+# ---------------------------------------------------------------- maths ---
+
+def _dfx_sin_quarter(u: int) -> int:
+    """sin(u * pi / 2) for u in 0 .. DFX_ONE, 16.16 (Taylor to x^11 in Q30:
+    error below 1e-7)."""
+    x = (u * 1686629713) >> 16
+    x2 = (x * x) >> 30
+    t = _DFX_Q30 - x2 // 110
+    t = _DFX_Q30 - ((x2 * t) >> 30) // 72
+    t = _DFX_Q30 - ((x2 * t) >> 30) // 42
+    t = _DFX_Q30 - ((x2 * t) >> 30) // 20
+    t = _DFX_Q30 - ((x2 * t) >> 30) // 6
+    s = (((x * t) >> 30) + 8192) >> 14
+    if s > DFX_ONE:
+        return DFX_ONE
+    return s
+
+
+def dfx_sin(turn: int) -> int:
+    """Sine of an angle given in 1/65536 of a turn; 16.16."""
+    a = turn & 65535
+    q = a >> 14
+    u = (a & 16383) * 4
+    if q == 0:
+        return _dfx_sin_quarter(u)
+    if q == 1:
+        return _dfx_sin_quarter(DFX_ONE - u)
+    if q == 2:
+        return 0 - _dfx_sin_quarter(u)
+    return 0 - _dfx_sin_quarter(DFX_ONE - u)
+
+
+def dfx_cos(turn: int) -> int:
+    """Cosine of an angle given in 1/65536 of a turn; 16.16."""
+    return dfx_sin(turn + 16384)
+
+
+def dfx_deg_to_turn(deg: int) -> int:
+    """24.8 degrees -> 1/65536 of a turn (rounded)."""
+    return (deg * 32 + 22) // 45
+
+
+def _dfx_exp2(e: int) -> int:
+    """2 ** e for a 16.16 exponent e >= 0 (up to about 30); 16.16."""
+    ip = e >> 16
+    y = ((e & 65535) * 744261118) >> 16
+    t = _DFX_Q30 + y // 7
+    t = _DFX_Q30 + ((y * t) >> 30) // 6
+    t = _DFX_Q30 + ((y * t) >> 30) // 5
+    t = _DFX_Q30 + ((y * t) >> 30) // 4
+    t = _DFX_Q30 + ((y * t) >> 30) // 3
+    t = _DFX_Q30 + ((y * t) >> 30) // 2
+    t = _DFX_Q30 + ((y * t) >> 30)
+    return ((t + 8192) >> 14) << ip
+
+
+def _dfx_bounce_out(t: int) -> int:
+    """Four parabolas: the ball lands at 4/11, 8/11, 10/11 and 1."""
+    if t * 11 < 4 * DFX_ONE:
+        return (121 * t * t) >> 20
+    if t * 11 < 8 * DFX_ONE:
+        u = t - (6 * DFX_ONE) // 11
+        return ((121 * u * u) >> 20) + 49152
+    if t * 11 < 10 * DFX_ONE:
+        u = t - (9 * DFX_ONE) // 11
+        return ((121 * u * u) >> 20) + 61440
+    u = t - (21 * DFX_ONE) // 22
+    return ((121 * u * u) >> 20) + 64512
+
+
+def _dfx_in(fam: int, t: int) -> int:
+    """The `in` curve of a family at 0 < t < DFX_ONE."""
+    if fam == DFX_FAM_QUAD:
+        return (t * t) >> 16
+    if fam == DFX_FAM_CUBIC:
+        return (((t * t) >> 16) * t) >> 16
+    if fam == DFX_FAM_QUART:
+        t2 = (t * t) >> 16
+        return (t2 * t2) >> 16
+    if fam == DFX_FAM_QUINT:
+        t2 = (t * t) >> 16
+        return (((t2 * t2) >> 16) * t) >> 16
+    if fam == DFX_FAM_SINE:
+        return DFX_ONE - _dfx_sin_quarter(DFX_ONE - t)
+    if fam == DFX_FAM_EXPO:
+        return (_dfx_exp2(10 * t) - DFX_ONE) // 1023
+    if fam == DFX_FAM_CIRC:
+        return DFX_ONE - dui_paint_isqrt(4294967296 - t * t)
+    if fam == DFX_FAM_BACK:
+        t2 = (t * t) >> 16
+        t3 = (t2 * t) >> 16
+        return (177051 * t3 - 111515 * t2) >> 16
+    if fam == DFX_FAM_ELASTIC:
+        p = _dfx_exp2(10 * t) >> 10
+        s = dfx_sin((10 * t - 704512) // 3)
+        return 0 - ((p * s) >> 16)
+    if fam == DFX_FAM_BOUNCE:
+        return DFX_ONE - _dfx_bounce_out(DFX_ONE - t)
+    return t
+
+
+def dfx_ease_kind(family: int, mode: int) -> int:
+    """The curve kind of a family (DFX_FAM_*) and mode (DFX_MODE_*)."""
+    return 8 + 4 * family + mode
+
+
+def dfx_bezier(x1: int, y1: int, x2: int, y2: int) -> int:
+    """A curve kind for CSS `cubic-bezier(x1, y1, x2, y2)`; the arguments
+    are in 1/1000 (x clamped to 0 .. 1000, y to -4000 .. 8000)."""
+    if x1 < 0:
+        x1 = 0
+    if x1 > 1000:
+        x1 = 1000
+    if x2 < 0:
+        x2 = 0
+    if x2 > 1000:
+        x2 = 1000
+    if y1 < -4000:
+        y1 = -4000
+    if y1 > 8000:
+        y1 = 8000
+    if y2 < -4000:
+        y2 = -4000
+    if y2 > 8000:
+        y2 = 8000
+    return _DFX_BEZIER + ((x1 + 4096) << 42) + ((y1 + 4096) << 28) + ((x2 + 4096) << 14) + (y2 + 4096)
+
+
+def dfx_steps(n: int, jump_start: bool) -> int:
+    """A curve kind for CSS `steps(n, end)` (or `start` with `jump_start`):
+    n equal steps; `end` holds the old value during the first step, `start`
+    jumps at once."""
+    if n < 1:
+        n = 1
+    if n > 65535:
+        n = 65535
+    k = _DFX_STEPS + n * 2
+    if jump_start:
+        k += 1
+    return k
+
+
+def dfx_ease_css(which: int) -> int:
+    """The CSS keywords as curve kinds: 0 `ease`, 1 `ease-in`, 2 `ease-out`,
+    3 `ease-in-out` (the cubic-beziers CSS defines for them)."""
+    if which == 1:
+        return dfx_bezier(420, 0, 1000, 1000)
+    if which == 2:
+        return dfx_bezier(0, 0, 580, 1000)
+    if which == 3:
+        return dfx_bezier(420, 0, 580, 1000)
+    return dfx_bezier(250, 100, 250, 1000)
+
+
+def _dfx_bezier_at(kind: int, t: int) -> int:
+    x1 = ((((kind >> 42) & 16383) - 4096) * DFX_ONE) // 1000
+    y1 = ((((kind >> 28) & 16383) - 4096) * DFX_ONE) // 1000
+    x2 = ((((kind >> 14) & 16383) - 4096) * DFX_ONE) // 1000
+    y2 = (((kind & 16383) - 4096) * DFX_ONE) // 1000
+    if x1 == y1 and x2 == y2:
+        return t
+    lo = 0
+    hi = DFX_ONE
+    s = t
+    k = 0
+    while k < 18:
+        s = (lo + hi) >> 1
+        u = DFX_ONE - s
+        uus = (((u * u) >> 16) * s) >> 16
+        uss = (((s * s) >> 16) * u) >> 16
+        sss = (((s * s) >> 16) * s) >> 16
+        bx = ((3 * uus * x1 + 3 * uss * x2) >> 16) + sss
+        if bx < t:
+            lo = s
+        else:
+            hi = s
+        k += 1
+    s = (lo + hi) >> 1
+    u = DFX_ONE - s
+    uus = (((u * u) >> 16) * s) >> 16
+    uss = (((s * s) >> 16) * u) >> 16
+    sss = (((s * s) >> 16) * s) >> 16
+    return ((3 * uus * y1 + 3 * uss * y2) >> 16) + sss
+
+
+def dfx_ease(kind: int, t: int) -> int:
+    """The eased value (16.16; back and elastic leave 0 .. DFX_ONE on the
+    way) of the curve `kind` at progress t (16.16, clamped to 0 .. DFX_ONE).
+    `kind`: a DFX_* curve constant, or what `dfx_bezier` / `dfx_steps`
+    return. Exactly 0 at 0 and DFX_ONE at DFX_ONE for every curve."""
+    if kind >= _DFX_STEPS and kind < _DFX_BEZIER:
+        n = (kind >> 1) & 65535
+        if t >= DFX_ONE:
+            return DFX_ONE
+        if t < 0:
+            return 0
+        k = (t * n) >> 16
+        if (kind & 1) != 0:
+            k += 1
+        if k > n:
+            k = n
+        return (k * DFX_ONE) // n
+    if t <= 0:
+        return 0
+    if t >= DFX_ONE:
+        return DFX_ONE
+    if kind == DFX_LINEAR:
+        return t
+    if kind >= _DFX_BEZIER:
+        return _dfx_bezier_at(kind, t)
+    fam = DFX_FAM_QUAD
+    mode = DFX_MODE_IN
+    if kind >= 8:
+        fam = (kind - 8) >> 2
+        mode = (kind - 8) & 3
+    elif kind == DFX_EASE_OUT:
+        mode = DFX_MODE_OUT
+    elif kind == DFX_EASE_IN_OUT:
+        mode = DFX_MODE_IN_OUT
+    elif kind == DFX_EASE_OUT_CUBIC:
+        fam = DFX_FAM_CUBIC
+        mode = DFX_MODE_OUT
+    elif kind == DFX_EASE_IN_OUT_CUBIC:
+        fam = DFX_FAM_CUBIC
+        mode = DFX_MODE_IN_OUT
+    if fam >= DFX_FAMILIES:
+        return t
+    if mode == DFX_MODE_IN:
+        return _dfx_in(fam, t)
+    if mode == DFX_MODE_OUT:
+        return DFX_ONE - _dfx_in(fam, DFX_ONE - t)
+    if mode == DFX_MODE_IN_OUT:
+        if t < DFX_HALF:
+            return _dfx_in(fam, 2 * t) >> 1
+        if t == DFX_HALF:
+            return DFX_HALF
+        return DFX_ONE - (_dfx_in(fam, 2 * (DFX_ONE - t)) >> 1)
+    if t < DFX_HALF:
+        return (DFX_ONE - _dfx_in(fam, DFX_ONE - 2 * t)) >> 1
+    if t == DFX_HALF:
+        return DFX_HALF
+    return DFX_HALF + (_dfx_in(fam, 2 * t - DFX_ONE) >> 1)
+
+
+def dfx_lerp(a: int, b: int, e: int) -> int:
+    """a + (b - a) * e, e in 16.16 (it may lie outside 0 .. DFX_ONE: the
+    result then overshoots), rounded."""
+    return a + (((b - a) * e + 32768) >> 16)
+
+
+def dfx_lerp_color(c0: int, c1: int, e: int) -> int:
+    """Mix two 0xAARRGGBB colours at e (16.16, clamped), interpolating
+    premultiplied channels, so a fade to or from transparent does not pass
+    through grey."""
+    if e <= 0:
+        return c0
+    if e >= DFX_ONE:
+        return c1
+    a0 = (c0 >> 24) & 255
+    a1 = (c1 >> 24) & 255
+    a = a0 + (((a1 - a0) * e + 32768) >> 16)
+    if a <= 0:
+        return 0
+    out = a << 24
+    sh = 16
+    while sh >= 0:
+        p0 = ((c0 >> sh) & 255) * a0
+        p1 = ((c1 >> sh) & 255) * a1
+        p = p0 + (((p1 - p0) * e + 32768) >> 16)
+        v = (p + a // 2) // a
+        if v > 255:
+            v = 255
+        if v < 0:
+            v = 0
+        out = out | (v << sh)
+        sh -= 8
+    return out
+
+
+def dfx_progress(elapsed_ms: int, dur_ms: int) -> int:
+    """Linear progress 0 .. DFX_ONE of `elapsed_ms` in `dur_ms`."""
+    if dur_ms <= 0 or elapsed_ms >= dur_ms:
+        return DFX_ONE
+    if elapsed_ms <= 0:
+        return 0
+    return (elapsed_ms * DFX_ONE) // dur_ms
+
+
+# ------------------------------------------------------- keyframe timing ---
+
+def dfx_anim_progress(elapsed_ms: int, dur_ms: int, delay_ms: int, iterations: int, direction: int, fill: int) -> int:
+    """Where a keyframe animation is `elapsed_ms` after it was started:
+    progress through its keyframes, 0 .. DFX_ONE, or -1 when it has no
+    effect then (before its delay without a backwards fill, after its end
+    without a forwards fill). `iterations` is the count x 1000 (1500 = one
+    and a half) or DFX_INFINITE; `direction` DFX_DIR_*, `fill` DFX_FILL_*,
+    as CSS defines them."""
+    t = elapsed_ms - delay_ms
+    it = 0
+    frac = 0
+    if dur_ms <= 0:
+        dur_ms = 1
+    if t < 0:
+        if fill != DFX_FILL_BACKWARDS and fill != DFX_FILL_BOTH:
+            return -1
+    elif iterations >= 0 and t * 1000 >= dur_ms * iterations:
+        if fill != DFX_FILL_FORWARDS and fill != DFX_FILL_BOTH:
+            return -1
+        if iterations == 0:
+            it = 0
+            frac = 0
+        else:
+            it = (iterations - 1) // 1000
+            frac = ((iterations - it * 1000) * DFX_ONE) // 1000
+    else:
+        it = t // dur_ms
+        frac = ((t - it * dur_ms) * DFX_ONE) // dur_ms
+    back = direction == DFX_DIR_REVERSE
+    if direction == DFX_DIR_ALTERNATE:
+        back = (it & 1) == 1
+    elif direction == DFX_DIR_ALTERNATE_REVERSE:
+        back = (it & 1) == 0
+    if back:
+        return DFX_ONE - frac
+    return frac
+
+
+def dfx_anim_running(elapsed_ms: int, dur_ms: int, delay_ms: int, iterations: int) -> bool:
+    """True while the animation still changes (it needs frames)."""
+    if iterations < 0:
+        return True
+    if dur_ms <= 0:
+        return False
+    return (elapsed_ms - delay_ms) * 1000 < dur_ms * iterations
+
+
+def dfx_keyframes(offs: list[int], vals: list[int], easing: int, p: int) -> int:
+    """Value at progress p (16.16) of the keyframes (offs[i], vals[i]),
+    offsets ascending in 16.16; `easing` shapes every interval, as CSS
+    `animation-timing-function` does. Before the first / after the last
+    keyframe: that keyframe's value."""
+    n = len(offs)
+    if n == 0:
+        return 0
+    if p <= offs[0]:
+        return vals[0]
+    i = 1
+    while i < n:
+        if p < offs[i]:
+            span = offs[i] - offs[i - 1]
+            if span <= 0:
+                return vals[i]
+            e = dfx_ease(easing, ((p - offs[i - 1]) * DFX_ONE) // span)
+            return dfx_lerp(vals[i - 1], vals[i], e)
+        i += 1
+    return vals[n - 1]
+
+
+def dfx_keyframes_color(offs: list[int], vals: list[int], easing: int, p: int) -> int:
+    """`dfx_keyframes` for colours."""
+    n = len(offs)
+    if n == 0:
+        return 0
+    if p <= offs[0]:
+        return vals[0]
+    i = 1
+    while i < n:
+        if p < offs[i]:
+            span = offs[i] - offs[i - 1]
+            if span <= 0:
+                return vals[i]
+            e = dfx_ease(easing, ((p - offs[i - 1]) * DFX_ONE) // span)
+            return dfx_lerp_color(vals[i - 1], vals[i], e)
+        i += 1
+    return vals[n - 1]
+
+
+def _dfx_tan(deg: int) -> int:
+    """Tangent of a 24.8-degree angle, 16.16, limited to +-64."""
+    tr = dfx_deg_to_turn(deg)
+    c = dfx_cos(tr)
+    s = dfx_sin(tr)
+    if c > -1024 and c < 1024:
+        if (s < 0) != (c < 0):
+            return -4194304
+        return 4194304
+    return (s * DFX_ONE) // c
+
+# ---------------------------------------------------------------- state ---
+
+class DfxState:
+    """The module's memory: one row per animated thing, timelines, the
+    matrix being built and the stacks of the begin / end pairs."""
+
+    rows: list[int]
+    cursor: int
+    frame: int
+    touched: int
+    moving: bool             # the last value asked for is still on its way
+    segs: list[int]          # timelines: track, t0, dur, from, to, easing
+    tls: list[int]           # per timeline: first segment, count, total ms
+    tb: list[int]            # timeline being built: stack of mode, start, max end
+    tb_mode: int
+    tb_start: int
+    tb_cur: int
+    tb_max: int
+    tb_first: int
+    ma: int                  # matrix built last (a..d 16.16; e, f 24.8) ...
+    mb: int
+    mc: int
+    md: int
+    me: int
+    mf: int
+    ia: int                  # ... and its inverse
+    ib: int
+    ic: int
+    jd: int
+    ie: int
+    jf: int
+    fx: list[int]            # begin / end stack
+
+    def __init__(self):
+        self.rows = []
+        self.cursor = 0
+        self.frame = -1
+        self.touched = 0
+        self.moving = False
+        self.segs = []
+        self.tls = []
+        self.tb = []
+        self.tb_mode = 0
+        self.tb_start = 0
+        self.tb_cur = 0
+        self.tb_max = 0
+        self.tb_first = 0
+        self.ma = 65536
+        self.mb = 0
+        self.mc = 0
+        self.md = 65536
+        self.me = 0
+        self.mf = 0
+        self.ia = 65536
+        self.ib = 0
+        self.ic = 0
+        self.jd = 65536
+        self.ie = 0
+        self.jf = 0
+        self.fx = []
+
+    def reset(self):
+        r: list[int] = []
+        self.rows = r
+        s: list[int] = []
+        self.segs = s
+        t: list[int] = []
+        self.tls = t
+        b: list[int] = []
+        self.tb = b
+        f: list[int] = []
+        self.fx = f
+        self.cursor = 0
+        self.frame = -1
+        self.touched = 0
+        self.moving = False
+
+    def sweep(self):
+        """Forget the rows that were not used in the frame that just ended."""
+        old = self.frame
+        keep: list[int] = []
+        n = len(self.rows)
+        i = 0
+        while i < n:
+            if self.rows[i + 7] == old:
+                j = 0
+                while j < _DFX_ROW:
+                    v = self.rows[i + j]
+                    keep.append(v)
+                    j += 1
+            i += _DFX_ROW
+        self.rows = keep
+
+    def tick(self, frame: int):
+        if frame == self.frame:
+            return
+        if self.touched * _DFX_ROW < len(self.rows):
+            self.sweep()
+        self.frame = frame
+        self.touched = 0
+        self.cursor = 0
+
+    def find(self, rid: int) -> int:
+        """Row of `rid` (marked as used this frame) or -1."""
+        n = len(self.rows)
+        i = self.cursor
+        if i >= n or self.rows[i] != rid:
+            i = 0
+            while i < n and self.rows[i] != rid:
+                i += _DFX_ROW
+            if i >= n:
+                return -1
+        self.cursor = i + _DFX_ROW
+        if self.rows[i + 7] != self.frame:
+            self.rows[i + 7] = self.frame
+            self.touched += 1
+        return i
+
+    def add(self, rid: int, a: int, b: int, c: int, t0: int, dur: int, ease: int) -> int:
+        i = len(self.rows)
+        self.rows.append(rid)
+        self.rows.append(a)
+        self.rows.append(b)
+        self.rows.append(c)
+        self.rows.append(t0)
+        self.rows.append(dur)
+        self.rows.append(ease)
+        self.rows.append(self.frame)
+        self.touched += 1
+        self.cursor = i + _DFX_ROW
+        return i
+
+    def trans(self, now: int, rid: int, target: int, dur: int, ease: int, delay: int, color: bool, first: int, use_first: bool) -> int:
+        """One transition row: a = from, b = to, c = delay, dur 0 = at rest."""
+        self.moving = False
+        i = self.find(rid)
+        if i < 0:
+            if use_first and first != target and dur > 0:
+                self.add(rid, first, target, delay, now, dur, ease)
+                self.moving = True
+                return first
+            self.add(rid, target, target, 0, now, 0, ease)
+            return target
+        frm = self.rows[i + 1]
+        to = self.rows[i + 2]
+        cur = to
+        rdur = self.rows[i + 5]
+        if rdur > 0:
+            el = now - self.rows[i + 4] - self.rows[i + 3]
+            if el >= rdur:
+                self.rows[i + 5] = 0
+                rdur = 0
+            elif el <= 0:
+                cur = frm
+            else:
+                e = dfx_ease(self.rows[i + 6], (el * DFX_ONE) // rdur)
+                if color:
+                    cur = dfx_lerp_color(frm, to, e)
+                else:
+                    cur = dfx_lerp(frm, to, e)
+        if target != to:
+            # A new target: start again from where the value is now.
+            self.rows[i + 2] = target
+            if dur <= 0 and delay <= 0:
+                self.rows[i + 1] = target
+                self.rows[i + 5] = 0
+                return target
+            self.rows[i + 1] = cur
+            self.rows[i + 3] = delay
+            self.rows[i + 4] = now
+            self.rows[i + 5] = dur
+            if dur <= 0:
+                self.rows[i + 5] = 1
+            self.rows[i + 6] = ease
+            self.moving = True
+            return cur
+        if rdur > 0:
+            self.moving = True
+        return cur
+
+    def spring(self, now: int, rid: int, target: int, stiffness: int, damping: int) -> int:
+        """One spring row: a = position, b = velocity, c = target, t0 = time
+        integrated up to, dur = 1 while moving."""
+        self.moving = False
+        i = self.find(rid)
+        if i < 0:
+            self.add(rid, target, 0, target, now, 0, 0)
+            return target
+        x = self.rows[i + 1]
+        v = self.rows[i + 2]
+        mv = self.rows[i + 5]
+        if target != self.rows[i + 3]:
+            self.rows[i + 3] = target
+            if mv == 0:
+                self.rows[i + 4] = now
+            mv = 1
+        if mv == 0:
+            return x
+        dt = now - self.rows[i + 4]
+        if dt > 96:
+            # (a long pause is not simulated step by step: the spring simply
+            # continues from where it was)
+            self.rows[i + 4] = now - 96
+            dt = 96
+        steps = dt >> 2
+        self.rows[i + 4] = self.rows[i + 4] + steps * 4
+        k = 0
+        while k < steps:
+            acc = 0 - stiffness * (x - target) - damping * v
+            v += (acc * 4) // 1000
+            x += (v * 4) // 1000
+            k += 1
+        d = x - target
+        if d < 0:
+            d = 0 - d
+        av = v
+        if av < 0:
+            av = 0 - av
+        if d < 48 and av < 2048:
+            x = target
+            v = 0
+            mv = 0
+        self.rows[i + 1] = x
+        self.rows[i + 2] = v
+        self.rows[i + 5] = mv
+        self.moving = mv != 0
+        return x
+
+    def clock(self, now: int, rid: int, restart: bool, armed: bool) -> int:
+        """Milliseconds since the row was (re)started; -1 while it never
+        was (`armed` = False creates it idle)."""
+        i = self.find(rid)
+        if i < 0:
+            a = 0
+            if armed or restart:
+                a = 1
+            self.add(rid, a, 0, 0, now, 0, 0)
+            if a == 0:
+                return -1
+            return 0
+        if restart:
+            self.rows[i + 1] = 1
+            self.rows[i + 4] = now
+        if self.rows[i + 1] == 0:
+            return -1
+        return now - self.rows[i + 4]
+
+    def set_ab(self, i: int, a: int, b: int):
+        self.rows[i + 2] = a
+        self.rows[i + 3] = b
+
+    def row_b(self, rid: int) -> int:
+        i = self.find(rid)
+        if i < 0:
+            return 0
+        return self.rows[i + 2]
+
+    def row_c(self, rid: int) -> int:
+        i = self.find(rid)
+        if i < 0:
+            return 0
+        return self.rows[i + 3]
+
+    # Timelines.
+    def tl_begin(self):
+        b: list[int] = []
+        self.tb = b
+        self.tb_mode = 0
+        self.tb_start = 0
+        self.tb_cur = 0
+        self.tb_max = 0
+        self.tb_first = len(self.segs)
+
+    def tl_group(self, mode: int):
+        self.tb.append(self.tb_mode)
+        self.tb.append(self.tb_start)
+        self.tb.append(self.tb_max)
+        self.tb_mode = mode
+        self.tb_start = self.tb_cur
+        self.tb_max = self.tb_cur
+
+    def tl_group_end(self):
+        if len(self.tb) < 3:
+            return
+        e = self.tb_max
+        pmax = self.tb.pop()
+        pstart = self.tb.pop()
+        pmode = self.tb.pop()
+        self.tb_mode = pmode
+        self.tb_start = pstart
+        self.tb_max = pmax
+        if e > self.tb_max:
+            self.tb_max = e
+        if pmode == 0:
+            self.tb_cur = e
+        else:
+            self.tb_cur = pstart
+
+    def tl_add(self, track: int, frm: int, to: int, dur: int, ease: int):
+        if dur < 0:
+            dur = 0
+        t0 = self.tb_cur
+        self.segs.append(track)
+        self.segs.append(t0)
+        self.segs.append(dur)
+        self.segs.append(frm)
+        self.segs.append(to)
+        self.segs.append(ease)
+        e = t0 + dur
+        if self.tb_mode == 0:
+            self.tb_cur = e
+        if e > self.tb_max:
+            self.tb_max = e
+
+    def tl_wait(self, ms: int):
+        e = self.tb_cur + ms
+        if self.tb_mode == 0:
+            self.tb_cur = e
+        if e > self.tb_max:
+            self.tb_max = e
+
+    def tl_end(self) -> int:
+        while len(self.tb) >= 3:
+            self.tl_group_end()
+        h = len(self.tls) // 3
+        self.tls.append(self.tb_first)
+        cnt = (len(self.segs) - self.tb_first) // 6
+        self.tls.append(cnt)
+        self.tls.append(self.tb_max)
+        return h
+
+    def tl_value(self, tl: int, track: int, t: int, default: int, color: bool) -> int:
+        if tl < 0 or tl * 3 + 2 >= len(self.tls):
+            return default
+        s = self.tls[tl * 3]
+        n = self.tls[tl * 3 + 1]
+        best = -1
+        first = -1
+        k = 0
+        while k < n:
+            o = s + k * 6
+            if self.segs[o] == track:
+                if first < 0 or self.segs[o + 1] < self.segs[first + 1]:
+                    first = o
+                if self.segs[o + 1] <= t:
+                    if best < 0 or self.segs[o + 1] >= self.segs[best + 1]:
+                        best = o
+            k += 1
+        if best < 0:
+            if first < 0:
+                return default
+            return self.segs[first + 3]
+        dur = self.segs[best + 2]
+        el = t - self.segs[best + 1]
+        if dur <= 0 or el >= dur:
+            return self.segs[best + 4]
+        e = dfx_ease(self.segs[best + 5], (el * DFX_ONE) // dur)
+        if color:
+            return dfx_lerp_color(self.segs[best + 3], self.segs[best + 4], e)
+        return dfx_lerp(self.segs[best + 3], self.segs[best + 4], e)
+
+    def tl_total(self, tl: int) -> int:
+        if tl < 0 or tl * 3 + 2 >= len(self.tls):
+            return 0
+        return self.tls[tl * 3 + 2]
+
+    # Matrices.
+    def build(self, ox: int, oy: int, tx: int, ty: int, sx: int, sy: int, rot: int, skx: int, sky: int):
+        """M = translate(o + t) . rotate . skew . scale . translate(-o)."""
+        cs = DFX_ONE
+        sn = 0
+        if rot != 0:
+            tr = dfx_deg_to_turn(rot)
+            cs = dfx_cos(tr)
+            sn = dfx_sin(tr)
+        kx = 0
+        ky = 0
+        if skx != 0:
+            kx = _dfx_tan(skx)
+        if sky != 0:
+            ky = _dfx_tan(sky)
+        r00 = cs - ((sn * ky) >> 16)
+        r01 = ((cs * kx) >> 16) - sn
+        r10 = sn + ((cs * ky) >> 16)
+        r11 = ((sn * kx) >> 16) + cs
+        a = (r00 * sx) >> 16
+        c = (r01 * sy) >> 16
+        b = (r10 * sx) >> 16
+        d = (r11 * sy) >> 16
+        e = ox + tx - ((a * ox + c * oy) >> 16)
+        f = oy + ty - ((b * ox + d * oy) >> 16)
+        self.set_matrix(a, b, c, d, e, f)
+
+    def set_matrix(self, a: int, b: int, c: int, d: int, e: int, f: int):
+        self.ma = a
+        self.mb = b
+        self.mc = c
+        self.md = d
+        self.me = e
+        self.mf = f
+        det = (a * d - b * c) >> 16
+        if det == 0:
+            det = 1
+        self.ia = (d * DFX_ONE) // det
+        self.ib = (0 - b * DFX_ONE) // det
+        self.ic = (0 - c * DFX_ONE) // det
+        self.jd = (a * DFX_ONE) // det
+        self.ie = 0 - ((self.ia * e + self.ic * f) >> 16)
+        self.jf = 0 - ((self.ib * e + self.jd * f) >> 16)
+
+    def fx_push(self, v: int):
+        self.fx.append(v)
+
+    def fx_pop(self) -> int:
+        if len(self.fx) == 0:
+            return 0
+        return self.fx.pop()
+
+
+_DFX = DfxState()
+
+
+
+def dfx_reset():
+    """Forget every transition, spring, clock and timeline (a test that
+    drives several `Ui` objects calls this between them)."""
+    _DFX.reset()
+
+
+def _dfx_frame(ui: Ui) -> int:
+    fr = ui.frame_no
+    _DFX.tick(fr)
+    return ui.time_ms
+
+
+def _dfx_wake(ui: Ui):
+    ms = ui.style.anim_frame_ms
+    ui.request_repaint(ms)
+
+
+# ---------------------------------------------- transitions and springs ---
+
+def dfx_transition(ui: Ui, tid: int, target: int, dur_ms: int, easing: int, delay_ms: int) -> int:
+    """The value of the transition `tid` this frame: it follows `target`,
+    taking `dur_ms` (after `delay_ms`) along the curve `easing` whenever
+    the target changes. A change while it is still moving starts the new
+    transition from the value it has reached, not from the old target.
+    The first time an id is seen it is at its target. Asks for frames only
+    while moving."""
+    now = _dfx_frame(ui)
+    v = _DFX.trans(now, tid, target, dur_ms, easing, delay_ms, False, 0, False)
+    if _DFX.moving:
+        _dfx_wake(ui)
+    return v
+
+
+def dfx_transition_color(ui: Ui, tid: int, target: int, dur_ms: int, easing: int, delay_ms: int) -> int:
+    """`dfx_transition` for a 0xAARRGGBB colour."""
+    now = _dfx_frame(ui)
+    v = _DFX.trans(now, tid, target, dur_ms, easing, delay_ms, True, 0, False)
+    if _DFX.moving:
+        _dfx_wake(ui)
+    return v
+
+
+def dfx_transition_from(ui: Ui, tid: int, first: int, target: int, dur_ms: int, easing: int, delay_ms: int) -> int:
+    """`dfx_transition` that starts at `first` the first time the id is
+    seen (something that animates in when it appears)."""
+    now = _dfx_frame(ui)
+    v = _DFX.trans(now, tid, target, dur_ms, easing, delay_ms, False, first, True)
+    if _DFX.moving:
+        _dfx_wake(ui)
+    return v
+
+
+def dfx_moving() -> bool:
+    """True when the value returned by the last `dfx_transition*` /
+    `dfx_spring` call had not arrived yet."""
+    return _DFX.moving
+
+
+def dfx_spring(ui: Ui, sid: int, target: int, stiffness: int, damping: int) -> int:
+    """A damped spring pulling the value `sid` towards `target`; both in
+    16.16 of whatever unit the caller uses (DFX_ONE = 1.0: a progress, or
+    pixels x 65536). `stiffness` is the spring constant per unit mass
+    (1/s^2: 120 soft, 170 lively, 400 stiff) and `damping` the friction
+    (1/s: 26 with 170 settles without ringing, 12 overshoots and rings).
+    Integrated in fixed 4 ms steps (semi-implicit Euler), so the motion does
+    not depend on the frame rate; it snaps to the target and stops asking
+    for frames once it is within 1/1000 and nearly still."""
+    now = _dfx_frame(ui)
+    v = _DFX.spring(now, sid, target, stiffness, damping)
+    if _DFX.moving:
+        _dfx_wake(ui)
+    return v
+
+
+def dfx_clock(ui: Ui, cid: int, restart: bool) -> int:
+    """Milliseconds since the clock `cid` was first asked for, or since the
+    last call with `restart`. Asks for no frame by itself."""
+    now = _dfx_frame(ui)
+    return _DFX.clock(now, cid, restart, True)
+
+
+def dfx_since(ui: Ui, cid: int, trigger: bool) -> int:
+    """Milliseconds since `trigger` was last True for this id, or -1 if it
+    never was (one-shot effects: shake, bounce, ripple)."""
+    now = _dfx_frame(ui)
+    return _DFX.clock(now, cid, trigger, False)
+
+
+def dfx_animate(ui: Ui, cid: int, dur_ms: int, delay_ms: int, iterations: int, direction: int, fill: int) -> int:
+    """Run a keyframe-style animation on the clock `cid` (started when the
+    id is first seen): returns `dfx_anim_progress` for this frame and asks
+    for frames while it runs (always, for DFX_INFINITE)."""
+    el = dfx_clock(ui, cid, False)
+    if dfx_anim_running(el, dur_ms, delay_ms, iterations):
+        _dfx_wake(ui)
+    return dfx_anim_progress(el, dur_ms, delay_ms, iterations, direction, fill)
+
+
+# ------------------------------------------------------------ timelines ---
+#
+#     dfx_tl_begin()
+#     dfx_tl_tween(0, 0, 200 * 256, 300, DFX_OUT_CUBIC)     # track 0: slide
+#     dfx_tl_parallel()
+#     dfx_tl_tween(1, 0, DFX_ONE, 200, DFX_LINEAR)          # track 1: fade in
+#     dfx_tl_tween(2, 52429, DFX_ONE, 400, DFX_OUT_BACK)    # track 2: scale,
+#     dfx_tl_group_end()                                    #   both together
+#     tl = dfx_tl_end()                                     # build once, keep
+#     ...each frame:  t = dfx_tl_play(ui, tl, ui.anim_id(wid, 9), False)
+#                     x = dfx_tl_value(tl, 0, t, 0)
+
+def dfx_tl_begin():
+    """Start building a timeline. At the top level steps run one after
+    another (a sequence)."""
+    _DFX.tl_begin()
+
+
+def dfx_tl_sequence():
+    """Open a group whose steps run one after another."""
+    _DFX.tl_group(0)
+
+
+def dfx_tl_parallel():
+    """Open a group whose steps all start together; the group lasts as
+    long as its longest step."""
+    _DFX.tl_group(1)
+
+
+def dfx_tl_group_end():
+    """Close the group opened last."""
+    _DFX.tl_group_end()
+
+
+def dfx_tl_tween(track: int, frm: int, to: int, dur_ms: int, easing: int):
+    """A step: the value of `track` (any small number the caller chooses)
+    goes from `frm` to `to` in `dur_ms` along `easing`."""
+    _DFX.tl_add(track, frm, to, dur_ms, easing)
+
+
+def dfx_tl_wait(ms: int):
+    """A step that only takes time."""
+    _DFX.tl_wait(ms)
+
+
+def dfx_tl_end() -> int:
+    """Finish the timeline and return its handle (kept until `dfx_reset`)."""
+    return _DFX.tl_end()
+
+
+def dfx_tl_duration(tl: int) -> int:
+    """Total length of the timeline, ms."""
+    return _DFX.tl_total(tl)
+
+
+def dfx_tl_value(tl: int, track: int, t_ms: int, default: int) -> int:
+    """Value of `track` at time `t_ms`: inside a step the eased value,
+    between steps the end value of the step before, before the first step
+    its start value; `default` when the track has no step."""
+    return _DFX.tl_value(tl, track, t_ms, default, False)
+
+
+def dfx_tl_color(tl: int, track: int, t_ms: int, default: int) -> int:
+    """`dfx_tl_value` for a track of colours."""
+    return _DFX.tl_value(tl, track, t_ms, default, True)
+
+
+def dfx_tl_play(ui: Ui, tl: int, cid: int, loop: bool) -> int:
+    """The time (ms) a timeline instance `cid` has reached; it starts when
+    the id is first seen. With `loop` it wraps around for ever, otherwise it
+    stops at the end. Asks for frames while it runs."""
+    el = dfx_clock(ui, cid, False)
+    total = _DFX.tl_total(tl)
+    if total <= 0:
+        return 0
+    if loop:
+        _dfx_wake(ui)
+        return el % total
+    if el < total:
+        _dfx_wake(ui)
+        return el
+    return total
+
+
+def dfx_tl_restart(ui: Ui, cid: int):
+    """Start the timeline instance `cid` again from 0."""
+    dfx_clock(ui, cid, True)
+
+
+# ----------------------------------------------------------- transforms ---
+#
+# A transform is a draw-list state command (DUI_CMD_XFORM, dui_paint.tg):
+# everything painted between `dfx_transform_begin` and `dfx_transform_end` is
+# drawn through the matrix by the rasterizer, and every rectangle registered
+# with `ui.interact` in between is hit-tested through its inverse, so a
+# scaled button is clickable over its scaled area. Transforms nest. The
+# widget keeps its place in the layout: a transform is visual only, as in
+# CSS. See DESIGN.md 3.13 for what is exact and what is approximated.
+
+def dfx_matrix(ox: int, oy: int, tx: int, ty: int, sx: int, sy: int, rot: int, skx: int, sky: int):
+    """Build (without applying) the matrix of `dfx_transform_begin`; read it
+    with `dfx_map_x` / `dfx_map_y` / `dfx_unmap_x` / `dfx_unmap_y`."""
+    _DFX.build(ox, oy, tx, ty, sx, sy, rot, skx, sky)
+
+
+def dfx_map_x(x: int, y: int) -> int:
+    """x of the point (x, y) (24.8) under the matrix built last."""
+    return ((_DFX.ma * x + _DFX.mc * y + 32768) >> 16) + _DFX.me
+
+
+def dfx_map_y(x: int, y: int) -> int:
+    """y of the point (x, y) (24.8) under the matrix built last."""
+    return ((_DFX.mb * x + _DFX.md * y + 32768) >> 16) + _DFX.mf
+
+
+def dfx_unmap_x(x: int, y: int) -> int:
+    """x of the point that the matrix built last maps to (x, y)."""
+    return ((_DFX.ia * x + _DFX.ic * y + 32768) >> 16) + _DFX.ie
+
+
+def dfx_unmap_y(x: int, y: int) -> int:
+    """y of the point that the matrix built last maps to (x, y)."""
+    return ((_DFX.ib * x + _DFX.jd * y + 32768) >> 16) + _DFX.jf
+
+
+def _dfx_push_built(ui: Ui):
+    a = _DFX.ma
+    b = _DFX.mb
+    c = _DFX.mc
+    d = _DFX.md
+    e = _DFX.me
+    f = _DFX.mf
+    ia = _DFX.ia
+    ib = _DFX.ib
+    ic = _DFX.ic
+    jd = _DFX.jd
+    ie = _DFX.ie
+    jf = _DFX.jf
+    ui.xform_push(a, b, c, d, e, f, ia, ib, ic, jd, ie, jf)
+
+
+def dfx_transform_begin(ui: Ui, ox: int, oy: int, tx: int, ty: int, sx: int, sy: int, rot: int, skx: int, sky: int):
+    """Transform everything painted and registered until
+    `dfx_transform_end`: scale by (sx, sy) (16.16), skew by (skx, sky),
+    rotate by `rot` (24.8 degrees, clockwise) - all about the origin
+    (ox, oy) - then move by (tx, ty); origin and translation in 24.8 pixels
+    of the current space. The identity costs nothing: no command is emitted
+    and nothing is pushed."""
+    if tx == 0 and ty == 0 and sx == DFX_ONE and sy == DFX_ONE and rot == 0 and skx == 0 and sky == 0:
+        _DFX.fx_push(0)
+        return
+    if sx == 0:
+        sx = 1
+    if sy == 0:
+        sy = 1
+    _DFX.build(ox, oy, tx, ty, sx, sy, rot, skx, sky)
+    _dfx_push_built(ui)
+    _DFX.fx_push(1)
+
+
+def dfx_matrix_begin(ui: Ui, a: int, b: int, c: int, d: int, e: int, f: int):
+    """`dfx_transform_begin` with a matrix given directly:
+    x' = (a x + c y) / 65536 + e, y' = (b x + d y) / 65536 + f (e, f 24.8).
+    It must be invertible."""
+    _DFX.set_matrix(a, b, c, d, e, f)
+    _dfx_push_built(ui)
+    _DFX.fx_push(1)
+
+
+def dfx_transform_end(ui: Ui):
+    """End the transform begun last."""
+    if _DFX.fx_pop() != 0:
+        ui.xform_pop()
+
+
+def dfx_translate_begin(ui: Ui, tx: int, ty: int):
+    """Move by (tx, ty), 24.8 pixels. End with `dfx_transform_end`."""
+    dfx_transform_begin(ui, 0, 0, tx, ty, DFX_ONE, DFX_ONE, 0, 0, 0)
+
+
+def dfx_scale_begin(ui: Ui, ox: int, oy: int, s: int):
+    """Scale by `s` (16.16) about (ox, oy). End with `dfx_transform_end`."""
+    dfx_transform_begin(ui, ox, oy, 0, 0, s, s, 0, 0, 0)
+
+
+def dfx_rotate_begin(ui: Ui, ox: int, oy: int, deg: int):
+    """Rotate by `deg` (24.8 degrees, clockwise) about (ox, oy). End with
+    `dfx_transform_end`."""
+    dfx_transform_begin(ui, ox, oy, 0, 0, DFX_ONE, DFX_ONE, deg, 0, 0)
+
+
+def dfx_to_device_x(ui: Ui, x: int, y: int) -> int:
+    """Device x (24.8) of the point (x, y) of the current transformed space
+    (where on the screen a transformed widget really is)."""
+    return ((ui.xf_m[0] * x + ui.xf_m[2] * y + 32768) >> 16) + ui.xf_m[4]
+
+
+def dfx_to_device_y(ui: Ui, x: int, y: int) -> int:
+    """Device y (24.8) of the point (x, y) of the current transformed space."""
+    return ((ui.xf_m[1] * x + ui.xf_m[3] * y + 32768) >> 16) + ui.xf_m[5]
+
+
+def dfx_pointer_over(ui: Ui, x: int, y: int, w: int, h: int) -> bool:
+    """The pointer is inside the pixel rectangle (and the clip), whatever
+    widget is under it: the hover test of a container."""
+    if not ui.pointer_present:
+        return False
+    px = ui.pointer_x
+    py = ui.pointer_y
+    if px < x or py < y or px >= x + w or py >= y + h:
+        return False
+    if px < ui.clip_x or py < ui.clip_y:
+        return False
+    return px < ui.clip_x + ui.clip_w and py < ui.clip_y + ui.clip_h
+
+
+# -------------------------------------------------------------- effects ---
+
+def dfx_opacity_begin(ui: Ui):
+    """Start an opacity group: whatever is painted until `dfx_opacity_end`
+    (shapes, text, images, by any widget) comes out faded. Each command is
+    faded on its own, so overlapping translucent parts show through each
+    other (not a flattened group as CSS `opacity` gives)."""
+    at = ui.draw.size()
+    _DFX.fx_push(at)
+
+
+def dfx_opacity_end(ui: Ui, alpha: int):
+    """End the group, fading it to `alpha` (16.16; DFX_ONE = unchanged)."""
+    start = _DFX.fx_pop()
+    if alpha >= DFX_ONE:
+        return
+    if alpha < 0:
+        alpha = 0
+    end = ui.draw.size()
+    pm = (alpha * 1000 + 32768) >> 16
+    ui.draw.fade_range(start, end, pm)
+
+
+def _dfx_mix_rgb(c: int, tint: int, amount: int) -> int:
+    out = c & 0xFF000000
+    sh = 16
+    while sh >= 0:
+        v0 = (c >> sh) & 255
+        v1 = (tint >> sh) & 255
+        v = v0 + (((v1 - v0) * amount + 32768) >> 16)
+        out = out | (v << sh)
+        sh -= 8
+    return out
+
+
+def dfx_tint_range(draw: UiDrawList, start: int, end: int, tint: int, amount: int):
+    """Move the colour of every command in the offsets start .. end of
+    `draw.cmds` (and the stops of their gradients) towards the RGB of
+    `tint` by `amount` (16.16); alphas are kept."""
+    done: list[int] = []
+    ne = len(draw.ext)
+    i = start
+    while i + DUI_CMD_STRIDE <= end:
+        kind = draw.cmds[i]
+        if kind != DUI_CMD_CLIP and kind != DUI_CMD_XFORM:
+            g = 0
+            if kind == DUI_CMD_RRECT or kind == DUI_CMD_RRECT_STROKE or kind == DUI_CMD_ELLIPSE:
+                g = draw.cmds[i + 7]
+            if g > 0 and g + 6 <= ne:
+                seen = False
+                for d in done:
+                    if d == g:
+                        seen = True
+                if not seen:
+                    done.append(g)
+                    n = draw.ext[g + 5]
+                    k = 0
+                    while k < n and g + 7 + 2 * k < ne:
+                        o = g + 7 + 2 * k
+                        draw.ext[o] = _dfx_mix_rgb(draw.ext[o], tint, amount)
+                        k += 1
+            else:
+                draw.cmds[i + 5] = _dfx_mix_rgb(draw.cmds[i + 5], tint, amount)
+        i += DUI_CMD_STRIDE
+
+
+def dfx_colorize_begin(ui: Ui):
+    """Start a colourise group (see `dfx_colorize_end`)."""
+    at = ui.draw.size()
+    _DFX.fx_push(at)
+
+
+def dfx_colorize_end(ui: Ui, tint: int, amount: int):
+    """End the group: everything painted inside is moved towards the colour
+    `tint` by `amount` (16.16; DFX_ONE = flat `tint`, shapes keep their
+    alpha). Pictures are tinted through their tint colour."""
+    start = _DFX.fx_pop()
+    if amount <= 0:
+        return
+    if amount > DFX_ONE:
+        amount = DFX_ONE
+    end = ui.draw.size()
+    dfx_tint_range(ui.draw, start, end, tint, amount)
+
+
+def dfx_drop_shadow(ui: Ui, x: int, y: int, w: int, h: int, r: int, dx: int, dy: int, blur: int, color: int):
+    """A soft shadow of the rounded box (x, y, w, h, r), 24.8, moved by
+    (dx, dy) and blurred by `blur`: paint it before the item. The shadow is
+    that of the item's box, not of the pixels it paints."""
+    ui.paint_shadow1(x, y, w, h, r, dx, dy, blur, 0, color, False)
+
+
+def dfx_glow(ui: Ui, x: int, y: int, w: int, h: int, r: int, size: int, color: int):
+    """A glow of `size` (24.8) around the rounded box: two unshifted
+    shadow layers, a wide soft one and a tight bright one."""
+    ui.paint_shadow1(x, y, w, h, r, 0, 0, size, size // 4, color, False)
+    ui.paint_shadow1(x, y, w, h, r, 0, 0, size // 3, 0, color, False)
+
+
+# -------------------------------------------------------- ready motions ---
+
+def dfx_press_begin(ui: Ui, wid: int, x: int, y: int, w: int, h: int, scale: int):
+    """Press-scale: the item in the pixel rectangle shrinks to `scale`
+    (16.16, e.g. 62259 = 95 %) about its centre while widget `wid` is held
+    down, and springs back when released. Call it BEFORE `ui.interact`, end
+    with `dfx_press_end`."""
+    tgt = DFX_ONE
+    if ui.active_id == wid and ui.pointer_down:
+        tgt = scale
+    tid = dui_hash_int(wid, 0x505253)
+    s = dfx_transition(ui, tid, tgt, 110, DFX_OUT_CUBIC, 0)
+    dfx_transform_begin(ui, (2 * x + w) * 128, (2 * y + h) * 128, 0, 0, s, s, 0, 0, 0)
+
+
+def dfx_press_end(ui: Ui):
+    """End `dfx_press_begin`."""
+    dfx_transform_end(ui)
+
+
+def dfx_lift_begin(ui: Ui, lid: int, raised: bool, lift: int) -> int:
+    """Hover-lift: while `raised` the content moves up by `lift` (24.8
+    pixels), eased over 160 ms both ways. Returns the progress (16.16) so the
+    caller can grow a shadow with it. End with `dfx_lift_end`."""
+    tgt = 0
+    if raised:
+        tgt = DFX_ONE
+    tid = dui_hash_int(lid, 0x4C4654)
+    p = dfx_transition(ui, tid, tgt, 160, DFX_OUT_CUBIC, 0)
+    dfx_transform_begin(ui, 0, 0, 0, 0 - ((lift * p) >> 16), DFX_ONE, DFX_ONE, 0, 0, 0)
+    return p
+
+
+def dfx_lift_end(ui: Ui):
+    """End `dfx_lift_begin`."""
+    dfx_transform_end(ui)
+
+
+def dfx_pulse_begin(ui: Ui, cx: int, cy: int, period_ms: int, amount: int):
+    """Pulse: scale between 1 and 1 + `amount` (16.16) about (cx, cy)
+    (24.8) along a sine, once per `period_ms`, for as long as it is called
+    (it always asks for the next frame). End with `dfx_pulse_end`."""
+    if period_ms < 1:
+        period_ms = 1
+    ph = ((ui.time_ms % period_ms) * DFX_ONE) // period_ms
+    k = (DFX_ONE - dfx_cos(ph)) >> 1
+    s = DFX_ONE + ((amount * k) >> 16)
+    _dfx_wake(ui)
+    dfx_transform_begin(ui, cx, cy, 0, 0, s, s, 0, 0, 0)
+
+
+def dfx_pulse_end(ui: Ui):
+    """End `dfx_pulse_begin`."""
+    dfx_transform_end(ui)
+
+
+def dfx_shake_offset(ui: Ui, sid: int, trigger: bool, amp: int, dur_ms: int) -> int:
+    """Shake: the horizontal offset (24.8) of three damped swings of
+    amplitude `amp` lasting `dur_ms`, started whenever `trigger` is True
+    (a rejected input). 0 at rest."""
+    el = dfx_since(ui, dui_hash_int(sid, 0x53484B), trigger)
+    if el < 0 or el >= dur_ms or dur_ms <= 0:
+        return 0
+    _dfx_wake(ui)
+    p = (el * DFX_ONE) // dur_ms
+    s = dfx_sin(3 * p)
+    return (((amp * s) >> 16) * (DFX_ONE - p)) >> 16
+
+
+def dfx_shake_begin(ui: Ui, sid: int, trigger: bool, amp: int, dur_ms: int):
+    """`dfx_shake_offset` applied as a translation. End with
+    `dfx_transform_end`."""
+    dx = dfx_shake_offset(ui, sid, trigger, amp, dur_ms)
+    dfx_transform_begin(ui, 0, 0, dx, 0, DFX_ONE, DFX_ONE, 0, 0, 0)
+
+
+def dfx_bounce_offset(ui: Ui, bid: int, trigger: bool, amp: int, dur_ms: int) -> int:
+    """Bounce: the vertical offset (24.8, negative = up) of a hop of height
+    `amp` that lands and bounces three times, lasting `dur_ms`, started
+    whenever `trigger` is True. 0 at rest."""
+    el = dfx_since(ui, dui_hash_int(bid, 0x424E43), trigger)
+    if el < 0 or el >= dur_ms or dur_ms <= 0:
+        return 0
+    _dfx_wake(ui)
+    p = (el * DFX_ONE) // dur_ms
+    if p < 16384:
+        return 0 - ((amp * dfx_ease(DFX_OUT_QUAD, p * 4)) >> 16)
+    e = dfx_ease(DFX_OUT_BOUNCE, ((p - 16384) * 4) // 3)
+    return 0 - ((amp * (DFX_ONE - e)) >> 16)
+
+
+def dfx_bounce_begin(ui: Ui, bid: int, trigger: bool, amp: int, dur_ms: int):
+    """`dfx_bounce_offset` applied as a translation. End with
+    `dfx_transform_end`."""
+    dy = dfx_bounce_offset(ui, bid, trigger, amp, dur_ms)
+    dfx_transform_begin(ui, 0, 0, 0, dy, DFX_ONE, DFX_ONE, 0, 0, 0)
+
+
+def dfx_presence(ui: Ui, pid: int, shown: bool, dur_ms: int) -> int:
+    """Progress (16.16) of something appearing (towards DFX_ONE while
+    `shown`) or disappearing (towards 0), eased out; it starts at 0 the
+    first time the id is seen, so a new thing animates in."""
+    tgt = 0
+    if shown:
+        tgt = DFX_ONE
+    return dfx_transition_from(ui, dui_hash_int(pid, 0x505245), 0, tgt, dur_ms, DFX_OUT_CUBIC, 0)
+
+
+def dfx_enter_begin(ui: Ui, pid: int, shown: bool, how: int, x: int, y: int, w: int, h: int, dist: int, dur_ms: int) -> bool:
+    """Fade / slide / scale something in while `shown` and out again when
+    it no longer is. `how` is a set of DFX_ENTER_* bits; (x, y, w, h) is its
+    pixel rectangle (the centre of the scale) and `dist` the slide distance
+    in pixels. Returns False when it is completely gone: then paint nothing
+    and do NOT call `dfx_enter_end`. Otherwise paint the content and call
+    `dfx_enter_end`."""
+    p = dfx_presence(ui, pid, shown, dur_ms)
+    if p <= 0 and not shown:
+        return False
+    tx = 0
+    ty = 0
+    s = DFX_ONE
+    rest = DFX_ONE - p
+    if (how & DFX_ENTER_SLIDE_X) != 0:
+        tx = (dist * 256 * rest) >> 16
+    if (how & DFX_ENTER_SLIDE_Y) != 0:
+        ty = (dist * 256 * rest) >> 16
+    if (how & DFX_ENTER_SCALE) != 0:
+        s = DFX_ONE - rest // 10
+    dfx_transform_begin(ui, (2 * x + w) * 128, (2 * y + h) * 128, tx, ty, s, s, 0, 0, 0)
+    al = DFX_ONE
+    if (how & DFX_ENTER_FADE) != 0:
+        al = p
+    dfx_opacity_begin(ui)
+    _DFX.fx_push(al)
+    return True
+
+
+def dfx_enter_end(ui: Ui):
+    """End `dfx_enter_begin` (only when it returned True)."""
+    al = _DFX.fx_pop()
+    dfx_opacity_end(ui, al)
+    dfx_transform_end(ui)
+
+
+def dfx_shimmer(ui: Ui, x: int, y: int, w: int, h: int, r: int, base: int, shine: int, period_ms: int):
+    """Skeleton placeholder: the rounded box (24.8) in the colour `base`
+    with a band of `shine` sweeping across it once per `period_ms`. Always
+    asks for the next frame."""
+    if period_ms < 1:
+        period_ms = 1
+    ui.paint_rrect(x, y, w, h, r, base)
+    ph = ((ui.time_ms % period_ms) * DFX_ONE) // period_ms
+    bw = w // 2 + 256
+    gx = x - bw + (((w + bw) * ph) >> 16)
+    pos: list[int] = [0, 32768, 65536]
+    clear = shine & 0xFFFFFF
+    cols: list[int] = [clear, shine, clear]
+    g = ui.draw.gradient_stops(gx, y, bw, h, 23040, pos, cols)
+    ui.draw.rrect(x, y, w, h, r, r, r, r, 0xFFFFFFFF, g)
+    _dfx_wake(ui)
+
+
+def _dfx_clip_poly(xs: list[int], ys: list[int], ax: int, ay: int, bx: int, by: int, ox: list[int], oy: list[int]):
+    """Sutherland-Hodgman: the part of the polygon (xs, ys) on the inner
+    side of the directed edge a -> b (clockwise clip polygon, y down),
+    appended to (ox, oy)."""
+    n = len(xs)
+    if n == 0:
+        return
+    ex = bx - ax
+    ey = by - ay
+    sx = xs[n - 1]
+    sy = ys[n - 1]
+    ss = ex * (sy - ay) - ey * (sx - ax)
+    i = 0
+    while i < n:
+        px = xs[i]
+        py = ys[i]
+        ps = ex * (py - ay) - ey * (px - ax)
+        if (ps >= 0) != (ss >= 0):
+            den = ss - ps
+            ox.append(sx + ((px - sx) * ss) // den)
+            oy.append(sy + ((py - sy) * ss) // den)
+        if ps >= 0:
+            ox.append(px)
+            oy.append(py)
+        sx = px
+        sy = py
+        ss = ps
+        i += 1
+
+
+def dfx_clipped_circle(ui: Ui, cx: int, cy: int, rad: int, x: int, y: int, w: int, h: int, r: int, color: int):
+    """A filled circle (centre and radius 24.8) clipped to the rounded box
+    (x, y, w, h, r), anti-aliased on both outlines: the circle is flattened
+    and cut against the flattened box."""
+    if rad <= 0 or w <= 0 or h <= 0:
+        return
+    if 2 * r > w:
+        r = w // 2
+    if 2 * r > h:
+        r = h // 2
+    xs: list[int] = []
+    ys: list[int] = []
+    n = 40
+    k = 0
+    while k < n:
+        a = (k * DFX_ONE) // n
+        xs.append(cx + ((rad * dfx_cos(a)) >> 16))
+        ys.append(cy + ((rad * dfx_sin(a)) >> 16))
+        k += 1
+    # The box, clockwise from the left end of the top edge.
+    bx: list[int] = []
+    by: list[int] = []
+    q = 0
+    while q < 4:
+        ccx = x + r
+        ccy = y + r
+        if q == 1 or q == 2:
+            ccx = x + w - r
+        if q >= 2:
+            ccy = y + h - r
+        if r <= 0:
+            bx.append(ccx)
+            by.append(ccy)
+        else:
+            j = 0
+            while j <= 5:
+                a = ((q + 2) * 16384 + (j * 16384) // 5) & 65535
+                bx.append(ccx + ((r * dfx_cos(a)) >> 16))
+                by.append(ccy + ((r * dfx_sin(a)) >> 16))
+                j += 1
+        q += 1
+    m = len(bx)
+    i = 0
+    while i < m and len(xs) > 0:
+        j = i + 1
+        if j == m:
+            j = 0
+        if bx[i] != bx[j] or by[i] != by[j]:
+            nx: list[int] = []
+            ny: list[int] = []
+            _dfx_clip_poly(xs, ys, bx[i], by[i], bx[j], by[j], nx, ny)
+            xs = nx
+            ys = ny
+        i += 1
+    if len(xs) >= 3:
+        ui.paint_polygon(xs, ys, color)
+
+
+def dfx_ripple(ui: Ui, wid: int, x: int, y: int, w: int, h: int, r: int, color: int, dur_ms: int):
+    """Ripple: a disc of `color` grows from the point where widget `wid`
+    was pressed until it covers the rounded box (pixel rectangle, radius in
+    pixels) and fades out, in `dur_ms`. Call it AFTER `ui.interact` for the
+    widget (it reads `ui.last`), on top of the widget's background."""
+    rid = dui_hash_int(wid, 0x52504C)
+    began = ui.last.press_began
+    el = dfx_since(ui, rid, began)
+    if began:
+        _DFX.set_ab(_DFX.cursor - _DFX_ROW, ui.last.rel_x, ui.last.rel_y)
+    if el < 0 or el >= dur_ms or dur_ms <= 0:
+        return
+    _dfx_wake(ui)
+    px = _DFX.row_b(rid)
+    py = _DFX.row_c(rid)
+    # Far enough to cover the farthest corner.
+    fx = px
+    if w - px > fx:
+        fx = w - px
+    fy = py
+    if h - py > fy:
+        fy = h - py
+    far = dui_paint_isqrt((fx * fx + fy * fy) * 65536)
+    p = (el * DFX_ONE) // dur_ms
+    e = dfx_ease(DFX_OUT_CUBIC, p)
+    rad = (far * e) >> 16
+    al = (color >> 24) & 255
+    if p > DFX_HALF:
+        al = (al * (DFX_ONE - p) * 2) >> 16
+    col = (color & 0xFFFFFF) | (al << 24)
+    dfx_clipped_circle(ui, (x + px) * 256 + 128, (y + py) * 256 + 128, rad, x * 256, y * 256, w * 256, h * 256, r * 256, col)

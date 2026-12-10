@@ -1,0 +1,281 @@
+# compiler/tests/win_test_ffi_tcp_loopback.tg  (ONO-SELFHOST-SOCKETS)
+#
+# A minimal self-hosted TCP socket wrapper (`rt_tcp_connect`, `rt_tcp_send`, `rt_tcp_recv`,
+# `rt_tcp_close`, plus `rt_tcp_listen`/`rt_tcp_accept`/`rt_tcp_local_port` for this test) over
+# Winsock (ws2_32.dll), and a test that exercises it end to end without any external network:
+# this process is both the client and the server, talking to itself over 127.0.0.1. Nothing
+# printed depends on timing, process id, or the actual ephemeral port chosen, so the output is
+# the same on every run (checked by check_determinism.ps1/L9).
+#
+# Named `win_test_ffi_*` (like win_test_ffi_kernel32.tg, win_test_ffi_narrow_args.tg) so that
+# check_interp.ps1's existing `win_test_ffi_*` skip rule applies: the self-hosted compiler's own
+# interpreter (compiler/interp/mir_interp.tg) does not run `@extern` calls, exactly as it
+# does not for the existing kernel32 FFI tests.
+#
+# FFI convention, matching compiler/rt/fs.tg exactly: the raw socket syscalls themselves
+# (WSAStartup/socket/connect/bind/listen/accept/send/recv/getsockname/closesocket/
+# WSAGetLastError) are the only `@extern` boundary. Everything else -- the sockaddr_in layout,
+# dotted-decimal IPv4 parsing, buffering -- is plain Tigr. Buffers use the `list[u8]`/
+# `bytearray` rules of docs/ffi.md ("Buffers and out-parameters", "Byte buffers") instead of
+# `mem.alloc`: nothing here needs to outlive a single call, so a bounds-checked list is simpler
+# and safer than raw memory.
+#
+# Scope (deliberately minimal): dotted-decimal IPv4 addresses only, no DNS/getaddrinfo (not
+# needed for the loopback test, and real self-hosted DNS is a separate, larger task). This is
+# the first self-hosted (zero-Rust) networking primitive in the project; the Rust-hosted `net`
+# module (crates/tigr_eval, ureq/tokio-backed) remains oracle-only and is untouched.
+#
+# `@extern` functions only exist in native builds (docs/ffi.md): plain `tigr build`, the
+# Rust-hosted `tigr dev self-host-compile` bridge, and the zero-Rust native back end exercised
+# by win_native_driver.tg all support it; never under the Rust-hosted evaluator (`tigr run`).
+# Unlike fs.tg/random.tg/time.tg this file uses ordinary `raise` for its error path instead of
+# the `__rt_trap` primitive, deliberately: `__rt_trap` (and the other `__rt_*` primitives) are
+# restricted by pipeline_v2.tg's TypeChecker to files loaded through its own `require_rt`
+# mechanism (named `__rt_<feature>`, found via `rt/<feature>.tg`), so a module has to be wired
+# into the self-hosted compiler's own module dispatch (`stdmod_pick`, alongside json/random/
+# time/fs/re) before it may use them. Plain `raise RuntimeError(...)` needs no such wiring and
+# works identically under every path above, which keeps this task's change small. This file is
+# self-contained (no cross-file import of a shared rt module) because the test harness's module
+# search path (compiler/pipeline, compiler/native, the new-repos libraries) does not
+# include compiler/rt, and because an unused rt file fails check_ownership.ps1's "every rt
+# file is loaded by some program" check (an early version of this change added
+# compiler/rt/net_tcp.tg as a reusable mirror of this wrapper; it was removed for exactly
+# that reason). Wiring a `net`/`socket` module into the self-hosted compiler's own module
+# dispatch (`stdmod_pick`, alongside fs/random/time) is deliberately left for a follow-up task,
+# to keep this change's blast radius on the self-hosting fixed point small.
+
+# ---------------------------------------------------------------------------
+# The wrapper: rt_tcp_connect / rt_tcp_send / rt_tcp_recv / rt_tcp_close, plus
+# rt_tcp_listen / rt_tcp_accept / rt_tcp_local_port for the test below.
+# ---------------------------------------------------------------------------
+
+@extern("C", dll="ws2_32.dll")
+def WSAStartup(version_requested: u16, data: list[u8]) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def WSAGetLastError() -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def socket(family: i32, kind: i32, protocol: i32) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def closesocket(sock: int) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def connect(sock: int, addr: list[u8], addrlen: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def bind(sock: int, addr: list[u8], addrlen: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def listen(sock: int, backlog: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def accept(sock: int, addr: int, addrlen: int) -> int:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def getsockname(sock: int, addr: list[u8], namelen: list[i32]) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def send(sock: int, buf: list[u8], length: i32, flags: i32) -> i32:
+    pass
+
+@extern("C", dll="ws2_32.dll")
+def recv(sock: int, buf: list[u8], length: i32, flags: i32) -> i32:
+    pass
+
+rt_tcp_started: list[int] = [0]
+
+def rt_tcp_fail(call: str, code: int) -> None:
+    raise RuntimeError("tcp." + call + " failed: winsock error " + str(code))
+
+def rt_tcp_ensure_started() -> None:
+    """Start Winsock once per process. WSAStartup is reference-counted by the OS; this
+    process never balances it with WSACleanup, since sockets are needed for the whole
+    process lifetime and the OS tears everything down at exit regardless."""
+    if rt_tcp_started[0] == 0:
+        data: bytearray = bytearray(512)
+        code: int = int(WSAStartup(u16(0x0202), data))
+        if code != 0:
+            rt_tcp_fail("startup", code)
+        rt_tcp_started[0] = 1
+
+def rt_tcp_parse_ipv4(host: str) -> list[int]:
+    """[a, b, c, d] for a dotted-decimal IPv4 address, or an empty list when `host` is not
+    one. No DNS lookup is attempted -- only literal IPv4 addresses are supported."""
+    parts: list[str] = host.split(".")
+    if len(parts) != 4:
+        return []
+    out: list[int] = []
+    i: int = 0
+    while i < 4:
+        p: str = parts[i]
+        if len(p) == 0 or len(p) > 3:
+            return []
+        j: int = 0
+        v: int = 0
+        while j < len(p):
+            c: str = p[j]
+            if c < "0" or c > "9":
+                return []
+            v = v * 10 + (ord(c) - ord("0"))
+            j += 1
+        if v > 255:
+            return []
+        out.append(v)
+        i += 1
+    return out
+
+def rt_tcp_sockaddr(octets: list[int], port: int) -> bytearray:
+    """A sockaddr_in (16 bytes): address family in host byte order, port and IPv4 address in
+    network byte order, 8 bytes of zero padding."""
+    addr: bytearray = bytearray(16)
+    addr.write_u16_le(0, 2)  # AF_INET
+    addr.write_u16_be(2, port)
+    a: int = (octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]
+    addr.write_u32_be(4, a)
+    return addr
+
+def rt_tcp_connect(host: str, port: int) -> int:
+    """A new TCP socket connected to host:port (dotted-decimal IPv4 only). Traps on failure."""
+    rt_tcp_ensure_started()
+    octets: list[int] = rt_tcp_parse_ipv4(host)
+    if len(octets) != 4:
+        raise ValueError("tcp.connect: '" + host + "' is not a dotted-decimal IPv4 address")
+    sock: int = socket(i32(2), i32(1), i32(6))  # AF_INET, SOCK_STREAM, IPPROTO_TCP
+    if sock == -1:
+        rt_tcp_fail("connect", int(WSAGetLastError()))
+    addr: bytearray = rt_tcp_sockaddr(octets, port)
+    ok: int = int(connect(sock, addr, i32(len(addr))))
+    if ok == -1:
+        code: int = int(WSAGetLastError())
+        closesocket(sock)
+        rt_tcp_fail("connect", code)
+    return sock
+
+def rt_tcp_listen(host: str, port: int, backlog: int) -> int:
+    """A new listening TCP socket bound to host:port (port 0 picks an ephemeral port)."""
+    rt_tcp_ensure_started()
+    octets: list[int] = rt_tcp_parse_ipv4(host)
+    if len(octets) != 4:
+        raise ValueError("tcp.listen: '" + host + "' is not a dotted-decimal IPv4 address")
+    sock: int = socket(i32(2), i32(1), i32(6))
+    if sock == -1:
+        rt_tcp_fail("listen", int(WSAGetLastError()))
+    addr: bytearray = rt_tcp_sockaddr(octets, port)
+    bound: int = int(bind(sock, addr, i32(len(addr))))
+    if bound == -1:
+        code: int = int(WSAGetLastError())
+        closesocket(sock)
+        rt_tcp_fail("listen", code)
+    started: int = int(listen(sock, i32(backlog)))
+    if started == -1:
+        code2: int = int(WSAGetLastError())
+        closesocket(sock)
+        rt_tcp_fail("listen", code2)
+    return sock
+
+def rt_tcp_local_port(sock: int) -> int:
+    """The port a listening socket was actually bound to (for port 0 -> ephemeral)."""
+    addr: bytearray = bytearray(16)
+    namelen: list[i32] = [i32(16)]
+    ok: int = int(getsockname(sock, addr, namelen))
+    if ok == -1:
+        rt_tcp_fail("local_port", int(WSAGetLastError()))
+    return addr.read_u16_be(2)
+
+def rt_tcp_accept(sock: int) -> int:
+    """A new socket for the next inbound connection on a listening socket."""
+    client: int = accept(sock, 0, 0)
+    if client == -1:
+        rt_tcp_fail("accept", int(WSAGetLastError()))
+    return client
+
+def rt_tcp_send(sock: int, data: list[u8]) -> int:
+    """Send bytes. Returns the number actually sent, which may be less than len(data); a
+    caller that needs a full send must loop (this wrapper does not loop for you)."""
+    if len(data) == 0:
+        return 0
+    sent: int = int(send(sock, data, i32(len(data)), i32(0)))
+    if sent == -1:
+        rt_tcp_fail("send", int(WSAGetLastError()))
+    return sent
+
+def rt_tcp_recv(sock: int, maxlen: int) -> list[u8]:
+    """Up to `maxlen` bytes (fewer if less is available right now; empty on a clean peer
+    close)."""
+    buf: bytearray = bytearray(maxlen)
+    n: int = int(recv(sock, buf, i32(maxlen), i32(0)))
+    if n == -1:
+        rt_tcp_fail("recv", int(WSAGetLastError()))
+    return buf[0:n]
+
+def rt_tcp_close(sock: int) -> None:
+    ok: int = int(closesocket(sock))
+    if ok == -1:
+        rt_tcp_fail("close", int(WSAGetLastError()))
+
+def rt_tcp_send_str(sock: int, text: str) -> int:
+    """Send the UTF-8 bytes of `text` (the NUL `encode_utf8z()` appends is not sent)."""
+    data: list[u8] = text.encode_utf8z()
+    payload: list[u8] = data[0:len(data) - 1]
+    return rt_tcp_send(sock, payload)
+
+def rt_tcp_recv_str(sock: int, maxlen: int) -> str:
+    data: list[u8] = rt_tcp_recv(sock, maxlen)
+    return data.decode_utf8()
+
+# ---------------------------------------------------------------------------
+# The test: this process is its own loopback peer. A TCP connect to a socket
+# this same process is already listening on completes (the three-way
+# handshake finishes into the listen backlog) before `accept` is ever called,
+# so no second thread or process is needed for a deterministic exchange.
+# ---------------------------------------------------------------------------
+
+def loopback_echo() -> None:
+    print("loopback_echo")
+    listener: int = rt_tcp_listen("127.0.0.1", 0, 1)
+    port: int = rt_tcp_local_port(listener)
+    print(port > 0 and port < 65536)
+
+    client: int = rt_tcp_connect("127.0.0.1", port)
+    server: int = rt_tcp_accept(listener)
+
+    sent1: int = rt_tcp_send_str(client, "ping")
+    print(sent1)
+    got1: str = rt_tcp_recv_str(server, 64)
+    print(got1)
+    print(got1 == "ping")
+
+    sent2: int = rt_tcp_send_str(server, "pong")
+    print(sent2)
+    got2: str = rt_tcp_recv_str(client, 64)
+    print(got2)
+    print(got2 == "pong")
+
+    # A multi-byte payload through the raw list[u8] API (not just the str convenience).
+    payload: bytearray = bytearray(3)
+    payload[0] = 1
+    payload[1] = 2
+    payload[2] = 255
+    sent3: int = rt_tcp_send(client, payload)
+    print(sent3)
+    got3: list[u8] = rt_tcp_recv(server, 16)
+    print(len(got3))
+    print(int(got3[0]), int(got3[1]), int(got3[2]))
+
+    rt_tcp_close(client)
+    rt_tcp_close(server)
+    rt_tcp_close(listener)
+
+loopback_echo()
+print("done")

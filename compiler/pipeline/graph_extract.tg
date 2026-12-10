@@ -1,0 +1,662 @@
+"""daomai graph - extraction pass skeleton (DAOMAI-GRAPH-1).
+
+Design: `planning/design/daomai-graph-design-2026-12-06.md` (control repo). `daomai graph` is
+a self-hosted code-relationship graph tool, part of the future `daomai` tooling ecosystem; the
+language itself stays Tigr (ADR-0001: no `daomai`/`onomi`/`dml` identifiers inside the compiler
+proper - this file lives under `compiler/pipeline/` and is named for the *feature*, matching
+`daomaiui`'s own precedent of naming a feature module after the product it serves).
+
+DAOMAI-GRAPH-1 built the extraction-pass *skeleton* plus the six of twelve relations that
+were genuinely new work (the design doc's section 3/7): `CALLS` (direct calls only - no
+virtual-dispatch/MRO resolution yet), `REFERENCES`, `IMPORTS`, `READS`, `WRITES`, `RETURNS`
+(`extract_imports`/`walk_expr`/`write_target`/`walk_stmt`/`extract_function_body` below).
+DAOMAI-GRAPH-3 added the other six - `TYPE_OF`, `INHERITS`, `ALLOCATES`, `DEALLOCATES`,
+`BORROWS`, `MOVES` (`extract_types`/`extract_inherits`/`extract_ownership` below) - as direct
+transcodes of tables `TypeInfo`/`OwnershipChecker` already compute as a side effect of
+type-checking/ownership-checking: no new AST walk for any of them (see each function's own
+docstring for exactly which table(s) it reads). `extract_inherits` is folded into
+`extract_module`'s own walk (called once, whole-program); the other two are independently
+callable per-function passes, not wired into `extract_module` - see its docstring for why.
+
+Hook point (design doc section 1): this extraction pass is meant to run right after
+`OwnershipChecker.check()` returns 0 (a clean compile), on the same `Ast` + `TypeInfo` that
+pass already has in hand. This file only needs `Ast` + `TypeInfo` (not `OwnershipChecker`
+itself) because none of its six relations touch ownership state - wiring it into `tigrc.tg`'s
+driver behind a `daomai graph` subcommand is DAOMAI-GRAPH-5's job, not this one.
+
+Output format (this task): a deterministic, greppable debug TEXT dump - reusing the
+`OwnershipChecker.dump_text` idiom (a derived-table-to-text exporter over a checker's own
+result tables) rather than a new serialization format. The compact binary store
+(`nodes.bin`/`edges.bin`/`strings.bin`) is DAOMAI-GRAPH-2's job; this format exists only to
+unblock the fixture tests below before that lands, and is not meant to be a stable artifact.
+
+One line per edge:
+
+    <RELATION> <src_kind>:<src_name> -> <dst_kind>:<dst_name> @<line>
+
+Scope deliberately left out of this skeleton (not a spec ambiguity, just the MVP cut the design
+doc names in section 8 - a later task, not this one, should extend it):
+  - `CALLS`/attribute-read resolution only walks a class's own `class_parent` chain (single
+    inheritance), not the full C3 MRO (`TypeInfo.mro_flat`) - fine for the non-multiple-
+    inheritance common case, under-resolves a multiple-inheritance method call to a REFERENCES-
+    less silence (no edge) rather than a wrong edge.
+  - statement kinds not yet walked: `N_TRY`/`N_EXCEPT`/`N_FINALLY`/`N_RAISE`/`N_ASSERT`/
+    `N_WITH`/`N_MATCH`/`N_CASE`/`N_DEL`/`N_GLOBAL`/`N_NONLOCAL`/comprehensions
+    (`N_LISTCOMP`/`N_DICTCOMP`)/`N_LAMBDA` bodies. A function containing only these produces no
+    edges from them (silently incomplete, not wrong) - the same bucket as the design doc's own
+    "defer" list (section 8) for anything past the structural MVP.
+"""
+
+from pipeline_v2 import Ast, TypeInfo
+from pipeline_v2 import N_MODULE, N_FUNCDEF, N_CLASSDEF, N_IMPORT, N_FROM_IMPORT
+from pipeline_v2 import N_NAME, N_ATTR, N_CALL, N_ASSIGN, N_AUGASSIGN, N_ANNASSIGN, N_RETURN
+from pipeline_v2 import N_IF, N_ELIF, N_ELSE, N_WHILE, N_FOR, N_EXPR, N_PASS, N_BREAK, N_CONTINUE
+from pipeline_v2 import N_BINOP, N_BOOLOP, N_COMPARE, N_UNARYOP, N_SUBSCRIPT, N_SLICE
+from pipeline_v2 import N_LIST, N_DICT, N_IFEXP, N_KWARG, N_TUPLE, N_FORMAT, N_STARRED
+from pipeline_v2 import TK_CLASS
+from pipeline_v2 import int_to_str
+from ownership import OwnershipChecker
+
+# --- the 12 relations (design doc section 3); DAOMAI-GRAPH-1 filled the first 6, this task
+# (DAOMAI-GRAPH-3) adds the other 6, all direct transcodes of TypeInfo/OwnershipChecker
+# tables - no new AST walk for any of them. ---
+REL_CALLS: str = "CALLS"
+REL_REFERENCES: str = "REFERENCES"
+REL_IMPORTS: str = "IMPORTS"
+REL_READS: str = "READS"
+REL_WRITES: str = "WRITES"
+REL_RETURNS: str = "RETURNS"
+REL_TYPE_OF: str = "TYPE_OF"
+REL_INHERITS: str = "INHERITS"
+REL_ALLOCATES: str = "ALLOCATES"
+REL_DEALLOCATES: str = "DEALLOCATES"
+REL_BORROWS: str = "BORROWS"
+REL_MOVES: str = "MOVES"
+
+# --- node kinds (design doc section 3); DAOMAI-GRAPH-1 produced the first 5, this task adds
+# NK_ALLOC_SITE (the destination of an ALLOCATES edge). ---
+NK_MODULE: str = "MODULE"
+NK_FUNCTION: str = "FUNCTION"
+NK_CLASS: str = "CLASS"
+NK_VARIABLE: str = "VARIABLE"
+NK_TYPE: str = "TYPE"
+NK_ALLOC_SITE: str = "ALLOC_SITE"
+
+class GraphEdge:
+    """One extracted relation edge: `(src_kind, src_name) -REL-> (dst_kind, dst_name)`,
+    with the source line of the AST node the edge was read off."""
+
+    rel: str
+    src_kind: str
+    src_name: str
+    dst_kind: str
+    dst_name: str
+    line: int
+
+    def __init__(self, rel: str, src_kind: str, src_name: str, dst_kind: str, dst_name: str, line: int) -> None:
+        self.rel = rel
+        self.src_kind = src_kind
+        self.src_name = src_name
+        self.dst_kind = dst_kind
+        self.dst_name = dst_name
+        self.line = line
+
+    def text(self) -> str:
+        return self.rel + " " + self.src_kind + ":" + self.src_name + " -> " + self.dst_kind + ":" + self.dst_name + " @" + int_to_str(self.line)
+
+class GraphWriter:
+    """Collects the edges extracted from one module. Mirrors `OwnershipChecker`'s own
+    table-of-parallel-facts style (a flat list the extractor appends to), not a
+    boxed-object-per-node model - matching this codebase's existing performance idiom, and
+    the DAOMAI-GRAPH-2 binary store this will eventually feed (`edges.bin`)."""
+
+    module_name: str
+    edges: list[GraphEdge]
+
+    def __init__(self, module_name: str) -> None:
+        self.module_name = module_name
+        self.edges = []
+
+    def add_edge(self, rel: str, src_kind: str, src_name: str, dst_kind: str, dst_name: str, line: int) -> None:
+        self.edges.append(GraphEdge(rel, src_kind, src_name, dst_kind, dst_name, line))
+
+    def dump_text(self) -> str:
+        """The debug text dump (DAOMAI-GRAPH-1's stand-in for the binary store), one edge
+        per line, in extraction order (deterministic: a single sequential AST walk)."""
+        out: str = ""
+        for edge in self.edges:
+            out = out + edge.text() + "\n"
+        return out
+
+# ---------------------------------------------------------------------------
+# Naming helpers
+# ---------------------------------------------------------------------------
+
+def fn_display_name(info: TypeInfo, fi: int) -> str:
+    """The graph-facing name of function `fi` (already `Class.method`-dotted by the
+    checker for methods, `<module>` for the module level - `TypeInfo.fn_name` as is)."""
+    return info.fn_name[fi]
+
+def var_display_name(info: TypeInfo, vi: int) -> str:
+    """The graph-facing name of variable `vi`: `<owning-function>.<name>`, so the same
+    local name in two different functions is two distinct graph nodes."""
+    return info.fn_name[info.var_fn[vi]] + "." + info.var_name[vi]
+
+def field_display_name(cls_name: str, field: str) -> str:
+    """The graph-facing name of a field read/written through an attribute: `Class.field`,
+    the same `Class.member` convention `method_fn_name` already uses for methods."""
+    return cls_name + "." + field
+
+def receiver_class_name(ast: Ast, info: TypeInfo, node: int) -> str:
+    """The class name of the static type of expression `node`, or "" when it is not a
+    class-typed expression (unknown, primitive, list/dict, ...)."""
+    if node < 0 or node >= len(info.node_type):
+        return ""
+    t: int = info.node_type[node]
+    if t < 0 or t >= len(info.t_kind):
+        return ""
+    if info.t_kind[t] != TK_CLASS:
+        return ""
+    ci: int = info.t_a[t]
+    if ci < 0 or ci >= len(info.cls_name):
+        return ""
+    return info.cls_name[ci]
+
+def find_method_up_chain(info: TypeInfo, cls_name: str, member: str) -> str:
+    """The dotted `Class.member` function name of the nearest class in `cls_name`'s own
+    single-inheritance chain (`TypeInfo.class_parent`) that declares `member`, or "" when
+    none does. Deliberately walks `class_parent` (one base per step), not the full MRO
+    (`mro_flat`) - see the module docstring's scope note on multiple inheritance."""
+    cur: str = cls_name
+    steps: int = 0
+    while cur != "" and steps < 1000000:
+        candidate: str = cur + "." + member
+        if info.find_fn(candidate) >= 0:
+            return candidate
+        if cur in info.class_parent:
+            cur = info.class_parent[cur]
+        else:
+            cur = ""
+        steps += 1
+    return ""
+
+# ---------------------------------------------------------------------------
+# IMPORTS - one whole-module pass, not per-function (design doc section 7, function 1)
+# ---------------------------------------------------------------------------
+
+def extract_imports(ast: Ast, info: TypeInfo, unmerged_root: int, gw: GraphWriter) -> None:
+    """`MODULE -> MODULE` edges from the module's own top-level `import` / `from ... import`
+    statements. Module-to-module resolution (`ModuleLoader`'s own import graph) is left to
+    the whole-program orchestration task (DAOMAI-GRAPH-5); here the destination is simply
+    the name written in the source.
+
+    `unmerged_root` must be the module's *own* `N_MODULE` node as `ModuleLoader` parsed it
+    (`ModuleLoader.mod_roots[mi]`), not the whole-program merged root `ModuleLoader.merge()`
+    returns (`Compilation.root`): `merge()` deliberately drops every `N_FROM_IMPORT` and
+    rewrites each file's own `N_IMPORT` statements into a single deduplicated, line-1
+    synthetic node per built-in module actually used by the *whole* program (see
+    `ModuleLoader.merge`'s `mod_builtin_nodes` / `kind == N_IMPORT: keep = False`) - neither
+    is this module's own, as-written import list."""
+    i: int = 0
+    n: int = ast.nodes[unmerged_root].n2
+    while i < n:
+        stmt: int = ast.kid2(unmerged_root, i)
+        kind: int = ast.nodes[stmt].kind
+        line: int = ast.nodes[stmt].line
+        if kind == N_IMPORT:
+            k: int = 0
+            while k < ast.nodes[stmt].n1:
+                mod_node: int = ast.kid1(stmt, k)
+                mod_name: str = ast.nodes[mod_node].text
+                gw.add_edge(REL_IMPORTS, NK_MODULE, gw.module_name, NK_MODULE, mod_name, line)
+                k += 1
+        elif kind == N_FROM_IMPORT:
+            gw.add_edge(REL_IMPORTS, NK_MODULE, gw.module_name, NK_MODULE, ast.nodes[stmt].text, line)
+        i += 1
+
+# ---------------------------------------------------------------------------
+# CALLS / REFERENCES / READS / WRITES / RETURNS - one combined per-function walk
+# (design doc section 7, functions 1+2 merged: they read off the same node as it is visited)
+# ---------------------------------------------------------------------------
+
+def walk_expr(ast: Ast, info: TypeInfo, fi: int, gw: GraphWriter, node: int) -> None:
+    """Visits expression `node` in read ("load") position: emits `READS`/`REFERENCES` for
+    names it mentions, `CALLS`/`REFERENCES` for calls, and recurses into every operand."""
+    if node < 0:
+        return
+    caller: str = fn_display_name(info, fi)
+    kind: int = ast.nodes[node].kind
+    line: int = ast.nodes[node].line
+    if kind == N_NAME:
+        name: str = ast.nodes[node].text
+        vi: int = info.resolve_name(fi, name)
+        if vi >= 0:
+            gw.add_edge(REL_READS, NK_FUNCTION, caller, NK_VARIABLE, var_display_name(info, vi), line)
+            return
+        fi2: int = info.find_fn(name)
+        if fi2 >= 0:
+            gw.add_edge(REL_REFERENCES, NK_FUNCTION, caller, NK_FUNCTION, fn_display_name(info, fi2), line)
+            return
+        ci: int = info.find_class(name)
+        if ci >= 0:
+            gw.add_edge(REL_REFERENCES, NK_FUNCTION, caller, NK_CLASS, info.cls_name[ci], line)
+        # else: an unresolved name (builtin, FFI symbol, ...) - no edge, not an error here.
+    elif kind == N_ATTR:
+        base: int = ast.nodes[node].a
+        field: str = ast.nodes[node].text
+        cls_name: str = receiver_class_name(ast, info, base)
+        if cls_name != "":
+            gw.add_edge(REL_READS, NK_FUNCTION, caller, NK_VARIABLE, field_display_name(cls_name, field), line)
+        walk_expr(ast, info, fi, gw, base)
+    elif kind == N_CALL:
+        callee: int = ast.nodes[node].a
+        callee_kind: int = ast.nodes[callee].kind
+        resolved: bool = False
+        if callee_kind == N_NAME:
+            name: str = ast.nodes[callee].text
+            # A direct call to a module/top-level function only when the name is not
+            # itself shadowed by a local/param/global of the same name (`resolve_name`
+            # is the same scope walk the real checker uses for a plain N_NAME read).
+            if info.resolve_name(fi, name) < 0:
+                fi2: int = info.find_fn(name)
+                if fi2 >= 0:
+                    gw.add_edge(REL_CALLS, NK_FUNCTION, caller, NK_FUNCTION, fn_display_name(info, fi2), line)
+                    resolved = True
+            if not resolved:
+                walk_expr(ast, info, fi, gw, callee)
+        elif callee_kind == N_ATTR:
+            base: int = ast.nodes[callee].a
+            member: str = ast.nodes[callee].text
+            cls_name: str = receiver_class_name(ast, info, base)
+            if cls_name != "":
+                target: str = find_method_up_chain(info, cls_name, member)
+                if target != "":
+                    gw.add_edge(REL_CALLS, NK_FUNCTION, caller, NK_FUNCTION, target, line)
+                    resolved = True
+            walk_expr(ast, info, fi, gw, base)
+        else:
+            walk_expr(ast, info, fi, gw, callee)
+        k: int = 0
+        while k < ast.nodes[node].n1:
+            walk_expr(ast, info, fi, gw, ast.kid1(node, k))
+            k += 1
+    elif kind == N_BINOP or kind == N_BOOLOP or kind == N_COMPARE:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        walk_expr(ast, info, fi, gw, ast.nodes[node].b)
+    elif kind == N_UNARYOP:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+    elif kind == N_SUBSCRIPT:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        walk_expr(ast, info, fi, gw, ast.nodes[node].b)
+    elif kind == N_SLICE:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        if ast.nodes[node].b >= 0:
+            walk_expr(ast, info, fi, gw, ast.nodes[node].b)
+        if ast.nodes[node].c >= 0:
+            walk_expr(ast, info, fi, gw, ast.nodes[node].c)
+        k = 0
+        while k < ast.nodes[node].n1:
+            walk_expr(ast, info, fi, gw, ast.kid1(node, k))
+            k += 1
+    elif kind == N_LIST:
+        k = 0
+        while k < ast.nodes[node].n1:
+            walk_expr(ast, info, fi, gw, ast.kid1(node, k))
+            k += 1
+    elif kind == N_DICT:
+        k = 0
+        while k < ast.nodes[node].n1:
+            walk_expr(ast, info, fi, gw, ast.kid1(node, k))
+            k += 1
+        k = 0
+        while k < ast.nodes[node].n2:
+            walk_expr(ast, info, fi, gw, ast.kid2(node, k))
+            k += 1
+    elif kind == N_TUPLE:
+        k = 0
+        while k < ast.nodes[node].n1:
+            walk_expr(ast, info, fi, gw, ast.kid1(node, k))
+            k += 1
+    elif kind == N_IFEXP:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        walk_expr(ast, info, fi, gw, ast.nodes[node].b)
+        walk_expr(ast, info, fi, gw, ast.nodes[node].c)
+    elif kind == N_KWARG:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+    elif kind == N_FORMAT:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+    elif kind == N_STARRED:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+    # else: a literal (N_INT/N_STR/N_BOOL/N_NONE/N_FLOAT/N_BYTES) - no children to visit.
+
+def write_target(ast: Ast, info: TypeInfo, fi: int, gw: GraphWriter, node: int, line: int) -> None:
+    """Visits assignment target `node`: emits `WRITES` for a plain name or an attribute
+    field, and recurses (as reads) into whatever the target itself needs to evaluate
+    (a subscript's container/index, a tuple target's elements)."""
+    if node < 0:
+        return
+    caller: str = fn_display_name(info, fi)
+    kind: int = ast.nodes[node].kind
+    if kind == N_NAME:
+        name: str = ast.nodes[node].text
+        vi: int = info.resolve_name(fi, name)
+        if vi >= 0:
+            gw.add_edge(REL_WRITES, NK_FUNCTION, caller, NK_VARIABLE, var_display_name(info, vi), line)
+    elif kind == N_ATTR:
+        base: int = ast.nodes[node].a
+        field: str = ast.nodes[node].text
+        cls_name: str = receiver_class_name(ast, info, base)
+        if cls_name != "":
+            gw.add_edge(REL_WRITES, NK_FUNCTION, caller, NK_VARIABLE, field_display_name(cls_name, field), line)
+        walk_expr(ast, info, fi, gw, base)
+    elif kind == N_SUBSCRIPT:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        walk_expr(ast, info, fi, gw, ast.nodes[node].b)
+    elif kind == N_TUPLE:
+        k: int = 0
+        while k < ast.nodes[node].n1:
+            write_target(ast, info, fi, gw, ast.kid1(node, k), line)
+            k += 1
+    elif kind == N_STARRED:
+        write_target(ast, info, fi, gw, ast.nodes[node].a, line)
+
+def walk_stmt(ast: Ast, info: TypeInfo, fi: int, gw: GraphWriter, node: int) -> None:
+    """Visits one statement of function `fi`'s body. A nested `def`/`class` switches `fi`
+    to the nested function(s) and recurses into their own bodies instead of treating their
+    header/body as code of the enclosing function."""
+    if node < 0:
+        return
+    kind: int = ast.nodes[node].kind
+    line: int = ast.nodes[node].line
+    if kind == N_FUNCDEF:
+        nested: int = info.find_fn_node(node)
+        if nested >= 0:
+            extract_function_body(ast, info, nested, gw, node)
+    elif kind == N_CLASSDEF:
+        k: int = 0
+        while k < ast.nodes[node].n2:
+            member: int = ast.kid2(node, k)
+            if ast.nodes[member].kind == N_FUNCDEF:
+                mfi: int = info.find_fn_node(member)
+                if mfi >= 0:
+                    extract_function_body(ast, info, mfi, gw, member)
+            k += 1
+    elif kind == N_EXPR:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+    elif kind == N_ASSIGN:
+        write_target(ast, info, fi, gw, ast.nodes[node].a, line)
+        k = 0
+        while k < ast.nodes[node].n1:
+            write_target(ast, info, fi, gw, ast.kid1(node, k), line)
+            k += 1
+        walk_expr(ast, info, fi, gw, ast.nodes[node].b)
+    elif kind == N_AUGASSIGN:
+        # `x += v` both reads and writes `x` (the reference implementation's own DK_OLD
+        # drop point treats it the same way - see ownership.tg's module docstring).
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        write_target(ast, info, fi, gw, ast.nodes[node].a, line)
+        walk_expr(ast, info, fi, gw, ast.nodes[node].b)
+    elif kind == N_ANNASSIGN:
+        write_target(ast, info, fi, gw, ast.nodes[node].a, line)
+        if ast.nodes[node].b >= 0:
+            walk_expr(ast, info, fi, gw, ast.nodes[node].b)
+    elif kind == N_RETURN:
+        value: int = ast.nodes[node].a
+        if value >= 0:
+            t: int = info.node_type[value]
+            gw.add_edge(REL_RETURNS, NK_FUNCTION, fn_display_name(info, fi), NK_TYPE, info.type_name(t), line)
+            walk_expr(ast, info, fi, gw, value)
+    elif kind == N_IF:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        k = 0
+        while k < ast.nodes[node].n1:
+            walk_stmt(ast, info, fi, gw, ast.kid1(node, k))
+            k += 1
+        k = 0
+        while k < ast.nodes[node].n2:
+            walk_stmt(ast, info, fi, gw, ast.kid2(node, k))
+            k += 1
+        if ast.nodes[node].c >= 0:
+            walk_stmt(ast, info, fi, gw, ast.nodes[node].c)
+    elif kind == N_ELIF or kind == N_ELSE:
+        if kind == N_ELIF:
+            walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        k = 0
+        while k < ast.nodes[node].n2:
+            walk_stmt(ast, info, fi, gw, ast.kid2(node, k))
+            k += 1
+    elif kind == N_WHILE:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        k = 0
+        while k < ast.nodes[node].n2:
+            walk_stmt(ast, info, fi, gw, ast.kid2(node, k))
+            k += 1
+        if ast.nodes[node].c >= 0:
+            walk_stmt(ast, info, fi, gw, ast.nodes[node].c)
+    elif kind == N_FOR:
+        walk_expr(ast, info, fi, gw, ast.nodes[node].a)
+        target_name: str = ast.nodes[node].text
+        if target_name != "":
+            vi: int = info.resolve_name(fi, target_name)
+            if vi >= 0:
+                gw.add_edge(REL_WRITES, NK_FUNCTION, fn_display_name(info, fi), NK_VARIABLE, var_display_name(info, vi), line)
+        elif ast.nodes[node].b >= 0:
+            write_target(ast, info, fi, gw, ast.nodes[node].b, line)
+        k = 0
+        while k < ast.nodes[node].n2:
+            walk_stmt(ast, info, fi, gw, ast.kid2(node, k))
+            k += 1
+        if ast.nodes[node].c >= 0:
+            walk_stmt(ast, info, fi, gw, ast.nodes[node].c)
+    # else: N_PASS / N_BREAK / N_CONTINUE and the deferred kinds named in the module
+    # docstring - no edges from this statement itself.
+
+def extract_function_body(ast: Ast, info: TypeInfo, fi: int, gw: GraphWriter, body_owner: int) -> None:
+    """Walks every statement of function `fi`'s body (the `list2` of `body_owner`, an
+    `N_FUNCDEF` node, or an `N_MODULE` root for the module level, `fi == 0`)."""
+    k: int = 0
+    n: int = ast.nodes[body_owner].n2
+    while k < n:
+        walk_stmt(ast, info, fi, gw, ast.kid2(body_owner, k))
+        k += 1
+
+# ---------------------------------------------------------------------------
+# TYPE_OF / INHERITS / ALLOCATES / DEALLOCATES / BORROWS / MOVES (DAOMAI-GRAPH-3)
+#
+# All six are direct transcodes of tables `TypeInfo`/`OwnershipChecker` already compute as
+# a side effect of type-checking/ownership-checking (design doc section 1/3/7) - no new AST
+# walk. `extract_types`/`extract_ownership` are per-function (called once per function the
+# same way `extract_function_body` already is); `extract_inherits` is whole-program, called
+# once (design doc section 7, function 4, and this task's design question 3's resolution -
+# see `extract_module` below).
+# ---------------------------------------------------------------------------
+
+def extract_types(info: TypeInfo, fi: int, gw: GraphWriter) -> None:
+    """`TYPE_OF` edges for every variable (parameter or local) of function `fi`: a direct
+    read of `TypeInfo.var_type`, already computed by the type checker (design doc section 7,
+    function 3) - no AST walk, no `ast` parameter needed. Line is always 0: a variable's
+    static type is a whole-function-lifetime fact, not a single-point-in-time one like the
+    other (AST-node-anchored) edges' `@line`, and `TypeInfo` carries no per-variable
+    declaration line to anchor it to anyway."""
+    start: int = info.fn_var_start[fi]
+    count: int = info.fn_var_count[fi]
+    k: int = 0
+    while k < count:
+        vi: int = start + k
+        t: int = info.var_type[vi]
+        gw.add_edge(REL_TYPE_OF, NK_VARIABLE, var_display_name(info, vi), NK_TYPE, info.type_name(t), 0)
+        k += 1
+
+def extract_inherits(info: TypeInfo, gw: GraphWriter) -> None:
+    """`INHERITS` edges, one per class with a declared base: a direct read of
+    `TypeInfo.class_parent` (class name -> immediate parent class name), already computed
+    by the type checker's hierarchy pass (design doc section 7, function 4) - no walk,
+    whole-program once, not per-function. Iterates `info.cls_name` rather than
+    `info.class_parent`'s own keys (the self-hosted front end this file itself is part of
+    does not support iterating a `dict`'s keys directly as of this task); `name in
+    info.class_parent` / `info.class_parent[name]` is the same plain membership-then-lookup
+    idiom this file's own `find_method_up_chain` (DAOMAI-GRAPH-1) already relies on."""
+    for name in info.cls_name:
+        if name in info.class_parent:
+            gw.add_edge(REL_INHERITS, NK_CLASS, name, NK_CLASS, info.class_parent[name], 0)
+
+def tmp_alloc_kind(ast: Ast, info: TypeInfo, node: int) -> str:
+    """The `ALLOC_SITE` name's `<kind>` component when `node` is a constructor call, a list
+    display or a dict display - `""` otherwise (`extract_ownership`'s ALLOCATES filter).
+
+    Deliberately reads `ast.nodes[node].kind` directly instead of calling
+    `checker.classify(ast, info, node)` (DAOMAI-GRAPH-1's/ownership.tg's own EK_NEW/
+    EK_LIST_NEW/EK_DICT_NEW classifier): `classify`'s very first check is `if
+    self.hoist_tmp[node] >= 0: return EK_LOAD` - every node this function is ever called on
+    (one of `checker.tmp_node`) was hoisted into a temporary precisely because it needed one
+    (`alloc_tmp` sets `hoist_tmp[node]` to its own temp index as it appends the row), so by
+    the time `check()` has returned, `classify` permanently reports `EK_LOAD` for it, never
+    `EK_NEW`/`EK_LIST_NEW`/`EK_DICT_NEW` again. Re-deriving just these three shapes from the
+    raw node kind (the same `N_CALL`/`N_LIST`/`N_DICT` constants and `info.find_class`
+    lookup DAOMAI-GRAPH-1's own `walk_expr` already reads a call's callee with) is not a
+    new analysis - it is the only way left to recover what `classify` itself would have said
+    before hoisting overwrote the answer, using the same inputs `classify` uses."""
+    kind: int = ast.nodes[node].kind
+    if kind == N_LIST:
+        return "list"
+    if kind == N_DICT:
+        return "dict"
+    if kind == N_CALL:
+        callee: int = ast.nodes[node].a
+        if ast.nodes[callee].kind == N_NAME:
+            if info.find_class(ast.nodes[callee].text) >= 0:
+                return "new"
+    return ""
+
+def extract_ownership(ast: Ast, info: TypeInfo, checker: OwnershipChecker, fi: int, gw: GraphWriter) -> None:
+    """`ALLOCATES`/`DEALLOCATES`/`BORROWS`/`MOVES` edges for function `fi`, transcoded
+    directly from `checker`'s own result tables (design doc section 1/7, function 5).
+    `checker` must already be checked: `checker.check(...)` returned 0 before this is
+    called (design question 1's resolution - this function takes a pre-checked
+    `OwnershipChecker` instance rather than running the check itself; the simplest shape,
+    matching the design doc's hook point "right after `check()` returns 0", and the same
+    convention `graph_runner.tg`/`graph_store_test.tg` already use to build one `oc` and
+    reuse it).
+
+    ALLOCATES: every hoisted temporary of `fi` (`tmp_fn`/`tmp_type`/`tmp_node`) whose
+    expression shape is a constructor/collection-literal (`tmp_alloc_kind` above - not
+    `checker.classify`, see that function's docstring for why) becomes one
+    `FUNCTION -> ALLOC_SITE` edge. The `ALLOC_SITE` node name is
+    `<owning-fn>.<line>.<kind>#<temp-index>` (design question 2's resolution: the temp-index
+    suffix guarantees uniqueness when two allocations of the same kind land on the same
+    source line, e.g. `[C(), C()]`, which `<fn>.<line>.<kind>` alone would not). Only
+    *hoisted* allocation sites are covered - an allocation bound directly to a variable
+    (`x: C = C()`) is never hoisted (the variable's own slot already is its stable binding,
+    nothing needs reordering protection) and so never appears in `tmp_*` at all; this is the
+    same "silently incomplete, not wrong" scope DAOMAI-GRAPH-1's module docstring already
+    accepts for its own deferred AST shapes, not a bug in this transcode - the design doc's
+    "every allocation site" (section 1) describes what `tmp_*` would need to cover for a
+    complete ALLOCATES relation, not a guarantee that today's hoisting policy already makes
+    it so.
+
+    DEALLOCATES: every `drop_*` row of `fi` whose `drop_slot` names a real variable of this
+    function (`0 <= drop_slot < fn_var_count[fi]`) becomes one `FUNCTION -> VARIABLE` edge.
+    Two kinds of drop row are deliberately skipped (no edge, not a wrong one, same "silently
+    incomplete" bucket DAOMAI-GRAPH-1's module docstring already uses for deferred AST
+    shapes): `drop_slot == -1` (`DK_VALUE`: a fresh, unnamed value dropped in place - no
+    `VARIABLE` node exists for it) and `drop_slot >= fn_var_count[fi]` (a hoisted temporary's
+    own drop - `OwnershipChecker` does not persist which temp index a function's temp slots
+    started at once `check()` has moved on past that function, so the temp cannot be named
+    back to its `ALLOC_SITE` from this table alone).
+
+    MOVES: every variable `v` with `checker.consumed[v] == 1` (a constructor parameter the
+    checker determined is moved into the new object rather than borrowed - see `consumed`'s
+    field comment) becomes one `VARIABLE -> VARIABLE` edge from the parameter to the
+    constructor's own `self` (`fn_var_start[fi]`, slot 0), filtered to this function via
+    `info.var_fn[v] == fi` (so the edge is emitted once, while extracting the very `__init__`
+    the parameter belongs to).
+
+    BORROWS: every borrow record (`brw_root`/`brw_gen`/`brw_steps`) made while checking `fi`
+    (`checker.brw_fn[b] == fi` - `brw_fn` is this task's one necessary addition to
+    `ownership.tg`, see that field's comment there: a borrow record's owning function is
+    otherwise unrecoverable once `check()` returns, so this relation could not be filtered
+    or named per function without it) becomes one `VARIABLE -> VARIABLE` edge when its root
+    resolves to a named variable of `fi` (`0 <= brw_root[b] < fn_var_count[fi]`; a root of
+    `-1`, a module-level read, or a root that is itself a temp slot is skipped, same
+    reasoning as `DEALLOCATES` above). `OwnershipChecker` does not persist *which* local
+    ultimately held a given borrow record either - that binding lives only in the
+    per-statement CFG `state` vector `run_fn` discards once the function is done - so the
+    edge's source is a synthetic per-record node `<fn>.borrow#<record-index>` rather than a
+    real borrower variable name: a deliberate, named limitation (documented here, not a
+    silently wrong edge) rather than new analysis to recover that binding."""
+    nvars: int = info.fn_var_count[fi]
+    start: int = info.fn_var_start[fi]
+    fname: str = fn_display_name(info, fi)
+    # --- ALLOCATES ---
+    t: int = 0
+    while t < len(checker.tmp_type):
+        if checker.tmp_fn[t] == fi:
+            node: int = checker.tmp_node[t]
+            kind_str: str = tmp_alloc_kind(ast, info, node)
+            if kind_str != "":
+                line: int = ast.nodes[node].line
+                site: str = fname + "." + int_to_str(line) + "." + kind_str + "#" + int_to_str(t)
+                gw.add_edge(REL_ALLOCATES, NK_FUNCTION, fname, NK_ALLOC_SITE, site, line)
+        t += 1
+    # --- DEALLOCATES ---
+    i: int = 0
+    while i < len(checker.drop_fn):
+        if checker.drop_fn[i] == fi:
+            slot: int = checker.drop_slot[i]
+            if slot >= 0 and slot < nvars:
+                vi: int = start + slot
+                gw.add_edge(REL_DEALLOCATES, NK_FUNCTION, fname, NK_VARIABLE, var_display_name(info, vi), checker.drop_line[i])
+        i += 1
+    # --- MOVES ---
+    v: int = 0
+    while v < len(checker.consumed):
+        if checker.consumed[v] == 1 and info.var_fn[v] == fi:
+            self_vi: int = start
+            gw.add_edge(REL_MOVES, NK_VARIABLE, var_display_name(info, v), NK_VARIABLE, var_display_name(info, self_vi), 0)
+        v += 1
+    # --- BORROWS ---
+    b: int = 0
+    while b < len(checker.brw_root):
+        if checker.brw_fn[b] == fi:
+            root: int = checker.brw_root[b]
+            if root >= 0 and root < nvars:
+                root_vi: int = start + root
+                src: str = fname + ".borrow#" + int_to_str(b)
+                gw.add_edge(REL_BORROWS, NK_VARIABLE, src, NK_VARIABLE, var_display_name(info, root_vi), 0)
+        b += 1
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def extract_module(ast: Ast, info: TypeInfo, root: int, import_root: int, module_name: str) -> GraphWriter:
+    """Extracts `INHERITS` once for the whole program, `IMPORTS` once for the whole module,
+    then `CALLS`/`REFERENCES`/`READS`/`WRITES`/`RETURNS` for the module level (function 0)
+    and, recursively as they are reached, every top-level function/method. Call this once
+    `OwnershipChecker.check()` has returned 0 for `ast`/`info` (design doc section 1's hook
+    point).
+
+    `TYPE_OF`/`ALLOCATES`/`DEALLOCATES`/`BORROWS`/`MOVES` (the other five of DAOMAI-GRAPH-3's
+    six relations) are deliberately NOT folded in here: unlike `INHERITS` (whole-program,
+    cheap, and every existing fixture's expected edge set already accounts for "zero classes
+    with a base = zero edges"), wiring per-function `extract_types`/`extract_ownership` into
+    every function this walk already visits would add a `TYPE_OF` edge for every single
+    local of every fixture - the design doc's own section 7 lists them as independently
+    callable per-function passes, not a requirement that `extract_module` itself calls them;
+    doing so is DAOMAI-GRAPH-5's orchestration job (wiring `graph_extract.tg`'s functions
+    together behind the `daomai graph` CLI entry point), not this one's. Callers that want
+    the full per-function set today call `extract_types(info, fi, gw)` /
+    `extract_ownership(ast, info, checker, fi, gw)` directly, as `graph_extract3_test.tg`
+    does.
+
+    `root`: the whole-program merged `N_MODULE` node (`Compilation.root`) - what every
+    function/class body is walked from (functions 0.. need `TypeInfo`'s whole-program
+    tables regardless, same as today's non-incremental front end).
+    `import_root`: this module's own unmerged `N_MODULE` node (`ModuleLoader.mod_roots[mi]`
+    of the entry module, `mi == 0`) - see `extract_imports`'s docstring for why these two
+    roots cannot be the same node."""
+    gw: GraphWriter = GraphWriter(module_name)
+    extract_inherits(info, gw)
+    extract_imports(ast, info, import_root, gw)
+    extract_function_body(ast, info, 0, gw, root)
+    return gw

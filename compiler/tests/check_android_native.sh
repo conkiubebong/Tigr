@@ -1,0 +1,179 @@
+#!/bin/bash
+# Run a cross-built compiler and application probes on the selected Android device.
+set -euo pipefail
+
+if [[ $# != 5 ]]; then
+  echo 'usage: check_android_native.sh SERIAL TARGET SEED API:PAGE_BYTES SCRATCH' >&2
+  exit 2
+fi
+serial=$1
+target=$2
+seed=$3
+api=${4%:*}
+page=${4#*:}
+case "$target" in
+  android-arm64) argv_probe=arm64_argv_probe; elf_class=2; elf_machine=183 ;;
+  android-armv7) argv_probe=armv7_argv_probe; elf_class=1; elf_machine=40 ;;
+  *) echo 'expected target android-arm64 or android-armv7' >&2; exit 2 ;;
+esac
+if [[ ! $api =~ ^[1-9][0-9]*$ || ! $page =~ ^[1-9][0-9]*$ || $4 != *:* ]]; then
+  echo 'expected numeric API:PAGE_BYTES' >&2
+  exit 2
+fi
+
+if [[ ! -f $seed || $(head -c 4 "$seed") != $'\x7fELF' ]]; then
+  echo 'expected an ELF compiler seed' >&2
+  exit 2
+fi
+read -r seed_class seed_encoding < <(od -An -t u1 -j 4 -N 2 "$seed")
+read -r machine_low machine_high < <(od -An -t u1 -j 18 -N 2 "$seed")
+if [[ $seed_class != "$elf_class" || $seed_encoding != 1 ||
+      $machine_low != "$elf_machine" || $machine_high != 0 ]]; then
+  echo "compiler seed ELF does not match $target" >&2
+  exit 2
+fi
+
+adb=("${ADB:-adb}" -P "${ADB_PORT:-5037}" -s "$serial")
+actual_api=$("${adb[@]}" shell -n 'getprop ro.build.version.sdk' | tr -d '\r')
+[[ $actual_api == "$api" ]]
+primary_abi=$("${adb[@]}" shell -n 'getprop ro.product.cpu.abi' | tr -d '\r')
+case "$target:$primary_abi" in
+  android-arm64:arm64-v8a|android-armv7:arm64-v8a|android-armv7:armeabi-v7a) ;;
+  *) echo "Android ABI $primary_abi does not match $target" >&2; exit 2 ;;
+esac
+echo "Android API $actual_api, primary ABI $primary_abi"
+
+source_root=$(cd "$(dirname "$0")/.." && pwd -P)
+project_root=$(cd "$source_root/../../.." && pwd -P)
+scratch=$(cd "$5" && pwd -P)
+work=$(mktemp -d "$scratch/tigr-android-native.XXXXXXXX")
+remote=/data/local/tmp/${work##*/}
+created=false
+cleanup() {
+  if "$created"; then
+    "${adb[@]}" shell -n "rm -rf '$remote'" >/dev/null || true
+  fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+made=$("${adb[@]}" shell -n "mkdir '$remote' && echo TIGR_SCRATCH_READY" | tr -d '\r')
+[[ $made == TIGR_SCRATCH_READY ]]
+created=true
+inputs=(repos/tigr/self_hosting)
+for module in tigr-pe tigr-bytesutil tigr-sha256 tigr-checksums Tigr-Graph; do
+  path=".scratch/new-repos/$module"
+  if [[ -d "$project_root/$path" ]]; then
+    inputs+=("$path")
+  fi
+done
+tar -C "$project_root" --exclude=.git --exclude=target --exclude=__pycache__ -cf "$work/source.tar" "${inputs[@]}"
+"${adb[@]}" push "$seed" "$remote/stage1"
+guest_tar=$("${adb[@]}" shell -n 'if command -v tar >/dev/null 2>&1; then echo TAR_READY; fi' | tr -d '\r')
+if [[ $guest_tar == TAR_READY ]]; then
+  "${adb[@]}" push "$work/source.tar" "$remote/source.tar"
+  unpacked=$("${adb[@]}" shell -n "cd '$remote' && tar xf source.tar && rm source.tar && echo TIGR_SOURCE_READY" | tr -d '\r')
+  [[ $unpacked == TIGR_SOURCE_READY ]]
+else
+  mkdir "$work/tree"
+  tar -xf "$work/source.tar" -C "$work/tree"
+  "${adb[@]}" push "$work/tree/repos" "$remote"
+  if [[ -d "$work/tree/.scratch" ]]; then
+    "${adb[@]}" push "$work/tree/.scratch" "$remote"
+  fi
+fi
+
+cat >"$work/gate.sh" <<'GUEST'
+set -eu
+cd "$1"
+target=$2
+page=$3
+argv_probe=$4
+src="$PWD/repos/tigr/self_hosting"
+set -- "--path=$src"
+for dir in pipeline native interp lexer parser rt; do
+  if [ -d "$src/$dir" ]; then
+    set -- "$@" "--path=$src/$dir"
+  fi
+done
+for module in tigr-pe tigr-bytesutil tigr-sha256 tigr-checksums Tigr-Graph; do
+  dir="$PWD/.scratch/new-repos/$module"
+  if [ -d "$dir" ]; then
+    set -- "$@" "--path=$dir"
+  fi
+done
+chmod 700 stage1
+echo 'Stage 2'
+./stage1 "__bootstrap-$target" --host-compiler "$@" "$src/tigrc.tg" stage2
+test -x stage2
+echo 'Stage 3'
+./stage2 "__bootstrap-$target" --host-compiler "$@" "$src/tigrc.tg" stage3
+test -x stage3
+echo 'print(6 * 7)' > answer.tg
+test "$(./stage3 run answer.tg)" = 42
+
+build_probe() {
+  ./stage3 build "$src/tests/$1.tg" --path "$src" --release -o probe
+  test -x probe
+}
+
+expect_status() {
+  expected=$1
+  shift
+  status=0
+  "$@" || status=$?
+  if [ "$status" != "$expected" ]; then
+    echo "Unexpected exit $status, expected $expected" >&2
+    exit 1
+  fi
+}
+
+./stage3 build "$src/tests/android_page_size_probe.tg" --path "$src" --release -o page-default
+./stage3 build "$src/tests/android_page_size_probe.tg" --path "$src" --release --target "$target" -o page-explicit
+test -x page-default
+test -x page-explicit
+measured=$(./page-default)
+test "$measured" = "$page"
+echo "Bionic page size: $measured"
+for name in android_double_ffi_probe arm_ssa_portable_probe arm64_class_probe arm64_list_slice_probe; do
+  build_probe "$name"
+  expect_status 42 ./probe
+done
+./stage3 build "$src/tests/arm_ssa_portable_probe.tg" --path "$src" --debug -o debug-probe
+test -x debug-probe
+expect_status 42 ./debug-probe
+build_probe "$argv_probe"
+expect_status 42 ./probe 'Tiếng Việt' '' '--literal'
+build_probe arm64_files_probe
+echo 'Tiếng Việt' > input.txt
+expect_status 42 ./probe input.txt output.txt missing.txt
+build_probe corpus/repro/overflow_add
+expect_status 70 ./probe
+
+mkdir project
+echo 'print(42)' > project/hello.tg
+cat > project/tigr.toml <<'MANIFEST'
+[package]
+name = "runtime-probe"
+version = "0.1.0"
+[[bin]]
+name = "hello"
+path = "hello.tg"
+MANIFEST
+./stage3 build --manifest-path project/tigr.toml --release
+test -f project/tigr.lock
+test "$(./project/hello.$target.elf)" = 42
+test "$(./stage3 run --manifest-path project/tigr.toml --locked)" = 42
+echo TIGR_GATE_PASS
+GUEST
+"${adb[@]}" push "$work/gate.sh" "$remote/gate.sh"
+"${adb[@]}" shell -n "sh '$remote/gate.sh' '$remote' '$target' '$page' '$argv_probe'" | tr -d '\r' | tee "$work/gate.log"
+grep -qx TIGR_GATE_PASS "$work/gate.log"
+"${adb[@]}" pull "$remote/stage2" "$work/stage2"
+"${adb[@]}" pull "$remote/stage3" "$work/stage3"
+"${adb[@]}" pull "$remote/page-default" "$work/page-default"
+"${adb[@]}" pull "$remote/page-explicit" "$work/page-explicit"
+cmp "$seed" "$work/stage2"
+cmp "$work/stage2" "$work/stage3"
+cmp "$work/page-default" "$work/page-explicit"
+shasum -a 256 "$work/stage3"
+echo "PASS $target on Android API $api, $page-byte pages"

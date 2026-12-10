@@ -1,0 +1,307 @@
+# compiler/tests/own_runner.tg  (ONO-0415)
+#
+# The entry code of the ownership test program. It is not run on its own:
+# `own_driver.tg` appends it to the front end (`pipeline_v2.tg` without its
+# `main()` call) and `pipeline/ownership.tg`, and runs the result with
+# `tigr run`. The `from` lines below only document what it uses; the driver
+# drops them.
+#
+# Input: `own_cases.txt` in the current directory, one test file per line.
+# Each test file starts with comment lines that say what is expected:
+#
+#   # expect: accept
+#   # expect: reject E0400@4 E0405@8      diagnostics as code@line (a set)
+#   # drops: demo:old@3:a demo:end@4:a    optional: the drop points, in order
+#   # temps: 1                            optional: number of hoisted temporaries
+#
+# (`# rust:` lines are for check_ownership.ps1: what the Rust-hosted checker
+# says when that is not the same.)
+#
+# Output, per test file:
+#   own: CASE <file> accept | reject <code@line>... | typeerror <message>
+#   own: DROPS <file> <drop>...           (function:kind@line:variable)
+#   own: TEMPS <file> <count>
+#   own: PASS <file>     or     own: FAIL <file>: <what differs>
+# (an accepted case also fails when a drop point or a hoist record does not have a shape
+# the lowerer handles: see own_run_shapes)
+# and finally `own: DONE cases=<n> pass=<n> fail=<n>`.
+
+import fs
+from pipeline_v2 import Ast, Compilation, compile_front
+from pipeline_v2 import N_ASSIGN, N_ANNASSIGN, N_RETURN, N_FUNCDEF, N_MODULE, N_IF, N_ELIF, N_ELSE
+from pipeline_v2 import N_WHILE, N_FOR, N_BREAK, N_CONTINUE, N_EXPR
+from ownership import OwnershipChecker, own_kind_name, DK_OLD, DK_RET, DK_END, DK_JUMP, DK_VALUE, DK_ELSE
+from pipeline_v2 import N_TRY, N_EXCEPT, N_CASE, N_MATCH, N_RAISE, N_DEL
+from ownership import DK_RAISE, DK_DEL, DK_UNWIND
+
+def own_run_lines(text: str) -> list[str]:
+    """The lines of `text` (without line ends)."""
+    out: list[str] = []
+    n: int = len(text)
+    start: int = 0
+    i: int = 0
+    while i <= n:
+        at_end: bool = i == n
+        if not at_end:
+            at_end = text[i] == "\n"
+        if at_end:
+            stop: int = i
+            if stop > start and text[stop - 1] == "\r":
+                stop = stop - 1
+            out.append(text[start:stop])
+            start = i + 1
+        i += 1
+    return out
+
+def own_run_words(line: str) -> list[str]:
+    """The pieces of `line` between spaces."""
+    out: list[str] = []
+    n: int = len(line)
+    start: int = 0
+    i: int = 0
+    while i <= n:
+        at_end: bool = i == n
+        if not at_end:
+            at_end = line[i] == " "
+        if at_end:
+            if i > start:
+                out.append(line[start:i])
+            start = i + 1
+        i += 1
+    return out
+
+def own_run_starts(text: str, head: str) -> bool:
+    m: int = len(head)
+    if len(text) < m:
+        return False
+    return text[0:m] == head
+
+def own_run_base(path: str) -> str:
+    """The file name of `path`."""
+    cut: int = 0
+    i: int = 0
+    while i < len(path):
+        if path[i] == "\\" or path[i] == "/":
+            cut = i + 1
+        i += 1
+    return path[cut:len(path)]
+
+def own_run_set(items: list[str]) -> list[str]:
+    """`items` sorted, each distinct text once."""
+    out: list[str] = []
+    for item in items:
+        pos: int = 0
+        while pos < len(out) and out[pos] < item:
+            pos += 1
+        dup: bool = False
+        if pos < len(out):
+            dup = out[pos] == item
+        if not dup:
+            out.append(item)
+            j: int = len(out) - 1
+            while j > pos:
+                out[j] = out[j - 1]
+                j -= 1
+            out[pos] = item
+    return out
+
+def own_run_join(items: list[str]) -> str:
+    text: str = ""
+    for item in items:
+        if text != "":
+            text = text + " "
+        text = text + item
+    return text
+
+def own_run_shapes(ast: Ast, oc: OwnershipChecker) -> str:
+    """Returns the empty string when every drop point and every hoist record has a shape
+    the lowerer handles (OWNERSHIP.md, section 5); otherwise what is wrong."""
+    i: int = 0
+    while i < len(oc.drop_node):
+        node: int = oc.drop_node[i]
+        kind: int = oc.drop_kind[i]
+        if node < 0:
+            return "drop point " + str(i) + " has no anchor"
+        nk: int = ast.nodes[node].kind
+        ok: bool = False
+        if kind == DK_OLD:
+            ok = nk == N_ASSIGN or nk == N_ANNASSIGN or oc.hoist_tmp[node] >= 0
+        elif kind == DK_RET:
+            ok = nk == N_RETURN
+        elif kind == DK_END:
+            ok = nk == N_FUNCDEF or nk == N_MODULE or nk == N_IF or nk == N_ELIF or nk == N_ELSE or nk == N_WHILE or nk == N_FOR
+        elif kind == DK_JUMP:
+            ok = nk == N_BREAK or nk == N_CONTINUE
+        elif kind == DK_VALUE:
+            ok = nk == N_EXPR and oc.drop_slot[i] < 0
+        elif kind == DK_ELSE:
+            # ONO-0432: the implicit `else` of an `if` that has none.
+            ok = nk == N_IF and ast.nodes[node].c < 0
+            # ONO-0442: the `break` paths of a loop with `else`; the no-case path of a `match`.
+            if nk == N_WHILE or nk == N_FOR or nk == N_MATCH:
+                ok = True
+        # --- ONO-0442: exceptions, `del`, the new statement-list ends ---
+        elif kind == DK_RAISE:
+            ok = nk == N_RAISE
+        elif kind == DK_DEL:
+            ok = nk == N_DEL
+        elif kind == DK_UNWIND:
+            # Any statement (the unwind wrap of check_block), or an `except` / `try`.
+            ok = nk != N_BREAK and nk != N_CONTINUE and nk != N_FUNCDEF and nk != N_MODULE
+        if kind == DK_END and not ok:
+            ok = nk == N_TRY or nk == N_EXCEPT or nk == N_CASE
+        if ok and kind != DK_VALUE:
+            ok = oc.drop_slot[i] >= 0 and oc.drop_name[i] != "" and oc.drop_type[i] > 0
+        if not ok:
+            return "drop point " + str(i) + " (" + own_kind_name(kind) + ") has an anchor or a slot the lowerer does not expect"
+        i += 1
+    r: int = 0
+    while r < len(oc.rec_node):
+        rn: int = oc.rec_node[r]
+        rs: int = oc.rec_stmt[r]
+        if oc.hoist_tmp[rn] < 0 or oc.tmp_node[oc.hoist_tmp[rn]] != rn:
+            return "hoist record " + str(r) + " names an expression without a temporary"
+        if r < oc.hoist_first[rs] or r >= oc.hoist_first[rs] + oc.hoist_count[rs]:
+            return "hoist record " + str(r) + " is outside the range of its statement"
+        r += 1
+    return ""
+
+def own_run_case(path: str) -> bool:
+    """Checks one test file; prints its lines; returns True for PASS."""
+    name: str = own_run_base(path)
+    if not fs.exists(path):
+        print("own: FAIL " + name + ": file not found")
+        return False
+    source: str = fs.read_text(path)
+    # What the file expects.
+    want_verdict: str = ""
+    want_codes: list[str] = []
+    want_drops: list[str] = []
+    has_drops: bool = False
+    want_temps: int = -1
+    header: bool = True
+    lines: list[str] = own_run_lines(source)
+    for line in lines:
+        if header:
+            if not own_run_starts(line, "#"):
+                header = False
+            elif own_run_starts(line, "# expect:"):
+                words: list[str] = own_run_words(line)
+                k: int = 2
+                while k < len(words):
+                    if k == 2:
+                        want_verdict = words[k]
+                    else:
+                        want_codes.append(words[k])
+                    k += 1
+            elif own_run_starts(line, "# drops:"):
+                dwords: list[str] = own_run_words(line)
+                has_drops = True
+                d: int = 2
+                while d < len(dwords):
+                    want_drops.append(dwords[d])
+                    d += 1
+            elif own_run_starts(line, "# temps:"):
+                twords: list[str] = own_run_words(line)
+                if len(twords) > 2:
+                    want_temps = 0
+                    digits: str = twords[2]
+                    c: int = 0
+                    while c < len(digits):
+                        want_temps = want_temps * 10 + ord(digits[c]) - 48
+                        c += 1
+    # The front end, then the checker. ONO-0442: the whole front end as tigrc runs it
+    # (ModuleLoader: the run-time support modules such as rt/exc.tg are loaded), with the
+    # source map, so that the checker knows the run-time support functions (since ONO-0468
+    # analysed too; their drops are left out below).
+    no_paths: list[str] = []
+    comp: Compilation = compile_front(path, no_paths)
+    if len(comp.errors) > 0:
+        print("own: CASE " + name + " typeerror " + comp.errors[0])
+        print("own: FAIL " + name + ": the front end rejects the program")
+        return False
+    oc: OwnershipChecker = OwnershipChecker()
+    oc.file = name
+    oc.default_file = path
+    s: int = 0
+    while s < len(comp.loader.sources.names):
+        oc.src_names.append(comp.loader.sources.names[s])
+        oc.src_starts.append(comp.loader.sources.starts[s])
+        s += 1
+    count: int = oc.check(comp.loader.parser.ast, comp.root, comp.checker.info)
+    got_codes: list[str] = []
+    e: int = 0
+    while e < count:
+        got_codes.append(oc.err_code[e] + "@" + str(oc.err_line[e]))
+        e += 1
+    got_set: list[str] = own_run_set(got_codes)
+    want_set: list[str] = own_run_set(want_codes)
+    got_verdict: str = "accept"
+    if count > 0:
+        got_verdict = "reject"
+    got_text: str = got_verdict
+    if count > 0:
+        got_text = got_text + " " + own_run_join(got_set)
+    print("own: CASE " + name + " " + got_text)
+    for message in oc.errors:
+        print("own:   " + message)
+    # ONO-0468: the run-time support functions are analysed too; the expectations of a case
+    # are about its own functions, so the drops and temporaries of rt functions are left out.
+    got_drops: list[str] = []
+    i: int = 0
+    while i < len(oc.drop_node):
+        if oc.rt_fn[oc.drop_fn[i]] == 0:
+            got_drops.append(oc.drop_text(comp.checker.info, i))
+        i += 1
+    drops_text: str = own_run_join(got_drops)
+    own_temps: int = 0
+    t: int = 0
+    while t < len(oc.tmp_fn):
+        if oc.rt_fn[oc.tmp_fn[t]] == 0:
+            own_temps += 1
+        t += 1
+    if count == 0:
+        print("own: DROPS " + name + " " + drops_text)
+        print("own: TEMPS " + name + " " + str(own_temps))
+    want_text: str = want_verdict
+    if len(want_set) > 0:
+        want_text = want_text + " " + own_run_join(want_set)
+    if want_verdict == "":
+        print("own: FAIL " + name + ": no `# expect:` line")
+        return False
+    if got_text != want_text:
+        print("own: FAIL " + name + ": expected " + want_text + ", got " + got_text)
+        return False
+    if count == 0:
+        shapes: str = own_run_shapes(comp.loader.parser.ast, oc)
+        if shapes != "":
+            print("own: FAIL " + name + ": " + shapes)
+            return False
+    if has_drops and count == 0:
+        want_drops_text: str = own_run_join(want_drops)
+        if drops_text != want_drops_text:
+            print("own: FAIL " + name + ": expected drops [" + want_drops_text + "], got [" + drops_text + "]")
+            return False
+    if want_temps >= 0 and count == 0:
+        if want_temps != own_temps:
+            print("own: FAIL " + name + ": expected " + str(want_temps) + " temporaries, got " + str(own_temps))
+            return False
+    print("own: PASS " + name)
+    return True
+
+def own_run_main() -> None:
+    if not fs.exists("own_cases.txt"):
+        print("own: ERROR own_cases.txt not found in the current directory")
+        return
+    listed: str = fs.read_text("own_cases.txt")
+    paths: list[str] = own_run_lines(listed)
+    cases: int = 0
+    passed: int = 0
+    for path in paths:
+        if path != "":
+            cases += 1
+            if own_run_case(path):
+                passed += 1
+    print("own: DONE cases=" + str(cases) + " pass=" + str(passed) + " fail=" + str(cases - passed))
+
+own_run_main()

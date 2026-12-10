@@ -1,0 +1,748 @@
+# compiler/native/x64_liveness.tg
+#
+# Precise liveness of the machine IR (RA-02; Tigr_Optimization_Research/02_REGISTER_ALLOCATOR.md,
+# section A): live-in / live-out sets per block by a worklist to the fixed point, and per virtual
+# register a list of disjoint live ranges ("an interval with holes"), its use / definition
+# positions, and the fixed-register clobber positions of the function.
+#
+# STANDALONE AND READ-ONLY. Nothing here changes an XmFn, and the shipping allocator
+# (x64_regalloc.tg) does not call it: it is the foundation of a later split / backtracking
+# allocator. The compiler only runs it under `--ssa-live-dump=<function>` (prints the result) and
+# `--ssa-live-check` (verifies it against the allocator's own liveness for every function the SSA
+# back end compiles; see xlv_check), both of ssa_driver.tg. Without those options the code is never
+# reached.
+#
+# The machine IR as it is consumed (x64_mir.tg):
+#   positions     instruction i reads its operands at 2i and writes its results at 2i + 1; its
+#                 temporary t[i] lives over [2i, 2i + 1] (the convention of x64_regalloc.tg, so the
+#                 two can be compared position for position)
+#   operand roles taken from xra_operands of x64_regalloc.tg (the one decoder of a, b, c, the pool of
+#                 calls / XM_STACKOP, the (dst, src) pairs of XM_PARMOVE and the (reg, index) pairs
+#                 of XM_ENTRY), so that this module and the allocator cannot disagree on what an
+#                 instruction reads and writes
+#   phi           block arguments are one XM_PARMOVE at the end of the predecessor (always a block
+#                 that ends in a `jmp`): its sources are the phi uses ON THE EDGE and its
+#                 destinations the phi definitions, both inside the predecessor. So the usual
+#                 "liveOut(b) = U liveIn(s), minus the phi definitions of s plus the phi uses of the
+#                 edge b -> s" needs no adjustment here: the parameter is defined at the end of b and
+#                 is in liveIn(s) because s reads it. (XM_PARMOVE with imm = 1, which the allocator
+#                 adds at the start of a block, is handled the same way: defs and uses in place.)
+#   constraints   fixed registers are properties of the opcode (x64_mir.tg): a call (and XM_STACKOP,
+#                 XM_FCALL) destroys rax rcx rdx r8 r9 r10 and xmm0..xmm4 at 2i + 1; a division / mod /
+#                 XM_MULHI rax and rdx; XM_WSHIFT rcx; a non-plain shift rcx, and rax / rdx for `<<`.
+#                 These are the "fixed-clobber intervals": per register the positions where it is
+#                 destroyed (fx_reg / fx_pos, in position order). A range [s, e] may sit in register r
+#                 iff no clobber of r is at a position p with s < p <= e (xlv_clobbered; the same
+#                 rule as xra_conflict: an operand dying at 2i or a result born at 2i + 1 may use a
+#                 destroyed register).
+#
+# Dataflow: use(b) = registers read in b before any write in b; def(b) = registers written in b
+# (results, parallel-move destinations, temporaries). liveIn(b) = use(b) U (liveOut(b) - def(b)),
+# liveOut(b) = U liveIn(successors). A LIFO worklist, seeded with every block in layout order (so the
+# last block is visited first), re-queues the predecessors of a block whose liveIn changed, until
+# nothing changes. Bit sets of 60 bits per word (never the sign bit), as x64_regalloc.tg.
+#
+# Ranges: one backward scan per block, blocks in reverse layout order. At the block end every
+# register of liveOut is open up to 2*last + 1; walking the instructions backwards a definition at
+# 2i + 1 closes an open range ([2i + 1, end]) or, when the register is dead after it, makes the
+# one-position range [2i + 1, 2i + 1]; a use at 2i opens a range ending at 2i when none is open; at
+# the block start the still-open registers get [2*first, end] (and must be exactly liveIn). Ranges
+# come out in decreasing position order, so each is pushed in front of the register's list (which
+# therefore ascends) and merged with its neighbour when they touch: the list holds disjoint ranges
+# separated by at least one dead position. A register with more than one range has holes.
+#
+# Storage is arena style: all ranges of a function in r_start / r_end / r_next, all positions in
+# p_pos / p_kind / p_next, heads per register; xlv_reset empties the lists (keeping one XlvLive usable
+# for many functions).
+#
+# Parallel moves on CFG edges after allocation (cycles, scratch, memory-to-memory fallback) are NOT
+# implemented again here: x64_emit.tg already resolves every XM_PARMOVE that way (xe_pm_run: moves
+# whose destination nobody still reads first, a cycle broken through r11 / the scratch XMM register,
+# memory to memory through r11 or push / pop when r11 is busy). What a resolver for SPLIT ranges will
+# need from liveness is which registers cross an edge: xlv_live_on_edge.
+#
+# Nothing runs at import time. Top-level names start with `xlv_` / `Xlv`.
+
+from x64_mir import XmFn, xm_shift_is_plain, xm_reg_name
+from x64_mir import XM_CALL, XM_CALLI, XM_STACKOP, XM_FCALL, XM_WSHIFT, XM_DIV, XM_MOD, XM_MULHI, XM_SHL, XM_SHR
+from x64_regalloc import XraState, xra_operands, xra_liveness, xra_weights, xra_intervals
+
+XLV_BITS: int = 60
+XLV_FAR: int = 1152921504606846976
+
+# Kinds of a recorded position.
+XLV_USE: int = 0
+XLV_DEF: int = 1
+XLV_TMP: int = 2
+
+class XlvLive:
+    """Liveness of one function: block sets, ranges and positions per virtual
+    register, fixed clobbers. Filled by xlv_analyze."""
+
+    nb: int
+    nv: int
+    nw: int
+    pow2: list[int]
+    ubits: list[int]       # use(b), nw words per block
+    dbits: list[int]       # def(b)
+    live_in: list[int]
+    live_out: list[int]
+    npred: list[int]
+    pred_at: list[int]
+    preds: list[int]
+    wl: list[int]
+    in_wl: list[int]
+    pops: int              # blocks taken from the worklist until the fixed point
+    blk_of: list[int]      # instruction -> block
+    # Ranges (arena): per register the first (lowest) range, and the count.
+    r_start: list[int]
+    r_end: list[int]
+    r_next: list[int]
+    v_first: list[int]
+    v_nr: list[int]
+    # Positions (arena): per register the first (lowest) position.
+    p_pos: list[int]
+    p_kind: list[int]
+    p_next: list[int]
+    v_pfirst: list[int]
+    # Fixed clobbers, ascending by position.
+    fx_reg: list[int]
+    fx_pos: list[int]
+    # Scan scratch.
+    open_end: list[int]
+    open_list: list[int]
+    ops: XraState
+    error: str
+    # Filled by xlv_check.
+    c_vregs: int
+    c_ranges: int
+    c_holes: int
+    c_precise: int
+    c_coarse: int
+
+    def __init__(self) -> None:
+        self.nb = 0
+        self.nv = 0
+        self.nw = 0
+        self.pow2 = []
+        self.ubits = []
+        self.dbits = []
+        self.live_in = []
+        self.live_out = []
+        self.npred = []
+        self.pred_at = []
+        self.preds = []
+        self.wl = []
+        self.in_wl = []
+        self.pops = 0
+        self.blk_of = []
+        self.r_start = []
+        self.r_end = []
+        self.r_next = []
+        self.v_first = []
+        self.v_nr = []
+        self.p_pos = []
+        self.p_kind = []
+        self.p_next = []
+        self.v_pfirst = []
+        self.fx_reg = []
+        self.fx_pos = []
+        self.open_end = []
+        self.open_list = []
+        self.ops = XraState()
+        self.error = ""
+        self.c_vregs = 0
+        self.c_ranges = 0
+        self.c_holes = 0
+        self.c_precise = 0
+        self.c_coarse = 0
+
+def xlv_clear(xs: list[int]) -> None:
+    while len(xs) > 0:
+        xs.pop()
+
+def xlv_fill(xs: list[int], n: int, value: int) -> None:
+    k: int = 0
+    while k < n:
+        xs.append(value)
+        k += 1
+
+def xlv_reset(m: XmFn, lv: XlvLive) -> None:
+    """Empties `lv` (keeping its lists) and sizes it for `m`."""
+    lv.nb = len(m.b_first)
+    lv.nv = len(m.v_must)
+    lv.nw = lv.nv // XLV_BITS + 1
+    if len(lv.pow2) == 0:
+        p: int = 1
+        k: int = 0
+        while k < XLV_BITS:
+            lv.pow2.append(p)
+            p = p * 2
+            k += 1
+    xlv_clear(lv.ubits)
+    xlv_clear(lv.dbits)
+    xlv_clear(lv.live_in)
+    xlv_clear(lv.live_out)
+    xlv_clear(lv.npred)
+    xlv_clear(lv.pred_at)
+    xlv_clear(lv.preds)
+    xlv_clear(lv.wl)
+    xlv_clear(lv.in_wl)
+    xlv_clear(lv.blk_of)
+    xlv_clear(lv.r_start)
+    xlv_clear(lv.r_end)
+    xlv_clear(lv.r_next)
+    xlv_clear(lv.v_first)
+    xlv_clear(lv.v_nr)
+    xlv_clear(lv.p_pos)
+    xlv_clear(lv.p_kind)
+    xlv_clear(lv.p_next)
+    xlv_clear(lv.v_pfirst)
+    xlv_clear(lv.fx_reg)
+    xlv_clear(lv.fx_pos)
+    xlv_clear(lv.open_end)
+    xlv_clear(lv.open_list)
+    xlv_fill(lv.ubits, lv.nb * lv.nw, 0)
+    xlv_fill(lv.dbits, lv.nb * lv.nw, 0)
+    xlv_fill(lv.live_in, lv.nb * lv.nw, 0)
+    xlv_fill(lv.live_out, lv.nb * lv.nw, 0)
+    xlv_fill(lv.in_wl, lv.nb, 0)
+    xlv_fill(lv.v_first, lv.nv, -1)
+    xlv_fill(lv.v_nr, lv.nv, 0)
+    xlv_fill(lv.v_pfirst, lv.nv, -1)
+    xlv_fill(lv.open_end, lv.nv, -1)
+    xlv_fill(lv.blk_of, len(m.op), -1)
+    lv.pops = 0
+    lv.error = ""
+    lv.c_vregs = 0
+    lv.c_ranges = 0
+    lv.c_holes = 0
+    lv.c_precise = 0
+    lv.c_coarse = 0
+
+def xlv_has(lv: XlvLive, bits: list[int], b: int, v: int) -> bool:
+    return (bits[b * lv.nw + v // XLV_BITS] & lv.pow2[v % XLV_BITS]) != 0
+
+def xlv_put(lv: XlvLive, bits: list[int], b: int, v: int) -> None:
+    w: int = b * lv.nw + v // XLV_BITS
+    bits[w] = bits[w] | lv.pow2[v % XLV_BITS]
+
+# ------------------------------------------------------------- block sets
+
+def xlv_block_sets(m: XmFn, lv: XlvLive) -> None:
+    """use(b) and def(b) of every block, and the block of every instruction."""
+    bi: int = 0
+    while bi < lv.nb:
+        i: int = m.b_first[bi]
+        while i <= m.b_last[bi]:
+            lv.blk_of[i] = bi
+            xra_operands(m, lv.ops, i)
+            j: int = 0
+            while j < len(lv.ops.us):
+                if not xlv_has(lv, lv.dbits, bi, lv.ops.us[j]):
+                    xlv_put(lv, lv.ubits, bi, lv.ops.us[j])
+                j += 1
+            j = 0
+            while j < len(lv.ops.ds):
+                xlv_put(lv, lv.dbits, bi, lv.ops.ds[j])
+                j += 1
+            if m.t[i] >= 0:
+                xlv_put(lv, lv.dbits, bi, m.t[i])
+            i += 1
+        bi += 1
+
+def xlv_preds(m: XmFn, lv: XlvLive) -> None:
+    """Predecessor lists: preds[pred_at[b] .. pred_at[b + 1]]."""
+    xlv_fill(lv.npred, lv.nb, 0)
+    bi: int = 0
+    while bi < lv.nb:
+        s0: int = m.b_s0[bi]
+        s1: int = m.b_s1[bi]
+        if s0 >= 0:
+            lv.npred[s0] = lv.npred[s0] + 1
+        if s1 >= 0 and s1 != s0:
+            lv.npred[s1] = lv.npred[s1] + 1
+        bi += 1
+    at: int = 0
+    bi = 0
+    while bi < lv.nb:
+        lv.pred_at.append(at)
+        at += lv.npred[bi]
+        bi += 1
+    lv.pred_at.append(at)
+    xlv_fill(lv.preds, at, -1)
+    cursor: list[int] = []
+    bi = 0
+    while bi < lv.nb:
+        cursor.append(lv.pred_at[bi])
+        bi += 1
+    bi = 0
+    while bi < lv.nb:
+        t0: int = m.b_s0[bi]
+        t1: int = m.b_s1[bi]
+        if t0 >= 0:
+            lv.preds[cursor[t0]] = bi
+            cursor[t0] = cursor[t0] + 1
+        if t1 >= 0 and t1 != t0:
+            lv.preds[cursor[t1]] = bi
+            cursor[t1] = cursor[t1] + 1
+        bi += 1
+
+def xlv_dataflow(m: XmFn, lv: XlvLive) -> None:
+    """liveIn / liveOut by a worklist to the fixed point."""
+    nw: int = lv.nw
+    bi: int = 0
+    while bi < lv.nb:
+        lv.wl.append(bi)
+        lv.in_wl[bi] = 1
+        bi += 1
+    while len(lv.wl) > 0:
+        b: int = lv.wl.pop()
+        lv.in_wl[b] = 0
+        lv.pops += 1
+        base: int = b * nw
+        s0: int = m.b_s0[b]
+        s1: int = m.b_s1[b]
+        changed: bool = False
+        w: int = 0
+        while w < nw:
+            out: int = 0
+            if s0 >= 0:
+                out = lv.live_in[s0 * nw + w]
+            if s1 >= 0:
+                out = out | lv.live_in[s1 * nw + w]
+            lv.live_out[base + w] = out
+            now: int = lv.ubits[base + w] | (out - (out & lv.dbits[base + w]))
+            if now != lv.live_in[base + w]:
+                lv.live_in[base + w] = now
+                changed = True
+            w += 1
+        if changed:
+            k: int = lv.pred_at[b]
+            while k < lv.pred_at[b + 1]:
+                p: int = lv.preds[k]
+                if lv.in_wl[p] == 0:
+                    lv.in_wl[p] = 1
+                    lv.wl.append(p)
+                k += 1
+
+# ------------------------------------------------------------------ ranges
+
+def xlv_add_range(lv: XlvLive, v: int, s: int, e: int) -> None:
+    """Puts [s, e] in front of the ranges of `v` (all of which lie above it),
+    merged with the first one when the two touch."""
+    h: int = lv.v_first[v]
+    if h >= 0 and e + 1 >= lv.r_start[h]:
+        if s < lv.r_start[h]:
+            lv.r_start[h] = s
+        if e > lv.r_end[h]:
+            lv.r_end[h] = e
+        return
+    lv.r_start.append(s)
+    lv.r_end.append(e)
+    lv.r_next.append(h)
+    lv.v_first[v] = len(lv.r_start) - 1
+    lv.v_nr[v] = lv.v_nr[v] + 1
+
+def xlv_add_pos(lv: XlvLive, v: int, pos: int, kind: int) -> None:
+    h: int = lv.v_pfirst[v]
+    if h >= 0 and lv.p_pos[h] == pos and lv.p_kind[h] == kind:
+        return
+    lv.p_pos.append(pos)
+    lv.p_kind.append(kind)
+    lv.p_next.append(h)
+    lv.v_pfirst[v] = len(lv.p_pos) - 1
+
+def xlv_open(lv: XlvLive, v: int, end: int) -> None:
+    if lv.open_end[v] < 0:
+        lv.open_end[v] = end
+        lv.open_list.append(v)
+
+def xlv_ranges(m: XmFn, lv: XlvLive) -> None:
+    """The backward scan that builds every register's ranges and positions."""
+    nw: int = lv.nw
+    bi: int = lv.nb - 1
+    while bi >= 0:
+        first: int = m.b_first[bi]
+        last: int = m.b_last[bi]
+        if last >= first:
+            xlv_clear(lv.open_list)
+            be: int = 2 * last + 1
+            base: int = bi * nw
+            w: int = 0
+            while w < nw:
+                word: int = lv.live_out[base + w]
+                if word != 0:
+                    k: int = 0
+                    while k < XLV_BITS:
+                        if (word & lv.pow2[k]) != 0:
+                            xlv_open(lv, w * XLV_BITS + k, be)
+                        k += 1
+                w += 1
+            i: int = last
+            while i >= first:
+                xra_operands(m, lv.ops, i)
+                j: int = 0
+                while j < len(lv.ops.ds):
+                    d: int = lv.ops.ds[j]
+                    if lv.open_end[d] >= 0:
+                        xlv_add_range(lv, d, 2 * i + 1, lv.open_end[d])
+                        lv.open_end[d] = -1
+                    else:
+                        xlv_add_range(lv, d, 2 * i + 1, 2 * i + 1)
+                    xlv_add_pos(lv, d, 2 * i + 1, XLV_DEF)
+                    j += 1
+                if m.t[i] >= 0:
+                    xlv_add_range(lv, m.t[i], 2 * i, 2 * i + 1)
+                    xlv_add_pos(lv, m.t[i], 2 * i, XLV_TMP)
+                j = 0
+                while j < len(lv.ops.us):
+                    u: int = lv.ops.us[j]
+                    xlv_open(lv, u, 2 * i)
+                    xlv_add_pos(lv, u, 2 * i, XLV_USE)
+                    j += 1
+                i -= 1
+            # The block start: what is still open is live in, and the other way round.
+            bs: int = 2 * first
+            n_open: int = 0
+            j2: int = 0
+            while j2 < len(lv.open_list):
+                v: int = lv.open_list[j2]
+                if lv.open_end[v] >= 0:
+                    xlv_add_range(lv, v, bs, lv.open_end[v])
+                    lv.open_end[v] = -1
+                    n_open += 1
+                    if not xlv_has(lv, lv.live_in, bi, v) and lv.error == "":
+                        lv.error = "r" + str(v) + " is live at the start of B" + str(bi) + " but not in its live-in set"
+                j2 += 1
+            if n_open != xlv_count(lv, lv.live_in, bi) and lv.error == "":
+                lv.error = "the live-in set of B" + str(bi) + " has registers the scan did not find live there"
+        bi -= 1
+
+def xlv_count(lv: XlvLive, bits: list[int], b: int) -> int:
+    n: int = 0
+    w: int = 0
+    while w < lv.nw:
+        word: int = bits[b * lv.nw + w]
+        if word != 0:
+            k: int = 0
+            while k < XLV_BITS:
+                if (word & lv.pow2[k]) != 0:
+                    n += 1
+                k += 1
+        w += 1
+    return n
+
+# ---------------------------------------------------------- fixed clobbers
+
+def xlv_fix(lv: XlvLive, r: int, pos: int) -> None:
+    lv.fx_reg.append(r)
+    lv.fx_pos.append(pos)
+
+def xlv_fixed(m: XmFn, lv: XlvLive) -> None:
+    """The registers each instruction destroys, at its position 2i + 1."""
+    i: int = 0
+    while i < len(m.op):
+        op: int = m.op[i]
+        at: int = 2 * i + 1
+        if op == XM_CALL or op == XM_CALLI or op == XM_STACKOP or op == XM_FCALL:
+            xlv_fix(lv, 0, at)
+            xlv_fix(lv, 1, at)
+            xlv_fix(lv, 2, at)
+            xlv_fix(lv, 8, at)
+            xlv_fix(lv, 9, at)
+            xlv_fix(lv, 10, at)
+            x: int = 16
+            while x <= 20:
+                xlv_fix(lv, x, at)
+                x += 1
+        elif op == XM_WSHIFT:
+            xlv_fix(lv, 1, at)
+        elif op == XM_DIV or op == XM_MOD or op == XM_MULHI:
+            xlv_fix(lv, 0, at)
+            xlv_fix(lv, 2, at)
+        elif op == XM_SHL or op == XM_SHR:
+            if not xm_shift_is_plain(m, i):
+                if op == XM_SHL:
+                    xlv_fix(lv, 0, at)
+                xlv_fix(lv, 1, at)
+                if op == XM_SHL:
+                    xlv_fix(lv, 2, at)
+        i += 1
+
+# --------------------------------------------------------------- the entry
+
+def xlv_analyze(m: XmFn, lv: XlvLive) -> None:
+    """Fills `lv` from `m` (read only). lv.error is "" unless the scan found
+    the IR inconsistent with its own dataflow result."""
+    xlv_reset(m, lv)
+    xlv_block_sets(m, lv)
+    xlv_preds(m, lv)
+    xlv_dataflow(m, lv)
+    xlv_ranges(m, lv)
+    xlv_fixed(m, lv)
+
+# ----------------------------------------------------------------- queries
+
+def xlv_covers(lv: XlvLive, v: int, pos: int) -> bool:
+    """True when `v` is live at position `pos`."""
+    r: int = lv.v_first[v]
+    while r >= 0 and lv.r_start[r] <= pos:
+        if pos <= lv.r_end[r]:
+            return True
+        r = lv.r_next[r]
+    return False
+
+def xlv_next_use(lv: XlvLive, v: int, pos: int) -> int:
+    """The first position >= `pos` where `v` is read (XLV_FAR when none)."""
+    p: int = lv.v_pfirst[v]
+    while p >= 0:
+        if lv.p_pos[p] >= pos and lv.p_kind[p] == XLV_USE:
+            return lv.p_pos[p]
+        p = lv.p_next[p]
+    return XLV_FAR
+
+def xlv_has_pos(lv: XlvLive, v: int, pos: int, kind: int) -> bool:
+    p: int = lv.v_pfirst[v]
+    while p >= 0 and lv.p_pos[p] <= pos:
+        if lv.p_pos[p] == pos and lv.p_kind[p] == kind:
+            return True
+        p = lv.p_next[p]
+    return False
+
+def xlv_clobbered(lv: XlvLive, r: int, s: int, e: int) -> bool:
+    """True when machine register `r` is destroyed at a position in (s, e]."""
+    k: int = 0
+    while k < len(lv.fx_pos) and lv.fx_pos[k] <= e:
+        if lv.fx_reg[k] == r and lv.fx_pos[k] > s:
+            return True
+        k += 1
+    return False
+
+def xlv_live_in(lv: XlvLive, b: int, v: int) -> bool:
+    return xlv_has(lv, lv.live_in, b, v)
+
+def xlv_live_out(lv: XlvLive, b: int, v: int) -> bool:
+    return xlv_has(lv, lv.live_out, b, v)
+
+def xlv_live_on_edge(lv: XlvLive, src: int, dst: int, v: int) -> bool:
+    """True when `v` must be carried along the CFG edge src -> dst (the set a
+    resolver of split ranges moves on that edge)."""
+    return xlv_has(lv, lv.live_out, src, v) and xlv_has(lv, lv.live_in, dst, v)
+
+def xlv_holes(lv: XlvLive, v: int) -> int:
+    if lv.v_nr[v] == 0:
+        return 0
+    return lv.v_nr[v] - 1
+
+# ------------------------------------------------------------------- dump
+
+def xlv_set_text(lv: XlvLive, bits: list[int], b: int) -> str:
+    text: str = "{"
+    sep: str = ""
+    v: int = 0
+    while v < lv.nv:
+        if xlv_has(lv, bits, b, v):
+            text = text + sep + "r" + str(v)
+            sep = " "
+        v += 1
+    return text + "}"
+
+def xlv_kind_text(kind: int) -> str:
+    if kind == XLV_USE:
+        return "u"
+    if kind == XLV_DEF:
+        return "d"
+    return "t"
+
+def xlv_dump(m: XmFn, lv: XlvLive) -> None:
+    """Prints the block sets, the ranges and positions of every register, and
+    the fixed clobbers. Machine IR positions: 2i (reads) and 2i + 1 (writes)."""
+    print("liveness " + m.name + ": " + str(lv.nb) + " blocks, " + str(len(m.op)) + " instructions, " + str(lv.nv) + " virtual registers, " + str(lv.pops) + " worklist visits")
+    bi: int = 0
+    while bi < lv.nb:
+        print("  B" + str(bi) + " [" + str(2 * m.b_first[bi]) + ", " + str(2 * m.b_last[bi] + 1) + "]  in " + xlv_set_text(lv, lv.live_in, bi) + "  out " + xlv_set_text(lv, lv.live_out, bi))
+        bi += 1
+    v: int = 0
+    while v < lv.nv:
+        r: int = lv.v_first[v]
+        if r >= 0:
+            text: str = "  r" + str(v) + " "
+            while r >= 0:
+                text = text + " [" + str(lv.r_start[r]) + ", " + str(lv.r_end[r]) + "]"
+                r = lv.r_next[r]
+            text = text + "  at"
+            p: int = lv.v_pfirst[v]
+            while p >= 0:
+                text = text + " " + str(lv.p_pos[p]) + xlv_kind_text(lv.p_kind[p])
+                p = lv.p_next[p]
+            print(text)
+        v += 1
+    reg: int = 0
+    while reg < 21:
+        line: str = ""
+        k: int = 0
+        while k < len(lv.fx_pos):
+            if lv.fx_reg[k] == reg:
+                line = line + " " + str(lv.fx_pos[k])
+            k += 1
+        if line != "":
+            print("  clobber " + xm_reg_name(reg) + ":" + line)
+        reg += 1
+    if lv.error != "":
+        print("  error: " + lv.error)
+
+# ------------------------------------------------------------------ check
+
+def xlv_block_start(m: XmFn, lv: XlvLive, pos: int) -> int:
+    """The block that starts at position `pos`, or -1."""
+    if pos % 2 != 0:
+        return -1
+    i: int = pos // 2
+    if i < 0 or i >= len(m.op):
+        return -1
+    b: int = lv.blk_of[i]
+    if b >= 0 and m.b_first[b] == i:
+        return b
+    return -1
+
+def xlv_block_end(m: XmFn, lv: XlvLive, pos: int) -> int:
+    """The block that ends at position `pos`, or -1."""
+    if pos % 2 != 1:
+        return -1
+    i: int = pos // 2
+    if i < 0 or i >= len(m.op):
+        return -1
+    b: int = lv.blk_of[i]
+    if b >= 0 and m.b_last[b] == i:
+        return b
+    return -1
+
+def xlv_check_ranges(m: XmFn, lv: XlvLive, v: int) -> str:
+    """Shape and minimality of the ranges of `v`: ascending, disjoint, not
+    touching; each starts at a definition / temporary or at the start of a block
+    it is live into, and ends at a use / definition / temporary or at the end of
+    a block it is live out of; every recorded position is covered."""
+    r: int = lv.v_first[v]
+    prev_end: int = -2
+    while r >= 0:
+        s: int = lv.r_start[r]
+        e: int = lv.r_end[r]
+        if s > e:
+            return "r" + str(v) + ": empty range [" + str(s) + ", " + str(e) + "]"
+        if s <= prev_end + 1:
+            return "r" + str(v) + ": range [" + str(s) + ", " + str(e) + "] overlaps or touches the one before"
+        ok_s: bool = xlv_has_pos(lv, v, s, XLV_DEF) or xlv_has_pos(lv, v, s, XLV_TMP)
+        if not ok_s:
+            bs: int = xlv_block_start(m, lv, s)
+            ok_s = bs >= 0 and xlv_has(lv, lv.live_in, bs, v)
+        if not ok_s:
+            return "r" + str(v) + ": range [" + str(s) + ", " + str(e) + "] starts neither at a definition nor at a block it is live into"
+        ok_e: bool = xlv_has_pos(lv, v, e, XLV_USE) or xlv_has_pos(lv, v, e, XLV_DEF) or xlv_has_pos(lv, v, e - 1, XLV_TMP)
+        if not ok_e:
+            be: int = xlv_block_end(m, lv, e)
+            ok_e = be >= 0 and xlv_has(lv, lv.live_out, be, v)
+        if not ok_e:
+            return "r" + str(v) + ": range [" + str(s) + ", " + str(e) + "] ends neither at a use nor at a block it is live out of"
+        prev_end = e
+        r = lv.r_next[r]
+    p: int = lv.v_pfirst[v]
+    while p >= 0:
+        if not xlv_covers(lv, v, lv.p_pos[p]):
+            return "r" + str(v) + ": position " + str(lv.p_pos[p]) + " not covered"
+        p = lv.p_next[p]
+    return ""
+
+def xlv_check(m: XmFn, lv: XlvLive) -> str:
+    """Verifies `lv` (after xlv_analyze) against the allocator's own liveness
+    of the same machine IR (xra_liveness / xra_intervals of x64_regalloc.tg),
+    which it computes on the side and then undoes (v_start / v_end / v_weight
+    are restored): equal live-in / live-out sets, every register's hull equal
+    to the allocator's single interval [v_start, v_end], the same clobbered
+    registers per position, and the range shape of xlv_check_ranges. Also
+    counts c_* for the statistics. "" when all holds, else the first problem."""
+    if lv.error != "":
+        return lv.error
+    nv: int = lv.nv
+    saved_s: list[int] = []
+    saved_e: list[int] = []
+    saved_w: list[int] = []
+    v: int = 0
+    while v < nv:
+        saved_s.append(m.v_start[v])
+        saved_e.append(m.v_end[v])
+        saved_w.append(m.v_weight[v])
+        v += 1
+    st: XraState = XraState()
+    xra_liveness(m, st)
+    xra_weights(m, st)
+    xra_intervals(m, st)
+    problem: str = ""
+    if st.nw != lv.nw:
+        problem = "bit set width differs from the allocator's"
+    k: int = 0
+    while problem == "" and k < lv.nb * lv.nw:
+        if st.live_in[k] != lv.live_in[k]:
+            problem = "live-in of B" + str(k // lv.nw) + " differs from the allocator's"
+        elif st.live_out[k] != lv.live_out[k]:
+            problem = "live-out of B" + str(k // lv.nw) + " differs from the allocator's"
+        k += 1
+    v = 0
+    while problem == "" and v < nv:
+        r: int = lv.v_first[v]
+        if r < 0:
+            if m.v_end[v] >= 0:
+                problem = "r" + str(v) + " has no range, the allocator has [" + str(m.v_start[v]) + ", " + str(m.v_end[v]) + "]"
+        else:
+            last: int = r
+            covered: int = 0
+            while r >= 0:
+                covered += lv.r_end[r] - lv.r_start[r] + 1
+                last = r
+                r = lv.r_next[r]
+            lo: int = lv.r_start[lv.v_first[v]]
+            hi: int = lv.r_end[last]
+            if m.v_end[v] < 0 or lo != m.v_start[v] or hi != m.v_end[v]:
+                problem = "r" + str(v) + ": hull [" + str(lo) + ", " + str(hi) + "] but the allocator has [" + str(m.v_start[v]) + ", " + str(m.v_end[v]) + "]"
+            else:
+                problem = xlv_check_ranges(m, lv, v)
+            lv.c_vregs += 1
+            lv.c_ranges += lv.v_nr[v]
+            if lv.v_nr[v] > 1:
+                lv.c_holes += 1
+            lv.c_precise += covered
+            lv.c_coarse += hi - lo + 1
+        v += 1
+    # The clobbers, per position, against the allocator's running counts.
+    at: int = 1
+    fk: int = 0
+    while problem == "" and at < 2 * len(m.op) + 2:
+        mine_all: int = 0
+        mine_rax: int = 0
+        mine_rcx: int = 0
+        mine_rdx: int = 0
+        while fk < len(lv.fx_pos) and lv.fx_pos[fk] == at:
+            rg: int = lv.fx_reg[fk]
+            if rg == 16:
+                mine_all = 1
+            elif rg == 0:
+                mine_rax = 1
+            elif rg == 1:
+                mine_rcx = 1
+            elif rg == 2:
+                mine_rdx = 1
+            fk += 1
+        if mine_all == 1:
+            mine_rax = 0
+            mine_rcx = 0
+            mine_rdx = 0
+        if mine_all != st.cl_all[at] - st.cl_all[at - 1] or mine_rax != st.cl_rax[at] - st.cl_rax[at - 1] or mine_rcx != st.cl_rcx[at] - st.cl_rcx[at - 1] or mine_rdx != st.cl_rdx[at] - st.cl_rdx[at - 1]:
+            problem = "the registers destroyed at position " + str(at) + " differ from the allocator's"
+        at += 1
+    v = 0
+    while v < nv:
+        m.v_start[v] = saved_s[v]
+        m.v_end[v] = saved_e[v]
+        m.v_weight[v] = saved_w[v]
+        v += 1
+    return problem

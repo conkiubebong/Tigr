@@ -1,0 +1,237 @@
+# Internal Mach-O writer. Target registration depends on native execution
+# and self-host verification, independent of the file format tests.
+
+from linux_elf import elf_put_uint, elf_append
+from macos_codesign import macho_signature, macho_signature_size
+
+MACHO_BASE: int = 4294967296
+MACHO_X64: int = 16777223
+MACHO_ARM64: int = 16777228
+
+
+class MachoLayout:
+    """Preferred addresses and file offsets for position-independent code."""
+
+    cpu: int
+    page: int
+    text: int
+    data: int
+    imports: list[str]
+    rodata: list[int]
+    code_capacity: int
+    error: str
+
+    def __init__(self, cpu: int, code_capacity: int, imports: list[str]) -> None:
+        """Reserve text space and an ordered table of libSystem symbol slots."""
+        self.cpu = cpu
+        self.page = 16384 if cpu == MACHO_ARM64 else 4096
+        self.text = self.page
+        self.data = 0
+        self.imports = []
+        self.rodata = []
+        self.code_capacity = code_capacity
+        self.error = ""
+        if cpu != MACHO_X64 and cpu != MACHO_ARM64:
+            self.error = "unsupported Mach-O CPU"
+            return
+        if code_capacity <= 0 or code_capacity > 536870912 or len(imports) > 65535:
+            self.error = "Mach-O capacity is out of range"
+            return
+        for name in imports:
+            if name == "" or name[0] != "_" or not _macho_symbol_valid(name):
+                self.error = "invalid Mach-O symbol name"
+                return
+            self.imports.append(name)
+        self.data = _macho_align(self.text + code_capacity, self.page)
+
+    def set_rodata(self, data: list[int]) -> None:
+        """Place constants before code and finalize preferred addresses for encoding."""
+        if self.error != "":
+            return
+        if len(data) > 536870912:
+            self.error = "Mach-O constant data is out of range"
+            return
+        self.rodata = data
+        self.text = _macho_align(self.page + len(data), 16)
+        self.data = _macho_align(self.text + self.code_capacity, self.page)
+
+    def rodata_address(self) -> int:
+        """Return the preferred address of the first read-only byte."""
+        return MACHO_BASE + self.page
+
+    def text_address(self) -> int:
+        """Return the preferred address at which code starts."""
+        return MACHO_BASE + self.text
+
+    def import_address(self, index: int) -> int:
+        """Return the address of the libSystem pointer for a valid slot index."""
+        assert 0 <= index and index < len(self.imports)
+        return MACHO_BASE + self.data + index * 8
+
+    def data_address(self) -> int:
+        """Return the address of initialized writable data after the import slots."""
+        return MACHO_BASE + self.data + len(self.imports) * 8
+
+
+def _macho_symbol_valid(name: str) -> bool:
+    for char in name:
+        value: int = ord(char)
+        if value < 33 or value > 126:
+            return False
+    return True
+
+
+def _macho_align(value: int, boundary: int) -> int:
+    return ((value + boundary - 1) // boundary) * boundary
+
+
+def _macho_pad(out: list[int], length: int) -> None:
+    while len(out) < length:
+        out.append(0)
+
+
+def _macho_string(out: list[int], value: str) -> None:
+    for char in value:
+        out.append(ord(char))
+    out.append(0)
+
+
+def _macho_name(out: list[int], value: str) -> None:
+    end: int = len(out) + 16
+    _macho_string(out, value)
+    _macho_pad(out, end)
+
+
+def _macho_u32s(out: list[int], fields: list[int]) -> None:
+    for value in fields:
+        elf_put_uint(out, value, 4)
+
+
+def _macho_segment(out: list[int], name: str, address: int, size: int,
+                   offset: int, file_size: int, protection: int, sections: int) -> None:
+    _macho_u32s(out, [25, 72 + sections * 80])  # LC_SEGMENT_64
+    _macho_name(out, name)
+    for value in [address, size, offset, file_size]:
+        elf_put_uint(out, value, 8)
+    _macho_u32s(out, [protection, protection, sections, 0])
+
+
+def _macho_section(out: list[int], segment: str, name: str, address: int, offset: int,
+                   size: int, alignment: int, flags: int) -> None:
+    _macho_name(out, name)
+    _macho_name(out, segment)
+    elf_put_uint(out, address, 8)
+    elf_put_uint(out, size, 8)
+    _macho_u32s(out, [offset, alignment, 0, 0, flags, 0, 0, 0])
+
+
+def _macho_uleb(out: list[int], value: int) -> None:
+    rest: int = value
+    while rest >= 128:
+        out.append(rest % 128 + 128)
+        rest = rest // 128
+    out.append(rest)
+
+
+def _macho_bind(imports: list[str]) -> list[int]:
+    out: list[int] = [17, 81]  # ordinal 1 (libSystem), pointer type
+    for i in range(len(imports)):
+        out.append(114)  # bind segment index 2 (__DATA) plus ULEB128 offset
+        _macho_uleb(out, i * 8)
+        out.append(64)  # set symbol, no weak-import flags
+        _macho_string(out, imports[i])
+        out.append(144)  # bind one pointer
+    out.append(0)
+    return out
+
+
+def macho_emit(layout: MachoLayout, code: list[int], entry: int, data: list[int],
+               identifier: str = "tigr.executable") -> list[int]:
+    """Write an ad-hoc-signed Mach-O image. Return empty bytes and set error for invalid inputs.
+
+    The code must use PC-relative references and enter with the macOS C ABI.
+    The entry argument is a byte offset in code. Imports come from libSystem.
+    Use a stable printable ASCII identifier for reproducible output.
+    """
+    if layout.error != "":
+        return []
+    if len(code) > layout.code_capacity or entry < 0 or entry >= len(code) or len(data) > 536870912:
+        layout.error = "Mach-O code, entry or data is out of range"
+        return []
+    if layout.cpu == MACHO_ARM64 and (entry % 4 != 0 or len(code) % 4 != 0):
+        layout.error = "Mach-O arm64 code and entry must be word aligned"
+        return []
+    if identifier == "" or len(identifier) > 255 or not _macho_symbol_valid(identifier):
+        layout.error = "invalid Mach-O signature identifier"
+        return []
+    import_count: int = len(layout.imports)
+    data_size: int = import_count * 8 + len(data)
+    data_span: int = _macho_align(max(data_size, 1), layout.page)
+    # Keep the preassigned virtual addresses for RIP-relative references. The
+    # code capacity is an address reservation and need not consume disk space.
+    text_file_size: int = _macho_align(layout.text + len(code), layout.page)
+    linkedit: int = text_file_size + data_span
+    binding: list[int] = _macho_bind(layout.imports) if import_count != 0 else []
+    symbols: list[int] = []
+    strings: list[int] = [0]
+    for name in layout.imports:
+        elf_put_uint(symbols, len(strings), 4)
+        elf_append(symbols, [1, 0, 0, 1])  # N_UNDF | N_EXT, section 0, dylib ordinal 1
+        elf_put_uint(symbols, 0, 8)
+        _macho_string(strings, name)
+    _macho_pad(strings, _macho_align(len(strings), 8))
+    symoff: int = _macho_align(linkedit + len(binding), 8)
+    stroff: int = symoff + len(symbols)
+    signature_offset: int = _macho_align(stroff + len(strings), 16)
+    signature_size: int = macho_signature_size(signature_offset, len(identifier))
+    link_size: int = signature_offset + signature_size - linkedit
+
+    commands: list[int] = []
+    _macho_segment(commands, "__PAGEZERO", 0, MACHO_BASE, 0, 0, 0, 0)
+    text_sections: int = 1 if len(layout.rodata) == 0 else 2
+    _macho_segment(commands, "__TEXT", MACHO_BASE, text_file_size, 0, text_file_size, 5, text_sections)
+    if text_sections == 2:
+        _macho_section(commands, "__TEXT", "__const", layout.rodata_address(), layout.page, len(layout.rodata), 4, 0)
+    _macho_section(commands, "__TEXT", "__text", layout.text_address(), layout.text, len(code), 4, 2147484672)
+    _macho_segment(commands, "__DATA", MACHO_BASE + layout.data, data_span, text_file_size, data_span, 3, 1)
+    _macho_section(commands, "__DATA", "__data", MACHO_BASE + layout.data, text_file_size, data_size, 3, 0)
+    _macho_segment(commands, "__LINKEDIT", MACHO_BASE + layout.data + data_span, _macho_align(link_size, layout.page), linkedit, link_size, 1, 0)
+    bindoff: int = linkedit if import_count != 0 else 0
+    _macho_u32s(commands, [2147483682, 48, 0, 0, bindoff, len(binding), 0, 0, 0, 0, 0, 0])
+    _macho_u32s(commands, [2, 24, symoff, import_count, stroff, len(strings)])
+    _macho_u32s(commands, [11, 80, 0, 0, 0, 0, 0, import_count])
+    _macho_pad(commands, len(commands) + 48)
+    _macho_u32s(commands, [14, 32, 12])  # LC_LOAD_DYLINKER
+    end: int = len(commands) + 20
+    _macho_string(commands, "/usr/lib/dyld")
+    _macho_pad(commands, end)
+    _macho_u32s(commands, [12, 56, 24, 0, 65536, 65536])  # LC_LOAD_DYLIB
+    end = len(commands) + 32
+    _macho_string(commands, "/usr/lib/libSystem.B.dylib")
+    _macho_pad(commands, end)
+    minos: int = 720896 if layout.cpu == MACHO_ARM64 else 658944  # 11.0, 10.14
+    _macho_u32s(commands, [50, 24, 1, minos, minos, 0])  # LC_BUILD_VERSION
+    _macho_u32s(commands, [2147483688, 24])  # LC_MAIN
+    elf_put_uint(commands, layout.text + entry, 8)
+    elf_put_uint(commands, 0, 8)
+    _macho_u32s(commands, [29, 16, signature_offset, signature_size])  # LC_CODE_SIGNATURE
+
+    out: list[int] = []
+    subtype: int = 3 if layout.cpu == MACHO_X64 else 0
+    _macho_u32s(out, [4277009103, layout.cpu, subtype, 2, 12, len(commands), 2097284, 0])
+    elf_append(out, commands)
+    _macho_pad(out, layout.page)
+    elf_append(out, layout.rodata)
+    _macho_pad(out, layout.text)
+    elf_append(out, code)
+    _macho_pad(out, text_file_size + import_count * 8)
+    elf_append(out, data)
+    _macho_pad(out, linkedit)
+    elf_append(out, binding)
+    _macho_pad(out, symoff)
+    elf_append(out, symbols)
+    elf_append(out, strings)
+    _macho_pad(out, signature_offset)
+    signature: list[int] = macho_signature(out, text_file_size, identifier)
+    elf_append(out, signature)
+    return out

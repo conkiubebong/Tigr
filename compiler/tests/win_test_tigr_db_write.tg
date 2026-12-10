@@ -1,0 +1,185 @@
+# win_test_tigr_db_write.tg (TDB-3): exercises the tigr-db write path
+# (compiler/rt/tigr_db_write.tg) end to end through the real OS layer (tigr_db_os.tg,
+# TDB-0), page format (tigr_db_format.tg, TDB-1) and the existing read-only B+tree engine
+# (tigr_db_btree.tg, TDB-2): create a brand-new file, insert many keys (one commit per insert,
+# forcing a multi-level tree via the small page size, same "page size 512 forces deep trees"
+# trick win_test_tigr_db_readonly.tg uses), close, reopen read-only, and confirm every value is
+# retrievable through TDB-2's unmodified point-get/range/first/last/verify. Then a crash-safety
+# check: simulate a crash between the two commit fsyncs (ADR-0024 item 2) and confirm recovery
+# lands on the previous (still-valid) committed state, not a torn one.
+#
+# Same cross-directory import convention as win_test_tigr_db_readonly.tg (see that file's
+# header for why): `self_hosting` (the parent of rt/) is on the module search path, so this
+# program uses the dotted form `rt.tigr_db_write` / `rt.tigr_db_btree`, never bare `rt`.
+# No tuple with a list/class element (this oracle's current limit) and no tuple-unpacking of an
+# owned element -- every multi-value engine result is read through a class and plain field
+# access, matching both rt files' own convention.
+
+from rt.tigr_db_write import (
+    rt_tigr_db_write_create, rt_tigr_db_open_write, rt_tigr_db_write_close, rt_tigr_db_insert,
+    rt_tigr_db_insert_simulate_crash_before_meta, rt_tigr_db_write_exists, rt_tigr_db_write_delete,
+    rt_tigr_db_write_encode_str, rt_tigr_db_write_decode_str,
+)
+from rt.tigr_db_btree import (
+    rt_tigr_db_open_readonly, rt_tigr_db_close, rt_tigr_db_table_get, rt_tigr_db_catalog_lookup,
+    rt_tigr_db_range_items, rt_tigr_db_first, rt_tigr_db_last, rt_tigr_db_verify, TigrDbKV,
+)
+
+PATH: str = "win_test_tigr_db_write.out.tdb"
+PAGE_SIZE: int = 512
+TABLE: str = "users"
+OVERFLOW_KEY: int = 77
+N: int = 120
+
+def key_of(i: int) -> list[u8]:
+    s: str = str(i)
+    while len(s) < 5:
+        s = "0" + s
+    return rt_tigr_db_write_encode_str(s)
+
+def value_of(i: int) -> list[u8]:
+    if i == OVERFLOW_KEY:
+        out: list[u8] = []
+        j: int = 0
+        while j < 1000:
+            out.append(u8((i + j) % 256))
+            j += 1
+        return out
+    return rt_tigr_db_write_encode_str("value-" + str(i))
+
+if rt_tigr_db_write_exists(PATH):
+    rt_tigr_db_write_delete(PATH)
+
+# --- Phase 1: create fresh, insert N keys as N separate commits. ---
+
+w = rt_tigr_db_write_create(PATH, PAGE_SIZE)
+print("initial txn_id: " + str(w.txn_id))
+
+i: int = 0
+while i < N:
+    rt_tigr_db_insert(w, TABLE, key_of(i), value_of(i))
+    i += 1
+
+print("txn_id after " + str(N) + " inserts: " + str(w.txn_id))
+print("txn_id advanced by exactly N: " + str(w.txn_id == 1 + N))
+last_good_txn_id: int = w.txn_id
+last_good_high_water: int = w.page_high_water
+
+rt_tigr_db_write_close(w)
+
+# --- Phase 2: reopen read-only through TDB-2's unmodified engine; confirm every row. ---
+
+db = rt_tigr_db_open_readonly(PATH)
+print("page_size: " + str(db.page_size))
+print("txn_id: " + str(db.txn_id))
+
+lookup0 = rt_tigr_db_catalog_lookup(db, TABLE)
+print("catalog has table: " + str(lookup0.found))
+print("table entries: " + str(lookup0.entry.entries))
+print("table height>=1 (multi-level): " + str(lookup0.entry.height >= 1))
+table_root: int = lookup0.entry.root
+
+all_ok: bool = True
+k: int = 0
+while k < N:
+    got = rt_tigr_db_table_get(db, TABLE, key_of(k))
+    if not got.found:
+        all_ok = False
+    elif k == OVERFLOW_KEY:
+        if len(got.value) != 1000:
+            all_ok = False
+        else:
+            j2: int = 0
+            while j2 < 1000:
+                if int(got.value[j2]) != ((OVERFLOW_KEY + j2) % 256):
+                    all_ok = False
+                j2 += 1
+    else:
+        expected: str = "value-" + str(k)
+        if rt_tigr_db_write_decode_str(got.value) != expected:
+            all_ok = False
+    k += 1
+print("all " + str(N) + " inserted rows read back correctly: " + str(all_ok))
+
+miss = rt_tigr_db_table_get(db, TABLE, rt_tigr_db_write_encode_str("99999"))
+print("get(missing) hit: " + str(miss.found))
+
+fl_first = rt_tigr_db_first(db, table_root)
+print("first key: " + rt_tigr_db_write_decode_str(fl_first.key))
+fl_last = rt_tigr_db_last(db, table_root)
+print("last key: " + rt_tigr_db_write_decode_str(fl_last.key))
+
+all_empty: list[u8] = []
+all_rows: list[TigrDbKV] = rt_tigr_db_range_items(db, table_root, all_empty, False, all_empty, False, -1)
+print("full scan count matches N: " + str(len(all_rows) == N))
+
+sorted_ok: bool = True
+si: int = 1
+while si < len(all_rows):
+    prev_s: str = rt_tigr_db_write_decode_str(all_rows[si - 1].key)
+    cur_s: str = rt_tigr_db_write_decode_str(all_rows[si].key)
+    if not (prev_s < cur_s):
+        sorted_ok = False
+    si += 1
+print("full scan strictly sorted: " + str(sorted_ok))
+
+rt_tigr_db_close(db)
+print("verify after phase 1: " + str(rt_tigr_db_verify(PATH)))
+
+# --- Phase 3: a second table, to confirm the catalog correctly carries forward an unrelated
+# table's entry (and its pages) across a commit that only touches a different table. ---
+
+w2 = rt_tigr_db_open_write(PATH)
+print("reopened txn_id matches: " + str(w2.txn_id == last_good_txn_id))
+rt_tigr_db_insert(w2, "accounts", rt_tigr_db_write_encode_str("a1"), rt_tigr_db_write_encode_str("account-1"))
+rt_tigr_db_insert(w2, "accounts", rt_tigr_db_write_encode_str("a2"), rt_tigr_db_write_encode_str("account-2"))
+rt_tigr_db_write_close(w2)
+
+db2 = rt_tigr_db_open_readonly(PATH)
+users_lookup = rt_tigr_db_catalog_lookup(db2, TABLE)
+print("'users' table still intact after unrelated commit: " + str(users_lookup.found) + " entries=" + str(users_lookup.entry.entries))
+got_u = rt_tigr_db_table_get(db2, TABLE, key_of(50))
+print("'users' row 50 still readable: " + str(got_u.found) + " " + rt_tigr_db_write_decode_str(got_u.value))
+accounts_lookup = rt_tigr_db_catalog_lookup(db2, "accounts")
+got_a1 = rt_tigr_db_table_get(db2, "accounts", rt_tigr_db_write_encode_str("a1"))
+print("'accounts' table present: " + str(accounts_lookup.found) + " a1=" + rt_tigr_db_write_decode_str(got_a1.value))
+rt_tigr_db_close(db2)
+print("verify after phase 3: " + str(rt_tigr_db_verify(PATH)))
+
+# --- Phase 4: crash-safety. Simulate a crash between the two commit fsyncs (data pages
+# written + fsynced, but the alternate meta page never written/fsynced). Recovery must land
+# exactly on the pre-crash committed state: the new key must NOT be visible, txn_id unchanged. ---
+
+w3 = rt_tigr_db_open_write(PATH)
+txn_before_crash: int = w3.txn_id
+rt_tigr_db_insert_simulate_crash_before_meta(w3, TABLE, rt_tigr_db_write_encode_str("CRASH"), rt_tigr_db_write_encode_str("should-not-persist"))
+print("writer's in-memory txn_id unchanged by simulated crash: " + str(w3.txn_id == txn_before_crash))
+rt_tigr_db_write_close(w3)
+
+db3 = rt_tigr_db_open_readonly(PATH)
+print("recovered txn_id equals pre-crash txn_id: " + str(db3.txn_id == txn_before_crash))
+crash_lookup = rt_tigr_db_table_get(db3, TABLE, rt_tigr_db_write_encode_str("CRASH"))
+print("crashed insert's key is NOT visible after recovery: " + str(not crash_lookup.found))
+got_u2 = rt_tigr_db_table_get(db3, TABLE, key_of(50))
+print("'users' row 50 still readable after crash sim: " + str(got_u2.found))
+rt_tigr_db_close(db3)
+print("verify after phase 4 (crash sim): " + str(rt_tigr_db_verify(PATH)))
+
+# --- Phase 5: a real commit after the simulated crash must still work (the writer picks up
+# from the pre-crash state correctly and alternates the meta slot as normal). ---
+
+w4 = rt_tigr_db_open_write(PATH)
+rt_tigr_db_insert(w4, TABLE, rt_tigr_db_write_encode_str("AFTER"), rt_tigr_db_write_encode_str("post-crash-commit"))
+print("post-crash commit advanced txn_id by exactly 1: " + str(w4.txn_id == txn_before_crash + 1))
+rt_tigr_db_write_close(w4)
+
+db4 = rt_tigr_db_open_readonly(PATH)
+after_lookup = rt_tigr_db_table_get(db4, TABLE, rt_tigr_db_write_encode_str("AFTER"))
+print("post-crash commit's key is visible: " + str(after_lookup.found) + " " + rt_tigr_db_write_decode_str(after_lookup.value))
+still_no_crash_key = rt_tigr_db_table_get(db4, TABLE, rt_tigr_db_write_encode_str("CRASH"))
+print("crashed insert's key still never visible: " + str(not still_no_crash_key.found))
+rt_tigr_db_close(db4)
+print("verify after phase 5: " + str(rt_tigr_db_verify(PATH)))
+
+rt_tigr_db_write_delete(PATH)
+print("done")

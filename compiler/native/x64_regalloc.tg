@@ -1,0 +1,1862 @@
+# compiler/native/x64_regalloc.tg
+#
+# Linear-scan register allocation for the machine IR (ONO-0431), with copy
+# coalescing, live-range splitting at loops and shared frame slots (ONO-0441).
+#
+# Positions. Instruction i reads its operands at position 2i and writes its
+# result at 2i + 1. A temporary of an instruction lives from 2i to 2i + 1,
+# so it shares a register neither with an operand nor with the result.
+#
+# Liveness is computed on the control-flow graph with bit sets (60 bits per
+# word, so that no word ever uses the sign bit). Block arguments were
+# lowered to a parallel move at the end of the predecessor, so "an argument
+# is a use on the edge" and "a parameter is a definition at block entry"
+# are both expressed by that one instruction: its sources are uses there,
+# its destinations definitions there, and the parameter is live into the
+# successor.
+#
+# An interval is one range [start, end] that covers every position at
+# which the register is live (no holes). A virtual register lives either in
+# one machine register for its whole interval or in one stack slot for its
+# whole interval. A VALUE may still live in different places at different
+# times: see "Splitting" below, which gives the parts of a value their own
+# virtual registers before the final scan.
+#
+# Fixed intervals. The registers an instruction destroys (a call: rax, rcx,
+# rdx, r8, r9, r10; a division: rax, rdx; a variable shift: rcx, and
+# rax / rdx for the checked left shift) are recorded at its position 2i + 1
+# as running counts, so "is register r destroyed inside (start, end]" is two
+# array reads. A value that ends at 2i (an operand that dies in the
+# instruction) or starts at 2i + 1 (its result) may sit in a destroyed
+# register; a value that lives across may not. x64_emit.tg reads all
+# operands before it destroys anything.
+#
+# The scan takes the intervals by start position. Free registers are tried
+# in this order: the hint of the instruction selection (the argument
+# register for a value passed to a call, rax for a result, the register of
+# the first operand or of the block parameter it is copied to), then the
+# volatile registers, then the callee-saved ones. When none is free, the
+# value with the smallest weight among the current one and those holding a
+# usable register goes to the stack; the weight is the number of uses and
+# definitions, each multiplied by 10 for every loop around it.
+#
+# Allocatable: rax rcx rdx r8 r9 r10 (volatile), rbx rsi rdi r12 r13 r14
+# (saved in the prologue when used). r11 is the emitter's scratch register.
+# r15 is reserved for the per-thread run-time context (ADR-0020) and rbp is
+# the frame pointer: neither is ever allocated or written.
+#
+# ONO-0441: two register classes. A virtual register of class 1 (XmFn.v_cls)
+# holds an f64 and gets one of xmm0 .. xmm4, numbered 16 .. 20 here and in
+# v_reg; xmm5 is the emitter's scratch XMM register. All of them are destroyed
+# by a call (and by XM_STACKOP and XM_FCALL, which count as calls), so an f64
+# that lives across one is in a frame slot; none is callee-saved, so nothing
+# is added to the prologue. st.order lists the 12 general registers first,
+# then the 5 XMM registers; a class only ever looks at its own part.
+#
+# ONO-0441 (alloc): four steps around the scan, each with a switch (a bit of
+# XmFn.alloc_off, set by ssa_driver.tg from `--ssa-no-coalesce`,
+# `--ssa-no-refill`, `--ssa-no-split`, `--ssa-no-slots`). With all four off
+# the allocation is the one of the scan alone, as before. The order is:
+# coalesce, scan, refill, [split, scan, refill], frame.
+#
+# Coalescing (xra_coalesce, before the scan). A pair `p <- s` of a parallel
+# move costs a move whenever p and s end up in different places, and with
+# intervals that have no holes they always do when p is a loop variable and s
+# its next value (`i2 = i + 1 ... jump head(i2)`): p's interval runs to the
+# back edge, s starts inside it. The two are made ONE virtual register when
+# they do not interfere, in the exact sense: neither is live after a
+# definition of the other, except where that definition is the copy itself.
+# "Live after instruction k" is answered from the block's live-out set and a
+# walk back to k. `a, b = b, a + b` is refused twice by this test (old b is
+# still needed when a + b is defined; b is redefined while a holds old b).
+# Pairs are tried from the hottest block down, in instruction order. A merge
+# is also refused when exactly one of the two lives across a call and the
+# other is the more used one (the merged register would have to be a
+# callee-saved one, or memory, for both). The walks have a budget
+# proportional to the size of the function; when it is used up the remaining
+# pairs stay moves.
+#
+# Refill (xra_refill, after every scan). The scan gives a register to the
+# first comer and may take it away later for a heavier value; the first comer
+# is then in memory for its whole life, and whatever it kept out of that
+# register in the meantime never looked at it again. So afterwards every
+# value in memory is tried once more, the heaviest first: it gets a register
+# that no value holds anywhere in its interval and that nothing destroys
+# there. (Bounded: 200 steps per virtual register of the function.)
+#
+# Splitting (xra_split, after a first scan, followed by a second scan). A
+# value that lives across a call anywhere can only have one of the six
+# callee-saved registers (an f64: none), so with single intervals it is in
+# memory everywhere, also inside a hot loop that calls nothing. For every
+# value the first scan left in memory, the innermost loop of its most
+# weighted uses is looked at; when that loop contains no call, the value gets
+# a NEW virtual register inside the loop (every occurrence in the loop's
+# blocks is renamed). The copies that connect the two: on every edge into the
+# loop head `new <- old` (or, when the value is a parameter of the head, the
+# parallel move of the entering jump simply defines the new one), and, only
+# when the value is defined inside the loop, `old <- new` on every edge that
+# leaves the loop to a block where the value is live. Edge copies go into the
+# parallel move in front of a `jmp`; behind a conditional branch they go into
+# a parallel move at the start of the successor, which has that one
+# predecessor (a loop where this does not hold is left alone). The second
+# scan then treats the part inside the loop as a value of its own: live only
+# in the loop, weighted by its uses there, free to take a volatile register.
+# A "loop" is a jump to a block that is not later in the layout, with the
+# blocks that reach the jump without passing the target; such a region has
+# all its entries at the target block whatever the control flow is, which is
+# all the renaming needs. At most 8 values per loop and 48 per function are
+# split (the most weighted first). The second scan does not coalesce a part
+# with the value it was split from.
+# A value is split only where the part can count on a register: one that,
+# over the positions the loop spans, no value holds after the first scan and
+# refill, or only values that weigh less than one occurrence of the value in
+# the loop (the second scan takes it from them); each such register is
+# counted on once among loops whose spans meet. A value that neither enters
+# the loop nor leaves it is not split (the part would be the same value under
+# another name). When no loop has room the machine IR is not touched and
+# there is no second scan. A part that still ends in memory, like its value,
+# stays in the value's frame slot (xra_stays), so the copies between the two
+# move nothing and are not emitted.
+#
+# Frame slots (xra_frame). Values in memory whose intervals do not overlap
+# share a slot (first fit over the first 48 slots, by start position).
+#
+# What all of this does not do: an interval still has no holes, so a value
+# used at the top and at the bottom of a function holds its register (or
+# keeps others out of it) in between, and a value is never split anywhere
+# but at a loop.
+#
+# Nothing runs at import time. Top-level names start with `xra_` / `Xra`.
+
+from x64_mir import XmFn, xm_shift_is_plain, xm_new_vreg
+from x64_mir import XM_ENTRY, XM_PARMOVE, XM_CALL, XM_CALLI, XM_DIV, XM_MOD, XM_SHL, XM_SHR, XM_JMP
+from x64_mir import XM_STACKOP, XM_WSHIFT, XM_FCALL  # ONO-0441
+from x64_mir import XM_MULHI  # ONO-0441 (opt)
+from x64_mir import XM_MOVI, XM_LEASTR, XM_LEAFN  # ONO-OPT-REMAT
+
+XRA_BITS: int = 60
+XRA_FAR: int = 1152921504606846976
+
+# Bits of XmFn.alloc_off.
+XRA_OFF_SPLIT: int = 1
+XRA_OFF_COALESCE: int = 2
+XRA_OFF_SLOTS: int = 4
+XRA_OFF_REFILL: int = 8
+XRA_OFF_REMAT: int = 16  # ONO-OPT-REMAT
+
+# Limits of the splitting.
+XRA_SPLIT_PER_LOOP: int = 8
+XRA_SPLIT_PER_FN: int = 48
+XRA_SPLIT_CANDIDATES: int = 256
+# A register that no part of a split value can have (xra_loop_room).
+XRA_HELD: int = 1152921504606846976
+
+class XraState:
+    """Working arrays of one allocation."""
+
+    nw: int
+    pow2: list[int]
+    gen: list[int]
+    kill: list[int]
+    live_in: list[int]
+    live_out: list[int]
+    wt: list[int]
+    cl_all: list[int]
+    cl_rax: list[int]
+    cl_rcx: list[int]
+    cl_rdx: list[int]
+    head: list[int]
+    link: list[int]
+    reg_v: list[int]
+    order: list[int]
+    us: list[int]
+    ds: list[int]
+    # Coalescing: the register that stands for each (-1 = itself), the
+    # definitions of each as a linked list (instruction, block), the budget.
+    alias: list[int]
+    def_head: list[int]
+    def_tail: list[int]
+    def_next: list[int]
+    def_ins: list[int]
+    def_blk: list[int]
+    budget: int
+
+    def __init__(self) -> None:
+        self.nw = 0
+        self.pow2 = []
+        self.gen = []
+        self.kill = []
+        self.live_in = []
+        self.live_out = []
+        self.wt = []
+        self.cl_all = []
+        self.cl_rax = []
+        self.cl_rcx = []
+        self.cl_rdx = []
+        self.head = []
+        self.link = []
+        self.reg_v = []
+        self.order = []
+        self.us = []
+        self.ds = []
+        self.alias = []
+        self.def_head = []
+        self.def_tail = []
+        self.def_next = []
+        self.def_ins = []
+        self.def_blk = []
+        self.budget = 0
+
+class XraLoops:
+    """The loops of a function, for the splitting: predecessor lists, and per
+    loop its head, its blocks and whether it may be used."""
+
+    npred: list[int]
+    pred_at: list[int]
+    preds: list[int]
+    l_hdr: list[int]
+    l_at: list[int]
+    l_n: list[int]
+    l_ok: list[int]
+    l_made: list[int]
+    body: list[int]
+    blk_loop: list[int]
+    inb: list[int]
+    stamp: int
+
+    def __init__(self) -> None:
+        self.npred = []
+        self.pred_at = []
+        self.preds = []
+        self.l_hdr = []
+        self.l_at = []
+        self.l_n = []
+        self.l_ok = []
+        self.l_made = []
+        self.body = []
+        self.blk_loop = []
+        self.inb = []
+        self.stamp = 0
+
+def xra_operands(m: XmFn, st: XraState, i: int) -> None:
+    """Fills st.us / st.ds with the virtual registers instruction `i` reads
+    and writes (its temporary is not included)."""
+    while len(st.us) > 0:
+        st.us.pop()
+    while len(st.ds) > 0:
+        st.ds.pop()
+    if m.a[i] >= 0:
+        st.us.append(m.a[i])
+    if m.b[i] >= 0:
+        st.us.append(m.b[i])
+    if m.c[i] >= 0:
+        st.us.append(m.c[i])
+    n: int = m.arg_n[i]
+    if n > 0:
+        op: int = m.op[i]
+        at: int = m.arg_at[i]
+        k: int = 0
+        if op == XM_PARMOVE:
+            while k < n:
+                st.ds.append(m.pool[at + k])
+                if m.pool[at + k + 1] >= 0:
+                    st.us.append(m.pool[at + k + 1])
+                k += 2
+        elif op == XM_ENTRY:
+            while k < n:
+                st.ds.append(m.pool[at + k])
+                k += 2
+        else:
+            while k < n:
+                if m.pool[at + k] >= 0:
+                    st.us.append(m.pool[at + k])
+                k += 1
+    if m.d[i] >= 0:
+        st.ds.append(m.d[i])
+
+def xra_has(st: XraState, bits: list[int], base: int, v: int) -> bool:
+    return (bits[base + v // XRA_BITS] & st.pow2[v % XRA_BITS]) != 0
+
+def xra_put(st: XraState, bits: list[int], base: int, v: int) -> None:
+    w: int = base + v // XRA_BITS
+    bits[w] = bits[w] | st.pow2[v % XRA_BITS]
+
+def xra_liveness(m: XmFn, st: XraState) -> None:
+    """live_in / live_out of every block."""
+    nb: int = len(m.b_first)
+    nv: int = len(m.v_must)
+    st.nw = nv // XRA_BITS + 1
+    nw: int = st.nw
+    p: int = 1
+    k: int = 0
+    while k < XRA_BITS:
+        st.pow2.append(p)
+        p = p * 2
+        k += 1
+    k = 0
+    while k < nb * nw:
+        st.gen.append(0)
+        st.kill.append(0)
+        st.live_in.append(0)
+        st.live_out.append(0)
+        k += 1
+    bi: int = 0
+    while bi < nb:
+        base: int = bi * nw
+        i: int = m.b_first[bi]
+        while i <= m.b_last[bi]:
+            xra_operands(m, st, i)
+            j: int = 0
+            while j < len(st.us):
+                if not xra_has(st, st.kill, base, st.us[j]):
+                    xra_put(st, st.gen, base, st.us[j])
+                j += 1
+            j = 0
+            while j < len(st.ds):
+                xra_put(st, st.kill, base, st.ds[j])
+                j += 1
+            if m.t[i] >= 0:
+                xra_put(st, st.kill, base, m.t[i])
+            i += 1
+        bi += 1
+    changed: bool = True
+    while changed:
+        changed = False
+        bi = nb - 1
+        while bi >= 0:
+            base2: int = bi * nw
+            s0: int = m.b_s0[bi]
+            s1: int = m.b_s1[bi]
+            w: int = 0
+            while w < nw:
+                out: int = 0
+                if s0 >= 0:
+                    out = st.live_in[s0 * nw + w]
+                if s1 >= 0:
+                    out = out | st.live_in[s1 * nw + w]
+                st.live_out[base2 + w] = out
+                now: int = st.gen[base2 + w] | (out - (out & st.kill[base2 + w]))
+                if now != st.live_in[base2 + w]:
+                    st.live_in[base2 + w] = now
+                    changed = True
+                w += 1
+            bi -= 1
+
+def xra_weights(m: XmFn, st: XraState) -> None:
+    """st.wt[block] = 10 ** (number of loops around the block, at most 6). A
+    loop is a jump to a block that is not later in the layout."""
+    nb: int = len(m.b_first)
+    depth: list[int] = []
+    bi: int = 0
+    while bi < nb:
+        depth.append(0)
+        bi += 1
+    bi = 0
+    while bi < nb:
+        s: int = m.b_s0[bi]
+        turn: int = 0
+        while turn < 2:
+            if s >= 0 and s <= bi:
+                k: int = s
+                while k <= bi:
+                    depth[k] = depth[k] + 1
+                    k += 1
+            s = m.b_s1[bi]
+            turn += 1
+        bi += 1
+    # --- ONO-0441 (opt): the loops the SSA passes found, when they are known (the count
+    # above takes two jumps back to one block for two loops, and knows no cold copy) ---
+    if len(m.b_hot) == nb:
+        bi = 0
+        while bi < nb:
+            depth[bi] = m.b_hot[bi]
+            bi += 1
+    # --- end ONO-0441 (opt) ---
+    bi = 0
+    while bi < nb:
+        w: int = 1
+        d: int = depth[bi]
+        if d > 6:
+            d = 6
+        while d > 0:
+            w = w * 10
+            d -= 1
+        st.wt.append(w)
+        bi += 1
+
+def xra_touch(m: XmFn, v: int, start: int, end: int, weight: int) -> None:
+    if start < m.v_start[v]:
+        m.v_start[v] = start
+    if end > m.v_end[v]:
+        m.v_end[v] = end
+    m.v_weight[v] = m.v_weight[v] + weight
+
+def xra_block_edges(m: XmFn, st: XraState, bits: list[int], bi: int, start: int, end: int) -> None:
+    """Extends the interval of every register in the set of block `bi`."""
+    base: int = bi * st.nw
+    w: int = 0
+    while w < st.nw:
+        word: int = bits[base + w]
+        if word != 0:
+            k: int = 0
+            while k < XRA_BITS:
+                if (word & st.pow2[k]) != 0:
+                    xra_touch(m, w * XRA_BITS + k, start, end, 0)
+                k += 1
+        w += 1
+
+def xra_intervals(m: XmFn, st: XraState) -> None:
+    """One [v_start, v_end] per virtual register, the weights, and the
+    running counts of destroyed registers per position."""
+    nb: int = len(m.b_first)
+    nv: int = len(m.v_must)
+    n: int = len(m.op)
+    v: int = 0
+    while v < nv:
+        m.v_start[v] = XRA_FAR
+        m.v_end[v] = -1
+        m.v_weight[v] = 0
+        v += 1
+    k: int = 0
+    while k < 2 * n + 2:
+        st.cl_all.append(0)
+        st.cl_rax.append(0)
+        st.cl_rcx.append(0)
+        st.cl_rdx.append(0)
+        k += 1
+    bi: int = 0
+    while bi < nb:
+        first: int = m.b_first[bi]
+        last: int = m.b_last[bi]
+        wt: int = st.wt[bi]
+        xra_block_edges(m, st, st.live_in, bi, 2 * first, 2 * first)
+        xra_block_edges(m, st, st.live_out, bi, 2 * last + 1, 2 * last + 1)
+        i: int = first
+        while i <= last:
+            xra_operands(m, st, i)
+            j: int = 0
+            while j < len(st.us):
+                xra_touch(m, st.us[j], 2 * i, 2 * i, wt)
+                j += 1
+            j = 0
+            while j < len(st.ds):
+                xra_touch(m, st.ds[j], 2 * i + 1, 2 * i + 1, wt)
+                j += 1
+            if m.t[i] >= 0:
+                xra_touch(m, m.t[i], 2 * i, 2 * i + 1, wt)
+            op: int = m.op[i]
+            at: int = 2 * i + 1
+            if op == XM_CALL or op == XM_CALLI or op == XM_STACKOP or op == XM_FCALL:
+                st.cl_all[at] = 1
+            elif op == XM_WSHIFT:
+                st.cl_rcx[at] = 1
+            elif op == XM_DIV or op == XM_MOD or op == XM_MULHI:  # ONO-0441 (opt): XM_MULHI
+                st.cl_rax[at] = 1
+                st.cl_rdx[at] = 1
+            elif op == XM_SHL or op == XM_SHR:
+                if not xm_shift_is_plain(m, i):
+                    st.cl_rcx[at] = 1
+                    if op == XM_SHL:
+                        st.cl_rax[at] = 1
+                        st.cl_rdx[at] = 1
+            i += 1
+        bi += 1
+    k = 1
+    while k < 2 * n + 2:
+        st.cl_all[k] = st.cl_all[k] + st.cl_all[k - 1]
+        st.cl_rax[k] = st.cl_rax[k] + st.cl_rax[k - 1]
+        st.cl_rcx[k] = st.cl_rcx[k] + st.cl_rcx[k - 1]
+        st.cl_rdx[k] = st.cl_rdx[k] + st.cl_rdx[k - 1]
+        k += 1
+
+def xra_conflict(st: XraState, r: int, s: int, e: int) -> bool:
+    """True when machine register `r` is destroyed at a position in (s, e]."""
+    if r >= 16:
+        return st.cl_all[e] - st.cl_all[s] > 0
+    if r <= 2 or (r >= 8 and r <= 10):
+        if st.cl_all[e] - st.cl_all[s] > 0:
+            return True
+        if r == 0:
+            return st.cl_rax[e] - st.cl_rax[s] > 0
+        if r == 1:
+            return st.cl_rcx[e] - st.cl_rcx[s] > 0
+        if r == 2:
+            return st.cl_rdx[e] - st.cl_rdx[s] > 0
+    return False
+
+def xra_free(st: XraState, r: int, s: int, e: int) -> bool:
+    return st.reg_v[r] < 0 and not xra_conflict(st, r, s, e)
+
+def xra_assign(m: XmFn, st: XraState, v: int) -> None:
+    """Gives virtual register `v` a machine register or a place in memory."""
+    s: int = m.v_start[v]
+    e: int = m.v_end[v]
+    r: int = 0
+    while r < 32:
+        u: int = st.reg_v[r]
+        if u >= 0 and m.v_end[u] < s:
+            st.reg_v[r] = -1
+        r += 1
+    # ONO-0441: the part of st.order that belongs to the class of `v`.
+    lo: int = 0
+    hi: int = 12
+    if m.v_cls[v] != 0:
+        lo = 12
+        hi = len(st.order)
+    pick: int = -1
+    hint: int = m.v_hint[v]
+    hint_cls: int = 0
+    if hint >= 16:
+        hint_cls = 1
+    if hint >= 0 and hint_cls == m.v_cls[v] and xra_free(st, hint, s, e):
+        pick = hint
+    if pick < 0:
+        like: int = m.v_like[v]
+        if like >= 0 and m.v_end[like] >= 0 and m.v_start[like] <= s and m.v_reg[like] >= 0 and m.v_cls[like] == m.v_cls[v]:
+            if xra_free(st, m.v_reg[like], s, e):
+                pick = m.v_reg[like]
+    k: int = lo
+    while pick < 0 and k < hi:
+        if xra_free(st, st.order[k], s, e):
+            pick = st.order[k]
+        k += 1
+    if pick >= 0:
+        st.reg_v[pick] = v
+        m.v_reg[v] = pick
+        return
+    # No register is free: the cheapest value goes to the stack.
+    best: int = -1
+    best_w: int = 0
+    k = lo
+    while k < hi:
+        r2: int = st.order[k]
+        u2: int = st.reg_v[r2]
+        if u2 >= 0 and m.v_must[u2] == 0 and not xra_conflict(st, r2, s, e):
+            if best < 0 or m.v_weight[u2] < best_w:
+                best = r2
+                best_w = m.v_weight[u2]
+        k += 1
+    if best >= 0 and (m.v_must[v] != 0 or best_w < m.v_weight[v]):
+        m.v_reg[st.reg_v[best]] = -1
+        st.reg_v[best] = v
+        m.v_reg[v] = best
+    elif m.v_must[v] != 0:
+        if m.error == "":
+            m.error = "no register for a temporary"
+    else:
+        m.v_reg[v] = -1
+
+def xra_scan(m: XmFn, st: XraState) -> None:
+    """The linear scan over the intervals of `m` (filled by xra_intervals)."""
+    nv: int = len(m.v_must)
+    npos: int = 2 * len(m.op) + 2
+    k: int = 0
+    while k < npos:
+        st.head.append(-1)
+        k += 1
+    v: int = 0
+    while v < nv:
+        st.link.append(-1)
+        m.v_reg[v] = -1
+        v += 1
+    # Bucket the intervals by start position (later registers first in a
+    # bucket: the order is fixed, which is all that matters).
+    v = 0
+    while v < nv:
+        if m.v_end[v] >= 0:
+            at: int = m.v_start[v]
+            st.link[v] = st.head[at]
+            st.head[at] = v
+        v += 1
+    k = 0
+    while k < 32:
+        st.reg_v.append(-1)
+        k += 1
+    st.order.append(0)
+    st.order.append(1)
+    st.order.append(2)
+    st.order.append(8)
+    st.order.append(9)
+    st.order.append(10)
+    st.order.append(3)
+    st.order.append(6)
+    st.order.append(7)
+    st.order.append(12)
+    st.order.append(13)
+    st.order.append(14)
+    # ONO-0441: xmm0 .. xmm4.
+    st.order.append(16)
+    st.order.append(17)
+    st.order.append(18)
+    st.order.append(19)
+    st.order.append(20)
+    k = 0
+    while k < npos and m.error == "":
+        v = st.head[k]
+        while v >= 0:
+            xra_assign(m, st, v)
+            v = st.link[v]
+        k += 1
+
+def xra_refill(m: XmFn, st: XraState) -> None:
+    """After the scan: a value in memory gets a register that no value holds
+    anywhere in its interval, the heaviest first (by powers of ten; inside
+    one, the lower number). The scan gives a register to the first comer and
+    may take it away later for a heavier value: the first comer is then in
+    memory for its whole life, and whatever it kept out of that register in
+    the meantime never looked at it again."""
+    nv: int = len(m.v_must)
+    r_head: list[int] = []
+    r_next: list[int] = []
+    k: int = 0
+    while k < 32:
+        r_head.append(-1)
+        k += 1
+    waiting: int = 0
+    v: int = 0
+    while v < nv:
+        r_next.append(-1)
+        if m.v_end[v] >= 0:
+            if m.v_reg[v] >= 0:
+                r_next[v] = r_head[m.v_reg[v]]
+                r_head[m.v_reg[v]] = v
+            elif m.v_must[v] == 0:
+                waiting += 1
+        v += 1
+    if waiting == 0:
+        return
+    budget: int = 200 * nv + 2000
+    lo_w: int = 1000000
+    hi_w: int = XRA_FAR
+    while hi_w > 0 and budget > 0:
+        v = 0
+        while v < nv and budget > 0:
+            if m.v_end[v] >= 0 and m.v_reg[v] < 0 and m.v_must[v] == 0 and m.v_weight[v] >= lo_w and m.v_weight[v] < hi_w:
+                s: int = m.v_start[v]
+                e: int = m.v_end[v]
+                first: int = 0
+                last: int = 12
+                if m.v_cls[v] != 0:
+                    first = 12
+                    last = len(st.order)
+                k = first
+                while k < last and m.v_reg[v] < 0:
+                    r: int = st.order[k]
+                    if not xra_conflict(st, r, s, e):
+                        unused: bool = True
+                        u: int = r_head[r]
+                        while u >= 0 and unused:
+                            if m.v_start[u] <= e and m.v_end[u] >= s:
+                                unused = False
+                            u = r_next[u]
+                            budget -= 1
+                        if unused:
+                            m.v_reg[v] = r
+                            r_next[v] = r_head[r]
+                            r_head[r] = v
+                            m.n_refill = m.n_refill + 1
+                    k += 1
+            v += 1
+        hi_w = lo_w
+        lo_w = lo_w // 10
+
+def xra_stays(m: XmFn, v: int) -> bool:
+    """True when `v` is the part of a value inside a loop (made by
+    xra_split_one), got no register, and the value outside is in memory too:
+    the part then stays in the value's slot, and the moves between the two
+    move nothing."""
+    o: int = m.v_split[v]
+    if o < 0 or m.v_end[v] < 0 or m.v_reg[v] >= 0:
+        return False
+    return m.v_end[o] >= 0 and m.v_reg[o] < 0
+
+def xra_frame(m: XmFn, st: XraState) -> None:
+    """The frame: saved registers first, then the slots of the values in
+    memory. An incoming argument that lives in memory stays in its home slot;
+    the others share a slot when their intervals do not overlap (the first
+    48 slots are searched, in the order they were made). A part of a split
+    value that is in memory like the value itself has the value's slot (the
+    slot is then busy over both intervals)."""
+    nv: int = len(m.v_must)
+    npos: int = 2 * len(m.op) + 2
+    share: bool = (m.alloc_off // XRA_OFF_SLOTS) % 2 == 0
+    lo: list[int] = []
+    hi: list[int] = []
+    w: int = 0
+    while w < nv:
+        lo.append(m.v_start[w])
+        hi.append(m.v_end[w])
+        w += 1
+    w = 0
+    while w < nv:
+        if xra_stays(m, w):
+            o: int = m.v_split[w]
+            if m.v_start[w] < lo[o]:
+                lo[o] = m.v_start[w]
+            if m.v_end[w] > hi[o]:
+                hi[o] = m.v_end[w]
+        w += 1
+    k: int = 6
+    while k < 12:
+        r: int = st.order[k]
+        used: bool = False
+        v: int = 0
+        while v < nv and not used:
+            if m.v_end[v] >= 0 and m.v_reg[v] == r:
+                used = True
+            v += 1
+        if used:
+            m.saved.append(r)
+        k += 1
+    # The values in memory in the order of their intervals' starts (without
+    # sharing: in the order of their numbers, as before ONO-0441).
+    seq: list[int] = []
+    if share:
+        k = 0
+        while k < npos:
+            v2: int = st.head[k]
+            while v2 >= 0:
+                seq.append(v2)
+                v2 = st.link[v2]
+            k += 1
+    else:
+        w = 0
+        while w < nv:
+            seq.append(w)
+            w += 1
+    slot_end: list[int] = []
+    k = 0
+    while k < len(seq):
+        v3: int = seq[k]
+        if m.v_end[v3] >= 0 and m.v_reg[v3] < 0 and not xra_stays(m, v3):
+            if m.v_home[v3] >= 0:
+                m.v_disp[v3] = 16 + 8 * m.v_home[v3]
+            else:
+                # (A slot whose last user ended before `lo` is free from
+                # there on, because the starts only grow.)
+                pick: int = -1
+                if share:
+                    q: int = 0
+                    while q < len(slot_end) and q < 48 and pick < 0:
+                        if slot_end[q] < lo[v3]:
+                            pick = q
+                        q += 1
+                if pick < 0:
+                    slot_end.append(0)
+                    pick = len(slot_end) - 1
+                slot_end[pick] = hi[v3]
+                m.v_disp[v3] = 0 - 8 * (len(m.saved) + pick + 1)
+        k += 1
+    w = 0
+    while w < nv:
+        if xra_stays(m, w):
+            m.v_disp[w] = m.v_disp[m.v_split[w]]
+        w += 1
+    m.slots = len(slot_end)
+
+# ------------------------------------------------------------- coalescing
+
+def xra_rep(st: XraState, v: int) -> int:
+    """The virtual register that stands for `v` after the merges so far."""
+    r: int = v
+    while st.alias[r] >= 0:
+        r = st.alias[r]
+    return r
+
+def xra_def_add(st: XraState, v: int, i: int, bi: int) -> None:
+    k: int = len(st.def_ins)
+    st.def_ins.append(i)
+    st.def_blk.append(bi)
+    st.def_next.append(-1)
+    if st.def_head[v] < 0:
+        st.def_head[v] = k
+    else:
+        st.def_next[st.def_tail[v]] = k
+    st.def_tail[v] = k
+
+def xra_live_after(m: XmFn, st: XraState, u: int, k: int, bi: int) -> bool:
+    """True when `u` (a representative) is live just after instruction `k`
+    of block `bi`: from the live-out set, walking back to `k`."""
+    live: bool = xra_has(st, st.live_out, bi * st.nw, u)
+    j: int = m.b_last[bi]
+    while j > k:
+        xra_operands(m, st, j)
+        q: int = 0
+        while q < len(st.ds):
+            if xra_rep(st, st.ds[q]) == u:
+                live = False
+            q += 1
+        q = 0
+        while q < len(st.us):
+            if xra_rep(st, st.us[q]) == u:
+                live = True
+            q += 1
+        st.budget -= 1
+        j -= 1
+    return live
+
+def xra_is_copy(m: XmFn, st: XraState, i: int, x: int, y: int) -> bool:
+    """True when instruction `i` defines `x` as a copy of `y` (a pair of a
+    parallel move)."""
+    if m.op[i] != XM_PARMOVE:
+        return False
+    at: int = m.arg_at[i]
+    q: int = 0
+    while q < m.arg_n[i]:
+        if xra_rep(st, m.pool[at + q]) == x:
+            src: int = m.pool[at + q + 1]
+            return src >= 0 and xra_rep(st, src) == y
+        q += 2
+    return False
+
+def xra_clash_one(m: XmFn, st: XraState, x: int, y: int) -> bool:
+    """True when `y` is live after a definition of `x` that is not a copy of
+    `y` (or when the budget of the walks is used up)."""
+    k: int = st.def_head[x]
+    while k >= 0:
+        i: int = st.def_ins[k]
+        if not xra_is_copy(m, st, i, x, y):
+            if st.budget <= 0:
+                return True
+            if xra_live_after(m, st, y, i, st.def_blk[k]):
+                return True
+        k = st.def_next[k]
+    return False
+
+def xra_crosses_call(m: XmFn, st: XraState, v: int) -> bool:
+    return st.cl_all[m.v_end[v]] - st.cl_all[m.v_start[v]] > 0
+
+def xra_may_merge(m: XmFn, st: XraState, x: int, y: int) -> bool:
+    """True when the representatives `x` and `y` (related by a copy) may
+    become one virtual register."""
+    if m.v_cls[x] != m.v_cls[y] or m.v_must[x] != 0 or m.v_must[y] != 0:
+        return False
+    if m.v_end[x] < 0 or m.v_end[y] < 0:
+        return False
+    if m.v_home[x] >= 0 and m.v_home[y] >= 0:
+        return False
+    # A part made by the splitting and the value it was split from stay apart.
+    if m.v_split[x] >= 0 or m.v_split[y] >= 0:
+        return False
+    cx: bool = xra_crosses_call(m, st, x)
+    cy: bool = xra_crosses_call(m, st, y)
+    if cx and not cy and m.v_weight[y] > m.v_weight[x]:
+        return False
+    if cy and not cx and m.v_weight[x] > m.v_weight[y]:
+        return False
+    if xra_clash_one(m, st, x, y):
+        return False
+    return not xra_clash_one(m, st, y, x)
+
+def xra_merge(m: XmFn, st: XraState, x: int, y: int) -> None:
+    """`y` becomes `x`: definitions, liveness, interval, weight, hints."""
+    st.alias[y] = x
+    if st.def_head[y] >= 0:
+        if st.def_head[x] < 0:
+            st.def_head[x] = st.def_head[y]
+        else:
+            st.def_next[st.def_tail[x]] = st.def_head[y]
+        st.def_tail[x] = st.def_tail[y]
+    wy: int = y // XRA_BITS
+    py: int = st.pow2[y % XRA_BITS]
+    wx: int = x // XRA_BITS
+    px: int = st.pow2[x % XRA_BITS]
+    nb: int = len(m.b_first)
+    nw: int = st.nw
+    bi: int = 0
+    while bi < nb:
+        base: int = bi * nw
+        if (st.live_in[base + wy] & py) != 0:
+            st.live_in[base + wy] = st.live_in[base + wy] - py
+            st.live_in[base + wx] = st.live_in[base + wx] | px
+        if (st.live_out[base + wy] & py) != 0:
+            st.live_out[base + wy] = st.live_out[base + wy] - py
+            st.live_out[base + wx] = st.live_out[base + wx] | px
+        bi += 1
+    if m.v_start[y] < m.v_start[x]:
+        m.v_start[x] = m.v_start[y]
+    if m.v_end[y] > m.v_end[x]:
+        m.v_end[x] = m.v_end[y]
+    m.v_weight[x] = m.v_weight[x] + m.v_weight[y]
+    m.v_start[y] = XRA_FAR
+    m.v_end[y] = -1
+    m.v_weight[y] = 0
+    if m.v_home[x] < 0:
+        m.v_home[x] = m.v_home[y]
+    if m.v_hint[x] < 0:
+        m.v_hint[x] = m.v_hint[y]
+
+def xra_rename_all(m: XmFn, st: XraState) -> None:
+    """Writes the merges into the machine IR: every operand becomes its
+    representative, and a pair of a parallel move that now copies a register
+    to itself is dropped."""
+    n: int = len(m.op)
+    i: int = 0
+    while i < n:
+        if m.a[i] >= 0:
+            m.a[i] = xra_rep(st, m.a[i])
+        if m.b[i] >= 0:
+            m.b[i] = xra_rep(st, m.b[i])
+        if m.c[i] >= 0:
+            m.c[i] = xra_rep(st, m.c[i])
+        if m.d[i] >= 0:
+            m.d[i] = xra_rep(st, m.d[i])
+        cnt: int = m.arg_n[i]
+        if cnt > 0:
+            op: int = m.op[i]
+            at: int = m.arg_at[i]
+            q: int = 0
+            if op == XM_PARMOVE:
+                out: int = 0
+                while q < cnt:
+                    dst: int = xra_rep(st, m.pool[at + q])
+                    src: int = m.pool[at + q + 1]
+                    if src >= 0:
+                        src = xra_rep(st, src)
+                    if dst != src:
+                        m.pool[at + out] = dst
+                        m.pool[at + out + 1] = src
+                        out += 2
+                    q += 2
+                m.arg_n[i] = out
+            elif op == XM_ENTRY:
+                while q < cnt:
+                    m.pool[at + q] = xra_rep(st, m.pool[at + q])
+                    q += 2
+            else:
+                while q < cnt:
+                    if m.pool[at + q] >= 0:
+                        m.pool[at + q] = xra_rep(st, m.pool[at + q])
+                    q += 1
+        i += 1
+    nv: int = len(m.v_must)
+    v: int = 0
+    while v < nv:
+        like: int = m.v_like[v]
+        if like >= 0:
+            like = xra_rep(st, like)
+            if like == v:
+                like = -1
+            m.v_like[v] = like
+        v += 1
+
+def xra_coalesce(m: XmFn, st: XraState) -> None:
+    """Merges the two sides of parallel-move pairs that do not interfere (see
+    the head of this file). Needs the liveness and the intervals; keeps both
+    up to date for the merged registers."""
+    nv: int = len(m.v_must)
+    nb: int = len(m.b_first)
+    k: int = 0
+    while k < nv:
+        st.alias.append(-1)
+        st.def_head.append(-1)
+        st.def_tail.append(-1)
+        k += 1
+    c_at: list[int] = []
+    c_w: list[int] = []
+    bi: int = 0
+    while bi < nb:
+        i: int = m.b_first[bi]
+        while i <= m.b_last[bi]:
+            xra_operands(m, st, i)
+            j: int = 0
+            while j < len(st.ds):
+                xra_def_add(st, st.ds[j], i, bi)
+                j += 1
+            if m.op[i] == XM_PARMOVE:
+                at: int = m.arg_at[i]
+                q: int = 0
+                while q < m.arg_n[i]:
+                    if m.pool[at + q + 1] >= 0:
+                        c_at.append(at + q)
+                        c_w.append(st.wt[bi])
+                    q += 2
+            i += 1
+        bi += 1
+    nc: int = len(c_at)
+    if nc == 0:
+        return
+    st.budget = 30 * len(m.op) + 1000
+    made: int = 0
+    w: int = 1000000
+    while w >= 1:
+        k = 0
+        while k < nc and st.budget > 0:
+            if c_w[k] == w:
+                x: int = xra_rep(st, m.pool[c_at[k]])
+                y: int = xra_rep(st, m.pool[c_at[k] + 1])
+                if x != y:
+                    if xra_may_merge(m, st, x, y):
+                        xra_merge(m, st, x, y)
+                        made += 1
+            k += 1
+        w = w // 10
+    if made > 0:
+        xra_rename_all(m, st)
+        m.n_coal = made
+
+# -------------------------------------------------------------- splitting
+
+def xra_loops(m: XmFn, lp: XraLoops) -> None:
+    """Predecessor lists and the loops: for every block that a jump from a
+    block not earlier in the layout reaches, the blocks that reach such a
+    jump without passing it. Every entry into such a set is at its head."""
+    nb: int = len(m.b_first)
+    bi: int = 0
+    while bi < nb:
+        lp.npred.append(0)
+        lp.pred_at.append(0)
+        lp.blk_loop.append(-1)
+        lp.inb.append(0)
+        bi += 1
+    bi = 0
+    while bi < nb:
+        if m.b_s0[bi] >= 0:
+            lp.npred[m.b_s0[bi]] = lp.npred[m.b_s0[bi]] + 1
+        if m.b_s1[bi] >= 0:
+            lp.npred[m.b_s1[bi]] = lp.npred[m.b_s1[bi]] + 1
+        bi += 1
+    total: int = 0
+    bi = 0
+    while bi < nb:
+        lp.pred_at[bi] = total
+        total += lp.npred[bi]
+        lp.npred[bi] = 0
+        bi += 1
+    k: int = 0
+    while k < total:
+        lp.preds.append(-1)
+        k += 1
+    bi = 0
+    while bi < nb:
+        s: int = m.b_s0[bi]
+        turn: int = 0
+        while turn < 2:
+            if s >= 0:
+                lp.preds[lp.pred_at[s] + lp.npred[s]] = bi
+                lp.npred[s] = lp.npred[s] + 1
+            s = m.b_s1[bi]
+            turn += 1
+        bi += 1
+    limit: int = 16 * nb + 64
+    work: list[int] = []
+    h: int = 0
+    while h < nb and len(lp.body) < limit:
+        latches: int = 0
+        k = 0
+        while k < lp.npred[h]:
+            if lp.preds[lp.pred_at[h] + k] >= h:
+                latches += 1
+            k += 1
+        if latches > 0:
+            loop: int = len(lp.l_hdr)
+            lp.stamp += 1
+            stamp: int = lp.stamp
+            lp.l_hdr.append(h)
+            lp.l_at.append(len(lp.body))
+            lp.l_ok.append(0)
+            lp.l_made.append(0)
+            lp.inb[h] = stamp
+            lp.body.append(h)
+            k = 0
+            while k < lp.npred[h]:
+                p: int = lp.preds[lp.pred_at[h] + k]
+                if p >= h and lp.inb[p] != stamp:
+                    lp.inb[p] = stamp
+                    lp.body.append(p)
+                    work.append(p)
+                k += 1
+            while len(work) > 0:
+                b: int = work.pop()
+                k = 0
+                while k < lp.npred[b]:
+                    p2: int = lp.preds[lp.pred_at[b] + k]
+                    if lp.inb[p2] != stamp:
+                        lp.inb[p2] = stamp
+                        lp.body.append(p2)
+                        work.append(p2)
+                    k += 1
+            lp.l_n.append(len(lp.body) - lp.l_at[loop])
+            # A set with the function's first block in it is no loop to split at.
+            if lp.inb[0] == stamp:
+                lp.l_ok[loop] = 2
+        h += 1
+    # The innermost loop of a block is the smallest set it is in.
+    loop2: int = 0
+    while loop2 < len(lp.l_hdr):
+        k = 0
+        while k < lp.l_n[loop2]:
+            b2: int = lp.body[lp.l_at[loop2] + k]
+            if lp.blk_loop[b2] < 0 or lp.l_n[loop2] < lp.l_n[lp.blk_loop[b2]]:
+                lp.blk_loop[b2] = loop2
+            k += 1
+        loop2 += 1
+
+def xra_mark_body(lp: XraLoops, loop: int) -> int:
+    """Stamps the blocks of `loop` in lp.inb; returns the stamp."""
+    lp.stamp += 1
+    k: int = 0
+    while k < lp.l_n[loop]:
+        lp.inb[lp.body[lp.l_at[loop] + k]] = lp.stamp
+        k += 1
+    return lp.stamp
+
+def xra_ins_copy(m: XmFn, i: int, op: list[int], d: list[int], a: list[int], b: list[int], c: list[int], t: list[int], imm: list[int], aux: list[int], arg_at: list[int], arg_n: list[int]) -> None:
+    op.append(m.op[i])
+    d.append(m.d[i])
+    a.append(m.a[i])
+    b.append(m.b[i])
+    c.append(m.c[i])
+    t.append(m.t[i])
+    imm.append(m.imm[i])
+    aux.append(m.aux[i])
+    arg_at.append(m.arg_at[i])
+    arg_n.append(m.arg_n[i])
+
+def xra_ins_parmove(m: XmFn, local: int, op: list[int], d: list[int], a: list[int], b: list[int], c: list[int], t: list[int], imm: list[int], aux: list[int], arg_at: list[int], arg_n: list[int]) -> None:
+    """An empty parallel move; imm = 1 marks one that is not the edge move
+    in front of the block's jump."""
+    op.append(XM_PARMOVE)
+    d.append(-1)
+    a.append(-1)
+    b.append(-1)
+    c.append(-1)
+    t.append(-1)
+    imm.append(local)
+    aux.append(0)
+    arg_at.append(len(m.pool))
+    arg_n.append(0)
+
+def xra_prepare_edges(m: XmFn) -> None:
+    """Gives every edge a place for copies: a parallel move in front of every
+    `jmp` that has none, and one (marked local, imm = 1) at the start of every
+    successor of a conditional branch. The instruction arrays are rebuilt."""
+    nb: int = len(m.b_first)
+    cond: list[int] = []
+    bi: int = 0
+    while bi < nb:
+        cond.append(0)
+        bi += 1
+    bi = 0
+    while bi < nb:
+        if m.b_s1[bi] >= 0:
+            cond[m.b_s1[bi]] = 1
+            if m.b_s0[bi] >= 0:
+                cond[m.b_s0[bi]] = 1
+        bi += 1
+    op: list[int] = []
+    d: list[int] = []
+    a: list[int] = []
+    b: list[int] = []
+    c: list[int] = []
+    t: list[int] = []
+    imm: list[int] = []
+    aux: list[int] = []
+    arg_at: list[int] = []
+    arg_n: list[int] = []
+    bi = 0
+    while bi < nb:
+        first: int = m.b_first[bi]
+        last: int = m.b_last[bi]
+        nf: int = len(op)
+        if cond[bi] != 0 and bi > 0:
+            xra_ins_parmove(m, 1, op, d, a, b, c, t, imm, aux, arg_at, arg_n)
+        i: int = first
+        while i <= last:
+            if i == last and m.op[i] == XM_JMP:
+                has: bool = i > first and m.op[i - 1] == XM_PARMOVE and m.imm[i - 1] == 0
+                if not has:
+                    xra_ins_parmove(m, 0, op, d, a, b, c, t, imm, aux, arg_at, arg_n)
+            xra_ins_copy(m, i, op, d, a, b, c, t, imm, aux, arg_at, arg_n)
+            i += 1
+        m.b_first[bi] = nf
+        m.b_last[bi] = len(op) - 1
+        bi += 1
+    m.op = op
+    m.d = d
+    m.a = a
+    m.b = b
+    m.c = c
+    m.t = t
+    m.imm = imm
+    m.aux = aux
+    m.arg_at = arg_at
+    m.arg_n = arg_n
+
+def xra_loop_usable(m: XmFn, lp: XraLoops, loop: int) -> bool:
+    """True when every edge into and out of `loop` has its place for copies
+    (after xra_prepare_edges): the entries are jumps, an exit behind a
+    conditional branch goes to a block with that one predecessor. The answer
+    is kept in lp.l_ok (1 = yes, 2 = no)."""
+    if lp.l_ok[loop] != 0:
+        return lp.l_ok[loop] == 1
+    stamp: int = xra_mark_body(lp, loop)
+    h: int = lp.l_hdr[loop]
+    ok: bool = True
+    k: int = 0
+    while k < lp.npred[h] and ok:
+        p: int = lp.preds[lp.pred_at[h] + k]
+        if lp.inb[p] != stamp:
+            if m.b_s1[p] >= 0 or m.op[m.b_last[p]] != XM_JMP:
+                ok = False
+        k += 1
+    k = 0
+    while k < lp.l_n[loop] and ok:
+        x: int = lp.body[lp.l_at[loop] + k]
+        if m.b_s1[x] >= 0:
+            s: int = m.b_s0[x]
+            turn: int = 0
+            while turn < 2:
+                if s >= 0 and lp.inb[s] != stamp:
+                    f: int = m.b_first[s]
+                    if lp.npred[s] != 1 or f > m.b_last[s] or m.op[f] != XM_PARMOVE or m.imm[f] != 1:
+                        ok = False
+                s = m.b_s1[x]
+                turn += 1
+        elif m.b_s0[x] >= 0:
+            if m.op[m.b_last[x]] != XM_JMP:
+                ok = False
+        k += 1
+    if ok:
+        lp.l_ok[loop] = 1
+    else:
+        lp.l_ok[loop] = 2
+    return ok
+
+def xra_add_pair(m: XmFn, i: int, dst: int, src: int) -> None:
+    """Adds `dst <- src` to parallel move `i` (its pairs move to the end of
+    the pool when they are not there already)."""
+    at: int = m.arg_at[i]
+    n: int = m.arg_n[i]
+    if at + n != len(m.pool):
+        m.arg_at[i] = len(m.pool)
+        q: int = 0
+        while q < n:
+            m.pool.append(m.pool[at + q])
+            q += 1
+    m.pool.append(dst)
+    m.pool.append(src)
+    m.arg_n[i] = n + 2
+
+def xra_defines(m: XmFn, i: int, v: int) -> bool:
+    """True when parallel move `i` has a pair whose destination is `v`."""
+    at: int = m.arg_at[i]
+    q: int = 0
+    while q < m.arg_n[i]:
+        if m.pool[at + q] == v:
+            return True
+        q += 2
+    return False
+
+def xra_split_one(m: XmFn, st: XraState, lp: XraLoops, v: int, loop: int) -> bool:
+    """Gives value `v` a virtual register of its own inside `loop` (see the
+    head of this file). False when `v` does not occur there."""
+    stamp: int = xra_mark_body(lp, loop)
+    h: int = lp.l_hdr[loop]
+    nw0: int = st.nw
+    # A value that neither enters the loop nor leaves it lives in one
+    # iteration: a register of its own would be the same value under a new name.
+    crosses: bool = xra_has(st, st.live_in, h * nw0, v)
+    k0: int = 0
+    while k0 < lp.l_n[loop] and not crosses:
+        x0: int = lp.body[lp.l_at[loop] + k0]
+        s0: int = m.b_s0[x0]
+        if s0 >= 0 and lp.inb[s0] != stamp and xra_has(st, st.live_in, s0 * nw0, v):
+            crosses = True
+        s0 = m.b_s1[x0]
+        if s0 >= 0 and lp.inb[s0] != stamp and xra_has(st, st.live_in, s0 * nw0, v):
+            crosses = True
+        k0 += 1
+    if not crosses:
+        return False
+    nvr: int = xm_new_vreg(m)
+    m.v_cls[nvr] = m.v_cls[v]
+    m.v_hint[nvr] = m.v_hint[v]
+    m.v_like[nvr] = v
+    m.v_split[nvr] = v
+    occ: int = 0
+    defs: int = 0
+    k: int = 0
+    while k < lp.l_n[loop]:
+        x: int = lp.body[lp.l_at[loop] + k]
+        i: int = m.b_first[x]
+        while i <= m.b_last[x]:
+            if m.a[i] == v:
+                m.a[i] = nvr
+                occ += 1
+            if m.b[i] == v:
+                m.b[i] = nvr
+                occ += 1
+            if m.c[i] == v:
+                m.c[i] = nvr
+                occ += 1
+            if m.d[i] == v:
+                m.d[i] = nvr
+                occ += 1
+                defs += 1
+            n: int = m.arg_n[i]
+            if n > 0:
+                op: int = m.op[i]
+                at: int = m.arg_at[i]
+                q: int = 0
+                if op == XM_PARMOVE:
+                    # The destinations of an edge move belong to the block it jumps to.
+                    inside: bool = True
+                    if m.imm[i] == 0:
+                        inside = m.b_s0[x] >= 0 and lp.inb[m.b_s0[x]] == stamp
+                    while q < n:
+                        if m.pool[at + q + 1] == v:
+                            m.pool[at + q + 1] = nvr
+                            occ += 1
+                        if inside and m.pool[at + q] == v:
+                            m.pool[at + q] = nvr
+                            occ += 1
+                            defs += 1
+                        q += 2
+                elif op == XM_ENTRY:
+                    while q < n:
+                        if m.pool[at + q] == v:
+                            m.pool[at + q] = nvr
+                            occ += 1
+                            defs += 1
+                        q += 2
+                else:
+                    while q < n:
+                        if m.pool[at + q] == v:
+                            m.pool[at + q] = nvr
+                            occ += 1
+                        q += 1
+            i += 1
+        k += 1
+    # The entering jumps: when the value is a parameter of the head, their
+    # parallel moves define the new register instead of the old one.
+    param: bool = False
+    k = 0
+    while k < lp.npred[h]:
+        p: int = lp.preds[lp.pred_at[h] + k]
+        if lp.inb[p] != stamp:
+            e: int = m.b_last[p] - 1
+            at2: int = m.arg_at[e]
+            q2: int = 0
+            while q2 < m.arg_n[e]:
+                if m.pool[at2 + q2] == v:
+                    m.pool[at2 + q2] = nvr
+                    param = True
+                q2 += 2
+        k += 1
+    if occ == 0 and not param:
+        return False
+    nw: int = st.nw
+    if not param and xra_has(st, st.live_in, h * nw, v):
+        k = 0
+        while k < lp.npred[h]:
+            p2: int = lp.preds[lp.pred_at[h] + k]
+            if lp.inb[p2] != stamp:
+                xra_add_pair(m, m.b_last[p2] - 1, nvr, v)
+            k += 1
+    if defs > 0 or param:
+        # The value changes inside: where it leaves alive, the old register gets it back.
+        k = 0
+        while k < lp.l_n[loop]:
+            x2: int = lp.body[lp.l_at[loop] + k]
+            if m.b_s1[x2] >= 0:
+                s: int = m.b_s0[x2]
+                turn: int = 0
+                while turn < 2:
+                    if s >= 0 and lp.inb[s] != stamp and xra_has(st, st.live_in, s * nw, v):
+                        if not xra_defines(m, m.b_first[s], v):
+                            xra_add_pair(m, m.b_first[s], v, nvr)
+                    s = m.b_s1[x2]
+                    turn += 1
+            elif m.b_s0[x2] >= 0:
+                y: int = m.b_s0[x2]
+                if lp.inb[y] != stamp and xra_has(st, st.live_in, y * nw, v):
+                    e2: int = m.b_last[x2] - 1
+                    if not xra_defines(m, e2, v):
+                        xra_add_pair(m, e2, v, nvr)
+            k += 1
+    m.sp_new.append(nvr)
+    m.sp_old.append(v)
+    m.sp_blk.append(h)
+    return True
+
+def xra_loop_calls(m: XmFn, st: XraState, lp: XraLoops, loop: int) -> bool:
+    """True when a block of `loop` holds a call (or what destroys registers
+    like one)."""
+    k: int = 0
+    while k < lp.l_n[loop]:
+        x: int = lp.body[lp.l_at[loop] + k]
+        if m.b_last[x] >= m.b_first[x]:
+            if st.cl_all[2 * m.b_last[x] + 1] - st.cl_all[2 * m.b_first[x]] > 0:
+                return True
+        k += 1
+    return False
+
+def xra_loop_room(m: XmFn, st: XraState, lp: XraLoops, loop: int, l_lo: list[int], l_hi: list[int], l_hw: list[int]) -> None:
+    """After a scan: the positions `loop` spans (its blocks, the jumps into
+    it and the first instruction of every block it is left to), and for
+    every machine register the weight of the heaviest value that holds it
+    somewhere in that span (0: nobody; XRA_HELD: it is destroyed there or
+    its holder cannot move). A part made by splitting gets a register only
+    when one is unused there or its holders weigh less: the next scan takes
+    it from them."""
+    stamp: int = xra_mark_body(lp, loop)
+    h: int = lp.l_hdr[loop]
+    lo: int = XRA_FAR
+    hi: int = 0
+    k: int = 0
+    while k < lp.l_n[loop]:
+        x: int = lp.body[lp.l_at[loop] + k]
+        if m.b_last[x] >= m.b_first[x]:
+            if 2 * m.b_first[x] < lo:
+                lo = 2 * m.b_first[x]
+            if 2 * m.b_last[x] + 1 > hi:
+                hi = 2 * m.b_last[x] + 1
+        s: int = m.b_s0[x]
+        turn: int = 0
+        while turn < 2:
+            if s >= 0 and lp.inb[s] != stamp and m.b_last[s] >= m.b_first[s]:
+                # (Where the loop is left the part is read in front of the
+                # first instruction, which may be a call.)
+                if 2 * m.b_first[s] < lo:
+                    lo = 2 * m.b_first[s]
+                if 2 * m.b_first[s] > hi:
+                    hi = 2 * m.b_first[s]
+            s = m.b_s1[x]
+            turn += 1
+        k += 1
+    k = 0
+    while k < lp.npred[h]:
+        p: int = lp.preds[lp.pred_at[h] + k]
+        if lp.inb[p] != stamp and m.b_last[p] >= m.b_first[p]:
+            # (The part is written between the last instruction in front of
+            # the jump, which may be a call, and the jump.)
+            if 2 * m.b_last[p] + 1 > hi:
+                hi = 2 * m.b_last[p] + 1
+            before: int = 2 * m.b_last[p] - 1
+            if before < 0:
+                before = 0
+            if before < lo:
+                lo = before
+        k += 1
+    base: int = loop * 32
+    nv: int = len(m.v_must)
+    u: int = 0
+    while u < nv:
+        if m.v_end[u] >= 0 and m.v_reg[u] >= 0 and m.v_start[u] <= hi and m.v_end[u] >= lo:
+            w: int = m.v_weight[u]
+            if m.v_must[u] != 0:
+                w = XRA_HELD
+            if w > l_hw[base + m.v_reg[u]]:
+                l_hw[base + m.v_reg[u]] = w
+        u += 1
+    k = 0
+    while k < len(st.order):
+        r: int = st.order[k]
+        if xra_conflict(st, r, lo, hi):
+            l_hw[base + r] = XRA_HELD
+        k += 1
+    l_lo[loop] = lo
+    l_hi[loop] = hi
+
+def xra_loop_reg(m: XmFn, st: XraState, v: int, w: int, loop: int, l_lo: list[int], l_hi: list[int], l_hw: list[int], s_lo: list[int], s_hi: list[int], s_reg: list[int]) -> int:
+    """The machine register a part of `v` in `loop` can count on, or -1: one
+    whose holders in the loop weigh less than `w` (see xra_loop_room; `w` is
+    what one occurrence of `v` in the loop weighs, so the part weighs at
+    least as much). A register counted on for a part in a loop whose span
+    meets this one is not counted twice."""
+    first: int = 0
+    last: int = 12
+    if m.v_cls[v] != 0:
+        first = 12
+        last = len(st.order)
+    best: int = -1
+    k: int = first
+    while k < last:
+        r: int = st.order[k]
+        hw: int = l_hw[loop * 32 + r]
+        if hw < w and (best < 0 or hw < l_hw[loop * 32 + best]):
+            taken: bool = False
+            q: int = 0
+            while q < len(s_lo) and not taken:
+                if s_reg[q] == r and s_lo[q] <= l_hi[loop] and s_hi[q] >= l_lo[loop]:
+                    taken = True
+                q += 1
+            if not taken:
+                best = r
+        k += 1
+    return best
+
+# --- ONO-OPT-REMAT ---
+def xra_remat(m: XmFn, st: XraState) -> int:
+    """After a scan: a value the scan left in memory may be defined by one
+    cheap, operand-free, side-effect-free instruction (a constant load, or
+    the address of a string literal or of a function). Such a value is
+    recomputed at each of its uses instead of given a frame slot and a
+    reload: the defining instruction is cloned there, into a fresh virtual
+    register, and the original definition is dropped (nothing else in the
+    function can still read it, since every use is rewritten together, or
+    none is: see below).
+
+    Only a value every one of whose uses is a plain instruction operand (`a`
+    / `b` / `c`) is rematerialized: one used as a call argument or as the
+    source of a parallel move would need its pool entry patched, which this
+    pass does not attempt, so such a value is left to the ordinary spill
+    path instead. Returns the number of values rematerialized (0 = the
+    machine IR was not touched, so the caller need not scan again)."""
+    nv: int = len(m.v_must)
+    ni: int = len(m.op)
+    def_at: list[int] = []
+    v: int = 0
+    while v < nv:
+        def_at.append(-1)
+        v += 1
+    i: int = 0
+    while i < ni:
+        if m.d[i] >= 0:
+            def_at[m.d[i]] = i
+        i += 1
+    is_cand: list[int] = []
+    v = 0
+    while v < nv:
+        cand: int = 0
+        if m.v_reg[v] < 0 and m.v_must[v] == 0 and m.v_cls[v] == 0:
+            di: int = def_at[v]
+            if di >= 0:
+                op: int = m.op[di]
+                if (op == XM_MOVI or op == XM_LEASTR or op == XM_LEAFN) and m.a[di] < 0 and m.b[di] < 0 and m.c[di] < 0:
+                    cand = 1
+        is_cand.append(cand)
+        v += 1
+    any_cand: bool = False
+    v = 0
+    while v < nv and not any_cand:
+        if is_cand[v] == 1:
+            any_cand = True
+        v += 1
+    if not any_cand:
+        return 0
+    # A candidate used anywhere but a plain operand (a call argument, or the
+    # source of a parallel move) is disqualified: that one use is not rewritten.
+    ok: list[int] = []
+    v = 0
+    while v < nv:
+        ok.append(1)
+        v += 1
+    i = 0
+    while i < ni:
+        xra_operands(m, st, i)
+        j: int = 0
+        while j < len(st.us):
+            u: int = st.us[j]
+            if u >= 0 and u < nv and is_cand[u] == 1:
+                if m.a[i] != u and m.b[i] != u and m.c[i] != u:
+                    ok[u] = 0
+            j += 1
+        i += 1
+    # The final set: a candidate, not disqualified, with at least one
+    # plain-operand use left to rewrite.
+    final: list[int] = []
+    v = 0
+    while v < nv:
+        final.append(0)
+        v += 1
+    any_final: bool = False
+    i = 0
+    while i < ni:
+        oa: int = m.a[i]
+        ob: int = m.b[i]
+        oc: int = m.c[i]
+        if oa >= 0 and oa < nv and is_cand[oa] == 1 and ok[oa] == 1:
+            final[oa] = 1
+            any_final = True
+        if ob >= 0 and ob < nv and is_cand[ob] == 1 and ok[ob] == 1:
+            final[ob] = 1
+            any_final = True
+        if oc >= 0 and oc < nv and is_cand[oc] == 1 and ok[oc] == 1:
+            final[oc] = 1
+            any_final = True
+        i += 1
+    if not any_final:
+        return 0
+    # Rebuild the instructions block by block: a plain-operand use of a
+    # value in `final` gets its own clone of the definition in front of it;
+    # the original definition (and only it) is dropped.
+    nb: int = len(m.b_first)
+    op2: list[int] = []
+    d2: list[int] = []
+    a2: list[int] = []
+    b2: list[int] = []
+    c2: list[int] = []
+    t2: list[int] = []
+    imm2: list[int] = []
+    aux2: list[int] = []
+    arg_at2: list[int] = []
+    arg_n2: list[int] = []
+    bi: int = 0
+    while bi < nb:
+        first: int = m.b_first[bi]
+        last: int = m.b_last[bi]
+        nf: int = len(op2)
+        i = first
+        while i <= last:
+            dropped: bool = m.d[i] >= 0 and final[m.d[i]] == 1
+            if not dropped:
+                oa2: int = m.a[i]
+                ob2: int = m.b[i]
+                oc2: int = m.c[i]
+                na: int = oa2
+                nbv: int = ob2
+                nc: int = oc2
+                if oa2 >= 0 and oa2 < nv and final[oa2] == 1:
+                    r: int = xm_new_vreg(m)
+                    xra_ins_copy(m, def_at[oa2], op2, d2, a2, b2, c2, t2, imm2, aux2, arg_at2, arg_n2)
+                    d2[len(d2) - 1] = r
+                    na = r
+                    if ob2 == oa2:
+                        nbv = r
+                    if oc2 == oa2:
+                        nc = r
+                if nbv == ob2 and ob2 >= 0 and ob2 < nv and final[ob2] == 1:
+                    r2: int = xm_new_vreg(m)
+                    xra_ins_copy(m, def_at[ob2], op2, d2, a2, b2, c2, t2, imm2, aux2, arg_at2, arg_n2)
+                    d2[len(d2) - 1] = r2
+                    nbv = r2
+                    if nc == ob2:
+                        nc = r2
+                if nc == oc2 and oc2 >= 0 and oc2 < nv and final[oc2] == 1:
+                    r3: int = xm_new_vreg(m)
+                    xra_ins_copy(m, def_at[oc2], op2, d2, a2, b2, c2, t2, imm2, aux2, arg_at2, arg_n2)
+                    d2[len(d2) - 1] = r3
+                    nc = r3
+                xra_ins_copy(m, i, op2, d2, a2, b2, c2, t2, imm2, aux2, arg_at2, arg_n2)
+                a2[len(a2) - 1] = na
+                b2[len(b2) - 1] = nbv
+                c2[len(c2) - 1] = nc
+            i += 1
+        m.b_first[bi] = nf
+        m.b_last[bi] = len(op2) - 1
+        bi += 1
+    m.op = op2
+    m.d = d2
+    m.a = a2
+    m.b = b2
+    m.c = c2
+    m.t = t2
+    m.imm = imm2
+    m.aux = aux2
+    m.arg_at = arg_at2
+    m.arg_n = arg_n2
+    nfin: int = 0
+    v = 0
+    while v < nv:
+        if final[v] == 1:
+            nfin += 1
+        v += 1
+    return nfin
+# --- end ONO-OPT-REMAT ---
+
+def xra_split(m: XmFn, st: XraState) -> int:
+    """After a scan: splits values that the scan left in memory and that are
+    used in a loop without calls. Returns the number of new virtual registers
+    (0: the machine IR was not touched); the caller then scans again."""
+    nv: int = len(m.v_must)
+    nb: int = len(m.b_first)
+    any_spill: bool = False
+    v: int = 0
+    while v < nv and not any_spill:
+        if m.v_end[v] >= 0 and m.v_reg[v] < 0 and m.v_must[v] == 0 and m.v_weight[v] >= 10:
+            any_spill = True
+        v += 1
+    if not any_spill:
+        return 0
+    hot: bool = False
+    bi: int = 0
+    while bi < nb and not hot:
+        if st.wt[bi] > 1:
+            hot = True
+        bi += 1
+    if not hot:
+        return 0
+    lp: XraLoops = XraLoops()
+    xra_loops(m, lp)
+    nl: int = len(lp.l_hdr)
+    if nl == 0:
+        return 0
+    # 0 = unknown, 1 = no call in the loop, 2 = a call.
+    quiet: list[int] = []
+    k: int = 0
+    while k < nl:
+        quiet.append(0)
+        k += 1
+    # The weight of the hottest loop block each spilled value occurs in.
+    best: list[int] = []
+    last_l: list[int] = []
+    v = 0
+    while v < nv:
+        best.append(0)
+        last_l.append(-1)
+        v += 1
+    bi = 0
+    while bi < nb:
+        if lp.blk_loop[bi] >= 0 and st.wt[bi] > 1:
+            i: int = m.b_first[bi]
+            while i <= m.b_last[bi]:
+                xra_operands(m, st, i)
+                turn: int = 0
+                while turn < 2:
+                    j: int = 0
+                    n: int = len(st.us)
+                    if turn == 1:
+                        n = len(st.ds)
+                    while j < n:
+                        u: int = 0
+                        if turn == 0:
+                            u = st.us[j]
+                        else:
+                            u = st.ds[j]
+                        if u < nv and m.v_reg[u] < 0 and m.v_must[u] == 0 and st.wt[bi] > best[u]:
+                            best[u] = st.wt[bi]
+                        j += 1
+                    turn += 1
+                i += 1
+        bi += 1
+    c_v: list[int] = []
+    c_l: list[int] = []
+    bi = 0
+    while bi < nb and len(c_v) < XRA_SPLIT_CANDIDATES:
+        loop: int = lp.blk_loop[bi]
+        if loop >= 0 and st.wt[bi] > 1 and lp.l_ok[loop] != 2:
+            i2: int = m.b_first[bi]
+            while i2 <= m.b_last[bi]:
+                xra_operands(m, st, i2)
+                turn2: int = 0
+                while turn2 < 2:
+                    j2: int = 0
+                    n2: int = len(st.us)
+                    if turn2 == 1:
+                        n2 = len(st.ds)
+                    while j2 < n2:
+                        u2: int = 0
+                        if turn2 == 0:
+                            u2 = st.us[j2]
+                        else:
+                            u2 = st.ds[j2]
+                        if u2 < nv and m.v_reg[u2] < 0 and m.v_must[u2] == 0 and best[u2] == st.wt[bi] and last_l[u2] != loop:
+                            if quiet[loop] == 0:
+                                quiet[loop] = 1
+                                if xra_loop_calls(m, st, lp, loop):
+                                    quiet[loop] = 2
+                            if quiet[loop] == 1:
+                                last_l[u2] = loop
+                                c_v.append(u2)
+                                c_l.append(loop)
+                        j2 += 1
+                    turn2 += 1
+                i2 += 1
+        bi += 1
+    nc: int = len(c_v)
+    if nc == 0:
+        return 0
+    # Where a loop has no register for a part, a split would only rename:
+    # the room of every loop with a candidate, before the instructions are
+    # renumbered.
+    l_lo: list[int] = []
+    l_hi: list[int] = []
+    l_hw: list[int] = []
+    k = 0
+    while k < nl:
+        l_lo.append(-1)
+        l_hi.append(-1)
+        k += 1
+    k = 0
+    while k < nl * 32:
+        l_hw.append(0)
+        k += 1
+    s_lo: list[int] = []
+    s_hi: list[int] = []
+    s_reg: list[int] = []
+    any_room: bool = False
+    k = 0
+    while k < nc:
+        cl: int = c_l[k]
+        if l_lo[cl] < 0:
+            xra_loop_room(m, st, lp, cl, l_lo, l_hi, l_hw)
+        if xra_loop_reg(m, st, c_v[k], best[c_v[k]], cl, l_lo, l_hi, l_hw, s_lo, s_hi, s_reg) >= 0:
+            any_room = True
+        k += 1
+    if not any_room:
+        return 0
+    xra_prepare_edges(m)
+    # The most weighted first; a tie goes to the earlier candidate.
+    made: int = 0
+    left: int = nc
+    while left > 0 and made < XRA_SPLIT_PER_FN:
+        pick: int = -1
+        k = 0
+        while k < nc:
+            if c_v[k] >= 0:
+                if pick < 0 or m.v_weight[c_v[k]] > m.v_weight[c_v[pick]]:
+                    pick = k
+            k += 1
+        pv: int = c_v[pick]
+        pl: int = c_l[pick]
+        c_v[pick] = -1
+        left -= 1
+        room: int = xra_loop_reg(m, st, pv, best[pv], pl, l_lo, l_hi, l_hw, s_lo, s_hi, s_reg)
+        if room >= 0 and lp.l_made[pl] < XRA_SPLIT_PER_LOOP and xra_loop_usable(m, lp, pl):
+            if xra_split_one(m, st, lp, pv, pl):
+                lp.l_made[pl] = lp.l_made[pl] + 1
+                made += 1
+                s_lo.append(l_lo[pl])
+                s_hi.append(l_hi[pl])
+                s_reg.append(room)
+    return made
+
+def xra_allocate(m: XmFn) -> None:
+    """Fills v_reg / v_disp of every virtual register of `m`, and the
+    frame facts `saved` and `slots`. Sets `m.error` when it cannot."""
+    st: XraState = XraState()
+    xra_liveness(m, st)
+    xra_weights(m, st)
+    xra_intervals(m, st)
+    if (m.alloc_off // XRA_OFF_COALESCE) % 2 == 0:
+        xra_coalesce(m, st)
+    xra_scan(m, st)
+    if m.error != "":
+        return
+    refill: bool = (m.alloc_off // XRA_OFF_REFILL) % 2 == 0
+    if refill:
+        xra_refill(m, st)
+    if (m.alloc_off // XRA_OFF_REMAT) % 2 == 0:  # ONO-OPT-REMAT
+        n_remat: int = xra_remat(m, st)
+        if n_remat > 0:
+            m.n_remat = m.n_remat + n_remat
+            st = XraState()
+            xra_liveness(m, st)
+            xra_weights(m, st)
+            xra_intervals(m, st)
+            xra_scan(m, st)
+            if m.error != "":
+                return
+            if refill:
+                m.n_refill = 0
+                xra_refill(m, st)
+    if (m.alloc_off // XRA_OFF_SPLIT) % 2 == 0:
+        n_ins: int = len(m.op)
+        made: int = xra_split(m, st)
+        if made > 0 or len(m.op) != n_ins:
+            # The machine IR has new registers and new moves (or at least the
+            # empty moves of xra_prepare_edges, which renumber the
+            # instructions): everything again.
+            st = XraState()
+            xra_liveness(m, st)
+            xra_weights(m, st)
+            xra_intervals(m, st)
+            xra_scan(m, st)
+            if m.error != "":
+                return
+            if refill:
+                m.n_refill = 0
+                xra_refill(m, st)
+    xra_frame(m, st)

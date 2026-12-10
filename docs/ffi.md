@@ -1,0 +1,752 @@
+# Calling C functions: `@extern("C")`
+
+> Command examples using the `tigr` executable in this reference refer to the Rust bootstrap. For current self-hosted usage, see [`daomai`](../README.md#install).
+
+This page describes what the foreign-function interface does today. The handle, buffer, string
+and callback rules below are covered by built-and-run tests in `crates/tigr_cli/tests/ffi.rs`;
+raw memory, calls through a function pointer (COM included) and the byte-buffer helpers by
+`crates/tigr_cli/tests/ffi_mem.rs`.
+
+FFI works in native builds only (`tigr build`). `tigr run` (the evaluator) stops with
+`ExternCall is not supported in the evaluator` at the first `@extern` call, with
+`callback_address is not supported in the evaluator` at a `callback_address`, and with
+`mem.<function> is not supported in the evaluator: raw memory exists in native builds only (use
+'tigr build')` at the first call of the `mem` module. The string conversions of "C strings" and
+the buffer helpers of "Byte buffers" do work under `tigr run`, since they call no C code and
+touch no raw address. Only Windows x64 is exercised.
+
+| You need to | Use | Section |
+| --- | --- | --- |
+| call a function a DLL exports | `@extern("C", dll=...)` | Declaring a function |
+| pass a buffer, an array, an out-parameter | a `list[T]`, or an `int` address | Buffers and out-parameters |
+| make and fill a byte buffer | `bytearray(n)`, `buf.resize`, `buf.fill`, `buf.copy_from`, `buf.read_u32_le` ... | Byte buffers |
+| read or write memory at an address | `mem.read_u32(addr)`, `mem.write_u8(addr, v)`, `mem.copy`, `mem.fill` | Raw memory |
+| get memory C can keep | `mem.alloc(n)` / `mem.free(addr)` | Raw memory |
+| get the address of a list's elements | `mem.address_of(buf)` | Raw memory |
+| call code at an address (a `GetProcAddress` result, a vtable entry) | `@extern("C", indirect=True)` | Calling through a function pointer |
+| call a COM method | vtable entry + indirect call | COM objects |
+| let C call Tigr | `@callback("C")`, `callback_address(f)` | Callbacks |
+
+## Declaring a function
+
+```python
+@extern("C")                      # must be one of the built-in kernel32 names
+def GetCurrentProcessId() -> u32:
+    pass
+
+@extern("C", dll="user32.dll")    # any function from any DLL
+def GetDesktopWindow() -> int:
+    pass
+```
+
+* Every parameter and the return type need an annotation (`E0393`); use `-> None` for `void`.
+* The Tigr function name is the C symbol name.
+* Without `dll=`, the name must be on the fixed kernel32 allow-list or the link fails (`E0904`).
+  With `dll=`, the DLL and function name are trusted like a C `extern` declaration: a wrong name
+  links and then fails when the program is loaded. `dll="kernel32.dll"` is how you reach kernel32
+  functions that are not on the allow-list.
+* The parameter and return types are also trusted. Nothing checks them against the real C
+  prototype.
+
+## Type mapping
+
+| C / Win32 type | Tigr type | Notes |
+| --- | --- | --- |
+| `HANDLE`, `HWND`, `HMODULE`, `HDC`, any opaque pointer, `SIZE_T`, `LONG_PTR`, `LPARAM` | `int` | 64 bits, passed and returned unchanged |
+| `DWORD`, `UINT`, `ULONG` | `u32` | |
+| `BOOL`, `int`, `LONG` | `i32` | |
+| `WORD`, `WCHAR` / `SHORT` | `u16` / `i16` | |
+| `BYTE`, `char` | `u8` / `i8` | |
+| `double` | `float` | |
+| `T*` to caller-owned memory (buffer, array, out-parameter) | `list[T]` | see below; an `int` address is accepted in its place |
+| `void*`, a pointer to memory C owns, a COM interface pointer | `int` | read and write it with the `mem` module |
+| a function pointer you call (`GetProcAddress` result, vtable entry) | `int` | call it with an `@extern("C", indirect=True)` function |
+| `LPCWSTR` / `LPWSTR` (NUL-terminated UTF-16) | `list[u16]` | build with `s.encode_utf16z()`, read with `buf.decode_utf16()`; see "C strings" |
+| `LPCSTR` / `const char*` (NUL-terminated bytes) | `list[u8]` | build with `s.encode_utf8z()`, read with `buf.decode_utf8()` |
+| a function pointer (`WNDPROC`, `WNDENUMPROC`, `TIMERPROC`, a comparator) | `int` | pass `callback_address(f)`; see "Callbacks" |
+| `NULL` for a pointer you do not supply | `int` parameter, pass `0` | |
+
+Handles and pointers are plain `int`. There is no separate handle type: `int` is a signed 64-bit
+value, so it carries any x64 pointer exactly, and `INVALID_HANDLE_VALUE` is `-1`.
+
+```python
+@extern("C", dll="kernel32.dll")
+def GetCurrentProcess() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetProcessId(h: int) -> u32:
+    pass
+
+print(int(GetProcessId(GetCurrentProcess())))   # this process's PID
+```
+
+Declare 32-bit results as `u32`/`i32`, not `int`. A C function returning `DWORD` or `BOOL` only
+defines the low 32 bits of the return register; an `int` return type reads all 64. Convert with
+`int(x)` on the Tigr side.
+
+Do not use Tigr `bool` for Win32 `BOOL`: `bool` is one byte, `BOOL` is four. Use `i32`.
+
+## Buffers and out-parameters: `list[T]`
+
+A `list[T]` argument is passed as a C `T*` pointing at the list's elements, when `T` is `int`,
+`float`, `bool`, or a fixed-width integer of 8 to 64 bits. The elements are contiguous and each
+takes exactly the size of `T`, so `list[u8]` is a byte buffer, `list[u16]` a `WCHAR` buffer, and
+a one-element `list[u32]` an `LPDWORD` out-parameter.
+
+The callee writes into the list's existing elements; read them back by indexing after the call.
+
+```python
+@extern("C", dll="kernel32.dll")
+def GetComputerNameW(buf: list[u16], size: list[u32]) -> i32:
+    pass
+
+name: list[u16] = []
+name.resize(64)                      # 64 zero elements (see "Byte buffers")
+size: list[u32] = [u32(64)]          # in: capacity, out: length written
+ok: i32 = GetComputerNameW(name, size)
+# name[0] .. name[int(size[0]) - 1] now hold the UTF-16 code units
+```
+
+Rules the caller must follow (the compiler cannot check them):
+
+* The list must already have as many elements as the callee may touch. Size it with
+  `bytearray(n)` or `buf.resize(n)`; the callee cannot grow a list. Pass the capacity yourself
+  (`len(buf)` converted to the parameter's type); the pointer carries no length.
+* The pointer is valid until the list is resized (`append`, `pop`, `resize`) or dropped. A
+  callee that keeps the pointer and uses it after the call (a registered callback buffer,
+  overlapped I/O) is only safe if the list stays alive and its length is not changed for as long
+  as C may use the pointer. For memory C keeps, `mem.alloc` is the simpler choice: such a block
+  never moves and lives until `mem.free`.
+* An empty list that never held an element passes a null pointer; pass a length of 0 with it.
+* A list of anything else (`list[str]`, a list of class instances, `list[i128]`) is rejected at
+  build time.
+
+A struct whose fields all have the same scalar type can be passed by pointer the same way:
+`RECT` is a `list[i32]` of four elements, `SYSTEMTIME` a `list[u16]` of eight, `FILETIME` or
+`LARGE_INTEGER` a one-element `list[int]`. A struct with mixed field sizes is a `list[u8]`
+written and read field by field with the integer accessors of "Byte buffers" (see "Structs").
+
+### An `int` address where a buffer is declared
+
+A parameter declared `list[T]` also accepts an `int`: the value is passed unchanged as the
+pointer. This is how one declaration serves both a Tigr list and memory you only have the
+address of (a block of `mem.alloc`, a pointer C returned, an offset into another buffer), and how
+you pass `NULL` for an optional buffer.
+
+```python
+@extern("C", dll="kernel32.dll")
+def lstrlenA(s: list[u8]) -> i32:
+    pass
+
+text: list[u8] = "hello, tigr".encode_utf8z()
+print(int(lstrlenA(text)))                         # 11: the list
+print(int(lstrlenA(mem.address_of(text) + 7)))     # 4: an address inside it ("tigr")
+```
+
+Only `int` is accepted this way (convert a fixed-width value with `int(x)`), and only for the
+parameters of `@extern` functions. Nothing is known about an address: the null check, the length
+and the lifetime are yours.
+
+## C strings
+
+A C string parameter is a pointer to NUL-terminated code units, so on the Tigr side it is a
+`list[u16]` (`LPCWSTR`) or a `list[u8]` (`LPCSTR`), passed by the buffer rule above. Four
+conversion methods build and read such lists. They work in native builds and under `tigr run`.
+
+| Call | Result | Meaning |
+| --- | --- | --- |
+| `s.encode_utf16z()` | `list[u16]` | the UTF-16 code units of `s`, then one `0` |
+| `s.encode_utf8z()` | `list[u8]` | the UTF-8 bytes of `s`, then one `0` |
+| `buf.decode_utf16()`, `buf.decode_utf16(limit)` | `str` | the text in a `list[u16]` |
+| `buf.decode_utf8()`, `buf.decode_utf8(limit)` | `str` | the text in a `list[u8]` |
+
+```python
+@extern("C", dll="kernel32.dll")
+def GetEnvironmentVariableW(name: list[u16], buf: list[u16], size: u32) -> u32:
+    pass
+
+def getenv(name: str) -> str:
+    name_w: list[u16] = name.encode_utf16z()          # LPCWSTR
+    buf: list[u16] = []
+    i: int = 0
+    while i < 1024:
+        buf.append(u16(0))
+        i += 1
+    n: u32 = GetEnvironmentVariableW(name_w, buf, u32(len(buf)))
+    return buf.decode_utf16(int(n))                    # the n units the call wrote
+
+print(getenv("USERPROFILE"))
+```
+
+Rules:
+
+* **The terminator is part of the list.** `len(s.encode_utf16z())` is the number of code units
+  plus one, the count a `cch` parameter that includes the terminator expects; subtract one for
+  the length of the text. The empty string encodes to a one-element list holding `0`.
+* **Characters above U+FFFF** become a surrogate pair (two units) in UTF-16 and four bytes in
+  UTF-8, so the number of units is not the number of characters.
+* **Decoding stops** at the first `0` unit, or after `limit` units when a `limit` is given and is
+  not negative, or at the end of the list, whichever comes first. Without a `limit` (or with a
+  negative one) the whole list up to the first `0` is read. Pass the count the C function
+  returned when it reports one, and no limit when the buffer is NUL-terminated. Decoding never
+  reads past `len(buf)`, so a buffer that the callee filled completely, with no terminator, is
+  still safe to decode. The `limit` is an `int`; convert a `u32` count with `int(n)`.
+* **Invalid input never fails; it is replaced.** A `str` always holds valid UTF-8, so a UTF-16
+  surrogate without its partner (Windows file names may contain one) becomes U+FFFD
+  (REPLACEMENT CHARACTER), and so does each maximal run of bytes that is not valid UTF-8. A
+  `limit` that cuts a surrogate pair or a multi-byte sequence in half leaves such a fragment.
+  The conversion is therefore lossy for ill-formed text: encoding the result again does not
+  give back the original units. Compare or forward the raw list when exact units matter.
+* **A `0` inside the text is not checked.** `"a\0b".encode_utf16z()` holds `a`, `0`, `b`, `0`;
+  a C function reads it as `"a"`. Decoding it gives `"a"`.
+* **The encoded list is an ordinary owned list.** Bind it to a variable; it is freed when the
+  variable goes out of scope. Writing the call directly as an argument
+  (`lstrlenW("abc".encode_utf16z())`) is rejected (`E0406`, an unbound temporary), because
+  nothing would free the list. The pointer the C function receives is valid during the call
+  only, as for every list argument.
+* **The method is chosen by the element type.** `decode_utf16` needs a `list[u16]` and
+  `decode_utf8` a `list[u8]` (`E0655` otherwise).
+
+The existing convention for a bare `str` parameter is unchanged: a `str` is passed as **two** C
+arguments, the address of its UTF-8 bytes and then its byte length, with no terminator. That
+fits a `(buffer, length)` pair such as `WriteFile`'s and nothing else; it is not a C string.
+
+Why explicit methods instead of converting a `str` argument automatically: the callee's
+parameter type cannot tell the compiler which of UTF-16, UTF-8 or the ANSI code page is wanted,
+whether a terminator or a separate length is expected, or how long the copy must live (some
+APIs keep the pointer, see the window class name below). An explicit list answers all three in
+the source, costs one line, and reuses the buffer rule that already exists, so no new argument
+convention had to be added.
+
+### Strings that C owns
+
+A function that returns a pointer to its own string (`GetCommandLineW`), or passes one to a
+callback, gives you an address in an `int`. Copy the units into a list with `mem.copy` and
+decode the list:
+
+```python
+import mem
+
+@extern("C", dll="kernel32.dll")
+def GetCommandLineW() -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def lstrlenW(s: list[u16]) -> i32:            # also accepts the address (an `int`)
+    pass
+
+p: int = GetCommandLineW()
+n: int = int(lstrlenW(p))                     # code units, without the terminator
+buf: list[u16] = []
+buf.resize(n + 1)                             # the extra element stays 0: the terminator
+mem.copy(mem.address_of(buf), p, n * 2)       # n units of 2 bytes
+print(buf.decode_utf16())
+```
+
+When the length is not known and there is no `lstrlen` for the encoding, walk the memory with
+`mem.read_u8` / `mem.read_u16` until the terminator. One symbol can still only be declared with
+one signature per program, which is why a `list[T]` parameter accepting an `int` matters: a
+single `lstrlenW` declaration serves both uses.
+
+## Byte buffers
+
+The byte buffer of Tigr is `list[u8]`. `bytearray` is its Python-flavoured spelling: as a call it
+makes one, as an annotation it means `list[u8]`. The helpers below are bounds-checked, work in
+native builds and under `tigr run` with identical results, and are implemented by the runtime
+(no C function is involved).
+
+| Call | On | Meaning |
+| --- | --- | --- |
+| `bytearray(n)` | | a new `list[u8]` of `n` zero bytes |
+| `buf.resize(n)` | any buffer list | the list then has exactly `n` elements; new elements are zero, extra ones are dropped |
+| `buf.fill(value)` | any buffer list | every element becomes `value` |
+| `buf.fill(value, start, count)` | any buffer list | `count` elements from index `start` become `value` |
+| `dst.copy_from(src)` | two lists of the same type | all of `src` is copied to the start of `dst` |
+| `dst.copy_from(src, src_offset, dst_offset, count)` | two lists of the same type | `count` elements are copied; `dst` and `src` may be the same list and the ranges may overlap |
+| `buf.read_u16_le(offset)` ... `buf.read_i64_be(offset)` | `list[u8]` | the integer stored at byte `offset`, as an `int` |
+| `buf.write_u16_le(offset, value)` ... `buf.write_i64_be(offset, value)` | `list[u8]` | stores an integer at byte `offset` |
+
+A "buffer list" is a list whose elements are `int`, `float`, `bool` or a fixed-width integer of
+at most 64 bits: the lists an `@extern` function can receive. `resize`, `fill` and `copy_from`
+count in elements, not bytes.
+
+The integer accessors are `read_` / `write_`, then `u16`, `u32`, `u64`, `i16`, `i32` or `i64`,
+then `_le` (little-endian, what Windows structures use) or `_be` (big-endian, network order). A
+single byte is just `buf[i]`.
+
+```python
+header: bytearray = bytearray(16)             # 16 zero bytes
+header.write_u32_le(0, 0x46464952)            # "RIFF"
+header.write_u32_le(4, 36 + data_size)
+header.write_u16_be(8, 443)                   # a port number in network order
+size: int = header.read_u32_le(4)
+
+frame: list[u8] = bytearray(width * height * 4)
+frame.fill(255)                               # opaque white
+frame.copy_from(previous, row * stride, row * stride, stride)   # one row
+
+samples: list[i16] = []
+samples.resize(48000)                         # one second of silence
+```
+
+Rules:
+
+* **Everything is checked.** A range or offset that is not entirely inside the list, a negative
+  count or length, traps and writes nothing. The messages name the method and the numbers, for
+  example `list.read_u32_le: offset 5 is out of range for 4 bytes in a list of length 8`,
+  `list.fill: start 6 count 3 is out of range for a list of length 8`,
+  `list.copy_from: destination offset 6 count 4 is out of range for a list of length 8`,
+  `bytearray: negative length -4`.
+* **Reads return `int`.** Unsigned values are zero-extended, signed ones sign-extended. `int` is
+  a signed 64-bit integer, so a `u64` above `2**63 - 1` reads as the negative `int` with the
+  same bits (`0xFFFF_FFFF_FFFF_FFFF` reads as `-1`); the bits are exact, and writing the value
+  back stores the same bytes.
+* **Writes check the value.** A value is accepted when it fits the signed or the unsigned range
+  of the width, so `write_u16_le(0, 65535)` and `write_u16_le(0, -1)` both store `FF FF`, and
+  `65536` traps (`list.write_u16_le: value 65536 does not fit in 16 bits`). The 64-bit
+  accessors accept every `int`.
+* **Offsets, counts and lengths are `int`.** Convert a fixed-width value with `int(x)`
+  (`E0655` otherwise).
+* **`fill` takes an element.** For a `list[u8]` the value must be a `u8` (an integer literal in
+  range is converted, as for `append`).
+* **`bytearray(n)` is an owned list** like any other: bind it to a variable (`E0406` for a
+  temporary). Only `bytearray(n)` with an `int` length exists; there is no `bytearray(text)`
+  or `bytearray(list)`.
+* **`resize` may move the elements**, like `append`: an address taken with `mem.address_of`
+  before a growing `resize` is stale after it. Shrinking keeps the block.
+* Not provided yet: float accessors (`read_f32_le`), a `list * n` repetition, and slicing
+  assignment. Copy with `copy_from`.
+
+## Raw memory: the `mem` module
+
+`import mem` gives direct access to memory at an address held in an `int`. It exists for the
+parts of a C API that lists cannot express: memory the API owns, structures reached through
+pointers, vtables, blocks the API keeps after the call. **Native builds only.**
+
+| Call | Result | Meaning |
+| --- | --- | --- |
+| `mem.read_u8(addr)`, `read_u16`, `read_u32`, `read_u64` | `int` | the unsigned integer at `addr` |
+| `mem.read_i8(addr)`, `read_i16`, `read_i32`, `read_i64` | `int` | the signed integer at `addr` |
+| `mem.read_f32(addr)`, `mem.read_f64(addr)` | `float` | a C `float` (widened) or `double` |
+| `mem.write_u8(addr, v)` ... `mem.write_u64`, `mem.write_i8` ... `mem.write_i64` | | stores the low 8/16/32/64 bits of the `int` `v` |
+| `mem.write_f32(addr, v)`, `mem.write_f64(addr, v)` | | stores the `float` `v` (rounded to a C `float` for `f32`) |
+| `mem.copy(dst, src, n)` | | copies `n` bytes; the ranges may overlap (`memmove`) |
+| `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
+| `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
+| `mem.free(addr)` | | frees a block of `mem.alloc`; `mem.free(0)` does nothing |
+| `mem.address_of(buf)` | `int` | the address of element 0 of a buffer list |
+
+```python
+import mem
+
+block: int = mem.alloc(16)                    # 16 zero bytes on the process heap
+mem.write_u32(block, 0xDEADBEEF)
+mem.write_f64(block + 8, 1.5)
+print(mem.read_u8(block), mem.read_i32(block), mem.read_f64(block + 8))   # 239 -559038737 1.5
+mem.free(block)
+
+src: list[u8] = "payload".encode_utf8z()
+dst: bytearray = bytearray(len(src))
+mem.copy(mem.address_of(dst), mem.address_of(src), len(src))    # no RtlMoveMemory needed
+```
+
+What is checked, and what is not:
+
+* **A null address traps**: `mem.read_u32: null address`, with the source location. So does a
+  negative length (`mem.copy: negative length -1`), a negative size (`mem.alloc: negative size
+  -5`), an exhausted heap (`mem.alloc: out of memory`) and an address the heap refuses to free.
+  `mem.copy` and `mem.fill` with a length of 0 do nothing, whatever the addresses.
+* **Nothing else is checked, and nothing else can be.** Any other wrong address, a length that
+  runs past the memory, a block used after `mem.free`, a block freed twice: these are the same
+  errors as in C, with the same results (an access violation ends the process with no Tigr
+  report, or memory is silently corrupted). The bounds-checked alternative is a list with the
+  helpers of "Byte buffers"; use `mem` where an address is all you have.
+* **Addresses are plain `int`s.** Arithmetic on them is ordinary integer arithmetic in bytes:
+  `addr + 8` is the next 8-byte slot. The address parameters are `int` only; convert a
+  fixed-width value with `int(x)`.
+* **Integers are read as `int`**, with the same rule as the buffer accessors: `read_u64` of a
+  value above `2**63 - 1` gives the negative `int` with the same bits. Writes store the low
+  bits and check nothing (`mem.write_u8(p, 0x1FF)` stores `0xFF`).
+* **Values are in the machine's byte order** (little-endian on x64) and need no alignment.
+* **Every access is performed**, in program order: the compiler does not cache a `mem.read_*`
+  or drop a `mem.write_*`, so memory another thread, a device or C code changes is read afresh
+  each time.
+
+`mem.alloc`:
+
+* The block is zero-filled, 16-byte aligned, at least one byte long (`mem.alloc(0)` is a valid
+  distinct block), and comes from the process heap (`HeapAlloc`), the heap the runtime itself
+  uses. It never moves and stays valid until `mem.free`; nothing frees it for you. Free it with
+  `mem.free` only, and free only what `mem.alloc` returned (a pointer a C API allocated is freed
+  by that API's own function: `CoTaskMemFree`, `LocalFree`, ...).
+* Use it for out-parameters that are not arrays (`IStream** out`), for structures C fills, and
+  for anything C keeps after the call.
+
+`mem.address_of(buf)`:
+
+* Gives the address C receives when `buf` is passed as a `list[T]` argument: element 0, with the
+  elements contiguous at the size of `T` (`list[int]` and `list[float]` are 8 bytes per
+  element). A list that never held an element has the address 0.
+* The address is valid **until the list is resized or dropped**: `append`, `pop`, `resize` and
+  rebinding the variable may move or free the elements, and a list local to a function is freed
+  when the function returns. Writing existing elements (`buf[i] = x`, `fill`, `copy_from`) never
+  moves them. Take the address again after any resize; for memory that must outlive a scope,
+  use `mem.alloc`.
+* Memory written through the address is seen by the list, and the other way round.
+* Only buffer lists have an address (`E0302` for a `list[str]` or a list of objects).
+
+`mem` is a built-in module name: `import mem` always means this module. (A program whose own
+variable is called `mem` and that does not import the module is unaffected.)
+
+## Calling through a function pointer
+
+An `@extern("C", indirect=True)` function calls C code **at an address you pass**, instead of a
+symbol a DLL exports. Its first parameter is the code address, an `int`; the remaining
+parameters and the return type are the C signature, with the same type mapping and the same
+rules as any `@extern` function. Nothing is imported: the name is yours, so one program can
+declare as many signatures as it needs, and reuse one declaration for every function with that
+signature.
+
+```python
+import mem
+
+@extern("C", dll="kernel32.dll")
+def GetModuleHandleW(name: list[u16]) -> int:
+    pass
+
+@extern("C", dll="kernel32.dll")
+def GetProcAddress(module: int, name: list[u8]) -> int:
+    pass
+
+# int MulDiv(int a, int b, int c), called through its address
+@extern("C", indirect=True)
+def call_int3(code: int, a: i32, b: i32, c: i32) -> i32:
+    pass
+
+k32_name: list[u16] = "kernel32.dll".encode_utf16z()
+symbol: list[u8] = "MulDiv".encode_utf8z()
+muldiv: int = GetProcAddress(GetModuleHandleW(k32_name), symbol)
+print(int(call_int3(muldiv, i32(6), i32(7), i32(2))))        # 21
+```
+
+Rules:
+
+* **The first parameter must be declared `int`** (`E0393` otherwise); it is not passed to C.
+* **A null code address traps** (`call of 'call_int3' through a null code address`, with the
+  source location), so a failed `GetProcAddress` does not jump to address 0. Any other wrong
+  address, and a signature that does not match the code, are C-level errors that nothing can
+  check.
+* The call uses the platform C calling convention (which is also `WINAPI`/`stdcall`/`CALLBACK`
+  on Windows x64). Any number of arguments works; from the fifth on they go on the stack as C
+  requires. Narrow integers (`i32`, `u32`, `u16`, ...) are passed and returned at their declared
+  width: a `u32` result is zero-extended, an `i32` result sign-extended when you convert it with
+  `int(x)`.
+* `indirect=True` cannot be combined with `dll=` (the decorator is rejected).
+* Like every `@extern` rule, the declaration is checked where it is called.
+* The address of a Tigr `@callback("C")` function (`callback_address(f)`) can be called this way
+  too; it is an ordinary C function pointer.
+
+## COM objects
+
+A COM interface pointer is an `int`: the address of an object whose first 8 bytes hold the
+address of its **vtable**, an array of code addresses, one per method, in declaration order with
+the methods of the base interfaces first (`IUnknown` is always slots 0 `QueryInterface`,
+1 `AddRef`, 2 `Release`). A method call is "read the slot, call it with the object as the first
+argument", which is one line with `mem` and an indirect extern. No helper DLL is needed.
+
+```python
+import mem
+
+@extern("C", dll="ole32.dll")
+def CoInitializeEx(reserved: int, flags: u32) -> i32:
+    pass
+
+# HRESULT CreateStreamOnHGlobal(HGLOBAL, BOOL fDeleteOnRelease, IStream** out)
+@extern("C", dll="ole32.dll")
+def CreateStreamOnHGlobal(hglobal: int, delete_on_release: i32, out_stream: int) -> i32:
+    pass
+
+# ULONG Release(this)                                             IUnknown, slot 2
+@extern("C", indirect=True)
+def com_release(code: int, this: int) -> u32:
+    pass
+
+# HRESULT Write(this, const void* buffer, ULONG count, ULONG* done)   ISequentialStream, slot 4
+@extern("C", indirect=True)
+def stream_write(code: int, this: int, buffer: list[u8], count: u32, done: int) -> i32:
+    pass
+
+def method(this: int, slot: int) -> int:
+    return mem.read_u64(mem.read_u64(this) + slot * 8)
+
+hr: i32 = CoInitializeEx(0, u32(2))                 # COINIT_APARTMENTTHREADED
+out: int = mem.alloc(8)                             # the IStream** out-parameter
+hr = CreateStreamOnHGlobal(0, i32(1), out)
+stream: int = mem.read_u64(out)
+
+text: list[u8] = "hello".encode_utf8z()
+hr = stream_write(method(stream, 4), stream, text, u32(5), out)
+print(int(hr), mem.read_u32(out))                   # 0 5: S_OK, five bytes written
+print(int(com_release(method(stream, 2), stream)))  # 0: the object is gone
+mem.free(out)
+```
+
+`tests/fixtures/ffi_com_stream.tg` is the complete program (write, seek, read back, release); the test
+`com_stream_is_driven_through_its_vtable` adds `Stat`, `QueryInterface` and `AddRef` and checks
+the bytes in the stream's own memory.
+
+How to write the declarations:
+
+* **One indirect extern per method signature**, not per method: `Read` and `Write` of a stream
+  share one. `this` is the first C argument, so it is the second Tigr parameter, after the code
+  address.
+* **Slot numbers come from the interface definition** (the order of the methods in the C header
+  or IDL, base interface first). Nothing checks them: a wrong slot calls a different method
+  with the wrong arguments.
+* **`HRESULT` is `i32`**; negative means failure (`int(hr) < 0`). `ULONG` reference counts are
+  `u32`. `LARGE_INTEGER` by value is `i64`, `ULARGE_INTEGER` is `u64`, a pointer to either is an
+  `int` address or a one-element `list[int]`.
+* **A `GUID`/`IID` parameter (`REFIID`) is a pointer to 16 bytes**: a `bytearray(16)` filled with
+  `write_u32_le(0, data1)`, `write_u16_le(4, data2)`, `write_u16_le(6, data3)` and the eight
+  `data4` bytes in order.
+* **Interface out-parameters (`IFoo** out`) are an 8-byte block**: `mem.alloc(8)`, pass the
+  address, then `mem.read_u64` it. (Declare the parameter `list[int]` instead of `int` if you
+  prefer to pass a one-element list and index it.)
+* **Lifetime is manual**, as in C: every interface pointer you receive must be released once
+  through slot 2, strings and blocks an API allocates are freed with the function the API
+  documents. Tigr's ownership rules do not see COM objects; they are just integers.
+* **Apartments and threads.** Tigr programs are single-threaded: initialize COM on the program's
+  thread and call objects from it. A COM object that calls back on another thread is subject to
+  the same restriction as any callback (see "Caller obligations").
+* **Implementing a COM interface in Tigr** (an object C calls) is the same mechanism in reverse:
+  a `mem.alloc` block whose first slot points at a block of `callback_address(f)` values. It is
+  not covered by a test yet.
+
+## Structs
+
+There is no struct declaration yet. Three workable forms today, all used by the tests:
+
+* **All fields the same size**: a list of that type (`RECT` is a `list[i32]` of four).
+* **Mixed sizes, memory you own**: a `bytearray(size)` with the integer accessors at the C
+  offsets, passed as a `list[u8]` argument.
+
+  ```python
+  # WAVEFORMATEX: 18 bytes
+  fmt: bytearray = bytearray(18)
+  fmt.write_u16_le(0, 1)                 # wFormatTag = WAVE_FORMAT_PCM
+  fmt.write_u16_le(2, 2)                 # nChannels
+  fmt.write_u32_le(4, 48000)             # nSamplesPerSec
+  fmt.write_u32_le(8, 48000 * 4)         # nAvgBytesPerSec
+  fmt.write_u16_le(12, 4)                # nBlockAlign
+  fmt.write_u16_le(14, 16)               # wBitsPerSample
+  ```
+
+* **Memory C owns or keeps** (a `WAVEHDR` queued to `waveOutWrite`, a structure reached through
+  a pointer): a `mem.alloc` block, or the pointer C gave you, with `mem.read_*` / `mem.write_*`
+  at the C offsets.
+
+The offsets are yours to compute, with the C rules: each field is aligned to its own size, and
+the struct is padded to a multiple of its largest field (pointers and `SIZE_T` are 8 bytes on
+x64).
+
+### Design for `@struct` (not implemented)
+
+The intended declaration, recorded here so the offset arithmetic above can be retired:
+
+```python
+@struct("C")
+class WAVEHDR:
+    lpData: int            # 8 bytes at 0
+    dwBufferLength: u32    # 4 bytes at 8
+    dwBytesRecorded: u32   # 4 bytes at 12
+    dwUser: int            # 8 bytes at 16
+    dwFlags: u32           # 4 bytes at 24
+    dwLoops: u32           # 4 bytes at 28
+    lpNext: int            # 8 bytes at 32
+    reserved: int          # 8 bytes at 40; sizeof == 48
+```
+
+* Fields are `int`, `float`, fixed-width integers, another `@struct("C")` class (embedded by
+  value) and `Array[T, N]` of those; `bool`, `str`, lists and ordinary classes are rejected.
+  Layout follows the platform C rules; `@struct("C", pack=1)` for packed structures.
+* `WAVEHDR.size` and `WAVEHDR.offset_of("dwFlags")` are compile-time `int` constants.
+* The class is a **view over memory, not a value**: `WAVEHDR.at(addr)` views the bytes at an
+  address (a `mem.alloc` block, a pointer C returned), and `hdr.dwFlags` / `hdr.dwFlags = v`
+  compile to exactly the `mem.read_u32(addr + 24)` / `mem.write_u32(addr + 24, v)` that is
+  written by hand today. `hdr.address` gives the `int` to pass to C. No copy, no ownership: the
+  lifetime of the memory stays with whoever allocated it.
+* `WAVEHDR.alloc()` would be `mem.alloc(WAVEHDR.size)` viewed, freed with `mem.free`.
+* A `@struct("C")` parameter of an `@extern` function is the address (struct by pointer).
+  Structs **by value** as arguments or results need the Win64 rules (1, 2, 4 and 8-byte structs
+  in a register, larger ones by hidden pointer) and are a second step.
+
+Because a view is only an address plus constant offsets, the feature needs no new runtime
+support beyond the `mem` operations that exist now; the work is in the front end (the decorator,
+layout computation, field access lowering to `MemCall`).
+
+## Callbacks
+
+A top-level function decorated with `@callback("C")` can be called by C. `callback_address(f)`
+gives its address as an `int`, to pass wherever C expects a function pointer.
+
+```python
+@extern("C", dll="user32.dll")
+def EnumWindows(proc: int, lparam: int) -> i32:
+    pass
+
+count: int = 0
+
+@callback("C")
+def on_window(hwnd: int, lparam: int) -> i32:     # BOOL CALLBACK EnumWindowsProc(HWND, LPARAM)
+    global count
+    count += 1
+    return i32(1)                                  # TRUE: continue; i32(0) stops the enumeration
+
+EnumWindows(callback_address(on_window), 0)
+print(count)                                       # the number of top-level windows
+```
+
+### What may be a callback
+
+* A **top-level** `def`. A nested function or a lambda is a closure: the variables it captures
+  are extra parameters of the compiled function, which C cannot supply. A method needs its
+  receiver. Both are rejected (`E0394`). Keep the state a callback needs in module-level
+  variables (`global`), or behind an `int` the API passes back to you (`LPARAM`, a user-data
+  pointer) that you use as an index.
+* **Every parameter and the return type are annotated**, each parameter with `int`, `float` or a
+  fixed-width integer of at most 64 bits, the return type with one of those or `None` (`void`).
+  Use the type mapping table above: `int` for a pointer, handle, `WPARAM`, `LPARAM`, `LRESULT`;
+  `u32` for `UINT`; `i32` for `BOOL` and C `int`. `bool`, `str`, lists, class instances and
+  128-bit integers are rejected (`E0394`): `bool` because a Tigr `bool` must be exactly 0 or 1
+  and C makes no such promise, the others because they have no single C scalar form.
+* `"C"`, the platform C calling convention, is the only convention. On Windows x64 it is also
+  what `CALLBACK`/`WINAPI`/`stdcall` mean, so every Win32 callback type fits.
+* `@callback("C")` must be the only decorator and the function cannot be `async`.
+* The signature is trusted, like an `@extern` declaration: nothing checks it against the
+  prototype C will call it with.
+
+A violation is reported at the `def`, whether or not the address is ever taken.
+`callback_address` accepts only the plain name of such a function: not an expression, not an
+undecorated function, not an `@extern` function (`E0394`).
+
+### How it works, and why no thunk is needed
+
+In a native build every Tigr function is already compiled with the target's default calling
+convention, which is the platform C convention: one machine argument per scalar parameter, in
+the C order and registers, the result in the C return register, callee-saved registers
+preserved, the stack probed and aligned as C requires. It takes no hidden parameter (no
+context, closure or runtime pointer) and needs no per-call set-up: the runtime's state is a
+static of the image, initialized before the program starts. So the address of a function whose
+parameters and result are C scalars *is* a C function pointer. Parameters narrower than 64 bits
+are read at their declared width only (C does not define the upper bits of the register), and a
+narrow result leaves the upper bits undefined, as C callers expect.
+
+The one thing that had to change is error propagation. A Tigr exception is not a stack unwind:
+a function that lets an exception escape stores it in hidden module variables and returns
+normally, and its Tigr caller tests those variables after the call. A C caller would not test
+them and would carry on with a meaningless return value. A `@callback("C")` function is
+therefore compiled as an **exception boundary**, exactly like the program's top level.
+
+### Errors inside a callback
+
+* An exception **caught inside** the callback (`try`/`except` in it or in a function it calls)
+  behaves as usual. Nothing reaches C.
+* An exception that would **leave** the callback ends the process at that point with the normal
+  uncaught-exception report (`ValueError: message` on standard error, exit status 1). Output
+  printed so far is flushed first. Control never returns to the C caller.
+* A **trap** (index out of range, integer overflow, failed `assert`, ...) ends the process with
+  the normal trap report, including the source location, and exit status 70, as it does
+  anywhere else.
+
+No frame of the C caller is ever unwound: in both cases the process exits from inside the
+callback (`ExitProcess`), the same way an uncaught exception or trap ends a program that never
+called C. C code that expected to release something after the callback returned does not get
+to, which is the meaning of "the program stopped".
+
+This holds whoever the caller is. A `@callback("C")` function can also be called from Tigr code
+like any function, but an exception leaving it is **not** catchable by that Tigr caller: it
+ends the program. To share logic that raises, put it in an ordinary function and call that from
+both the callback (inside `try` if it must survive) and the rest of the program.
+
+### Caller obligations (not checked by the compiler)
+
+* **Same thread only.** The runtime (output buffering, the exception variables) and module-level
+  variables assume one thread. A callback must run on the thread that runs the program, which is
+  the case for every callback invoked *during* an `@extern` call you made: `EnumWindows`,
+  `qsort`, a `WNDPROC` called from `CreateWindowExW`/`SendMessageW`/`DispatchMessageW`, a
+  `TIMERPROC` called from `DispatchMessageW`. Do not give a callback to an API that calls it on
+  another thread (`CreateThread`, thread-pool timers and waits, multimedia callbacks,
+  `SetConsoleCtrlHandler`).
+* **Do not resize or free a list that C is currently using.** While an `@extern` call is in
+  progress, the lists passed to it are pinned only by convention. A callback that runs during
+  that call must not `append` to, `pop` from or rebind those lists (for example the array being
+  sorted by `qsort`, or the `MSG` buffer of the message loop that dispatched to it). Reading and
+  writing their existing elements is fine, and so is any other list.
+* **The address is valid for the life of the process**, so it may be stored by C (a window
+  class, a timer). Other pointers stored by C are a different matter: a list whose address C
+  keeps must stay alive and must not grow while C can still use it.
+* **Module variables written by a callback are re-read after the `@extern` call returns.** This
+  is guaranteed (the optimizer treats every call as able to store any module variable).
+* A callback runs on the C caller's stack. Unbounded recursion through C (a `WNDPROC` that sends
+  itself a message that sends itself a message ...) overflows it like any other recursion.
+* Only Tigr's own errors (exceptions and traps) are handled as described above. A hardware fault
+  caused through FFI (a wrong signature, a bad address handed to C) is outside the language, in
+  a callback as anywhere else.
+
+### A window procedure
+
+`RegisterClassW` takes a `WNDCLASSW`, a struct with mixed field sizes. On x64 every field
+starts on an 8-byte boundary except `cbClsExtra`/`cbWndExtra`, which share one, so the 72 bytes
+are nine `int` slots:
+
+```python
+# style, lpfnWndProc, cbClsExtra|cbWndExtra, hInstance, hIcon, hCursor, hbrBackground,
+# lpszMenuName, lpszClassName
+wc: list[int] = [0, callback_address(wndproc), 0, hinst, 0, 0, 0, 0, name_ptr]
+atom: u16 = RegisterClassW(wc)
+```
+
+`name_ptr` is the address of a `list[u16]`: `mem.address_of(name)`, with `name` kept alive and
+unresized (a module-level variable) for as long as the class exists. (The test predates
+`mem.address_of` and gets the address from `lstrcpyW`, a C function that returns its destination
+argument.) `MSG` is six `int` slots.
+The test `ffi_run_callback_message_only_window` is a complete, working example: it registers a
+class, creates a message-only window, answers `SendMessageW`, runs a `GetMessageW` /
+`DispatchMessageW` loop and leaves it through `WM_DESTROY` and `PostQuitMessage`. This flat
+layout trick only fits structs whose fields happen to pack into equal-sized slots; for any other
+layout use a `bytearray` or a `mem.alloc` block with explicit offsets (see "Structs").
+
+## Not supported
+
+* **A `str` as a C string.** A bare `str` parameter stays the `(pointer, length)` pair described
+  under "C strings"; use the conversion methods for `LPCSTR`/`LPCWSTR`. A `str` return type is
+  not meaningful.
+* **Decoding from the middle of a list or from an address.** `decode_utf16`/`decode_utf8` start
+  at element 0. For a string inside a struct buffer, or one C owns, copy it into its own list
+  first (`copy_from`, or `mem.copy` as in "Strings that C owns").
+* **Code pages other than UTF-8/UTF-16.** The `...A` functions use the process ANSI code page;
+  `encode_utf8z` is right for them only for ASCII text or when the process code page is UTF-8.
+  Prefer the `...W` functions.
+* **An encoded string as a temporary argument** (`f(s.encode_utf16z())`). It must be bound to a
+  variable first. Lifting this needs the ownership checker to drop an argument temporary after
+  the call.
+* **`bytes`** cannot be named in an annotation, so it cannot be a parameter type.
+* **A struct declaration.** Structs by pointer are laid out by hand in a `bytearray` or a
+  `mem.alloc` block ("Structs", which also records the intended `@struct("C")` design). Structs
+  **by value**, as arguments or results, are not supported at all.
+* **Callbacks that are closures, lambdas or methods**, callbacks with non-scalar parameters, and
+  callbacks called on a thread other than the program's.
+* **Checked raw memory.** `mem` checks an address against null and nothing else; there is no
+  pointer type that carries a length or a lifetime. Use lists where bounds matter.
+* **Float accessors on byte buffers** (`read_f32_le`), and `float` (C `float`, 32-bit) as an
+  `@extern` parameter or result type: Tigr `float` is a C `double`. A C `float` inside memory is
+  read and written with `mem.read_f32` / `mem.write_f32`.
+* **Variadic C functions** as such. On Windows x64 an integer or pointer variadic argument is
+  passed exactly like a fixed one, so declaring the arguments you pass works for those; a
+  floating-point variadic argument does not (C expects it in two registers).
+* **Calling conventions other than the platform C convention.**
+* **Threads.** Nothing here makes the runtime thread-safe: do not call into Tigr, or touch its
+  lists, from a thread C created.
+* **`tigr run`**: no `@extern` call, no `callback_address`, no `mem` function. The string
+  conversions and the byte-buffer helpers are the only parts of this page that run there.

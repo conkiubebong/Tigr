@@ -1,0 +1,414 @@
+# compiler/native/ssa_inline.tg
+#
+# Inlining (ONO-0441, `--ssa-no-inlining`): a call of a small function of the
+# program is replaced by a copy of the function's body.
+#
+#   which callee   any function of the program whose label the call names (the
+#                  number of the function is found from the label, never from
+#                  its name), that the builder can translate, that consists
+#                  only of the instructions of ssa_ir.tg up to SSA_INSTOF, and
+#                  whose cost (its instructions, constants and jumps not
+#                  counted) is at most SSA_INL_SMALL, or at most SSA_INL_LOOP
+#                  when the call stands in a loop. Accessors, small leaf
+#                  functions and the small run-time helpers written in Tigr
+#                  fall under this without being named.
+#   what is kept   everything the body does: the `null_chk` of a method's
+#                  receiver, every trap, every store. The copy is the body as
+#                  built and cleaned up, with its parameters replaced by the
+#                  arguments of the call. ONO-0466: and the call's place in the
+#                  depth count of ONO-0439 (`rt.depth_enter` in front of the copy,
+#                  `rt.depth_leave` in front of each of its exits), so that the
+#                  limit of 100,000 nested calls is the same as without inlining.
+#   how much       at most SSA_INL_GROW instructions are added to one
+#                  function. Two rounds: the calls of the function itself,
+#                  then the calls that came in with the copies. A function is
+#                  never copied into itself, so a cycle of calls ends after
+#                  the two rounds at the latest.
+#
+# The callee stays in the program as a function of its own (it may be called
+# through a value, from the stack back end, or from a place too large to
+# inline into); `--backend-stats` and `--ssa-range` count as before.
+#
+# How a call `r = call g(a, b)` in block B becomes the copy:
+#
+#     B:  ... ; jump E'            E' ... = the blocks of g, copied; `arg k`
+#     E': ...                           is the k-th argument of the call
+#         jump K(v)                every `ret v` of g becomes `jump K(v)`
+#     K(r): the rest of B          the result is the parameter of K
+#
+# Each callee is built once per compilation (SsaBackend.inl_fns) and only
+# copied afterwards.
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `Ssa`.
+
+from win_runtime import TargetEnv
+from ssa_ir import SsaBackend, SsaFn, ssa_new_block
+from ssa_ir import ssa_name_id  # ONO-0466
+from ssa_ir import SSA_NOP, SSA_CONST, SSA_SCONST, SSA_ARG, SSA_UNDEF, SSA_PARAM, SSA_CALL
+from ssa_ir import SSA_JUMP, SSA_RET, SSA_INSTOF
+from ssa_ir import SSA_LOAD, SSA_LISTGET
+from ssa_ir import SSA_T_NONE, SSA_T_ANY, SSA_B_LABEL
+from ssa_cfg import SsaCfg, ssa_cfg_build, ssa_new_ins, ssa_link_after, ssa_clone_blocks
+from ssa_cfg import ssa_before_tail  # ONO-0466
+from ssa_opt import ssa_optimise
+from ssa_front import ssa_front
+
+SSA_INL_LINES: int = 160    # a callee with more MIR lines is not even built
+SSA_INL_SMALL: int = 4     # cost up to which a callee is copied anywhere
+SSA_INL_LOOP: int = 16      # ... and up to which it is copied into a loop
+SSA_INL_GROW: int = 300     # instructions added to one function at most
+SSA_INL_ROUNDS: int = 2
+SSA_INL_DEPTH_STEP: int = 20  # PGO-00: extra per-function growth budget granted per loop-nest level
+SSA_INL_FILE_LINES: int = 256
+SSA_INL_FILE_COST: int = 96
+
+def ssa_inline_tables(ssa: SsaBackend, first: list[int], last: list[int], params: list[str]) -> None:
+    """Program tables for inlining: the MIR lines and the parameter names of
+    every function (in the order of SsaBackend.fn_labels)."""
+    k: int = 0
+    while k < len(first):
+        ssa.fn_first.append(first[k])
+        ssa.fn_last.append(last[k])
+        ssa.fn_params.append(params[k])
+        ssa.inl_state.append(0)
+        ssa.inl_slot.append(-1)
+        k += 1
+
+def ssa_inl_cost(g: SsaFn) -> int:
+    """Cost of copying `g`, or -1 when it holds an instruction this pass does
+    not know or has no block at all."""
+    if len(g.order) == 0:
+        return -1
+    n: int = 0
+    k: int = 0
+    while k < len(g.order):
+        i: int = g.b_head[g.order[k]]
+        while i >= 0:
+            op: int = g.op[i]
+            if op < SSA_NOP or op > SSA_INSTOF:
+                return -1
+            if op != SSA_NOP and op != SSA_CONST and op != SSA_SCONST and op != SSA_ARG and op != SSA_UNDEF and op != SSA_JUMP:
+                n += 1
+            i = g.nxt[i]
+        k += 1
+    return n
+
+def ssa_inl_callee(ssa: SsaBackend, e: TargetEnv, lines: list[str], fi: int) -> int:
+    """Cost of the function number `fi` when it may be inlined, else -1. The
+    first question builds the function; SsaBackend.inl_state keeps the answer
+    (0 = not asked yet, 1 = no, 2 + cost = yes)."""
+    state: int = ssa.inl_state[fi]
+    if state == 1:
+        return -1
+    if state >= 2:
+        return state - 2
+    ssa.inl_state[fi] = 1
+    if ssa.fn_last[fi] - ssa.fn_first[fi] > SSA_INL_LINES:
+        return -1
+    # ONO-0466: a function that falls back is never inlined. A failing build already says
+    # no below; a function outside --ssa-range (its number is its index there,
+    # win_cg_program) is compiled by the stack back end and must not reach the SSA code
+    # through a copy either, or bisecting with --ssa-range would not isolate it.
+    if fi < ssa.range_lo or fi >= ssa.range_hi:
+        return -1
+    g: SsaFn = ssa_front(ssa, e, lines, ssa.fn_first[fi], ssa.fn_last[fi], ssa.fn_names[fi], ssa.fn_params[fi], False)
+    if g.error != "":
+        return -1
+    ssa_optimise(g)
+    cost: int = ssa_inl_cost(g)
+    if cost < 0 or cost > SSA_INL_LOOP:
+        return -1
+    ssa.inl_state[fi] = 2 + cost
+    ssa.inl_slot[fi] = len(ssa.inl_fns)
+    ssa.inl_fns.append(g)
+    return cost
+
+def ssa_inl_file_reader(f: SsaFn, value: int) -> bool:
+    """Prove that one reader only observes the length and indexed elements."""
+    for block in f.order:
+        i: int = f.b_head[block]
+        while i >= 0:
+            k: int = 0
+            while k < f.arg_n[i]:
+                if f.pool[f.arg_at[i] + k] == value:
+                    op: int = f.op[i]
+                    erased: bool = op == SSA_JUMP and f.bparams[f.b_pat[f.imm[i]] + k] < 0
+                    if not erased:
+                        length: bool = op == SSA_LOAD and f.imm[i] == 8 and f.arg_n[i] == 1
+                        if k != 0 or not (length or op == SSA_LISTGET):
+                            return False
+                k += 1
+            i = f.nxt[i]
+    return True
+
+class SsaFileInline:
+    """Collect one private file payload's direct reader calls."""
+
+    sites: list[int]
+    slots: list[int]
+    count: int
+
+    def __init__(self) -> None:
+        self.sites = []
+        self.slots = []
+        self.count = 0
+
+
+def ssa_inl_file_uses(f: SsaFn, value: int, e: TargetEnv, group: SsaFileInline) -> bool:
+    """Allow local reads, a destroy and at most four distinct direct uses."""
+    for block in f.order:
+        i: int = f.b_head[block]
+        while i >= 0:
+            op: int = f.op[i]
+            for k in range(f.arg_n[i]):
+                if f.pool[f.arg_at[i] + k] == value:
+                    erased: bool = op == SSA_JUMP and f.bparams[f.b_pat[f.imm[i]] + k] < 0
+                    length: bool = op == SSA_LOAD and f.imm[i] == 8 and f.arg_n[i] == 1
+                    destroy: bool = op == SSA_CALL and f.imm[i] == e.gc.l_destroy and f.arg_n[i] == 1
+                    if erased or (k == 0 and (op == SSA_LISTGET or length or destroy)):
+                        continue
+                    if op != SSA_CALL or i in group.sites or len(group.sites) == 4:
+                        return False
+                    group.sites.append(i)
+                    group.slots.append(k)
+            i = f.nxt[i]
+    return True
+
+
+def ssa_inl_file_call(f: SsaFn, ssa: SsaBackend, e: TargetEnv, lines: list[str], site: int, own: int, budget: int, group: SsaFileInline) -> int:
+    """Inline all proven readers of one private file read within one growth budget."""
+    group.sites.clear()
+    group.slots.clear()
+    group.count = 0
+    if budget <= 0:
+        return 0
+    actual: int = -1
+    for k in range(f.arg_n[site]):
+        arg: int = f.pool[f.arg_at[site] + k]
+        if arg >= 0 and f.op[arg] == SSA_CALL and f.imm[arg] == e.l_fs_read_bytes:
+            actual = arg
+            break
+    if actual < 0 or not ssa_inl_file_uses(f, actual, e, group):
+        return 0
+    callees: list[SsaFn] = []
+    cost: int = 0
+    base: int = ssa.fn_labels[0]
+    for k2 in range(len(group.sites)):
+        call: int = group.sites[k2]
+        fi: int = f.imm[call] - base
+        if fi < 0 or fi >= len(ssa.fn_labels) or fi == own or fi < ssa.range_lo or fi >= ssa.range_hi:
+            return 0
+        if ssa.fn_labels[fi] != f.imm[call] or ssa.fn_last[fi] - ssa.fn_first[fi] > SSA_INL_FILE_LINES:
+            return 0
+        g: SsaFn = ssa_front(ssa, e, lines, ssa.fn_first[fi], ssa.fn_last[fi], ssa.fn_names[fi], ssa.fn_params[fi], False)
+        if g.error != "" or g.arity != f.arg_n[call]:
+            return 0
+        ssa_optimise(g)
+        added: int = ssa_inl_cost(g)
+        if added <= 0 or added > SSA_INL_FILE_COST or added > budget - cost:
+            return 0
+        readonly: bool = False
+        for block in g.order:
+            i: int = g.b_head[block]
+            while i >= 0:
+                if g.op[i] == SSA_ARG and g.imm[i] == group.slots[k2]:
+                    readonly = ssa_inl_file_reader(g, i)
+                i = g.nxt[i]
+        if not readonly:
+            return 0
+        cost += added
+        callees.append(g)
+    for k3 in range(len(group.sites)):
+        ssa_inl_splice(f, callees[k3], group.sites[k3], e)
+    group.count = len(group.sites)
+    return cost
+
+
+def ssa_inl_splice(f: SsaFn, g: SsaFn, s: int, e: TargetEnv) -> None:
+    """Replaces the call `s` of `f` by a copy of `g` (see the head of this file).
+    ONO-0466: the copy keeps the call's place in the depth count of ONO-0439
+    (WIN_MAX_DEPTH): `l_depth_enter` where the call stood, `l_depth_leave` in front of
+    every former `ret`, as the prologue and epilogue of `g` would have done. Without
+    them a recursion through an inlined function went deeper than the limit of the
+    reference interpreter before it trapped (or did not trap at all)."""
+    b: int = f.blk[s]
+    vmap: list[int] = []
+    bmap: list[int] = []
+    k: int = 0
+    while k < len(g.op):
+        vmap.append(-1)
+        k += 1
+    k = 0
+    while k < len(g.b_head):
+        bmap.append(-1)
+        k += 1
+    blocks: list[int] = []
+    k = 0
+    while k < len(g.order):
+        blocks.append(g.order[k])
+        i: int = g.b_head[g.order[k]]
+        while i >= 0:
+            if g.op[i] == SSA_ARG:
+                vmap[i] = f.pool[f.arg_at[s] + g.imm[i]]
+            elif g.op[i] == SSA_UNDEF:
+                vmap[i] = f.undef
+            i = g.nxt[i]
+        k += 1
+    ssa_clone_blocks(f, g, blocks, vmap, bmap, True)
+    # K: the rest of the block, with the result as its parameter.
+    kb: int = ssa_new_block(f, SSA_B_LABEL, f.b_depth[b])
+    f.b_pat[kb] = len(f.bparams)
+    f.b_np[kb] = 1
+    f.bparams.append(s)
+    rest: int = f.nxt[s]
+    f.b_head[kb] = rest
+    f.b_tail[kb] = f.b_tail[b]
+    i2: int = rest
+    while i2 >= 0:
+        f.blk[i2] = kb
+        i2 = f.nxt[i2]
+    prev: int = -1
+    i3: int = f.b_head[b]
+    while i3 >= 0 and i3 != s:
+        prev = i3
+        i3 = f.nxt[i3]
+    if prev < 0:
+        f.b_head[b] = -1
+    else:
+        f.nxt[prev] = -1
+    f.b_tail[b] = prev
+    f.op[s] = SSA_PARAM
+    f.imm[s] = 0
+    f.aux[s] = 0
+    f.arg_n[s] = 0
+    f.blk[s] = kb
+    f.nxt[s] = -1
+    if f.ty[s] == SSA_T_NONE:
+        f.ty[s] = SSA_T_ANY
+    # --- ONO-0466: the depth count (see the docstring) ---
+    enter: int = ssa_new_ins(f, b, SSA_CALL, SSA_T_ANY, e.rf.l_depth_enter, -1, -1)
+    f.aux[enter] = ssa_name_id(f, "rt.depth_enter")
+    ssa_link_after(f, b, prev, enter)
+    jump: int = ssa_new_ins(f, b, SSA_JUMP, SSA_T_NONE, bmap[g.order[0]], -1, -1)
+    ssa_link_after(f, b, enter, jump)
+    k = 0
+    while k < len(blocks):
+        rb: int = bmap[blocks[k]]
+        t: int = f.b_tail[rb]
+        if t >= 0 and f.op[t] == SSA_RET:
+            leave: int = ssa_new_ins(f, rb, SSA_CALL, SSA_T_ANY, e.rf.l_depth_leave, -1, -1)
+            f.aux[leave] = ssa_name_id(f, "rt.depth_leave")
+            ssa_link_after(f, rb, ssa_before_tail(f, rb), leave)
+            f.op[t] = SSA_JUMP
+            f.imm[t] = kb
+        k += 1
+    # --- end ONO-0466 ---
+    # Layout: the copy and K right after the block of the call.
+    order: list[int] = []
+    k = 0
+    while k < len(f.order):
+        order.append(f.order[k])
+        if f.order[k] == b:
+            m: int = 0
+            while m < len(blocks):
+                order.append(bmap[blocks[m]])
+                m += 1
+            order.append(kb)
+        k += 1
+    while len(f.order) > 0:
+        f.order.pop()
+    k = 0
+    while k < len(order):
+        f.order.append(order[k])
+        k += 1
+
+def ssa_inline(f: SsaFn, ssa: SsaBackend, e: TargetEnv, lines: list[str], own: int, depth0: list[int], packed: bool) -> int:
+    """Runs the pass on `f`, the function number `own` of the program; returns
+    the number of calls replaced. `depth0` is the per-block loop-nesting
+    depth the caller (ssa_run_passes, PGO-00) already computed for `f` before
+    this pass ran (its SsaCfg.depth, read out as a plain list so no class
+    instance needs to be moved into this pass); used for the first round
+    instead of building a CFG again here. Later rounds build their own CFG,
+    since splicing in a round changes the blocks the one before it saw."""
+    nf: int = len(ssa.fn_labels)
+    if nf == 0 or len(ssa.fn_first) != nf or (ssa.inl_file_only and not packed):
+        return 0
+    base: int = ssa.fn_labels[0]
+    done: int = 0
+    grown: int = 0
+    file_group: SsaFileInline = SsaFileInline()
+    turn: int = 0
+    while turn < SSA_INL_ROUNDS:
+        sites: list[int] = []
+        k: int = 0
+        while k < len(f.order):
+            i: int = f.b_head[f.order[k]]
+            while i >= 0:
+                if f.op[i] == SSA_CALL:
+                    fi: int = f.imm[i] - base
+                    if fi >= 0 and fi < nf and fi != own:
+                        if ssa.fn_labels[fi] == f.imm[i] and (packed or ssa.inl_state[fi] != 1):
+                            sites.append(i)
+                i = f.nxt[i]
+            k += 1
+        if len(sites) == 0:
+            return done
+        # How deep the loop nesting is at each site (asked before anything is
+        # changed this round): the first round reuses the depth the caller
+        # already computed for `f` as it stood before this pass ran.
+        inloop: list[int] = []
+        if turn == 0:
+            k = 0
+            while k < len(sites):
+                inloop.append(depth0[f.blk[sites[k]]])
+                k += 1
+        else:
+            c: SsaCfg = SsaCfg()
+            ssa_cfg_build(f, c)
+            k = 0
+            while k < len(sites):
+                inloop.append(c.depth[f.blk[sites[k]]])
+                k += 1
+        changed: bool = False
+        k = 0
+        while k < len(sites):
+            s: int = sites[k]
+            if f.op[s] != SSA_CALL:
+                k += 1
+                continue
+            fi2: int = f.imm[s] - base
+            # PGO-00: whether a call is even eligible by cost is unchanged
+            # (cost <= SSA_INL_SMALL anywhere, or up to the SSA_INL_LOOP
+            # ceiling ssa_inl_callee already enforces per callee when the
+            # site is in a loop at all) -- that keeps today's shallow-loop
+            # behaviour exactly as it was. What is now weighted by the
+            # actual nesting depth, instead of a flat "inside *some* loop"
+            # boolean, is how much of the per-function growth budget a
+            # deeper, hotter site may draw on: a call nested several loops
+            # deep can push `grown` further than one in a single loop.
+            grow_cap: int = SSA_INL_GROW
+            if inloop[k] > 0:
+                grow_cap = SSA_INL_GROW + inloop[k] * SSA_INL_DEPTH_STEP
+            if packed:
+                file_cost: int = ssa_inl_file_call(f, ssa, e, lines, s, own, grow_cap - grown, file_group)
+                if file_cost > 0:
+                    grown += file_cost
+                    done += file_group.count
+                    changed = True
+                    k += 1
+                    continue
+            cost: int = -1
+            if not ssa.inl_file_only:
+                cost = ssa_inl_callee(ssa, e, lines, fi2)
+            if cost >= 0 and (cost <= SSA_INL_SMALL or inloop[k] > 0) and grown + cost <= grow_cap:
+                g: SsaFn = ssa.inl_fns[ssa.inl_slot[fi2]]
+                if g.arity == f.arg_n[s]:
+                    ssa_inl_splice(f, g, s, e)
+                    grown += cost
+                    done += 1
+                    changed = True
+            k += 1
+        if not changed:
+            return done
+        turn += 1
+    return done

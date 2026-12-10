@@ -1,0 +1,304 @@
+"""A32 instruction encoding for the Android ARMv7 bootstrap."""
+
+from linux_elf import elf_put_uint
+
+ARM32_EQ: int = 0
+ARM32_NE: int = 1
+ARM32_HS: int = 2
+ARM32_LO: int = 3
+ARM32_VS: int = 6
+ARM32_HI: int = 8
+ARM32_LS: int = 9
+ARM32_GE: int = 10
+ARM32_LT: int = 11
+ARM32_GT: int = 12
+ARM32_LE: int = 13
+ARM32_AL: int = 14
+ARM32_AND: int = 0
+ARM32_XOR: int = 1
+ARM32_SUB: int = 2
+ARM32_RSB: int = 3
+ARM32_ADD: int = 4
+ARM32_ADC: int = 5
+ARM32_SBC: int = 6
+ARM32_OR: int = 12
+ARM32_SHIFT_LSL: int = 0
+ARM32_SHIFT_LSR: int = 1
+ARM32_SHIFT_ASR: int = 2
+ARM32_SHIFT_ROR: int = 3
+ARM32_FRAME_LIMIT: int = 1048576
+
+
+class Armv7Asm:
+    """A32 words for integer instructions with a checked assembly result."""
+
+    words: list[int]
+    error: str
+    labels: list[int]
+    fix_at: list[int]
+    fix_to: list[int]
+
+    def __init__(self) -> None:
+        """Create an empty instruction buffer."""
+        self.words = []
+        self.error = ""
+        self.labels = []
+        self.fix_at = []
+        self.fix_to = []
+
+    def mov_bits(self, dst: int, bits: u32) -> None:
+        """Materialize a word in an AAPCS32 general register with MOVW/MOVT."""
+        if not _data_reg(dst):
+            self.error = "invalid ARMv7 move register"
+            return
+        lo: int = int(bits & u32(65535))
+        hi: int = int(bits.wrapping_shr(16))
+        self.words.append(_wide(dst, lo, 0xE3000000))
+        if hi != 0:
+            self.words.append(_wide(dst, hi, 0xE3400000))
+
+    def add(self, dst: int, left: int, right: int, set_flags: bool = False) -> None:
+        """Encode an A32 ADD of integer registers with optional flags."""
+        self.alu(ARM32_ADD, dst, left, right, set_flags)
+
+    def alu(self, op: int, dst: int, left: int, right: int, set_flags: bool) -> None:
+        """Encode a supported A32 arithmetic or logical register operation."""
+        if not _data_reg(dst) or not _data_reg(left) or not _data_reg(right) or (op != ARM32_OR and (op < 0 or op > ARM32_SBC)):
+            self.error = "invalid ARMv7 arithmetic register"
+            return
+        opcode: int = 0xE0000000 + op * 2097152 + (1048576 if set_flags else 0)
+        self.words.append(opcode + left * 65536 + dst * 4096 + right)
+
+    def compare_double_pairs(self) -> None:
+        """Compare doubles held in r0:r1 and r2:r3 and set integer NZCV."""
+        self.words.append(0xEC410B10)  # vmov d0, r0, r1
+        self.words.append(0xEC432B11)  # vmov d1, r2, r3
+        self.words.append(0xEEB40B41)  # vcmp.f64 d0, d1
+        self.words.append(0xEEF1FA10)  # vmrs APSR_nzcv, FPSCR
+
+    def cmp(self, left: int, right: int) -> None:
+        """Set NZCV by comparing two 32-bit registers."""
+        if not _data_reg(left) or not _data_reg(right):
+            self.error = "invalid ARMv7 compare register"
+            return
+        self.words.append(0xE1500000 + left * 65536 + right)
+
+    def alu_byte(self, op: int, dst: int, left: int, value: int, set_flags: bool = False) -> None:
+        """Encode a supported arithmetic operation with a byte immediate."""
+        if not _data_reg(dst) or not _data_reg(left) or value < 0 or value > 255 or op < 0 or op > ARM32_SBC:
+            self.error = "invalid ARMv7 immediate arithmetic"
+            return
+        self.words.append(0xE2000000 + op * 2097152 + (1048576 if set_flags else 0) +
+                          left * 65536 + dst * 4096 + value)
+
+    def mul_long(self, low: int, high: int, left: int, right: int) -> None:
+        """Multiply unsigned words into a full 64-bit register pair."""
+        if not _data_reg(low) or not _data_reg(high) or not _data_reg(left) or not _data_reg(right) or low == high:
+            self.error = "invalid ARMv7 long multiply registers"
+            return
+        self.words.append(0xE0800090 + high * 65536 + low * 4096 + right * 256 + left)
+
+    def asr(self, dst: int, source: int, bits: int) -> None:
+        """Encode an arithmetic right shift by one to 31 bits."""
+        if not _data_reg(dst) or not _data_reg(source) or bits < 1 or bits > 31:
+            self.error = "invalid ARMv7 arithmetic shift"
+            return
+        self.words.append(0xE1A00040 + dst * 4096 + bits * 128 + source)
+
+    def lsl(self, dst: int, source: int, bits: int) -> None:
+        """Encode a left shift by one to 31 bits."""
+        if not _data_reg(dst) or not _data_reg(source) or bits < 1 or bits > 31:
+            self.error = "invalid ARMv7 logical shift"
+            return
+        self.words.append(0xE1A00000 + dst * 4096 + bits * 128 + source)
+
+    def lsr(self, dst: int, source: int, bits: int) -> None:
+        """Encode a logical right shift by one to 31 bits."""
+        if not _data_reg(dst) or not _data_reg(source) or bits < 1 or bits > 31:
+            self.error = "invalid ARMv7 logical right shift"
+            return
+        self.words.append(0xE1A00020 + dst * 4096 + bits * 128 + source)
+
+    def shift_reg(self, dst: int, source: int, amount: int, kind: int) -> None:
+        """Encode a register-controlled 32-bit logical or arithmetic shift."""
+        if not _data_reg(dst) or not _data_reg(source) or not _data_reg(amount) or kind < ARM32_SHIFT_LSL or kind > ARM32_SHIFT_ROR:
+            self.error = "invalid ARMv7 register-controlled shift"
+            return
+        self.words.append(0xE1A00010 + dst * 4096 + amount * 256 + kind * 32 + source)
+
+    def mul_word(self, dst: int, left: int, right: int) -> None:
+        """Multiply two words, keeping the low 32 bits."""
+        if not _data_reg(dst) or not _data_reg(left) or not _data_reg(right):
+            self.error = "invalid ARMv7 word multiply register"
+            return
+        self.words.append(0xE0000090 + dst * 65536 + right * 256 + left)
+
+    def stack_words(self, mask: int, pop: bool) -> None:
+        """Save or restore a register mask on the full-descending stack."""
+        if mask <= 0 or mask >= 65536 or (mask & 8192) != 0 or (not pop and (mask & 32768) != 0):
+            self.error = "invalid ARMv7 stack register mask"
+            return
+        self.words.append((0xE8BD0000 if pop else 0xE92D0000) + mask)
+
+    def mov_byte(self, reg: int, value: int, condition: int = ARM32_AL) -> None:
+        """Move an unrotated byte immediate under the selected condition."""
+        if not _data_reg(reg) or value < 0 or value > 255 or condition < 0 or condition > ARM32_AL:
+            self.error = "invalid ARMv7 conditional move"
+            return
+        self.words.append(condition * 268435456 + 0x03A00000 + reg * 4096 + value)
+
+    def mem32(self, reg: int, base: int, offset: int, store: bool) -> None:
+        """Load or store a word using a positive immediate displacement."""
+        if not _data_reg(reg) or base < 0 or base > 13 or offset < 0 or offset > 4095:
+            self.error = "invalid ARMv7 word access"
+            return
+        opcode: int = 0xE5800000 if store else 0xE5900000
+        self.words.append(opcode + base * 65536 + reg * 4096 + offset)
+
+    def store_byte(self, reg: int, base: int) -> None:
+        """Store the low byte of a register at a data address."""
+        if not _data_reg(reg) or not _data_reg(base):
+            self.error = "invalid ARMv7 byte store"
+            return
+        self.words.append(0xE5C00000 + base * 65536 + reg * 4096)
+
+    def load_byte(self, reg: int, base: int) -> None:
+        """Load an unsigned byte from a data address."""
+        if not _data_reg(reg) or not _data_reg(base):
+            self.error = "invalid ARMv7 byte load"
+            return
+        self.words.append(0xE5D00000 + base * 65536 + reg * 4096)
+
+    def stack_address(self, reg: int, offset: int) -> None:
+        """Form an address within 255 bytes of the stack pointer."""
+        if not _data_reg(reg) or offset < 0 or offset > 255:
+            self.error = "invalid ARMv7 stack address"
+            return
+        self.words.append(0xE28D0000 + reg * 4096 + offset)
+
+    def pair32(self, reg: int, base: int, offset: int, store: bool) -> None:
+        """Transfer a two-word value, using r12 for distant frame slots."""
+        if offset <= 4091:
+            self.mem32(reg, base, offset, store)
+            self.mem32(reg + 1, base, offset + 4, store)
+        elif reg >= 11 or base < 0 or base > 13 or base == 12 or offset > ARM32_FRAME_LIMIT + 1024:
+            self.error = "invalid ARMv7 distant pair access"
+        else:
+            self.mov_bits(12, u32(offset))
+            self.words.append(0xE080C00C + base * 65536)  # add r12, base, r12
+            self.mem32(reg, 12, 0, store)
+            self.mem32(reg + 1, 12, 4, store)
+
+    def frame_load32(self, reg: int, offset: int) -> None:
+        """Load the low word of an SSA slot while preserving other arguments."""
+        if offset <= 4095:
+            self.mem32(reg, 13, offset, False)
+        elif reg >= 12 or offset > ARM32_FRAME_LIMIT:
+            self.error = "invalid ARMv7 distant frame load"
+        else:
+            self.mov_bits(12, u32(offset))
+            self.words.append(0xE08DC00C)  # add r12, sp, r12
+            self.mem32(reg, 12, 0, False)
+
+    def enter(self, locals: int) -> None:
+        """Save FP and LR and allocate aligned frame space."""
+        if locals < 0 or locals % 8 != 0 or locals > ARM32_FRAME_LIMIT:
+            self.error = "invalid ARMv7 local frame size"
+            return
+        self.words.append(0xE92D4800)  # push {r11, lr}
+        self.words.append(0xE1A0B00D)  # mov r11, sp
+        remaining: int = locals
+        while remaining >= 4096:
+            self.words.append(0xE24DDA01)  # sub sp, sp, #4096
+            self.mem32(12, 13, 0, True)
+            remaining -= 4096
+        while remaining > 0:
+            part: int = min(248, remaining)
+            self.words.append(0xE24DD000 + part)
+            remaining -= part
+        if locals > 4096 and locals % 4096 != 0:
+            self.mem32(12, 13, 0, True)
+
+    def leave(self) -> None:
+        """Restore the frame pointer and return with the result in r0:r1."""
+        self.words.append(0xE1A0D00B)  # mov sp, r11
+        self.words.append(0xE8BD8800)  # pop {r11, pc}
+
+    def ret(self) -> None:
+        """Return from a leaf without changing the stack pointer."""
+        self.words.append(0xE12FFF1E)  # bx lr
+
+    def new_label(self) -> int:
+        """Return an unbound local label."""
+        self.labels.append(-1)
+        return len(self.labels) - 1
+
+    def bind(self, label: int) -> None:
+        """Bind a label at the current instruction boundary."""
+        if label < 0 or label >= len(self.labels) or self.labels[label] >= 0:
+            self.error = "invalid or duplicate ARMv7 label"
+            return
+        self.labels[label] = len(self.words)
+
+    def branch(self, label: int, condition: int = ARM32_AL, link: bool = False) -> None:
+        """Encode a local branch or call with a deferred PC-relative displacement."""
+        if label < 0 or label >= len(self.labels) or condition < 0 or condition > ARM32_AL:
+            self.error = "invalid ARMv7 branch"
+            return
+        self.fix_at.append(len(self.words))
+        self.fix_to.append(label)
+        self.words.append(condition * 268435456 + (0x0B000000 if link else 0x0A000000))
+
+    def address(self, dst: int, code_base: int, target: int) -> None:
+        """Form a load-bias-relative address using MOVW, MOVT and the PC."""
+        pc: int = code_base + len(self.words) * 4 + 16
+        delta: int = target - pc
+        if not _data_reg(dst) or delta < -2147483648 or delta > 2147483647:
+            self.error = "ARMv7 target is outside the PC-relative address range"
+            return
+        bits: int = (delta + 4294967296) % 4294967296
+        self.words.append(_wide(dst, bits % 65536, 0xE3000000))
+        self.words.append(_wide(dst, bits // 65536, 0xE3400000))
+        self.words.append(0xE08F0000 + dst * 4096 + dst)
+
+    def call_slot(self, code_base: int, slot: int) -> None:
+        """Call through a PC-relative ELF import slot using AAPCS's r12 scratch."""
+        if slot % 4 != 0:
+            self.error = "unaligned ARMv7 import slot"
+            return
+        self.address(12, code_base, slot)
+        self.mem32(12, 12, 0, False)
+        self.words.append(0xE12FFF3C)  # blx r12, respecting ARM/Thumb interworking
+
+    def svc(self, immediate: int) -> None:
+        """Encode A32 supervisor call with a 24-bit immediate."""
+        if immediate < 0 or immediate > 16777215:
+            self.error = "invalid ARMv7 supervisor immediate"
+            return
+        self.words.append(0xEF000000 + immediate)
+
+    def finish(self) -> list[int]:
+        """Serialize little-endian code, or return empty after an invalid operand."""
+        out: list[int] = []
+        if self.error != "":
+            return out
+        words: list[int] = self.words[:]
+        for i in range(len(self.fix_at)):
+            at: int = self.fix_at[i]
+            target: int = self.labels[self.fix_to[i]]
+            offset: int = target - at - 2  # A32 PC points 8 bytes past the branch
+            if target < 0 or target >= len(words) or offset < -8388608 or offset > 8388607:
+                self.error = "invalid ARMv7 local branch displacement"
+                return []
+            words[at] += (offset + 16777216) % 16777216
+        for word in words:
+            elf_put_uint(out, word, 4)
+        return out
+
+
+def _data_reg(reg: int) -> bool:
+    return reg >= 0 and reg <= 12
+
+
+def _wide(dst: int, imm16: int, opcode: int) -> int:
+    return opcode + (imm16 // 4096) * 65536 + dst * 4096 + imm16 % 4096

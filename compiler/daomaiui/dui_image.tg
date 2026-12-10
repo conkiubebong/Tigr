@@ -1,0 +1,706 @@
+# DaomaiUI images [ONO-0407]: the image registry (`UiImages`) and the
+# sampler that draws an IMAGE command into a pixel list. Pure Tigr, integers
+# only, no platform calls. Importing this module runs nothing. DESIGN.md 5.1
+# (the command), 6.1 (the renderer) and 6.5 (images).
+#
+# Ownership: the application (or its back end) owns one `UiImages`. The core
+# never sees pixels: `ui.paint_image(image_id, ...)` only records the id in
+# the draw list. Before a draw list is compared or rendered, the back end
+# calls `images.stamp(draw)`, which writes each image's current VERSION into
+# the command's parameter block, so an image whose pixels changed makes the
+# draw list differ (the unchanged-frame skip and the damage computation see
+# it) although the core emitted exactly the same command.
+#
+#     images = UiImages()
+#     cam = images.register(160, 90, first_frame)        # id >= 1
+#     ...decoder thread hands over a frame:
+#     images.update(cam, 160, 90, frame)                 # version + 1
+#     ...in the frame:
+#     ui.paint_image(cam, x * 256, y * 256, w * 256, h * 256, r, 0xFFFFFFFF, DUI_SAMPLE_BILINEAR)
+#
+# Pixel format: `list[int]`, one int per pixel, 0xAARRGGBB, straight alpha,
+# row-major: the format of `UiFramebuffer.pix`. Chosen because it makes the
+# two per-frame paths of a video tile cheapest: an update is one `copy_from`
+# (a memory copy in native code) into the registry's pool, and drawing reads
+# one int per sample with no unpacking; the 1:1 opaque case is one
+# `copy_from` per row straight into the framebuffer. A packed BGRA byte
+# buffer would make the update a copy too but every draw a 4-byte unpack per
+# sample, and the draw happens at least as often as the update.
+# `update_bgra` converts such a buffer once, for decoders that produce it.
+#
+# Storage: every image lives in one pool (`pool`), at `offs[slot]`, with room
+# for `caps[slot]` pixels; an image id is its slot + 1. A larger update moves
+# the image to the end of the pool; `compact` reclaims the holes (also run
+# automatically when they exceed half the pool).
+
+from dui_types import UiDrawList, DUI_CMD_STRIDE, DUI_CMD_IMAGE
+from dui_paint import DuiPainter, _dp_begin, _dp_fit_radii, _dp_rrect_path
+
+DUI_SAMPLE_NEAREST = 0
+DUI_SAMPLE_BILINEAR = 1
+DUI_IMG_EXT = 11             # ints per IMAGE parameter block in UiDrawList.ext:
+                             #   id, version, sx, sy, sw, sh, tl, tr, br, bl, sampling
+
+
+class UiImages:
+    """Registry of images by id (>= 1). Version counters start at 1 and grow
+    by one on every update; `stamp` copies them into a draw list."""
+
+    ids: list[int]           # per slot: the id held (slot + 1), 0 = free
+    ws: list[int]
+    hs: list[int]
+    vers: list[int]
+    offs: list[int]          # where the slot's pixels start in `pool`
+    caps: list[int]          # room at `offs[slot]`, pixels
+    opq: list[int]           # 1: every pixel has alpha 255
+    pool: list[int]
+    wasted: int              # pixels of the pool no slot uses
+    updates: int             # statistics: register + update calls
+    copied: int              # statistics: pixels copied in by them
+
+    def __init__(self):
+        self.ids = []
+        self.ws = []
+        self.hs = []
+        self.vers = []
+        self.offs = []
+        self.caps = []
+        self.opq = []
+        self.pool = []
+        self.wasted = 0
+        self.updates = 0
+        self.copied = 0
+
+    def slot_of(self, image: int) -> int:
+        """Slot of image `image`, or -1 when it is not registered."""
+        s = image - 1
+        if s < 0 or s >= len(self.ids):
+            return -1
+        if self.ids[s] != image:
+            return -1
+        return s
+
+    def count(self) -> int:
+        """Images registered now."""
+        c = 0
+        for v in self.ids:
+            if v != 0:
+                c += 1
+        return c
+
+    def width(self, image: int) -> int:
+        s = self.slot_of(image)
+        if s < 0:
+            return 0
+        return self.ws[s]
+
+    def height(self, image: int) -> int:
+        s = self.slot_of(image)
+        if s < 0:
+            return 0
+        return self.hs[s]
+
+    def version(self, image: int) -> int:
+        """Current version of `image` (1 after `register`), -1 if unknown."""
+        s = self.slot_of(image)
+        if s < 0:
+            return -1
+        return self.vers[s]
+
+    def is_opaque(self, image: int) -> bool:
+        s = self.slot_of(image)
+        if s < 0:
+            return False
+        return self.opq[s] != 0
+
+    def offset(self, image: int) -> int:
+        """Where the pixels of `image` start in `pool` (row-major, `width`
+        per row); -1 if unknown. For code that writes pixels in place, which
+        must then call `touch`."""
+        s = self.slot_of(image)
+        if s < 0:
+            return -1
+        return self.offs[s]
+
+    def pixel(self, image: int, x: int, y: int) -> int:
+        s = self.slot_of(image)
+        if s < 0:
+            return 0
+        return self.pool[self.offs[s] + y * self.ws[s] + x]
+
+    def _alloc(self, n: int) -> int:
+        at = len(self.pool)
+        _dui_img_grow(self.pool, n)
+        return at
+
+    def register(self, w: int, h: int, pixels: list[int]) -> int:
+        """Add an image of w x h pixels (0xAARRGGBB, row-major; `pixels` may
+        be shorter: the rest is transparent). Returns its id (>= 1)."""
+        if w < 0:
+            w = 0
+        if h < 0:
+            h = 0
+        n = w * h
+        s = -1
+        i = 0
+        while i < len(self.ids) and s < 0:
+            if self.ids[i] == 0:
+                s = i
+            i += 1
+        if s < 0:
+            s = len(self.ids)
+            self.ids.append(0)
+            self.ws.append(0)
+            self.hs.append(0)
+            self.vers.append(0)
+            self.offs.append(0)
+            self.caps.append(0)
+            self.opq.append(0)
+        if self.caps[s] < n:
+            self.wasted += self.caps[s]
+            self.offs[s] = self._alloc(n)
+            self.caps[s] = n
+        self.ids[s] = s + 1
+        self.ws[s] = w
+        self.hs[s] = h
+        self.vers[s] = 1
+        self._fill(s, pixels, n, True)
+        self.updates += 1
+        self._maybe_compact()
+        return s + 1
+
+    def _fill(self, s: int, pixels: list[int], n: int, scan: bool):
+        off = self.offs[s]
+        m = len(pixels)
+        if m > n:
+            m = n
+        _dui_img_copy(self.pool, off, pixels, m)
+        if m < n:
+            _dui_img_zero(self.pool, off + m, n - m)
+        self.copied += m
+        op = 1
+        if m < n:
+            op = 0
+        elif scan:
+            if not _dui_img_all_opaque(self.pool, off, n):
+                op = 0
+        self.opq[s] = op
+
+    def update(self, image: int, w: int, h: int, pixels: list[int]) -> bool:
+        """New pixels for `image` (the size may change). Its version grows
+        by one. False when the id is unknown."""
+        return self._update(image, w, h, pixels, True)
+
+    def update_opaque(self, image: int, w: int, h: int, pixels: list[int]) -> bool:
+        """`update` for pixels the caller knows to be opaque (a decoded
+        video frame): no scan, the opaque fast paths are taken."""
+        return self._update(image, w, h, pixels, False)
+
+    def _update(self, image: int, w: int, h: int, pixels: list[int], scan: bool) -> bool:
+        s = self.slot_of(image)
+        if s < 0:
+            return False
+        if w < 0:
+            w = 0
+        if h < 0:
+            h = 0
+        n = w * h
+        if self.caps[s] < n:
+            self.wasted += self.caps[s]
+            self.offs[s] = self._alloc(n)
+            self.caps[s] = n
+        self.ws[s] = w
+        self.hs[s] = h
+        self.vers[s] = self.vers[s] + 1
+        self._fill(s, pixels, n, scan)
+        self.updates += 1
+        self._maybe_compact()
+        return True
+
+    def update_bgra(self, image: int, w: int, h: int, data: list[u8], stride: int) -> bool:
+        """New pixels from a packed 32-bit B, G, R, A byte buffer (what most
+        decoders and Windows produce), `stride` bytes per row. One
+        conversion pass; the image then draws like any other."""
+        px: list[int] = []
+        y = 0
+        while y < h:
+            o = y * stride
+            x = 0
+            while x < w:
+                px.append(data.read_u32_le(o))
+                o += 4
+                x += 1
+            y += 1
+        return self._update(image, w, h, px, True)
+
+    def touch(self, image: int, opaque: bool):
+        """The pixels of `image` were changed in place (through `offset`):
+        count a new version."""
+        s = self.slot_of(image)
+        if s < 0:
+            return
+        self.vers[s] = self.vers[s] + 1
+        if opaque:
+            self.opq[s] = 1
+        else:
+            self.opq[s] = 0
+
+    def free(self, image: int):
+        """Forget `image`; its id may be handed out again by `register`."""
+        s = self.slot_of(image)
+        if s < 0:
+            return
+        self.ids[s] = 0
+        self.ws[s] = 0
+        self.hs[s] = 0
+        self.vers[s] = 0
+
+    def _maybe_compact(self):
+        if self.wasted > 65536 and self.wasted * 2 > len(self.pool):
+            self.compact()
+
+    def compact(self):
+        """Move every image to the front of a new pool, dropping the holes
+        left by freed or grown images."""
+        np: list[int] = []
+        s = 0
+        n = len(self.ids)
+        while s < n:
+            if self.ids[s] != 0:
+                k = self.ws[s] * self.hs[s]
+                at = len(np)
+                _dui_img_grow(np, k)
+                _dui_img_copy_from_pool(np, at, self.pool, self.offs[s], k)
+                self.offs[s] = at
+                self.caps[s] = k
+            else:
+                self.caps[s] = 0
+            s += 1
+        self.pool = np
+        self.wasted = 0
+
+    def stamp(self, draw: UiDrawList):
+        """Write the current version of every image an IMAGE command of
+        `draw` refers to into its parameter block (-1 for an unknown id).
+        Back ends call this before comparing or rendering a draw list."""
+        n = len(draw.cmds)
+        i = 0
+        while i < n:
+            if draw.cmds[i] == DUI_CMD_IMAGE:
+                p1 = draw.cmds[i + 6]
+                if p1 > 0 and p1 + DUI_IMG_EXT <= len(draw.ext):
+                    img = draw.ext[p1]
+                    draw.ext[p1 + 1] = self.version(img)
+            i += DUI_CMD_STRIDE
+
+
+# ------------------------------------------------------------ pool helpers ---
+# (list FIELDS cannot take resize / copy_from directly in this compiler: the
+# list is passed to a helper as a parameter instead.)
+
+def _dui_img_grow(p: list[int], n: int):
+    p.resize(len(p) + n)
+
+
+def _dui_img_copy(pool: list[int], off: int, src: list[int], n: int):
+    if n > 0:
+        pool.copy_from(src, 0, off, n)
+
+
+def _dui_img_copy_from_pool(dst: list[int], at: int, pool: list[int], off: int, n: int):
+    if n > 0:
+        dst.copy_from(pool, off, at, n)
+
+
+def _dui_img_zero(pool: list[int], off: int, n: int):
+    if n > 0:
+        pool.fill(0, off, n)
+
+
+def _dui_img_all_opaque(pool: list[int], off: int, n: int) -> bool:
+    i = off
+    end = off + n
+    while i < end:
+        if pool[i] < 0xFF000000 or pool[i] > 0xFFFFFFFF:
+            return False
+        i += 1
+    return True
+
+
+def dui_image_pixels(w: int, h: int, color: int) -> list[int]:
+    """A w x h pixel list filled with `color` (to register a blank image)."""
+    p: list[int] = []
+    p.resize(w * h)
+    p.fill(color)
+    return p
+
+
+# ----------------------------------------------------------------- sampler ---
+
+class DuiImgMap:
+    """How one IMAGE command maps destination pixels to source pixels. The
+    source position of destination pixel (X, Y) (its centre) is
+    u = u0 + X * du, v = v0 + Y * dv in 16.16 source pixels: a pure function
+    of (X, Y), so a span sampled in parts (clipped, dirty regions) gives
+    exactly the pixels it gives in one piece."""
+
+    off: int                 # pool offset of the image's pixel (0, 0)
+    stride: int              # its width
+    sx0: int                 # source rectangle, whole pixels, half-open:
+    sy0: int                 #   samples are clamped into it (edge pixels
+    sx1: int                 #   repeat, no bleeding from outside the rect)
+    sy1: int
+    u0: int
+    du: int
+    v0: int
+    dv: int
+    mode: int                # DUI_SAMPLE_*
+    op: int                  # tint alpha (opacity) 0..255
+    tinted: bool             # tint RGB is not white: multiply
+    tr: int
+    tg: int
+    tb: int
+    opaque: bool             # every source pixel has alpha 255
+
+    def __init__(self):
+        self.off = 0
+        self.stride = 0
+        self.sx0 = 0
+        self.sy0 = 0
+        self.sx1 = 0
+        self.sy1 = 0
+        self.u0 = 0
+        self.du = 0
+        self.v0 = 0
+        self.dv = 0
+        self.mode = 0
+        self.op = 255
+        self.tinted = False
+        self.tr = 255
+        self.tg = 255
+        self.tb = 255
+        self.opaque = True
+
+
+def dui_img_map_setup(m: DuiImgMap, images: UiImages, slot: int, dx: int, dy: int, dw: int, dh: int, sx: int, sy: int, sw: int, sh: int, tint: int, mode: int) -> bool:
+    """Prepare `m` for drawing slot `slot` into the destination box (dx, dy,
+    dw, dh) from the source rectangle (sx, sy, sw, sh), all 24.8 (sw <= 0:
+    the whole image). False when there is nothing to draw."""
+    iw = images.ws[slot]
+    ih = images.hs[slot]
+    if iw <= 0 or ih <= 0 or dw <= 0 or dh <= 0:
+        return False
+    if sw <= 0 or sh <= 0:
+        sx = 0
+        sy = 0
+        sw = iw * 256
+        sh = ih * 256
+    m.off = images.offs[slot]
+    m.stride = iw
+    x0 = sx >> 8
+    y0 = sy >> 8
+    x1 = (sx + sw + 255) >> 8
+    y1 = (sy + sh + 255) >> 8
+    if x0 < 0:
+        x0 = 0
+    if y0 < 0:
+        y0 = 0
+    if x1 > iw:
+        x1 = iw
+    if y1 > ih:
+        y1 = ih
+    if x1 <= x0 or y1 <= y0:
+        return False
+    m.sx0 = x0
+    m.sy0 = y0
+    m.sx1 = x1
+    m.sy1 = y1
+    m.du = (sw << 16) // dw
+    m.dv = (sh << 16) // dh
+    m.u0 = (sx << 8) + (((128 - dx) * sw) << 8) // dw
+    m.v0 = (sy << 8) + (((128 - dy) * sh) << 8) // dh
+    m.mode = mode
+    m.op = (tint >> 24) & 255
+    m.tr = (tint >> 16) & 255
+    m.tg = (tint >> 8) & 255
+    m.tb = tint & 255
+    m.tinted = (tint & 0xFFFFFF) != 0xFFFFFF
+    m.opaque = images.opq[slot] != 0
+    return m.op > 0
+
+
+def _dui_img_blend(pix: list[int], i: int, c: int, a: int):
+    """Straight-alpha source-over of colour `c` (its alpha ignored) with
+    alpha `a` (1..254) onto an opaque destination: the formula of
+    UiFramebuffer.span, so an image pixel blends like a translucent rect."""
+    d = pix[i]
+    na = 255 - a
+    rb = (d & 0xFF00FF) * na + (c & 0xFF00FF) * a + 0x800080
+    rb = ((rb + ((rb >> 8) & 0xFF00FF)) >> 8) & 0xFF00FF
+    g = (d & 0xFF00) * na + (c & 0xFF00) * a + 0x8000
+    g = ((g + ((g >> 8) & 0xFF00)) >> 8) & 0xFF00
+    pix[i] = 0xFF000000 | rb | g
+
+
+def _dui_img_bilinear(src: list[int], m: DuiImgMap, u: int, r0: int, r1: int, fy: int) -> int:
+    """Bilinear sample at u (16.16) between rows r0 and r1 (pool offsets of
+    their first pixel) with weight fy (0..256) of r1. Opaque images are
+    interpolated on the stored values, others premultiplied."""
+    uu = u - 32768
+    i0 = uu >> 16
+    fx = (uu >> 8) & 255
+    i1 = i0 + 1
+    if i0 < m.sx0:
+        i0 = m.sx0
+        if i1 < m.sx0:
+            i1 = m.sx0
+    if i1 >= m.sx1:
+        i1 = m.sx1 - 1
+        if i0 >= m.sx1:
+            i0 = m.sx1 - 1
+    c00 = src[r0 + i0]
+    c01 = src[r0 + i1]
+    c10 = src[r1 + i0]
+    c11 = src[r1 + i1]
+    gx = 256 - fx
+    gy = 256 - fy
+    if m.opaque:
+        rbt = ((c00 & 0xFF00FF) * gx + (c01 & 0xFF00FF) * fx + 0x800080) >> 8
+        gt = ((c00 & 0xFF00) * gx + (c01 & 0xFF00) * fx + 0x8000) >> 8
+        rbb = ((c10 & 0xFF00FF) * gx + (c11 & 0xFF00FF) * fx + 0x800080) >> 8
+        gb = ((c10 & 0xFF00) * gx + (c11 & 0xFF00) * fx + 0x8000) >> 8
+        rbt = rbt & 0xFF00FF
+        rbb = rbb & 0xFF00FF
+        gt = gt & 0xFF00
+        gb = gb & 0xFF00
+        rb = ((rbt * gy + rbb * fy + 0x800080) >> 8) & 0xFF00FF
+        g = ((gt * gy + gb * fy + 0x8000) >> 8) & 0xFF00
+        return 0xFF000000 | rb | g
+    # Premultiplied: weights w00..w11 sum to 65536.
+    w00 = gx * gy
+    w01 = fx * gy
+    w10 = gx * fy
+    w11 = fx * fy
+    a00 = (c00 >> 24) & 255
+    a01 = (c01 >> 24) & 255
+    a10 = (c10 >> 24) & 255
+    a11 = (c11 >> 24) & 255
+    aa = a00 * w00 + a01 * w01 + a10 * w10 + a11 * w11
+    if aa <= 0:
+        return 0
+    r = ((c00 >> 16) & 255) * a00 * w00 + ((c01 >> 16) & 255) * a01 * w01 + ((c10 >> 16) & 255) * a10 * w10 + ((c11 >> 16) & 255) * a11 * w11
+    g2 = ((c00 >> 8) & 255) * a00 * w00 + ((c01 >> 8) & 255) * a01 * w01 + ((c10 >> 8) & 255) * a10 * w10 + ((c11 >> 8) & 255) * a11 * w11
+    b = (c00 & 255) * a00 * w00 + (c01 & 255) * a01 * w01 + (c10 & 255) * a10 * w10 + (c11 & 255) * a11 * w11
+    half = aa // 2
+    rr = (r + half) // aa
+    gg = (g2 + half) // aa
+    bb = (b + half) // aa
+    a = (aa + 32768) >> 16
+    return (a << 24) | (rr << 16) | (gg << 8) | bb
+
+
+def dui_img_span(pix: list[int], w: int, src: list[int], m: DuiImgMap, y: int, x0: int, x1: int, cov: int):
+    """Draw the image into pixels [x0, x1) of row y (already clipped) with
+    shape coverage `cov` (1..255)."""
+    k = m.op
+    if cov < 255:
+        k = (k * cov + 127) // 255
+    if k <= 0:
+        return
+    i = y * w + x0
+    end = y * w + x1
+    u = m.u0 + x0 * m.du
+    v = m.v0 + y * m.dv
+    plain = k == 255 and m.opaque and not m.tinted
+    if m.mode == DUI_SAMPLE_NEAREST:
+        row = v >> 16
+        if row < m.sy0:
+            row = m.sy0
+        if row >= m.sy1:
+            row = m.sy1 - 1
+        base = m.off + row * m.stride
+        ua = u >> 16
+        ub = (u + (x1 - 1 - x0) * m.du) >> 16
+        inside = ua >= m.sx0 and ub < m.sx1
+        if plain and inside:
+            if m.du == 65536:
+                # 1:1 opaque: one memory copy for the whole span.
+                pix.copy_from(src, base + ua, i, x1 - x0)
+                return
+            while i < end:
+                pix[i] = src[base + (u >> 16)]
+                u += m.du
+                i += 1
+            return
+        while i < end:
+            sxi = u >> 16
+            if sxi < m.sx0:
+                sxi = m.sx0
+            elif sxi >= m.sx1:
+                sxi = m.sx1 - 1
+            c = src[base + sxi]
+            _dui_img_put(pix, i, c, k, m)
+            u += m.du
+            i += 1
+        return
+    # Bilinear.
+    vv = v - 32768
+    ry0 = vv >> 16
+    fy = (vv >> 8) & 255
+    ry1 = ry0 + 1
+    if ry0 < m.sy0:
+        ry0 = m.sy0
+        if ry1 < m.sy0:
+            ry1 = m.sy0
+    if ry1 >= m.sy1:
+        ry1 = m.sy1 - 1
+        if ry0 >= m.sy1:
+            ry0 = m.sy1 - 1
+    r0 = m.off + ry0 * m.stride
+    r1 = m.off + ry1 * m.stride
+    if plain:
+        # Opaque, untinted, full coverage: `_dui_img_bilinear` inlined (same
+        # arithmetic, so the same pixels) - the common case of a video tile.
+        sx0 = m.sx0
+        sxl = m.sx1 - 1
+        du = m.du
+        gy = 256 - fy
+        while i < end:
+            uu = u - 32768
+            i0 = uu >> 16
+            fx = (uu >> 8) & 255
+            i1 = i0 + 1
+            if i0 < sx0:
+                i0 = sx0
+                if i1 < sx0:
+                    i1 = sx0
+            if i1 > sxl:
+                i1 = sxl
+                if i0 > sxl:
+                    i0 = sxl
+            c00 = src[r0 + i0]
+            c01 = src[r0 + i1]
+            c10 = src[r1 + i0]
+            c11 = src[r1 + i1]
+            gx = 256 - fx
+            rbt = (((c00 & 0xFF00FF) * gx + (c01 & 0xFF00FF) * fx + 0x800080) >> 8) & 0xFF00FF
+            gt = (((c00 & 0xFF00) * gx + (c01 & 0xFF00) * fx + 0x8000) >> 8) & 0xFF00
+            rbb = (((c10 & 0xFF00FF) * gx + (c11 & 0xFF00FF) * fx + 0x800080) >> 8) & 0xFF00FF
+            gb = (((c10 & 0xFF00) * gx + (c11 & 0xFF00) * fx + 0x8000) >> 8) & 0xFF00
+            pix[i] = 0xFF000000 | (((rbt * gy + rbb * fy + 0x800080) >> 8) & 0xFF00FF) | (((gt * gy + gb * fy + 0x8000) >> 8) & 0xFF00)
+            u += du
+            i += 1
+        return
+    while i < end:
+        c = _dui_img_bilinear(src, m, u, r0, r1, fy)
+        if plain:
+            pix[i] = c
+        else:
+            _dui_img_put(pix, i, c, k, m)
+        u += m.du
+        i += 1
+
+
+def _dui_img_put(pix: list[int], i: int, c: int, k: int, m: DuiImgMap):
+    """Tint `c`, scale its alpha by k / 255 and blend it into pix[i]."""
+    sa = (c >> 24) & 255
+    if m.tinted:
+        r = (((c >> 16) & 255) * m.tr + 127) // 255
+        g = (((c >> 8) & 255) * m.tg + 127) // 255
+        b = ((c & 255) * m.tb + 127) // 255
+        c = (r << 16) | (g << 8) | b
+    a = sa
+    if k < 255:
+        a = (sa * k + 127) // 255
+    if a <= 0:
+        return
+    if a >= 255:
+        pix[i] = 0xFF000000 | (c & 0xFFFFFF)
+        return
+    _dui_img_blend(pix, i, c, a)
+
+
+def _dui_img_sweep(pt: DuiPainter, pix: list[int], src: list[int], m: DuiImgMap):
+    """`_dp_sweep` of dui_paint with the image as the paint source: the
+    accumulated cells of the shape (a rounded rectangle) become coverage
+    spans, each filled with image samples."""
+    nrows = pt.ry1 - pt.ry0
+    cx0 = pt.cx0
+    cx1 = pt.cx1
+    w = pt.w
+    row = 0
+    while row < nrows:
+        c = pt.row_head[row]
+        if c >= 0:
+            y = pt.ry0 + row
+            acc = 0
+            px = cx0
+            while c >= 0:
+                x = pt.c_x[c]
+                if acc != 0 and x > px:
+                    a = acc * 512
+                    if a < 0:
+                        a = 0 - a
+                    v = (a * 255 + 65536) >> 17
+                    if v > 255:
+                        v = 255
+                    if v > 0:
+                        dui_img_span(pix, w, src, m, y, px, x, v)
+                acc += pt.c_cover[c]
+                if x >= cx0:
+                    a = acc * 512 - pt.c_area[c]
+                    if a < 0:
+                        a = 0 - a
+                    v = (a * 255 + 65536) >> 17
+                    if v > 255:
+                        v = 255
+                    if v > 0:
+                        dui_img_span(pix, w, src, m, y, x, x + 1, v)
+                    px = x + 1
+                c = pt.c_next[c]
+            if acc != 0 and px < cx1:
+                a = acc * 512
+                if a < 0:
+                    a = 0 - a
+                v = (a * 255 + 65536) >> 17
+                if v > 255:
+                    v = 255
+                if v > 0:
+                    dui_img_span(pix, w, src, m, y, px, cx1, v)
+        row += 1
+
+
+def dui_img_draw(pt: DuiPainter, pix: list[int], src: list[int], m: DuiImgMap, x: int, y: int, w: int, h: int, tl: int, tr: int, br: int, bl: int):
+    """Draw the image mapped by `m` into the box (x, y, w, h) (24.8) with
+    the given corner radii, under the painter's clip. A pixel-aligned box
+    with square corners is filled row by row; anything else goes through
+    the painter's exact-area coverage (anti-aliased rounded corners and
+    fractional edges)."""
+    if w <= 0 or h <= 0:
+        return
+    sq = tl <= 0 and tr <= 0 and br <= 0 and bl <= 0
+    if sq and (x & 255) == 0 and (y & 255) == 0 and (w & 255) == 0 and (h & 255) == 0:
+        X0 = x >> 8
+        Y0 = y >> 8
+        X1 = (x + w) >> 8
+        Y1 = (y + h) >> 8
+        if X0 < pt.cx0:
+            X0 = pt.cx0
+        if Y0 < pt.cy0:
+            Y0 = pt.cy0
+        if X1 > pt.cx1:
+            X1 = pt.cx1
+        if Y1 > pt.cy1:
+            Y1 = pt.cy1
+        if X1 <= X0:
+            return
+        yy = Y0
+        while yy < Y1:
+            dui_img_span(pix, pt.w, src, m, yy, X0, X1, 255)
+            yy += 1
+        return
+    if not _dp_begin(pt, x, y, x + w, y + h):
+        return
+    _dp_fit_radii(pt, w, h, tl, tr, br, bl)
+    _dp_rrect_path(pt, x, y, x + w, y + h, pt.q_tl, pt.q_tr, pt.q_br, pt.q_bl, False)
+    _dui_img_sweep(pt, pix, src, m)

@@ -1,0 +1,248 @@
+# compiler/native/ssa_passes.tg
+#
+# The optimisation pipeline of the SSA back end (ONO-0441): which pass runs
+# when, and the switch of each (`--ssa-no-<pass>`, a bit of SsaBackend.opt_off).
+#
+#   ssa_front      (ssa_front.tg) MIR lines -> SSA: loop rotation on the lines
+#                  (ssa_rotate.tg), then the builder (ssa_build.tg)
+#   ssa_run_passes the clean-ups of ssa_opt.tg, then inlining (ssa_inline.tg),
+#                  constants (ssa_sccp.tg), the pieces of list accesses and
+#                  loop-invariant code (ssa_loop.tg), common subexpressions
+#                  (ssa_gvn.tg), loop copies (ssa_loop.tg), ranges
+#                  (ssa_range.tg), division by constants (ssa_div.tg) and the
+#                  tidying of the block graph (ssa_tidy.tg), each followed by
+#                  the clean-up it needs
+#
+# Every pass works from lists of the instructions it knows: an instruction it
+# does not know is taken to read and write everything and to have an unknown
+# result, and is left where it is.
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `Ssa`.
+
+from win_runtime import TargetEnv
+from ssa_ir import SsaBackend, SsaFn, SSA_CALL, SSA_NOP, ssa_name_id
+from ssa_ir import SSA_OFF_DIVCONST, SSA_OFF_SCCP, SSA_OFF_CSE, SSA_OFF_LICM, SSA_OFF_RANGE, SSA_OFF_VERSION, SSA_OFF_INLINING, SSA_OFF_THREAD
+from ssa_ir import SSA_LOAD, SSA_LISTGET, SSA_JUMP, SSA_LOADB, SSA_ADD, SSA_CONST
+from ssa_ir import SSA_OFF_MULCONST  # ONO-OPT-STRRED
+from ssa_ir import SSA_OFF_ACCESS_BOUNDS
+from ssa_cfg import SsaCfg, ssa_cfg_build
+from ssa_opt import SsaOpt, ssa_opt_new
+from ssa_sccp import ssa_sccp
+from ssa_gvn import ssa_gvn
+from ssa_loop import ssa_lower_lists, ssa_licm, ssa_version, SSA_LISTGET_PACKED_BYTE
+from ssa_range import SsaRange, ssa_range_run, ssa_range_apply
+from ssa_opt import ssa_optimise
+from ssa_front import ssa_off
+from ssa_inline import ssa_inline
+from ssa_tidy import ssa_tidy
+from ssa_div import ssa_divconst, ssa_mulconst  # ssa_mulconst: ONO-OPT-STRRED
+
+def ssa_ranges(f: SsaFn, c: SsaCfg, e: TargetEnv, access_bounds: bool) -> SsaRange:
+    """Runs the range analysis and uses its result; the intervals are returned
+    for the passes after it (empty when the analysis gave up)."""
+    rg: SsaRange = SsaRange()
+    o: SsaOpt = ssa_opt_new(f)
+    if ssa_range_run(f, c, rg, o):
+        if access_bounds:
+            ssa_range_apply(f, c, rg, o, e.rf.l_str_len, e.l_str_index, e.l_str_index_valid)
+        else:
+            ssa_range_apply(f, c, rg, o, -1, -1, -1)
+        return rg
+    return SsaRange()
+
+def ssa_fuse_ord_index(f: SsaFn, e: TargetEnv) -> None:
+    """Fuse an index immediately consumed by ord, preserving its bounds check."""
+    if e.rf.l_str_ord_index_valid == 0 or "rt.str_ord" not in f.names or ("rt.str_index_valid" not in f.names and "rt.str_index" not in f.names):
+        return
+    uses: list[int] = []
+    for op in f.op:
+        uses.append(0)
+    for block in f.order:
+        i: int = f.b_head[block]
+        while i >= 0:
+            at: int = f.arg_at[i]
+            end: int = at + f.arg_n[i]
+            while at < end:
+                value: int = f.pool[at]
+                if value >= 0:
+                    uses[value] += 1
+                at += 1
+            i = f.nxt[i]
+    for block in f.order:
+        i: int = f.b_head[block]
+        while i >= 0:
+            if f.op[i] == SSA_CALL and f.imm[i] == e.l_str_ord and f.arg_n[i] == 1:
+                index: int = f.pool[f.arg_at[i]]
+                if uses[index] == 1 and f.op[index] == SSA_CALL and (f.imm[index] == e.l_str_index_valid or f.imm[index] == e.l_str_index) and f.nxt[index] == i:
+                    f.arg_at[i] = f.arg_at[index]
+                    f.arg_n[i] = f.arg_n[index]
+                    if f.imm[index] == e.l_str_index:
+                        f.imm[i] = e.rf.l_str_ord_index_checked
+                        f.aux[i] = ssa_name_id(f, "rt.str_ord_index_checked")
+                    else:
+                        f.imm[i] = e.rf.l_str_ord_index_valid
+                        f.aux[i] = ssa_name_id(f, "rt.str_ord_index_valid")
+                    e.rf.ord_index_used = True
+                    f.op[index] = SSA_NOP
+                    f.arg_n[index] = 0
+            i = f.nxt[i]
+
+
+def ssa_pack_local_file_reads(f: SsaFn, e: TargetEnv) -> bool:
+    """Keep the raw bytes of a fresh file read if only length, indexed reads
+    and the generic destroy are observable. Returns whether any indexed
+    reads now use the packed payload. Every other use keeps the list."""
+    if "rt.fs_read_bytes" not in f.names:
+        return False
+    packed: list[int] = []
+    for op in f.op:
+        packed.append(0)
+    for block in f.order:
+        i: int = f.b_head[block]
+        while i >= 0:
+            if f.op[i] == SSA_CALL and f.imm[i] == e.l_fs_read_bytes and f.names[f.aux[i]] == "rt.fs_read_bytes":
+                packed[i] = 1
+            i = f.nxt[i]
+    for block in f.order:
+        i = f.b_head[block]
+        while i >= 0:
+            first: int = f.arg_at[i]
+            k: int = 0
+            while k < f.arg_n[i]:
+                v: int = f.pool[first + k]
+                if v >= 0 and packed[v] != 0:
+                    op: int = f.op[i]
+                    if op == SSA_JUMP and f.bparams[f.b_pat[f.imm[i]] + k] < 0:
+                        # Optimisation erased this parameter, not its argument slot.
+                        k += 1
+                        continue
+                    length: bool = op == SSA_LOAD and f.imm[i] == 8 and f.arg_n[i] == 1
+                    destroy: bool = op == SSA_CALL and f.imm[i] == e.gc.l_destroy and f.arg_n[i] == 1
+                    if destroy:
+                        destroy = f.names[f.aux[i]] == "rt.destroy"
+                    if k != 0 or not (op == SSA_LISTGET or length or destroy):
+                        packed[v] = 0
+                k += 1
+            i = f.nxt[i]
+    has_packed_reads: bool = False
+    for block in f.order:
+        i = f.b_head[block]
+        while i >= 0:
+            if packed[i] != 0:
+                # Both ops share the exact reader and length word. Only the
+                # private payload layout differs, and destroy dispatches by tag.
+                f.imm[i] = e.l_fs_read_text
+                f.aux[i] = ssa_name_id(f, "rt.fs_read_text")
+            elif f.op[i] == SSA_LISTGET and packed[f.pool[f.arg_at[i]]] != 0:
+                f.imm[i] = SSA_LISTGET_PACKED_BYTE
+                has_packed_reads = True
+            i = f.nxt[i]
+    return has_packed_reads
+
+
+def ssa_fold_byte_addresses(f: SsaFn) -> None:
+    """Fold a proven nontrapping signed index add into a byte displacement."""
+    for block in f.order:
+        i: int = f.b_head[block]
+        while i >= 0:
+            if f.op[i] == SSA_LOADB:
+                operand: int = f.arg_at[i] + 1
+                index: int = f.pool[operand]
+                if f.op[index] == SSA_ADD and f.aux[index] == 1:
+                    delta: int = f.pool[f.arg_at[index] + 1]
+                    if f.op[delta] == SSA_CONST and f.imm[delta] >= 0 and f.imm[i] >= 0 and f.imm[delta] <= 2147483647 - f.imm[i]:
+                        f.imm[i] += f.imm[delta]
+                        f.pool[operand] = f.pool[f.arg_at[index]]
+            i = f.nxt[i]
+
+def ssa_run_passes(f: SsaFn, ssa: SsaBackend, e: TargetEnv, lines: list[str], own: int) -> None:
+    """Optimises `f` in place. `own` is the number of the function in program order, or
+    -1 for the module-level code, which is never an inlining site."""
+    ssa_optimise(f)
+    thread: bool = not ssa_off(ssa, SSA_OFF_THREAD)
+    if own >= 0 and not ssa_off(ssa, SSA_OFF_INLINING):
+        # PGO-00: the loop-depth CFG is built here, before inlining runs, so
+        # the inliner can weight its budget by actual nesting depth instead
+        # of a flat "inside some loop" boolean. The CFG built for the later
+        # register-allocator b_hot fill (below) cannot reuse this one as-is:
+        # inlining, SCCP and tidy all change the block graph in between.
+        c_inl: SsaCfg = SsaCfg()
+        ssa_cfg_build(f, c_inl)
+        packed: bool = ssa.inline_lists != 0 and "rt.fs_read_bytes" in f.names and (not ssa_off(ssa, SSA_OFF_LICM) or not ssa_off(ssa, SSA_OFF_RANGE))
+        made: int = ssa_inline(f, ssa, e, lines, own, c_inl.depth, packed)
+        if made > 0:
+            ssa.n_inlined += made
+            ssa_optimise(f)
+    if not ssa_off(ssa, SSA_OFF_SCCP):
+        if ssa_sccp(f):
+            ssa_optimise(f)
+    if thread:
+        if ssa_tidy(f):
+            ssa_optimise(f)
+    cse: bool = not ssa_off(ssa, SSA_OFF_CSE)
+    licm: bool = not ssa_off(ssa, SSA_OFF_LICM)
+    ranges: bool = not ssa_off(ssa, SSA_OFF_RANGE)
+    access_bounds: bool = not ssa_off(ssa, SSA_OFF_ACCESS_BOUNDS)
+    # The pieces of a list access are worth having only when a pass can use them.
+    if ssa.inline_lists != 0 and (licm or ranges):
+        has_packed_reads: bool = ssa_pack_local_file_reads(f, e)
+        ssa_lower_lists(f, has_packed_reads)
+    rg: SsaRange = SsaRange()
+    cold: list[int] = []
+    if cse or licm or ranges:
+        c: SsaCfg = SsaCfg()
+        ssa_cfg_build(f, c)
+        if cse:
+            ssa_gvn(f, c)
+        if licm:
+            if ssa_licm(f, c) > 0 and cse:
+                ssa_gvn(f, c)
+        if ranges:
+            rg = ssa_ranges(f, c, e, access_bounds)
+            gone: int = rg.n_ovf + rg.n_bound + rg.n_fix
+            if thread:
+                # A compare the ranges decided leaves a branch on a constant: with it
+                # gone, the code behind it belongs to the block in front (often the
+                # first block of a loop, from where it can move on).
+                if ssa_tidy(f):
+                    c = SsaCfg()
+                    ssa_cfg_build(f, c)
+            if not ssa_off(ssa, SSA_OFF_VERSION):
+                # A loop is made twice only for the checks the ranges could not
+                # remove, and only because the ranges then remove them in the copy.
+                if ssa_version(f, cold) > 0:
+                    c = SsaCfg()
+                    ssa_cfg_build(f, c)
+                    rg = ssa_ranges(f, c, e, access_bounds)
+                    gone += rg.n_ovf + rg.n_bound + rg.n_fix
+            if licm and gone > 0:
+                # A check that is gone no longer holds back what stood behind it.
+                if ssa_licm(f, c) > 0 and cse:
+                    ssa_gvn(f, c)
+        # For the register allocator: how many loops are around each block (the
+        # blocks that follow are only merged or dropped, never made), one less
+        # for the original of a loop that was copied.
+        k: int = 0
+        while k < len(f.b_head):
+            if k < c.nb:
+                f.b_hot.append(c.depth[k])
+            else:
+                f.b_hot.append(0)
+            k += 1
+        k = 0
+        while k < len(cold):
+            if f.b_hot[cold[k]] > 0:
+                f.b_hot[cold[k]] = f.b_hot[cold[k]] - 1
+            k += 1
+    if ranges and not ssa_off(ssa, SSA_OFF_MULCONST):
+        # Only where the ranges pass just above proved a `mul` safe (f.aux == 1):
+        # see ssa_div.tg for why an unproven one is left alone.
+        ssa_mulconst(f)
+    if not ssa_off(ssa, SSA_OFF_DIVCONST):
+        ssa_divconst(f, rg.lo)
+    if thread:
+        ssa_tidy(f)
+    if ranges and access_bounds:
+        ssa_fuse_ord_index(f, e)
+        ssa_fold_byte_addresses(f)
+    ssa_optimise(f)

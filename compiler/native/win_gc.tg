@@ -1,0 +1,648 @@
+# compiler/native/win_gc.tg  (ONO-0495, step M2 of MEMORY.md; ONO-0504 M6 adds `finalize`)
+#
+# `retain` / `release` / `destroy` and the destruction loop (MEMORY.md section 4),
+# in the stack back end only (native/win_codegen.tg calls into this file; the SSA
+# back end is step M11 and falls back to the stack back end for any function that
+# uses these instructions, as it already does for other gaps).
+#
+# State in .bss (sized and placed by win_pe.tg, same pattern as win_memstats.tg):
+#   g_head        one qword: the top of the destruction stack, 0 = empty. Unused by
+#                 this file's own code (the destruction loop keeps its chain in a
+#                 register, R12, local to one `destroy` call/invocation - see the
+#                 module docstring note on `finalize` below); reserved for a future step
+#                 that needs a persistent head across calls.
+#   g_class_tab   16 bytes per class id, in class id order: [slot count][reference
+#                 mask] (bit i = slot i is a reference of a counted kind, set by the
+#                 `class_refs` MIR instruction).
+#   g_class_del   8 bytes per class id, in class id order: the address of the class's
+#                 own or inherited `__del__` (`win_resolve`), or 0 when it (and every
+#                 base) has none. A separate table rather than a third column of
+#                 `g_class_tab` only to avoid a `class_id * 24` multiply where the
+#                 existing code already has `class_id * 16` baked into its offsets
+#                 (ONO-0504, M6).
+#
+# ONO-0504 (M6, MEMORY.md section 4): `finalize(p)` - called from `destroy`'s entry and
+# from the destruction loop at the moment a child's count word reaches 0 (the two places
+# MEMORY.md's pseudocode pushes a node) - runs `p`'s `__del__` once in its life if its
+# class (or a base) has one and `FINALIZED` is not yet set, then reports whether `p` is
+# still dead (proceed to destroy it) or was resurrected (stop; MEMORY.md 3.3). Calling
+# `__del__` runs arbitrary compiled Tigr code, so `finalize` is a non-leaf, ordinary
+# Windows x64 call: the destruction loop's own live state (RBX the node being destroyed,
+# R12 the chain head, R9/R13/R14 as used at each call site) is either callee-saved
+# already (RBX, R12, R13, R14) or copied into a callee-saved register first (R9 -> R14 at
+# the one call site where R9 is live), so it survives the call the same way any nested
+# function call preserves its caller's non-volatile registers - no explicit save/restore
+# of a "stack head" is needed here (unlike MEMORY.md's own pseudocode) because this
+# implementation never spills the chain head to the `g_head` global in the first place:
+# a `destroy` call nested inside a `__del__` body gets its own fresh R12 on the call
+# stack, isolated from the outer walk automatically.
+# SPEC-QUESTION(ONO-0504): MEMORY.md 3.3 ("`__del__` raises") asks for one line on
+# standard error naming the class and message. No formatting of an exception's class
+# name or message exists anywhere in this native backend yet (README_WIN.md: "no
+# traceback is printed for an uncaught exception" either), so building that is out of
+# this step's scope; `finalize` only guarantees the exception does not propagate (it is
+# discarded and the previously pending one, if any, is restored) without printing
+# anything. Left as a known limitation for the step that gives this backend exception
+# formatting generally.
+#
+# `--mem-debug` (MEMORY.md section 7): every block `destroy` would free is instead
+# poisoned (its would-be count word overwritten with WIN_GC_POISON, a value that is
+# never a legitimate count: negative, so a naive reader would mistake it for "immortal",
+# which is exactly why `retain` / `release` / `destroy` check for it by value first) and
+# never returned to the heap or reused, so a dangling pointer always finds the poison
+# (an unbounded "quarantine" rather than MEMORY.md's fixed-size ring: simpler, and
+# --mem-debug is a diagnostic build, never used for a cost measurement).
+#
+# This file imports nothing but the encoder: win_runtime.tg imports it, as it does
+# win_memstats.tg. Nothing runs at import time. Top-level names start with `win_gc` /
+# `WinGc` / `WIN_GC`.
+
+from win_x64 import X64Asm
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RBX, X64_RSP, X64_RBP, X64_RSI, X64_RDI
+from win_x64 import X64_R8, X64_R9, X64_R10, X64_R11, X64_R12, X64_R13, X64_R14
+from win_x64 import X64_TEST, X64_CMP, X64_ADD, X64_I_AND, X64_I_OR, X64_I_ADD, X64_I_SUB, X64_I_CMP
+from win_x64 import X64_ADD_RM, X64_CMP_RM
+from win_x64 import X64_S_SHL, X64_S_SHR
+from win_x64 import X64_CC_E, X64_CC_NE, X64_CC_S, X64_CC_NS, X64_CC_G, X64_CC_GE, X64_CC_LE, X64_CC_AE
+from win_memstats import WinMemStats, win_mem_free_fixed, win_mem_kind, WIN_MK_UNKNOWN
+from win_memstats import WIN_MK_LIST, WIN_MK_LIST_SLOTS, WIN_MK_DICT, WIN_MK_DICT_ENTRIES
+
+# Flags in the kind word (bits 8, 9 are the `str` flags, ONO-0439). Mirrors
+# WIN_FLAG_* of win_runtime.tg (ONO-0494); duplicated, not imported, the same way
+# win_memstats.tg duplicates win_runtime.tg's tag codes (win_runtime.tg imports this
+# file, not the other way around).
+WIN_GC_TAG_STR: int = 1
+WIN_GC_TAG_LIST: int = 2
+WIN_GC_TAG_DICT: int = 3
+WIN_GC_TAG_OBJECT: int = 4
+WIN_GC_TAG_TUPLE: int = 5
+WIN_GC_TAG_CLOSURE: int = 6
+WIN_GC_STR_ASCII: int = 256
+WIN_GC_FLAG_REFS: int = 1024
+WIN_GC_FLAG_FINALIZED: int = 4096  # bit 12 (ONO-0504, M6; MEMORY.md section 2)
+
+# A value that a legitimate count word never has: bit 63 set (so an unguarded reader
+# treats it as "immortal" and does nothing, rather than corrupting a live object), and
+# never produced by any real sequence of retain/release (so it cannot be confused with a
+# saturated count once this design grows one, open question 1). Kept inside a signed
+# 32-bit range on purpose: `alu_ri`'s CMP against it (`X64_I_CMP`, imm32 sign-extended)
+# must see the exact 64-bit pattern that `mov_ri` stores, and both go through the same
+# sign-extension at this size (win_cg_line's `iconst`, native/win_codegen.tg, takes the
+# same range through `push_i`).
+WIN_GC_POISON: int = -559038737  # 0xDEADBEEF, sign-extended to 0xFFFFFFFF_DEADBEEF
+
+class WinGc:
+    """Options, table sizes and runtime addresses (ONO-0495)."""
+
+    mem_debug: bool
+    n_classes: int
+    slot_counts: list[int]  # by class id
+    masks: list[int]        # by class id
+    del_fns: list[int]      # by class id (ONO-0504, M6): a label id, or -1 for none
+    g_head: int
+    g_class_tab: int
+    g_class_del: int        # ONO-0504 (M6)
+    msg_uaf: int
+    msg_owners: int
+    l_retain: int
+    l_release: int
+    l_destroy: int
+    l_list_swap: int
+    l_finalize: int         # ONO-0504 (M6)
+
+    def __init__(self) -> None:
+        self.mem_debug = False
+        self.n_classes = 0
+        self.slot_counts = []
+        self.masks = []
+        self.del_fns = []
+        self.g_head = 0
+        self.g_class_tab = 0
+        self.g_class_del = 0
+        self.msg_uaf = 0
+        self.msg_owners = 0
+        self.l_retain = 0
+        self.l_release = 0
+        self.l_destroy = 0
+        self.l_list_swap = 0
+        self.l_finalize = 0
+
+def win_gc_class_tab_n(gc: WinGc) -> int:
+    """The class count `win_gc_bss_size` and the table layout actually use (at least 1,
+    so an empty class table still has a valid, if unused, address)."""
+    n: int = gc.n_classes
+    if n < 1:
+        n = 1
+    return n
+
+def win_gc_del_offset(gc: WinGc) -> int:
+    """Byte offset of `g_class_del` from the start of the gc bss region (ONO-0504, M6):
+    right after `g_head` (8 bytes) and `g_class_tab` (16 bytes per class)."""
+    return 8 + 16 * win_gc_class_tab_n(gc)
+
+def win_gc_bss_size(gc: WinGc) -> int:
+    n: int = win_gc_class_tab_n(gc)
+    return 8 + 16 * n + 8 * n  # g_head, g_class_tab (16/class), g_class_del (8/class)
+
+def win_gc_declare(a: X64Asm, gc: WinGc) -> None:
+    gc.l_retain = a.new_label()
+    gc.l_release = a.new_label()
+    gc.l_destroy = a.new_label()
+    gc.l_list_swap = a.new_label()
+    gc.l_finalize = a.new_label()  # ONO-0504 (M6)
+
+def win_gc_store_rip_imm(a: X64Asm, rva: int, v: int) -> None:
+    """mov qword [rip + rva], imm32 (sign-extended); mirrors
+    win_mem_store_imm_rip (win_memstats.tg)."""
+    a.b(0x48)
+    a.b(0xC7)
+    a.b(0x05)
+    a.rip_disp(rva, 4)
+    a.imm32(v)
+
+def win_gc_emit_class_table(a: X64Asm, gc: WinGc, fn_labels: list[int]) -> None:
+    """Straight-line stores of the class table, run once before any module-level
+    statement (win_cg_program): `class_refs` is a scan-time declaration (like
+    `class_def`), so every entry is known at code-generation time; no loop is needed.
+    ONO-0504 (M6): also `g_class_del`, one entry per class - the address of its own or
+    inherited `__del__` (a function body, so its address is a code label: `lea_label`,
+    not an immediate `mov`). `win_gc_prepare` (win_pe.tg) already resolved, for each
+    class, the *function index* of its `__del__` (or -1), before any code existed;
+    `fn_labels` (`WinProgram.fn_labels`, one label per function, filled by the time
+    `win_cg_program` calls this) turns that index into the label to take the address
+    of."""
+    i: int = 0
+    while i < len(gc.slot_counts):
+        off: int = 16 * i
+        win_gc_store_rip_imm(a, gc.g_class_tab + off, gc.slot_counts[i])
+        win_gc_store_rip_imm(a, gc.g_class_tab + off + 8, gc.masks[i])
+        i += 1
+    i = 0
+    while i < len(gc.del_fns):
+        doff: int = 8 * i
+        fi: int = gc.del_fns[i]
+        if fi >= 0 and fi < len(fn_labels):
+            a.lea_label(X64_RAX, fn_labels[fi])
+            a.store_rip(gc.g_class_del + doff, X64_RAX)
+        else:
+            win_gc_store_rip_imm(a, gc.g_class_del + doff, 0)
+        i += 1
+
+def win_gc_invalidate_cache(a: X64Asm, g_cache: int, preg: int) -> None:
+    """Inline: zero the code-point cache entry of `preg` if it is cached (mirrors the
+    slot arithmetic of win_rt_emit_cp_off, native/win_runtime.tg): a freed `str` must
+    not out-live itself in the cache, which is keyed by address and otherwise assumes a
+    `str` is never freed."""
+    skip: int = a.new_label()
+    a.mov_rr(X64_R10, preg)
+    a.shift_ri(X64_S_SHR, X64_R10, 4)
+    a.alu_ri(X64_I_AND, X64_R10, 7)
+    a.leax(X64_R11, X64_R10, X64_R10, 1, 0)
+    a.shift_ri(X64_S_SHL, X64_R11, 3)
+    a.lea_rip(X64_R10, g_cache)
+    a.alu_rr(X64_ADD, X64_R10, X64_R11)
+    a.load(X64_RAX, X64_R10, 0)
+    a.alu_rr(X64_CMP, X64_RAX, preg)
+    a.jcc(X64_CC_NE, skip)
+    a.store_imm(X64_R10, 0, 0)
+    a.bind(skip)
+
+def win_gc_fail_with(a: X64Asm, msg_rva: int, l_fail: int) -> None:
+    """Never returns: mirrors win_rt_fail_with (native/win_runtime.tg) without needing
+    TargetEnv's type (this file is imported by win_runtime.tg, not the reverse)."""
+    a.lea_rip(X64_RCX, msg_rva)
+    a.jmp(l_fail)
+
+def win_gc_collection_free_kind(a: X64Asm, ms: WinMemStats, backing: bool) -> None:
+    """Record the logical kind of a list or dictionary block about to be freed.
+    The live object header is at RBX; RDX is scratch. Emit only in stats builds."""
+    if ms.on:
+        list_kind: int = WIN_MK_LIST
+        dict_kind: int = WIN_MK_DICT
+        if backing:
+            list_kind = WIN_MK_LIST_SLOTS
+            dict_kind = WIN_MK_DICT_ENTRIES
+        is_list: int = a.new_label()
+        done: int = a.new_label()
+        a.load(X64_RDX, X64_RBX, 0)
+        a.alu_ri(X64_I_AND, X64_RDX, 0xFF)
+        a.alu_ri(X64_I_CMP, X64_RDX, WIN_GC_TAG_LIST)
+        a.jcc(X64_CC_E, is_list)
+        a.alu_ri(X64_I_CMP, X64_RDX, WIN_GC_TAG_DICT)
+        a.jcc(X64_CC_NE, done)
+        win_mem_kind(a, ms, dict_kind)
+        a.jmp(done)
+        a.bind(is_list)
+        win_mem_kind(a, ms, list_kind)
+        a.bind(done)
+
+def win_gc_emit(a: X64Asm, gc: WinGc, g_cache: int, l_free: int, l_free_slots: int, l_fail: int, msg_index: int, ms: WinMemStats, g_exc: int) -> None:
+    """`rt.retain`, `rt.release`, `rt.destroy` (MEMORY.md 5.2) and `list_swap`'s run-time
+    routine. Called from win_rt_emit (win_runtime.tg), after win_rt_declare has created
+    the labels (win_gc_declare). A separate slot deallocator receives the
+    collection in rdx and its backing pointer in rcx.
+
+    `ms` (--mem-stats): under `--mem-debug` a freed block is poisoned rather than handed
+    back to the allocator (see the module docstring), so the normal path to the free
+    counters -- `l_free` itself calling `win_mem_free_enter` -- never runs for it; without
+    `win_mem_free_fixed` here, `--mem-stats --mem-debug` together would report every
+    destroyed block as still live forever, which is wrong (the program did destroy it,
+    it is only the underlying heap block that --mem-debug chooses to keep). `kind` is
+    `WIN_MK_UNKNOWN` for quarantined blocks; normal frees can identify collection
+    headers and backing blocks from the still-live tag."""
+
+    # retain(rcx = p) -> rax = p. Leaf; `None` and an immortal value: nothing.
+    r_done: int = a.new_label()
+    a.bind(gc.l_retain)
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, r_done)
+    a.load(X64_RDX, X64_RCX, -8)
+    if gc.mem_debug:
+        r_uaf: int = a.new_label()
+        r_ok: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RDX, WIN_GC_POISON)
+        a.jcc(X64_CC_NE, r_ok)
+        a.bind(r_uaf)
+        win_gc_fail_with(a, gc.msg_uaf, l_fail)
+        a.bind(r_ok)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_S, r_done)  # immortal (bit 63 set): nothing
+    a.alu_ri(X64_I_ADD, X64_RDX, 1)
+    a.store(X64_RCX, -8, X64_RDX)
+    a.bind(r_done)
+    a.ret()
+
+    # release(rcx = p) -> nothing. `None`: nothing; the last owner destroys it.
+    s_done: int = a.new_label()
+    s_more: int = a.new_label()
+    a.bind(gc.l_release)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, s_done)
+    a.load(X64_RDX, X64_RCX, -8)
+    if gc.mem_debug:
+        s_ok: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_RDX, WIN_GC_POISON)
+        a.jcc(X64_CC_NE, s_ok)
+        win_gc_fail_with(a, gc.msg_uaf, l_fail)
+        a.bind(s_ok)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_S, s_done)  # immortal: nothing
+    a.jcc(X64_CC_NE, s_more)
+    a.jmp(gc.l_destroy)  # count word 0: the last owner (tail call, rcx = p still)
+    a.bind(s_more)
+    a.alu_ri(X64_I_SUB, X64_RDX, 1)
+    a.store(X64_RCX, -8, X64_RDX)
+    a.bind(s_done)
+    a.ret()
+
+    # destroy(rcx = p) -> nothing. `None`: nothing. The only owner is gone: destroyed
+    # without reading its count word (MEMORY.md section 4), except --mem-debug reads it
+    # once to check the classifier's promise (`p.count == 0`).
+    d_ret0: int = a.new_label()
+    d_entry_ok: int = a.new_label()
+    d_loop: int = a.new_label()
+    d_finished: int = a.new_label()
+    d_k_list: int = a.new_label()
+    d_k_tuple: int = a.new_label()
+    d_k_closure: int = a.new_label()
+    d_k_object: int = a.new_label()
+    d_k_pop: int = a.new_label()
+    d_k_pop_str: int = a.new_label()
+    d_k_pop_list: int = a.new_label()
+    d_k_pop_plain: int = a.new_label()
+    d_have_child: int = a.new_label()
+    d_decrement: int = a.new_label()
+    a.bind(gc.l_destroy)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, d_ret0)
+    if gc.mem_debug:
+        d_trap_uaf: int = a.new_label()
+        a.load(X64_RDX, X64_RCX, -8)
+        a.alu_ri(X64_I_CMP, X64_RDX, WIN_GC_POISON)
+        a.jcc(X64_CC_E, d_trap_uaf)
+        a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+        a.jcc(X64_CC_E, d_entry_ok)
+        win_gc_fail_with(a, gc.msg_owners, l_fail)
+        a.bind(d_trap_uaf)
+        win_gc_fail_with(a, gc.msg_uaf, l_fail)
+    a.bind(d_entry_ok)
+    if gc.n_classes > 0 and not gc.mem_debug and not ms.on:
+        walk: int = a.new_label()
+        # A class with no managed fields or finalizer has no work for the
+        # destroy walk. Use the same class metadata as the general path.
+        a.load(X64_RAX, X64_RCX, 0)
+        a.alu_ri(X64_I_AND, X64_RAX, 0xFF)
+        a.alu_ri(X64_I_CMP, X64_RAX, WIN_GC_TAG_OBJECT)
+        a.jcc(X64_CC_NE, walk)
+        a.load(X64_R8, X64_RCX, 8)
+        a.mov_rr(X64_RAX, X64_R8)
+        a.shift_ri(X64_S_SHL, X64_RAX, 4)
+        a.lea_rip(X64_R9, gc.g_class_tab)
+        a.loadx(X64_RDX, X64_R9, X64_RAX, 0, 8)
+        a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+        a.jcc(X64_CC_NE, walk)
+        a.lea_rip(X64_R9, gc.g_class_del)
+        a.loadx(X64_RDX, X64_R9, X64_R8, 3, 0)
+        a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+        a.jcc(X64_CC_NE, walk)
+        a.lea(X64_RCX, X64_RCX, -8)
+        a.jmp(l_free)
+        a.bind(walk)
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.alu_ri(X64_I_SUB, X64_RSP, 144)
+    a.store(X64_RBP, -8, X64_RBX)
+    a.store(X64_RBP, -16, X64_RSI)
+    a.store(X64_RBP, -24, X64_RDI)
+    a.store(X64_RBP, -32, X64_R12)
+    a.store(X64_RBP, -40, X64_R13)
+    a.store(X64_RBP, -48, X64_R14)
+    a.mov_rr(X64_R12, X64_RCX)
+    # ONO-0504 (M6): finalize(p) before it is pushed (MEMORY.md section 4's `destroy(p)`
+    # pseudocode: "finalize(p); if still dead: push p"). R12 is callee-saved, so it
+    # survives the call with `p` intact; if `l_finalize` reports a resurrection (rax ==
+    # 0) nothing was pushed yet, so the frame set up above just needs its own saved
+    # registers restored before returning.
+    a.mov_rr(X64_RCX, X64_R12)
+    a.call(gc.l_finalize)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, d_finished)
+    a.store_imm(X64_R12, -8, 0)  # push p: the bottom of the stack has no "next"
+
+    a.bind(d_loop)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_E, d_finished)
+    a.mov_rr(X64_RBX, X64_R12)
+    a.load(X64_RAX, X64_RBX, 0)  # kind word (64-bit: low32 tag+flags, high32 mask/cursor)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RCX, 0xFF)
+    a.alu_ri(X64_I_CMP, X64_RCX, WIN_GC_TAG_LIST)
+    a.jcc(X64_CC_E, d_k_list)
+    a.alu_ri(X64_I_CMP, X64_RCX, WIN_GC_TAG_TUPLE)
+    a.jcc(X64_CC_E, d_k_tuple)
+    a.alu_ri(X64_I_CMP, X64_RCX, WIN_GC_TAG_CLOSURE)
+    a.jcc(X64_CC_E, d_k_closure)
+    a.alu_ri(X64_I_CMP, X64_RCX, WIN_GC_TAG_OBJECT)
+    a.jcc(X64_CC_E, d_k_object)
+    a.jmp(d_k_pop)  # str, bytes, dict (native), anything else: no children
+
+    a.bind(d_k_list)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RDX, WIN_GC_FLAG_REFS)
+    a.jcc(X64_CC_E, d_k_pop)
+    a.load(X64_R13, X64_RBX, 8)  # length cursor
+    a.alu_rr(X64_TEST, X64_R13, X64_R13)
+    a.jcc(X64_CC_E, d_k_pop)
+    a.alu_ri(X64_I_SUB, X64_R13, 1)
+    a.store(X64_RBX, 8, X64_R13)
+    a.load(X64_R14, X64_RBX, 24)  # slots pointer
+    a.loadx(X64_R9, X64_R14, X64_R13, 3, 0)
+    a.jmp(d_have_child)
+
+    a.bind(d_k_tuple)
+    a.load(X64_R13, X64_RBX, 8)  # n cursor
+    a.alu_rr(X64_TEST, X64_R13, X64_R13)
+    a.jcc(X64_CC_E, d_k_pop)
+    a.alu_ri(X64_I_SUB, X64_R13, 1)
+    a.store(X64_RBX, 8, X64_R13)
+    a.mov_rr(X64_R9, X64_RAX)
+    a.shift_ri(X64_S_SHR, X64_R9, 32)  # mask
+    a.mov_rr(X64_RCX, X64_R13)
+    a.shift_cl(X64_S_SHR, X64_R9)
+    a.alu_ri(X64_I_AND, X64_R9, 1)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, d_loop)  # not a reference slot: retry the same node
+    a.lea(X64_R14, X64_RBX, 16)
+    a.loadx(X64_R9, X64_R14, X64_R13, 3, 0)
+    a.jmp(d_have_child)
+
+    a.bind(d_k_closure)
+    a.load(X64_R13, X64_RBX, 16)  # K cursor
+    a.alu_rr(X64_TEST, X64_R13, X64_R13)
+    a.jcc(X64_CC_E, d_k_pop)
+    a.alu_ri(X64_I_SUB, X64_R13, 1)
+    a.store(X64_RBX, 16, X64_R13)
+    a.mov_rr(X64_R9, X64_RAX)
+    a.shift_ri(X64_S_SHR, X64_R9, 32)  # mask
+    a.mov_rr(X64_RCX, X64_R13)
+    a.shift_cl(X64_S_SHR, X64_R9)
+    a.alu_ri(X64_I_AND, X64_R9, 1)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, d_loop)
+    a.lea(X64_R14, X64_RBX, 24)
+    a.loadx(X64_R9, X64_R14, X64_R13, 3, 0)
+    a.jmp(d_have_child)
+
+    a.bind(d_k_object)
+    a.load(X64_R8, X64_RBX, 8)  # class id
+    a.lea_rip(X64_R9, gc.g_class_tab)
+    a.shift_ri(X64_S_SHL, X64_R8, 4)
+    a.alu_rr(X64_ADD, X64_R9, X64_R8)
+    a.load(X64_R13, X64_R9, 0)  # slot count
+    a.load(X64_RDX, X64_R9, 8)  # mask
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.shift_ri(X64_S_SHR, X64_RCX, 32)  # current cursor
+    a.alu_rr(X64_CMP, X64_RCX, X64_R13)
+    a.jcc(X64_CC_GE, d_k_pop)
+    a.mov_rr(X64_R13, X64_RCX)  # idx = old cursor (kept for the slot offset below)
+    a.mov_rr(X64_R14, X64_RCX)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)  # new cursor
+    a.shift_ri(X64_S_SHL, X64_R14, 32)
+    a.mov_rr(X64_R9, X64_RAX)
+    a.shift_ri(X64_S_SHL, X64_R9, 32)
+    a.shift_ri(X64_S_SHR, X64_R9, 32)  # low 32 bits of the kind word, high half cleared
+    a.alu_rr(X64_ADD, X64_R9, X64_R14)  # low32 | (new cursor << 32)
+    a.store(X64_RBX, 0, X64_R9)
+    a.mov_rr(X64_R9, X64_RDX)  # mask
+    a.mov_rr(X64_RCX, X64_R13)  # shift amount = idx
+    a.shift_cl(X64_S_SHR, X64_R9)
+    a.alu_ri(X64_I_AND, X64_R9, 1)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, d_loop)
+    a.lea(X64_R14, X64_RBX, 16)
+    a.loadx(X64_R9, X64_R14, X64_R13, 3, 0)
+    a.jmp(d_have_child)
+
+    a.bind(d_have_child)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, d_loop)  # None: nothing, retry the same node
+    a.load(X64_R10, X64_R9, -8)  # the child's count word
+    if gc.mem_debug:
+        c_ok: int = a.new_label()
+        a.alu_ri(X64_I_CMP, X64_R10, WIN_GC_POISON)
+        a.jcc(X64_CC_NE, c_ok)
+        win_gc_fail_with(a, gc.msg_uaf, l_fail)
+        a.bind(c_ok)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_S, d_loop)  # immortal: nothing
+    a.jcc(X64_CC_NE, d_decrement)
+    # count word 0: finalize(c) before pushing it (ONO-0504, M6). R9 is caller-saved
+    # (volatile), so it is copied into R14 (callee-saved, and no longer needed for its
+    # earlier role of "slots pointer" by this point) to survive the call; RBX (q) and
+    # R12 (chain head) are callee-saved already.
+    a.mov_rr(X64_R14, X64_R9)
+    a.mov_rr(X64_RCX, X64_R9)
+    a.call(gc.l_finalize)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, d_loop)  # resurrected: leave it alone, continue with its siblings
+    a.store(X64_R14, -8, X64_R12)  # push the child (next = old head)
+    a.mov_rr(X64_R12, X64_R14)
+    a.jmp(d_loop)
+    a.bind(d_decrement)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.store(X64_R9, -8, X64_R10)
+    a.jmp(d_loop)
+
+    a.bind(d_k_pop)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RCX, 0xFF)
+    a.alu_ri(X64_I_CMP, X64_RCX, WIN_GC_TAG_STR)
+    a.jcc(X64_CC_E, d_k_pop_str)
+    a.alu_ri(X64_I_CMP, X64_RCX, WIN_GC_TAG_LIST)
+    a.jcc(X64_CC_E, d_k_pop_list)
+    a.alu_ri(X64_I_CMP, X64_RCX, WIN_GC_TAG_DICT)
+    a.jcc(X64_CC_E, d_k_pop_list)  # the native dict's [len][cap][ptr] shares the shape
+    a.jmp(d_k_pop_plain)
+
+    a.bind(d_k_pop_str)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RDX, WIN_GC_STR_ASCII)
+    a.jcc(X64_CC_NE, d_k_pop_plain)  # ASCII strings are never cached
+    win_gc_invalidate_cache(a, g_cache, X64_RBX)
+    a.jmp(d_k_pop_plain)
+
+    a.bind(d_k_pop_list)
+    a.load(X64_RCX, X64_RBX, 24)  # the slot / entry block (not an object: plain free)
+    if gc.mem_debug:
+        # Counted (so --mem-stats totals stay right), but never actually freed: this
+        # block has no count word of its own to poison, so there is nothing to protect
+        # a dangling read with, but it must not be handed back to the allocator either
+        # (the same "leak rather than reuse" tradeoff as the header below).
+        # win_mem_free_fixed clobbers rbx as its own scratch (it is meant for call sites
+        # that have no live rbx of their own), but this loop's rbx is the node being
+        # destroyed and must survive the call: stash it in r13 (free at this point).
+        a.mov_rr(X64_R13, X64_RBX)
+        win_mem_free_fixed(a, ms, WIN_MK_UNKNOWN)
+        a.mov_rr(X64_RBX, X64_R13)
+    else:
+        win_gc_collection_free_kind(a, ms, True)
+        if l_free_slots != l_free:
+            a.mov_rr(X64_RDX, X64_RBX)
+        a.call(l_free_slots)
+    a.jmp(d_k_pop_plain)
+
+    a.bind(d_k_pop_plain)
+    a.load(X64_R14, X64_RBX, -8)  # the saved "next" link
+    if gc.mem_debug:
+        # Count the free (the program did destroy this value), then keep the block,
+        # poisoned, forever (section 7: no bounded quarantine here) instead of handing
+        # it back to the allocator, so a dangling read always finds the poison.
+        a.lea(X64_RCX, X64_RBX, -8)
+        a.mov_rr(X64_R13, X64_RBX)  # win_mem_free_fixed clobbers rbx; see d_k_pop_list
+        win_mem_free_fixed(a, ms, WIN_MK_UNKNOWN)
+        a.mov_rr(X64_RBX, X64_R13)
+        a.mov_ri(X64_RCX, WIN_GC_POISON)
+        a.store(X64_RBX, -8, X64_RCX)
+    else:
+        a.lea(X64_RCX, X64_RBX, -8)
+        win_gc_collection_free_kind(a, ms, False)
+        a.call(l_free)
+    a.mov_rr(X64_R12, X64_R14)
+    a.jmp(d_loop)
+
+    a.bind(d_finished)
+    a.load(X64_RBX, X64_RBP, -8)
+    a.load(X64_RSI, X64_RBP, -16)
+    a.load(X64_RDI, X64_RBP, -24)
+    a.load(X64_R12, X64_RBP, -32)
+    a.load(X64_R13, X64_RBP, -40)
+    a.load(X64_R14, X64_RBP, -48)
+    a.leave()
+    a.ret()
+    a.bind(d_ret0)
+    a.ret()
+
+    # finalize(rcx = p) -> rax: 1 = still dead (proceed to destroy it), 0 = resurrected
+    # (ONO-0504, M6; MEMORY.md section 4). Non-leaf: it may call `p`'s class's `__del__`,
+    # ordinary compiled Tigr code that can call back into retain/release/destroy/alloc,
+    # or even trap - the module docstring above explains why that is safe without any
+    # extra bookkeeping here. Only an object (WIN_GC_TAG_OBJECT) can have a `__del__`;
+    # every other kind returns "still dead" at once, same as before this step.
+    fz_not_del: int = a.new_label()
+    fz_resurrected: int = a.new_label()
+    fz_still_dead: int = a.new_label()
+    fz_done: int = a.new_label()
+    a.bind(gc.l_finalize)
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.alu_ri(X64_I_SUB, X64_RSP, 48)  # rbp-8 saved rbx, rbp-16 saved pending exception
+    a.store(X64_RBP, -8, X64_RBX)
+    a.mov_rr(X64_RBX, X64_RCX)  # rbx = p (callee-saved: survives the call to __del__)
+    a.load(X64_RAX, X64_RBX, 0)  # kind word
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RCX, 0xFF)
+    a.alu_ri(X64_I_CMP, X64_RCX, WIN_GC_TAG_OBJECT)
+    a.jcc(X64_CC_NE, fz_not_del)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.alu_ri(X64_I_AND, X64_RDX, WIN_GC_FLAG_FINALIZED)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_NE, fz_not_del)  # already finalized: never calls __del__ twice
+    a.load(X64_R8, X64_RBX, 8)  # class id
+    a.lea_rip(X64_R9, gc.g_class_del)
+    a.leax(X64_R10, X64_R9, X64_R8, 3, 0)  # g_class_del + class_id * 8
+    a.load(X64_R10, X64_R10, 0)  # the address of __del__, or 0
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_E, fz_not_del)  # no __del__ in this class or any base
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.alu_ri(X64_I_OR, X64_RDX, WIN_GC_FLAG_FINALIZED)
+    a.store(X64_RBX, 0, X64_RDX)  # FINALIZED before calling, as MEMORY.md 4 asks
+    a.load_rip(X64_RDX, g_exc)
+    a.store(X64_RBP, -16, X64_RDX)  # save the pending exception (MEMORY.md 3.3)
+    win_gc_store_rip_imm(a, g_exc, 0)
+    a.mov_rr(X64_RCX, X64_RBX)  # self
+    area: int = 32
+    a.alu_ri(X64_I_SUB, X64_RSP, area)
+    a.call_r(X64_R10)
+    a.alu_ri(X64_I_ADD, X64_RSP, area)
+    # Discard whatever __del__ left pending (SPEC-QUESTION(ONO-0504): no diagnostic text
+    # yet, see the module docstring), then restore the exception that was travelling in.
+    win_gc_store_rip_imm(a, g_exc, 0)
+    a.load(X64_RDX, X64_RBP, -16)
+    a.store_rip(g_exc, X64_RDX)
+    a.load(X64_R10, X64_RBX, -8)  # p's count word now (MEMORY.md 3.3: resurrection)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_G, fz_resurrected)
+    a.jmp(fz_still_dead)
+    a.bind(fz_resurrected)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.store(X64_RBX, -8, X64_R10)
+    a.mov_ri(X64_RAX, 0)
+    a.jmp(fz_done)
+    a.bind(fz_not_del)
+    a.bind(fz_still_dead)
+    a.mov_ri(X64_RAX, 1)
+    a.bind(fz_done)
+    a.load(X64_RBX, X64_RBP, -8)
+    a.leave()
+    a.ret()
+
+    # list_swap(rcx = list, rdx = index, r8 = value) -> the displaced element. Leaf
+    # (shares its bound check with list_get / list_set, win_runtime.tg; duplicated here
+    # rather than imported, to keep this file free of a win_runtime.tg dependency).
+    ls_bad: int = a.new_label()
+    ls_nonneg: int = a.new_label()
+    a.bind(gc.l_list_swap)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_NS, ls_nonneg)
+    a.op_rm(X64_ADD_RM, X64_RDX, X64_RCX, 8)  # a negative index counts from the end
+    a.bind(ls_nonneg)
+    a.op_rm(X64_CMP_RM, X64_RDX, X64_RCX, 8)
+    a.jcc(X64_CC_AE, ls_bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.loadx(X64_R9, X64_RAX, X64_RDX, 3, 0)
+    a.storex(X64_RAX, X64_RDX, 3, 0, X64_R8)
+    a.mov_rr(X64_RAX, X64_R9)
+    a.ret()
+    a.bind(ls_bad)
+    win_gc_fail_with(a, msg_index, l_fail)

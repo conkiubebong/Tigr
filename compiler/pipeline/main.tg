@@ -1,0 +1,783 @@
+"""Tigr pipeline coordinator — stage 5 self-hosting (task ONO-0138).
+
+Chains all G8 self-hosting stages together:
+
+    source  →  Lexer  →  Parser  →  TypeChecker  →  MirLowerer  →  Codegen  →  IR
+
+Each stage is embedded inline (not imported) so this file can be evaluated
+without sub-process or file I/O beyond reading source from stdin or argv.
+
+Usage:
+    echo 'x = 1 + 2' | tigr dev eval compiler/pipeline/main.tg
+    tigr dev eval compiler/pipeline/main.tg -- 'x = 1 + 2'
+
+Output: JSON object  {"cranelift_ir": {...} | null, "error": "..." | null}
+
+This is stage 5 of the Tigr self-hosting plan (compiler/README.md).
+"""
+
+import sys
+
+# ---------------------------------------------------------------------------
+# Character classification helpers (avoid str methods unsupported in sema)
+# ---------------------------------------------------------------------------
+
+def is_alpha(c: str) -> bool:
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z")
+
+def is_digit(c: str) -> bool:
+    return c >= "0" and c <= "9"
+
+def is_alnum(c: str) -> bool:
+    return is_alpha(c) or is_digit(c)
+
+# ---------------------------------------------------------------------------
+# Keyword table (used by the inline Lexer)
+# ---------------------------------------------------------------------------
+
+KEYWORDS = [
+    "def", "class", "if", "elif", "else", "for", "while", "return",
+    "import", "from", "pass", "in", "not", "and", "or", "is",
+    "True", "False", "None", "break", "continue", "try", "except",
+    "finally", "raise", "with", "as", "lambda", "yield", "del",
+    "assert", "global", "nonlocal", "async", "await",
+]
+
+# ---------------------------------------------------------------------------
+# Token — shared data carrier between stages
+# ---------------------------------------------------------------------------
+
+class Token:
+    """One lexical token produced by the Lexer."""
+
+    kind: str    # "INT", "STR", "IDENT", "KEYWORD", "PLUS", "MINUS", etc.
+    value: str   # the source text (or literal string content for STR tokens)
+    line: int    # source line number (0-based, informational only)
+
+    def __init__(self, kind: str, value: str, line: int) -> None:
+        self.kind = kind
+        self.value = value
+        self.line = line
+
+# ---------------------------------------------------------------------------
+# Stage 0 — Lexer
+# ---------------------------------------------------------------------------
+
+class Lexer:
+    """Minimal tokenizer: handles enough syntax for the pipeline test suite.
+
+    Supported: integer literals, single/double-quoted string literals,
+    identifiers, keywords, arithmetic and comparison operators, assignment,
+    parentheses, colon, comma, semicolon, and line comments.
+    Whitespace (including newlines) is skipped silently.
+    """
+
+    def tokenize(self, source: str) -> list[Token]:
+        """Tokenize source; return a list of Token objects ending with EOF."""
+        tokens: list[Token] = []
+        i = 0
+        n = len(source)
+
+        while i < n:
+            c = source[i]
+
+            # Skip whitespace and newlines.
+            if c == " " or c == "\t" or c == "\r" or c == "\n":
+                i += 1
+                continue
+
+            # Line comment: skip to end of line.
+            if c == "#":
+                while i < n and source[i] != "\n":
+                    i += 1
+                continue
+
+            # Integer literal.
+            if c >= "0" and c <= "9":
+                j = i
+                while j < n and source[j] >= "0" and source[j] <= "9":
+                    j += 1
+                tokens.append(Token("INT", source[i:j], 0))
+                i = j
+                continue
+
+            # String literal (single or double quoted, single-line only).
+            if c == "'" or c == '"':
+                q = c
+                j = i + 1
+                while j < n and source[j] != q and source[j] != "\n":
+                    j += 1
+                tokens.append(Token("STR", source[i + 1:j], 0))
+                i = j + 1
+                continue
+
+            # Identifier or keyword.
+            if c == "_" or is_alpha(c):
+                j = i
+                while j < n and (source[j] == "_" or is_alnum(source[j])):
+                    j += 1
+                word = source[i:j]
+                if word in KEYWORDS:
+                    tokens.append(Token("KEYWORD", word, 0))
+                else:
+                    tokens.append(Token("IDENT", word, 0))
+                i = j
+                continue
+
+            # Two-character operators.
+            if i + 1 < n:
+                two = source[i:i + 2]
+                if two == "==":
+                    tokens.append(Token("EQ", "==", 0))
+                    i += 2
+                    continue
+                if two == "!=":
+                    tokens.append(Token("NEQ", "!=", 0))
+                    i += 2
+                    continue
+                if two == "<=":
+                    tokens.append(Token("LE", "<=", 0))
+                    i += 2
+                    continue
+                if two == ">=":
+                    tokens.append(Token("GE", ">=", 0))
+                    i += 2
+                    continue
+                if two == "->":
+                    tokens.append(Token("ARROW", "->", 0))
+                    i += 2
+                    continue
+
+            # Single-character operators and punctuation.
+            if c == "=":
+                tokens.append(Token("ASSIGN", "=", 0))
+            elif c == "+":
+                tokens.append(Token("PLUS", "+", 0))
+            elif c == "-":
+                tokens.append(Token("MINUS", "-", 0))
+            elif c == "*":
+                tokens.append(Token("STAR", "*", 0))
+            elif c == "/":
+                tokens.append(Token("SLASH", "/", 0))
+            elif c == "%":
+                tokens.append(Token("PERCENT", "%", 0))
+            elif c == "(":
+                tokens.append(Token("LPAREN", "(", 0))
+            elif c == ")":
+                tokens.append(Token("RPAREN", ")", 0))
+            elif c == "[":
+                tokens.append(Token("LBRACK", "[", 0))
+            elif c == "]":
+                tokens.append(Token("RBRACK", "]", 0))
+            elif c == ":":
+                tokens.append(Token("COLON", ":", 0))
+            elif c == ",":
+                tokens.append(Token("COMMA", ",", 0))
+            elif c == ";":
+                tokens.append(Token("SEMI", ";", 0))
+            elif c == "<":
+                tokens.append(Token("LT", "<", 0))
+            elif c == ">":
+                tokens.append(Token("GT", ">", 0))
+            i += 1
+
+        tokens.append(Token("EOF", "", 0))
+        return tokens
+
+# ---------------------------------------------------------------------------
+# Stage 1 — Parser
+# ---------------------------------------------------------------------------
+
+class Parser:
+    """Recursive-descent parser over the token stream from the Lexer.
+
+    Builds a simple dict-based AST sufficient for the pipeline test suite.
+    Handles: assignments, annotated assignments, arithmetic expressions,
+    function calls, and function definitions.
+    """
+
+    tokens: list[Token]
+    pos: int
+
+    def __init__(self) -> None:
+        self.tokens = []
+        self.pos = 0
+
+    def peek(self) -> Token:
+        """Return current token without advancing."""
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos]
+        return Token("EOF", "", 0)
+
+    def advance(self) -> Token:
+        """Consume and return current token."""
+        t = self.peek()
+        if self.pos < len(self.tokens):
+            self.pos += 1
+        return t
+
+    def eat(self, kind: str) -> Token:
+        """Consume token of given kind if present; return it or a dummy."""
+        t = self.peek()
+        if t.kind == kind:
+            self.pos += 1
+            return t
+        return Token(kind, "", 0)
+
+    def at(self, kind: str) -> bool:
+        """True when current token has the given kind."""
+        return self.peek().kind == kind
+
+    def at_kw(self, kw: str) -> bool:
+        """True when current token is a keyword with the given spelling."""
+        t = self.peek()
+        return t.kind == "KEYWORD" and t.value == kw
+
+    def parse(self, tokens: list[Token]) -> dict:
+        """Parse token list; return dict with 'stmts' list."""
+        self.tokens = tokens
+        self.pos = 0
+        stmts: list[dict] = []
+        while not self.at("EOF"):
+            stmt = self.parse_stmt()
+            if len(stmt) > 0:
+                stmts.append(stmt)
+        return {"stmts": stmts}
+
+    def parse_stmt(self) -> dict:
+        """Parse one statement; return AST node dict (empty dict when skipped)."""
+        # Skip semicolons.
+        if self.at("SEMI"):
+            self.advance()
+            return {}
+
+        # Function definition.
+        if self.at_kw("def"):
+            return self.parse_funcdef()
+
+        # Assignment or expression.
+        return self.parse_assign_or_expr()
+
+    def parse_funcdef(self) -> dict:
+        """Parse `def name(params): body`; return FuncDef dict."""
+        self.advance()  # consume 'def'
+        name_tok = self.advance()
+        name = name_tok.value if name_tok.kind == "IDENT" else ""
+        self.eat("LPAREN")
+        params: list[str] = []
+        while not self.at("RPAREN") and not self.at("EOF"):
+            pt = self.advance()
+            if pt.kind == "IDENT":
+                params.append(pt.value)
+        self.eat("RPAREN")
+        # Optional return annotation.
+        if self.at("ARROW"):
+            self.advance()
+            # Skip annotation tokens.
+            while not self.at("COLON") and not self.at("EOF"):
+                self.advance()
+        self.eat("COLON")
+        body = self.parse_simple_body()
+        return {"kind": "FuncDef", "name": name, "params": params, "body": body}
+
+    def parse_simple_body(self) -> list[dict]:
+        """Parse a minimal inline function body (return statement only)."""
+        body: list[dict] = []
+        t = self.peek()
+        while not self.at("EOF") and not self.at_kw("def") and not self.at_kw("class"):
+            if self.at_kw("return"):
+                self.advance()
+                val = self.parse_expr()
+                body.append({"kind": "Return", "value": val})
+                break
+            self.advance()
+            t = self.peek()
+        return body
+
+    def parse_assign_or_expr(self) -> dict:
+        """Parse assignment, annotated assignment, or bare expression."""
+        lhs = self.parse_expr()
+
+        # Simple assignment: lhs = rhs
+        if self.at("ASSIGN"):
+            self.advance()
+            rhs = self.parse_expr()
+            name = lhs["name"]
+            return {"kind": "Assign", "target": name, "value": rhs}
+
+        # Annotated assignment: lhs: annotation [= rhs]
+        if self.at("COLON"):
+            self.advance()
+            ann_tok = self.advance()
+            ann = ann_tok.value if ann_tok.kind == "IDENT" else ""
+            value: dict = {}
+            if self.at("ASSIGN"):
+                self.advance()
+                value = self.parse_expr()
+            name = lhs["name"]
+            return {"kind": "AnnAssign", "target": name, "annotation": ann, "value": value}
+
+        return {"kind": "Expr", "value": lhs}
+
+    def parse_expr(self) -> dict:
+        """Parse an expression (arithmetic precedence)."""
+        return self.parse_add_expr()
+
+    def parse_add_expr(self) -> dict:
+        """Parse addition and subtraction."""
+        left = self.parse_mul_expr()
+        while self.at("PLUS") or self.at("MINUS"):
+            op = self.advance().value
+            right = self.parse_mul_expr()
+            left = {"kind": "BinOp", "op": op, "left": left, "right": right}
+        return left
+
+    def parse_mul_expr(self) -> dict:
+        """Parse multiplication and division."""
+        left = self.parse_primary()
+        while self.at("STAR") or self.at("SLASH") or self.at("PERCENT"):
+            op = self.advance().value
+            right = self.parse_primary()
+            left = {"kind": "BinOp", "op": op, "left": left, "right": right}
+        return left
+
+    def parse_primary(self) -> dict:
+        """Parse a primary expression: literal, identifier, call, or parenthesised."""
+        t = self.peek()
+
+        if t.kind == "INT":
+            self.advance()
+            return {"kind": "Int", "value": t.value}
+
+        if t.kind == "STR":
+            self.advance()
+            return {"kind": "Str", "value": t.value}
+
+        if t.kind == "IDENT":
+            self.advance()
+            # Function call?
+            if self.at("LPAREN"):
+                self.advance()
+                args: list[dict] = []
+                while not self.at("RPAREN") and not self.at("EOF"):
+                    if self.at("COMMA"):
+                        self.advance()
+                        continue
+                    args.append(self.parse_expr())
+                self.eat("RPAREN")
+                return {"kind": "Call", "func": t.value, "args": args}
+            return {"kind": "Ident", "name": t.value}
+
+        if t.kind == "KEYWORD":
+            self.advance()
+            if t.value == "True":
+                return {"kind": "Bool", "value": "True"}
+            if t.value == "False":
+                return {"kind": "Bool", "value": "False"}
+            if t.value == "None":
+                return {"kind": "None_"}
+
+        if t.kind == "LPAREN":
+            self.advance()
+            inner = self.parse_expr()
+            self.eat("RPAREN")
+            return inner
+
+        # Unknown: advance and return error node.
+        self.advance()
+        return {"kind": "Error", "text": t.value}
+
+# ---------------------------------------------------------------------------
+# Stage 2 — TypeChecker
+# ---------------------------------------------------------------------------
+
+class TypeChecker:
+    """Minimal type checker: detects annotated-assignment type mismatches.
+
+    Returns a dict with 'stmts', 'errors', and 'scope'.
+    Errors are dicts with 'code' and 'message' fields (codes: E0002).
+    """
+
+    def check(self, ast: dict) -> dict:
+        """Type-check the AST; return typed AST dict with errors list."""
+        stmts: list[dict] = ast["stmts"]
+        errors: list[dict] = []
+        scope: dict = {}
+        i = 0
+        while i < len(stmts):
+            self.check_stmt(stmts[i], scope, errors)
+            i += 1
+        return {"stmts": stmts, "errors": errors, "scope": scope}
+
+    def check_stmt(self, stmt: dict, scope: dict, errors: list[dict]) -> None:
+        """Check one statement and update scope."""
+        if len(stmt) == 0:
+            return
+        kind = stmt["kind"]
+
+        if kind == "Assign":
+            value: dict = stmt["value"]
+            vtype = self.expr_type(value, scope)
+            target = stmt["target"]
+            if target != "":
+                scope[target] = vtype
+
+        elif kind == "AnnAssign":
+            ann = stmt["annotation"]
+            ann_value: dict = stmt["value"]
+            if len(ann_value) > 0 and ann != "":
+                vtype = self.expr_type(ann_value, scope)
+                if vtype != "" and vtype != "unknown" and ann != vtype:
+                    errors.append({
+                        "code": "E0002",
+                        "message": "type mismatch: expected " + ann + ", got " + vtype,
+                    })
+            target = stmt["target"]
+            if target != "":
+                if ann != "":
+                    scope[target] = ann
+                else:
+                    scope[target] = "unknown"
+
+        elif kind == "Expr":
+            expr_value: dict = stmt["value"]
+            self.expr_type(expr_value, scope)
+
+        elif kind == "FuncDef":
+            name = stmt["name"]
+            if name != "":
+                scope[name] = "func"
+
+    def expr_type(self, expr: dict, scope: dict) -> str:
+        """Return a type name string for expr; 'unknown' when unresolvable."""
+        if len(expr) == 0:
+            return "unknown"
+        kind = expr["kind"]
+        if kind == "Int":
+            return "int"
+        if kind == "Str":
+            return "str"
+        if kind == "Bool":
+            return "bool"
+        if kind == "None_":
+            return "none"
+        if kind == "BinOp":
+            return "int"
+        if kind == "Ident":
+            name = expr["name"]
+            if name in scope:
+                return scope[name]
+            return "unknown"
+        if kind == "Call":
+            return "unknown"
+        return "unknown"
+
+# ---------------------------------------------------------------------------
+# Stage 3 — MirLowerer
+# ---------------------------------------------------------------------------
+
+class MirLowerer:
+    """Lowers the typed AST to a minimal MIR (Mid-level IR).
+
+    MIR is represented as a dict with 'blocks' (list of basic blocks) and
+    'imports' (list of external function names called by the program).
+    Each basic block has a 'name' and an 'instrs' list of instruction strings.
+    """
+
+    def lower(self, typed_ast: dict) -> dict:
+        """Lower typed AST to MIR; return {'blocks': [...], 'imports': [...]}."""
+        stmts: list[dict] = typed_ast["stmts"]
+        instrs: list[str] = []
+        imports: list[str] = []
+        i = 0
+        while i < len(stmts):
+            self.lower_stmt(stmts[i], instrs, imports)
+            i += 1
+        return {"blocks": [{"name": "entry", "instrs": instrs}], "imports": imports}
+
+    def lower_stmt(self, stmt: dict, instrs: list[str], imports: list[str]) -> None:
+        """Append MIR instructions for one statement."""
+        if len(stmt) == 0:
+            return
+        kind = stmt["kind"]
+
+        if kind == "Assign":
+            value: dict = stmt["value"]
+            lowered = self.lower_expr(value, imports)
+            for instr in lowered:
+                instrs.append(instr)
+            target = stmt["target"]
+            instrs.append("store " + target)
+
+        elif kind == "AnnAssign":
+            ann_value: dict = stmt["value"]
+            if len(ann_value) > 0:
+                ann_lowered = self.lower_expr(ann_value, imports)
+                for instr in ann_lowered:
+                    instrs.append(instr)
+                ann_target = stmt["target"]
+                instrs.append("store " + ann_target)
+
+        elif kind == "Expr":
+            expr_value: dict = stmt["value"]
+            expr_lowered = self.lower_expr(expr_value, imports)
+            for instr in expr_lowered:
+                instrs.append(instr)
+
+        elif kind == "Return":
+            ret_val: dict = stmt["value"]
+            if len(ret_val) > 0:
+                ret_lowered = self.lower_expr(ret_val, imports)
+                for instr in ret_lowered:
+                    instrs.append(instr)
+            instrs.append("return")
+
+        elif kind == "FuncDef":
+            name = stmt["name"]
+            func_params: list[str] = stmt["params"]
+            param_str = name
+            k = 0
+            while k < len(func_params):
+                param_str = param_str + " " + func_params[k]
+                k += 1
+            instrs.append("func_begin " + param_str)
+            body: list[dict] = stmt["body"]
+            j = 0
+            while j < len(body):
+                self.lower_stmt(body[j], instrs, imports)
+                j += 1
+            instrs.append("func_end " + name)
+
+    def lower_expr(self, expr: dict, imports: list[str]) -> list[str]:
+        """Return list of MIR instruction strings for one expression."""
+        empty: list[str] = []
+        if len(expr) == 0:
+            return empty
+        kind = expr["kind"]
+
+        if kind == "Int":
+            return ["iconst " + expr["value"]]
+
+        if kind == "Str":
+            return ["sconst " + expr["value"]]
+
+        if kind == "Bool":
+            return ["bconst " + expr["value"]]
+
+        if kind == "BinOp":
+            op = expr["op"]
+            left_expr: dict = expr["left"]
+            right_expr: dict = expr["right"]
+            result: list[str] = []
+            left_lowered = self.lower_expr(left_expr, imports)
+            for instr in left_lowered:
+                result.append(instr)
+            right_lowered = self.lower_expr(right_expr, imports)
+            for instr in right_lowered:
+                result.append(instr)
+            if op == "+":
+                result.append("iadd")
+            elif op == "-":
+                result.append("isub")
+            elif op == "*":
+                result.append("imul")
+            elif op == "/":
+                result.append("idiv")
+            else:
+                result.append("iop " + op)
+            return result
+
+        if kind == "Ident":
+            return ["load " + expr["name"]]
+
+        if kind == "Call":
+            func = expr["func"]
+            if func != "" and not (func in imports):
+                imports.append(func)
+            args: list[dict] = expr["args"]
+            call_result: list[str] = []
+            j = 0
+            while j < len(args):
+                arg_lowered = self.lower_expr(args[j], imports)
+                for instr in arg_lowered:
+                    call_result.append(instr)
+                j += 1
+            if func != "":
+                call_result.append("call " + func)
+            return call_result
+
+        return empty
+
+# ---------------------------------------------------------------------------
+# Stage 4 — Codegen
+# ---------------------------------------------------------------------------
+
+class Codegen:
+    """Converts MIR to a Cranelift IR JSON string.
+
+    The output format is:
+        {"functions": [{"name": "main", "blocks": [...]}], "imports": [...]}
+
+    Each block contains an "instrs" list of instruction strings.
+    Returns a string (pre-serialised JSON) rather than a dict to avoid
+    requiring a generic JSON serialiser in the pipeline.
+    """
+
+    def join_parts(self, parts: list[str], sep: str) -> str:
+        """Join list of strings with sep."""
+        result = ""
+        i = 0
+        n = len(parts)
+        while i < n:
+            if i > 0:
+                result = result + sep
+            result = result + parts[i]
+            i += 1
+        return result
+
+    def emit(self, mir: dict) -> str:
+        """Emit Cranelift IR JSON string from MIR dict."""
+        blocks: list[dict] = mir["blocks"]
+        imports_list: list[str] = mir["imports"]
+
+        # Serialise each block.
+        block_parts: list[str] = []
+        i = 0
+        while i < len(blocks):
+            block = blocks[i]
+            instrs: list[str] = block["instrs"]
+            bname = block["name"]
+            instr_parts: list[str] = []
+            j = 0
+            while j < len(instrs):
+                instr_parts.append('"' + instrs[j] + '"')
+                j += 1
+            instrs_json = "[" + self.join_parts(instr_parts, ", ") + "]"
+            block_json = '{"name": "' + bname + '", "instrs": ' + instrs_json + "}"
+            block_parts.append(block_json)
+            i += 1
+
+        blocks_json = "[" + self.join_parts(block_parts, ", ") + "]"
+        func_json = '{"name": "main", "blocks": ' + blocks_json + "}"
+        funcs_json = "[" + func_json + "]"
+
+        import_parts: list[str] = []
+        i = 0
+        while i < len(imports_list):
+            import_parts.append('"' + imports_list[i] + '"')
+            i += 1
+        imports_json = "[" + self.join_parts(import_parts, ", ") + "]"
+
+        return '{"functions": ' + funcs_json + ', "imports": ' + imports_json + "}"
+
+# ---------------------------------------------------------------------------
+# CompileResult — typed return value for Pipeline.compile()
+# ---------------------------------------------------------------------------
+
+class CompileResult:
+    """Result of Pipeline.compile(): cranelift_ir is the IR JSON (empty on error),
+    error is the error message (empty on success)."""
+
+    cranelift_ir: str
+    error: str
+
+    def __init__(self, cranelift_ir: str, error: str) -> None:
+        self.cranelift_ir = cranelift_ir
+        self.error = error
+
+# ---------------------------------------------------------------------------
+# Pipeline — chains all five stages
+# ---------------------------------------------------------------------------
+
+class Pipeline:
+    """Meta-compiler: chains Lexer → Parser → TypeChecker → MirLowerer → Codegen.
+
+    compile(source) returns a CompileResult with cranelift_ir and error fields.
+    """
+
+    def compile(self, source: str) -> CompileResult:
+        """Compile source code through all five stages."""
+        # Stage 0: Lexer
+        lexer = Lexer()
+        tokens = lexer.tokenize(source)
+
+        # Stage 1: Parser
+        parser = Parser()
+        ast = parser.parse(tokens)
+
+        # Stage 2: TypeChecker
+        tc = TypeChecker()
+        typed = tc.check(ast)
+        errors = typed["errors"]
+        if len(errors) > 0:
+            first = errors[0]
+            msg = first["message"]
+            return CompileResult("", msg)
+
+        # Stage 3: MirLowerer
+        mir_lower = MirLowerer()
+        mir = mir_lower.lower(typed)
+
+        # Stage 4: Codegen
+        codegen = Codegen()
+        ir = codegen.emit(mir)
+
+        return CompileResult(ir, "")
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+def escape_str(s: str) -> str:
+    """Escape a string for embedding in a JSON string literal."""
+    out = ""
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == '"':
+            out = out + '\\"'
+        elif c == "\\":
+            out = out + "\\\\"
+        elif c == "\n":
+            out = out + "\\n"
+        elif c == "\r":
+            out = out + "\\r"
+        elif c == "\t":
+            out = out + "\\t"
+        else:
+            out = out + c
+        i += 1
+    return out
+
+
+def format_result(result: CompileResult) -> str:
+    """Serialise Pipeline.compile() result to a JSON string."""
+    err = result.error
+    ir = result.cranelift_ir
+
+    if err != "":
+        return '{"cranelift_ir": null, "error": "' + escape_str(err) + '"}'
+    if ir == "":
+        return '{"cranelift_ir": null, "error": null}'
+    # ir is already a JSON string from Codegen.emit().
+    return '{"cranelift_ir": ' + ir + ', "error": null}'
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    """Read source from stdin or argv[1], run the pipeline, print JSON."""
+    args = sys.argv
+    if len(args) >= 2:
+        source = args[1]
+    else:
+        source = sys.stdin.read()
+
+    pipeline = Pipeline()
+    result = pipeline.compile(source)
+    print(format_result(result))
+
+
+main()

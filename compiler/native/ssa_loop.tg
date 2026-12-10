@@ -1,0 +1,755 @@
+# compiler/native/ssa_loop.tg
+#
+# Loop passes of the SSA back end (ONO-0441).
+#
+# 1. ssa_lower_lists: `list_get` / `list_set` are taken apart so that the
+#    passes can treat the pieces separately:
+#
+#        len  = load xs [8]            the length
+#        ix   = idx_fix idx, len       a negative index counts from the end
+#        bound_chk ix, len             the run-time error "index out of range"
+#        data = load xs [24]           the element store
+#        v    = loadx data, ix         (or: storex data, ix, value)
+#
+#    Same order of events as the inline code of milestone 1 (the length is
+#    read first, so a list that is None faults at the same place).
+#
+# 2. ssa_licm (`--ssa-no-licm`): loop-invariant code motion into the block that
+#    jumps into the loop from outside (it must be the only one). Four classes:
+#      - operations that cannot trap or fault (bit operations, arithmetic
+#        proven not to overflow, constants above 32 bits, `idx_fix`, `mulhi`)
+#        move from anywhere in the loop;
+#      - reads (`gload`, `load`) move only when nothing in the loop may write
+#        what they read (no `store`, no `gstore`, no call, no instruction this
+#        file does not know; writes of list elements do not disturb them);
+#      - an instruction that may trap (a checked operation, a division, a
+#        check) moves only from the head of the loop's first block, and only
+#        while every instruction in front of it moved too or is pure: the
+#        first block of a loop runs whenever the loop is entered, so the
+#        instruction would have run anyway, before any effect of the loop,
+#        and the traps keep their order (ADR-0021, decision 5);
+#      - a `load` (a read through a pointer) must find its pointer good where
+#        it lands. It moves from the head of the first block as long as
+#        nothing stays in front of it that could stop the program or write:
+#        a `null_chk`, a call, a store, a check of a number (an overflow
+#        test, `bound_chk`), an unknown instruction. (ONO-0466: a check of a
+#        number holds a read back too: a list field that is never assigned
+#        is None, so the read may fault, and it must not fault before a trap
+#        the loop would have reached first.) A `load` through a pointer that an
+#        already moved `load` has read through is good anywhere in the loop.
+#    A constant of the loop that a moved instruction uses is made again in
+#    front of the loop. Compares stay where they are (they are fused into
+#    their branch). The pass runs a second time after the range analysis has
+#    removed checks: what stood behind them is no longer held back.
+#
+# 3. ssa_version (`--ssa-no-version`): see the second half of this file.
+#
+# Nothing runs at import time. Top-level names start with `ssa_` / `Ssa`.
+
+from ssa_ir import SSA_WADD64, SSA_WMUL64, SSA_LOAD_PACKED_FILE_LENGTH
+from ssa_ir import SsaFn
+from ssa_ir import SSA_NOP, SSA_CONST, SSA_GLOAD, SSA_PARAM
+from ssa_ir import SSA_ADD, SSA_SUB, SSA_MUL, SSA_AND, SSA_OR, SSA_XOR, SSA_DIV, SSA_MOD, SSA_SHL, SSA_SHR
+from ssa_ir import SSA_NEG, SSA_NOT, SSA_BNOT, SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE
+from ssa_ir import SSA_LOAD, SSA_LOADB, SSA_INSTOF, SSA_NULLCHK, SSA_LISTGET, SSA_LISTSET
+from ssa_ir import SSA_CHKU32, SSA_CHKSIGN, SSA_FNADDR, SSA_JUMP, SSA_BR, SSA_RET
+from ssa_ir import SSA_MULHI, SSA_BOUNDCHK, SSA_LOADX, SSA_STOREX, SSA_IDXFIX
+from ssa_ir import SSA_T_NONE, SSA_T_I64, SSA_T_BOOL, SSA_T_PTR
+from ssa_ir import SSA_B_LABEL, SSA_B_CONT, SSA_B_EDGE, ssa_new_block
+from ssa_cfg import SsaCfg, ssa_cfg_build, ssa_cfg_in_loop, ssa_new_ins, ssa_link_after, ssa_before_tail
+from ssa_cfg import ssa_clone_blocks, ssa_new_jump
+from ssa_opt import SsaOpt, ssa_opt_new, ssa_opt_rewrite, ssa_opt_pure
+from ssa_gvn import ssa_writes, SSA_W_NONE, SSA_W_ALL
+
+# ------------------------------------------------------------ list lowering
+
+SSA_LISTGET_PACKED_BYTE: int = 1
+
+def ssa_packed_file_lengths(f: SsaFn) -> list[int]:
+    """Reuse the length of a nonescaping byte payload from the read that
+    created it. Such an object's length cannot change."""
+    value_count: int = len(f.op)
+    lengths: list[int] = []
+    for op in f.op:
+        lengths.append(-1)
+    i: int = 0
+    while i < value_count:
+        if f.op[i] == SSA_LISTGET and f.imm[i] == SSA_LISTGET_PACKED_BYTE:
+            box: int = f.pool[f.arg_at[i]]
+            if lengths[box] < 0:
+                block: int = f.blk[box]
+                length: int = ssa_new_ins(f, block, SSA_LOAD, SSA_T_I64, 8, box, -1)
+                ssa_link_after(f, block, box, length)
+                f.aux[length] = SSA_LOAD_PACKED_FILE_LENGTH
+                lengths[box] = length
+        i += 1
+    rewrite: SsaOpt = ssa_opt_new(f)
+    i = 0
+    while i < value_count:
+        if f.op[i] == SSA_LOAD and f.imm[i] == 8:
+            known: int = lengths[f.pool[f.arg_at[i]]]
+            if known >= 0:
+                rewrite.repl[i] = known
+                f.op[i] = SSA_NOP
+        i += 1
+    ssa_opt_rewrite(f, rewrite)
+    return lengths
+
+def ssa_lower_lists(f: SsaFn, has_packed_reads: bool) -> bool:
+    """Lowers list accesses, sharing immutable lengths for packed file reads."""
+    did: bool = False
+    lengths: list[int] = []
+    if has_packed_reads:
+        lengths = ssa_packed_file_lengths(f)
+    bi: int = 0
+    while bi < len(f.order):
+        b: int = f.order[bi]
+        prev: int = -1
+        i: int = f.b_head[b]
+        while i >= 0:
+            op: int = f.op[i]
+            if op == SSA_LISTGET or op == SSA_LISTSET:
+                at: int = f.arg_at[i]
+                xs: int = f.pool[at]
+                idx: int = f.pool[at + 1]
+                length: int = -1
+                if op == SSA_LISTGET and f.imm[i] == SSA_LISTGET_PACKED_BYTE:
+                    length = lengths[xs]
+                else:
+                    length = ssa_new_ins(f, b, SSA_LOAD, SSA_T_I64, 8, xs, -1)
+                    ssa_link_after(f, b, prev, length)
+                    prev = length
+                ix: int = idx
+                if f.op[idx] != SSA_CONST or f.imm[idx] < 0:
+                    ix = ssa_new_ins(f, b, SSA_IDXFIX, SSA_T_I64, 0, idx, length)
+                    ssa_link_after(f, b, prev, ix)
+                    prev = ix
+                chk: int = ssa_new_ins(f, b, SSA_BOUNDCHK, SSA_T_NONE, 0, ix, length)
+                ssa_link_after(f, b, prev, chk)
+                prev = chk
+                f.pool[at + 1] = ix
+                if op == SSA_LISTGET and f.imm[i] == SSA_LISTGET_PACKED_BYTE:
+                    # Only the local file-read pass marks a checked byte load.
+                    f.op[i] = SSA_LOADB
+                    f.imm[i] = 16
+                    f.ty[i] = SSA_T_I64
+                else:
+                    data: int = ssa_new_ins(f, b, SSA_LOAD, SSA_T_PTR, 24, xs, -1)
+                    ssa_link_after(f, b, prev, data)
+                    prev = data
+                    f.pool[at] = data
+                    if op == SSA_LISTGET:
+                        f.op[i] = SSA_LOADX
+                    else:
+                        f.op[i] = SSA_STOREX
+                did = True
+            prev = i
+            i = f.nxt[i]
+        bi += 1
+    return did
+
+# --------------------------------------------------------------------- LICM
+
+SSA_MV_NO: int = 0
+SSA_MV_FREE: int = 1       # cannot trap or fault: from anywhere in the loop
+SSA_MV_READ: int = 2       # a read that cannot fault: from anywhere, when the loop writes nothing it may read
+SSA_MV_LOAD: int = 3       # a read through a pointer: as SSA_MV_TRAP, unless the pointer is known good
+SSA_MV_TRAP: int = 4       # may trap: only from the head of the first block
+
+def ssa_licm_class(f: SsaFn, i: int) -> int:
+    op: int = f.op[i]
+    if op == SSA_CONST:
+        if f.imm[i] < -2147483648 or f.imm[i] > 2147483647:
+            return SSA_MV_FREE
+        return SSA_MV_NO
+    if op == SSA_AND or op == SSA_OR or op == SSA_XOR or op == SSA_NOT or op == SSA_BNOT:
+        return SSA_MV_FREE
+    if op == SSA_WADD64 or op == SSA_WMUL64 or op == SSA_MULHI or op == SSA_IDXFIX or op == SSA_FNADDR:
+        return SSA_MV_FREE
+    if op == SSA_ADD or op == SSA_SUB or op == SSA_MUL or op == SSA_NEG:
+        if f.aux[i] == 1:
+            return SSA_MV_FREE
+        return SSA_MV_TRAP
+    if op == SSA_SHR:
+        cnt: int = f.pool[f.arg_at[i] + 1]
+        if f.op[cnt] == SSA_CONST and f.imm[cnt] >= 0:
+            return SSA_MV_FREE
+        return SSA_MV_TRAP
+    if op == SSA_SHL or op == SSA_DIV or op == SSA_MOD:
+        return SSA_MV_TRAP
+    if op == SSA_NULLCHK or op == SSA_BOUNDCHK or op == SSA_CHKU32 or op == SSA_CHKSIGN:
+        return SSA_MV_TRAP
+    if op == SSA_GLOAD:
+        return SSA_MV_READ
+    if op == SSA_LOAD:
+        return SSA_MV_LOAD
+    return SSA_MV_NO
+
+class SsaLicm:
+    inloop: list[int]
+    good: list[int]       # per value: stamp of the loop in whose preheader a load through it was placed
+    blocks: list[int]
+    stamp: int
+    moved: int
+
+    def __init__(self) -> None:
+        self.inloop = []
+        self.good = []
+        self.blocks = []
+        self.stamp = 0
+        self.moved = 0
+
+def ssa_loop_collect(f: SsaFn, c: SsaCfg, st: SsaLicm, h: int) -> int:
+    """Fills st.blocks with the blocks of the loop headed by `h` (in reverse
+    post-order, `h` first) and stamps them. Returns the block that jumps into
+    the loop from outside when there is exactly one, else -1."""
+    while len(st.blocks) > 0:
+        st.blocks.pop()
+    st.stamp += 1
+    r: int = c.rpo_ix[h]
+    n: int = len(c.rpo)
+    while r < n:
+        b: int = c.rpo[r]
+        if ssa_cfg_in_loop(c, b, h):
+            st.inloop[b] = st.stamp
+            st.blocks.append(b)
+        r += 1
+    pre: int = -1
+    count: int = 0
+    j: int = 0
+    while j < c.pr_n[h]:
+        p: int = c.prs[c.pr_at[h] + j]
+        if st.inloop[p] != st.stamp:
+            pre = p
+            count += 1
+        j += 1
+    if count != 1:
+        return -1
+    t: int = f.b_tail[pre]
+    if t < 0 or f.op[t] != SSA_JUMP:
+        return -1
+    return pre
+
+def ssa_loop_writes(f: SsaFn, st: SsaLicm) -> int:
+    """The strongest write (SSA_W_*) of any instruction in st.blocks."""
+    worst: int = SSA_W_NONE
+    k: int = 0
+    while k < len(st.blocks) and worst != SSA_W_ALL:
+        i: int = f.b_head[st.blocks[k]]
+        while i >= 0:
+            if f.op[i] != SSA_NOP:
+                w: int = ssa_writes(f, i)
+                if w > worst:
+                    worst = w
+            i = f.nxt[i]
+        k += 1
+    return worst
+
+def ssa_licm(f: SsaFn, c: SsaCfg) -> int:
+    """Runs the pass; returns the number of instructions moved."""
+    st: SsaLicm = SsaLicm()
+    k: int = 0
+    while k < c.nb:
+        st.inloop.append(0)
+        k += 1
+    k = 0
+    while k < len(f.op):
+        st.good.append(0)
+        k += 1
+    hi: int = 0
+    while hi < len(c.headers):
+        h: int = c.headers[hi]
+        pre: int = ssa_loop_collect(f, c, st, h)
+        if pre >= 0:
+            writes: int = ssa_loop_writes(f, st)
+            pprev: int = ssa_before_tail(f, pre)
+            bk: int = 0
+            while bk < len(st.blocks):
+                b: int = st.blocks[bk]
+                clean: bool = b == h
+                calm: bool = b == h
+                prev: int = -1
+                i: int = f.b_head[b]
+                while i >= 0:
+                    nx: int = f.nxt[i]
+                    move: bool = False
+                    cls: int = SSA_MV_NO
+                    if f.op[i] != SSA_NOP:
+                        cls = ssa_licm_class(f, i)
+                    if cls != SSA_MV_NO:
+                        inv: bool = True
+                        a: int = 0
+                        while a < f.arg_n[i]:
+                            v: int = f.pool[f.arg_at[i] + a]
+                            # (A constant of the loop is no obstacle: it is made again in front.)
+                            if st.inloop[f.blk[v]] == st.stamp and f.op[v] != SSA_CONST:
+                                inv = False
+                            a += 1
+                        if inv:
+                            if cls == SSA_MV_FREE:
+                                move = True
+                            elif cls == SSA_MV_READ:
+                                move = writes != SSA_W_ALL
+                            elif cls == SSA_MV_LOAD:
+                                if writes != SSA_W_ALL:
+                                    base: int = f.pool[f.arg_at[i]]
+                                    move = calm or (base < len(st.good) and st.good[base] == st.stamp)
+                                    if move and base < len(st.good):
+                                        st.good[base] = st.stamp
+                            else:
+                                move = clean
+                    if move:
+                        # Unlink from b, link in front of the jump of the preheader.
+                        if prev < 0:
+                            f.b_head[b] = nx
+                        else:
+                            f.nxt[prev] = nx
+                        a2: int = 0
+                        while a2 < f.arg_n[i]:
+                            v2: int = f.pool[f.arg_at[i] + a2]
+                            if f.op[v2] == SSA_CONST and st.inloop[f.blk[v2]] == st.stamp:
+                                c2: int = ssa_new_ins(f, pre, SSA_CONST, f.ty[v2], f.imm[v2], -1, -1)
+                                ssa_link_after(f, pre, pprev, c2)
+                                pprev = c2
+                                f.pool[f.arg_at[i] + a2] = c2
+                            a2 += 1
+                        ssa_link_after(f, pre, pprev, i)
+                        pprev = i
+                        st.moved += 1
+                    else:
+                        if f.op[i] != SSA_NOP and calm:
+                            # What stays in front of the next candidate: may it trap or write?
+                            # (A read that stays does neither: its checks are instructions
+                            # of their own, and those do end the clean part.)
+                            if not ssa_opt_pure(f, i):
+                                clean = False
+                                # ONO-0466: anything that stays and may trap or write ends the
+                                # part a read through a pointer may leave. (Before: a check of
+                                # a number did not, on the ground that a list is never None; a
+                                # list field that is never assigned is None, and the read moved
+                                # in front of the loop faulted before the loop's overflow trap.)
+                                calm = False
+                        prev = i
+                    i = nx
+                bk += 1
+        hi += 1
+    return st.moved
+
+# --------------------------------------------------------------- versioning
+#
+# ssa_version (`--ssa-no-version`). A bounds check `bound_chk i, len` inside a
+# loop cannot be moved in front of the loop: it would fire before the effects
+# of the iterations that come first, or fire in a run where the index is
+# never reached (ADR-0021, decision 5). Instead the loop is made twice. In
+# front of it a few compares test what would make the checks unnecessary:
+#
+#     i0 >= 0, i0 < n, n <= len              for an index i
+#     ... and p >= 0, p <= len, n <= len - p for an index p + i
+#
+# where i is a parameter of the loop's first block (a loop variable) with
+# first value i0, `i < n` is the compare that keeps the loop running, and
+# len, n and p are values from outside the loop. When all hold, the copy of
+# the loop is entered, otherwise the original. Nothing is removed here: the
+# copy is the same code, and ssa_range.tg, which runs next, proves the checks
+# of the copy away from the compares (and those of the original stay). A
+# failed compare costs nothing but the compares themselves: no trap is moved.
+#
+# Only innermost loops, of at most SSA_VER_INS instructions, at most
+# SSA_VER_LOOPS per function, and only when no value made in the loop is used
+# after it other than through block parameters (the copy would need new
+# parameters there).
+
+SSA_VER_INS: int = 120
+SSA_VER_LOOPS: int = 6
+SSA_VER_GUARDS: int = 3
+
+class SsaVer:
+    g_var: list[int]
+    g_inv: list[int]
+    g_n: list[int]
+    g_len: list[int]
+    skip: list[int]
+    inset: list[int]
+    set_blocks: list[int]
+
+    def __init__(self) -> None:
+        self.g_var = []
+        self.g_inv = []
+        self.g_n = []
+        self.g_len = []
+        self.skip = []
+        self.inset = []
+        self.set_blocks = []
+
+def ssa_ver_bound(f: SsaFn, c: SsaCfg, blk: int, v: int) -> int:
+    """The value n when block `blk` is entered only if v < n, else -1."""
+    if c.pr_n[blk] != 1:
+        return -1
+    t: int = f.b_tail[c.prs[c.pr_at[blk]]]
+    if f.op[t] != SSA_BR or f.imm[t] == f.aux[t]:
+        return -1
+    cond: int = f.pool[f.arg_at[t]]
+    op: int = f.op[cond]
+    if op < SSA_EQ or op > SSA_GE:
+        return -1
+    x: int = f.pool[f.arg_at[cond]]
+    y: int = f.pool[f.arg_at[cond] + 1]
+    holds: bool = f.imm[t] == blk
+    # v < n is: (v < n) taken, (n > v) taken, (v >= n) not taken, (n <= v) not taken.
+    if x == v and ((op == SSA_LT and holds) or (op == SSA_GE and not holds)):
+        return y
+    if y == v and ((op == SSA_GT and holds) or (op == SSA_LE and not holds)):
+        return x
+    return -1
+
+def ssa_ver_limit(f: SsaFn, c: SsaCfg, st: SsaLicm, h: int, var: int) -> int:
+    """The value n from outside the loop for which the loop variable `var`
+    (a parameter of the first block `h`) is below n in every iteration, as far
+    as the branches show, else -1."""
+    slot: int = f.imm[var]
+    n: int = -1
+    ok: bool = True
+    j: int = 0
+    while j < c.pr_n[h]:
+        p: int = c.prs[c.pr_at[h] + j]
+        if st.inloop[p] == st.stamp:
+            a: int = f.pool[f.arg_at[f.b_tail[p]] + slot]
+            m: int = ssa_ver_bound(f, c, p, a)
+            if m < 0 or (n >= 0 and m != n):
+                ok = False
+            n = m
+        j += 1
+    if not ok or n < 0:
+        # A loop that tests at the top: the branch of the first block.
+        n = -1
+        s: int = c.s0[h]
+        if s >= 0 and st.inloop[s] != st.stamp:
+            s = c.s1[h]
+        if s >= 0 and st.inloop[s] == st.stamp:
+            n = ssa_ver_bound(f, c, s, var)
+    if n < 0 or st.inloop[f.blk[n]] == st.stamp:
+        return -1
+    return n
+
+def ssa_ver_candidates(f: SsaFn, c: SsaCfg, st: SsaLicm, vs: SsaVer, h: int) -> None:
+    """Fills the guard lists of `vs` from the bounds checks of the loop."""
+    while len(vs.g_var) > 0:
+        vs.g_var.pop()
+        vs.g_inv.pop()
+        vs.g_n.pop()
+        vs.g_len.pop()
+    k: int = 0
+    while k < len(st.blocks):
+        i: int = f.b_head[st.blocks[k]]
+        while i >= 0:
+            if f.op[i] == SSA_BOUNDCHK and len(vs.g_var) < SSA_VER_GUARDS:
+                ix: int = f.pool[f.arg_at[i]]
+                length: int = f.pool[f.arg_at[i] + 1]
+                if f.op[ix] == SSA_IDXFIX:
+                    ix = f.pool[f.arg_at[ix]]
+                var: int = -1
+                inv: int = -1
+                if f.op[ix] == SSA_PARAM and f.blk[ix] == h:
+                    var = ix
+                elif f.op[ix] == SSA_ADD:
+                    p: int = f.pool[f.arg_at[ix]]
+                    q: int = f.pool[f.arg_at[ix] + 1]
+                    if f.op[p] == SSA_PARAM and f.blk[p] == h and st.inloop[f.blk[q]] != st.stamp:
+                        var = p
+                        inv = q
+                    elif f.op[q] == SSA_PARAM and f.blk[q] == h and st.inloop[f.blk[p]] != st.stamp:
+                        var = q
+                        inv = p
+                if var >= 0 and st.inloop[f.blk[length]] != st.stamp:
+                    n: int = ssa_ver_limit(f, c, st, h, var)
+                    if n >= 0:
+                        seen: bool = False
+                        g: int = 0
+                        while g < len(vs.g_var):
+                            if vs.g_var[g] == var and vs.g_inv[g] == inv and vs.g_n[g] == n and vs.g_len[g] == length:
+                                seen = True
+                            g += 1
+                        if not seen:
+                            vs.g_var.append(var)
+                            vs.g_inv.append(inv)
+                            vs.g_n.append(n)
+                            vs.g_len.append(length)
+            i = f.nxt[i]
+        k += 1
+
+def ssa_ver_set(f: SsaFn, c: SsaCfg, st: SsaLicm, vs: SsaVer) -> bool:
+    """vs.set_blocks / vs.inset: the loop and the blocks that hang below its
+    branches without a label of their own. False when the set is too large or
+    a value made in it is used outside it."""
+    while len(vs.set_blocks) > 0:
+        vs.set_blocks.pop()
+    while len(vs.inset) < len(f.b_head):
+        vs.inset.append(0)
+    k: int = 0
+    while k < len(vs.inset):
+        vs.inset[k] = 0
+        k += 1
+    k = 0
+    while k < len(st.blocks):
+        vs.inset[st.blocks[k]] = 1
+        vs.set_blocks.append(st.blocks[k])
+        k += 1
+    count: int = 0
+    k = 0
+    while k < len(vs.set_blocks):
+        b: int = vs.set_blocks[k]
+        i: int = f.b_head[b]
+        while i >= 0:
+            if f.op[i] != SSA_NOP:
+                count += 1
+            i = f.nxt[i]
+        t: int = f.b_tail[b]
+        if f.op[t] == SSA_BR:
+            turn: int = 0
+            while turn < 2:
+                s: int = f.imm[t]
+                if turn == 1:
+                    s = f.aux[t]
+                if vs.inset[s] == 0:
+                    if f.b_kind[s] == SSA_B_LABEL or c.pr_n[s] != 1:
+                        return False
+                    vs.inset[s] = 1
+                    vs.set_blocks.append(s)
+                turn += 1
+        elif f.op[t] == SSA_JUMP:
+            s2: int = f.imm[t]
+            if vs.inset[s2] == 0 and f.b_kind[s2] != SSA_B_LABEL and c.pr_n[s2] == 1:
+                vs.inset[s2] = 1
+                vs.set_blocks.append(s2)
+        k += 1
+    if count > SSA_VER_INS:
+        return False
+    # No value of the set may be used outside it.
+    bi: int = 0
+    while bi < len(f.order):
+        b2: int = f.order[bi]
+        if vs.inset[b2] == 0:
+            i2: int = f.b_head[b2]
+            while i2 >= 0:
+                op: int = f.op[i2]
+                if op != SSA_NOP:
+                    a: int = 0
+                    while a < f.arg_n[i2]:
+                        v: int = f.pool[f.arg_at[i2] + a]
+                        if vs.inset[f.blk[v]] != 0:
+                            live: bool = True
+                            if op == SSA_JUMP:
+                                # The argument of a removed parameter is not a use.
+                                live = a < f.b_np[f.imm[i2]] and f.bparams[f.b_pat[f.imm[i2]] + a] >= 0
+                            if live:
+                                return False
+                        a += 1
+                i2 = f.nxt[i2]
+        bi += 1
+    return True
+
+class SsaVerChain:
+    """The block the next guard compare goes into."""
+
+    cur: int
+    first: bool
+    jump: int
+    made: list[int]
+
+    def __init__(self) -> None:
+        self.cur = 0
+        self.first = True
+        self.jump = 0
+        self.made = []
+
+def ssa_ver_put(f: SsaFn, ch: SsaVerChain, i: int) -> None:
+    """Links `i` at the end of the current guard block (in the preheader: in
+    front of its jump)."""
+    if ch.first:
+        ssa_link_after(f, ch.cur, ssa_before_tail(f, ch.cur), i)
+    else:
+        ssa_link_after(f, ch.cur, f.b_tail[ch.cur], i)
+
+def ssa_ver_test(f: SsaFn, ch: SsaVerChain, pre_jump: int, h: int, op: int, x: int, y: int) -> None:
+    """Adds the guard `x op y`: when it fails, the original loop `h` is entered
+    with the arguments of `pre_jump`."""
+    b: int = ch.cur
+    cmp: int = ssa_new_ins(f, b, op, SSA_T_BOOL, 0, x, y)
+    yes: int = ssa_new_block(f, SSA_B_CONT, 0)
+    no: int = ssa_new_block(f, SSA_B_EDGE, 0)
+    ch.made.append(no)
+    ch.made.append(yes)
+    ssa_new_jump(f, no, h, pre_jump)
+    if ch.first:
+        # The jump of the preheader itself becomes the first branch.
+        own: int = ch.jump
+        ssa_link_after(f, b, ssa_before_tail(f, b), cmp)
+        f.op[own] = SSA_BR
+        f.arg_at[own] = len(f.pool)
+        f.pool.append(cmp)
+        f.arg_n[own] = 1
+        f.imm[own] = yes
+        f.aux[own] = no
+        ch.first = False
+    else:
+        ssa_link_after(f, b, f.b_tail[b], cmp)
+        br: int = ssa_new_ins(f, b, SSA_BR, SSA_T_NONE, yes, cmp, -1)
+        f.aux[br] = no
+        ssa_link_after(f, b, cmp, br)
+    ch.cur = yes
+
+def ssa_version_loop(f: SsaFn, c: SsaCfg, st: SsaLicm, vs: SsaVer, h: int, pre: int, cold: list[int]) -> bool:
+    """Makes the guarded copy of the loop `h` (see above). False when the loop
+    is left alone."""
+    ssa_ver_candidates(f, c, st, vs, h)
+    if len(vs.g_var) == 0:
+        return False
+    if not ssa_ver_set(f, c, st, vs):
+        return False
+    pre_jump: int = f.b_tail[pre]
+    # The copy.
+    vmap: list[int] = []
+    bmap: list[int] = []
+    k: int = 0
+    while k < len(f.op):
+        vmap.append(-1)
+        k += 1
+    k = 0
+    while k < len(f.b_head):
+        bmap.append(-1)
+        k += 1
+    blocks: list[int] = []
+    k = 0
+    while k < len(f.order):
+        if vs.inset[f.order[k]] != 0:
+            blocks.append(f.order[k])
+        k += 1
+    if len(blocks) != len(vs.set_blocks):
+        return False
+    # The arguments of the entry, kept before the jump is turned into a branch.
+    entry_args: int = ssa_new_ins(f, pre, SSA_JUMP, SSA_T_NONE, h, -1, -1)
+    f.arg_at[entry_args] = len(f.pool)
+    f.arg_n[entry_args] = f.arg_n[pre_jump]
+    k = 0
+    while k < f.arg_n[pre_jump]:
+        f.pool.append(f.pool[f.arg_at[pre_jump] + k])
+        k += 1
+    ssa_clone_blocks(f, f, blocks, vmap, bmap, False)
+    k = 0
+    while k < len(blocks):
+        f.b_label[bmap[blocks[k]]] = f.b_label[blocks[k]]
+        k += 1
+    # The guards.
+    ch: SsaVerChain = SsaVerChain()
+    ch.cur = pre
+    ch.jump = pre_jump
+    g: int = 0
+    while g < len(vs.g_var):
+        var: int = vs.g_var[g]
+        inv: int = vs.g_inv[g]
+        n: int = vs.g_n[g]
+        length: int = vs.g_len[g]
+        i0: int = f.pool[f.arg_at[entry_args] + f.imm[var]]
+        again: bool = False
+        e: int = 0
+        while e < g:
+            if vs.g_var[e] == var and vs.g_n[e] == n:
+                again = True
+            e += 1
+        if not again:
+            if f.op[i0] != SSA_CONST or f.imm[i0] < 0:
+                zero: int = ssa_new_ins(f, ch.cur, SSA_CONST, SSA_T_I64, 0, -1, -1)
+                ssa_ver_put(f, ch, zero)
+                ssa_ver_test(f, ch, entry_args, h, SSA_GE, i0, zero)
+            ssa_ver_test(f, ch, entry_args, h, SSA_LT, i0, n)
+        if inv < 0:
+            ssa_ver_test(f, ch, entry_args, h, SSA_LE, n, length)
+        else:
+            zero2: int = ssa_new_ins(f, ch.cur, SSA_CONST, SSA_T_I64, 0, -1, -1)
+            ssa_ver_put(f, ch, zero2)
+            ssa_ver_test(f, ch, entry_args, h, SSA_GE, inv, zero2)
+            ssa_ver_test(f, ch, entry_args, h, SSA_LE, inv, length)
+            room: int = ssa_new_ins(f, ch.cur, SSA_SUB, SSA_T_I64, 0, length, inv)
+            f.aux[room] = 1
+            ssa_ver_put(f, ch, room)
+            ssa_ver_test(f, ch, entry_args, h, SSA_LE, n, room)
+        g += 1
+    ssa_new_jump(f, ch.cur, bmap[h], entry_args)
+    f.op[entry_args] = SSA_NOP
+    # Layout: the guard blocks after the preheader, the copy after the original.
+    last: int = blocks[len(blocks) - 1]
+    order: list[int] = []
+    k = 0
+    while k < len(f.order):
+        b: int = f.order[k]
+        order.append(b)
+        if b == pre:
+            m: int = 0
+            while m < len(ch.made):
+                order.append(ch.made[m])
+                m += 1
+        if b == last:
+            m2: int = 0
+            while m2 < len(blocks):
+                order.append(bmap[blocks[m2]])
+                m2 += 1
+        k += 1
+    while len(f.order) > 0:
+        f.order.pop()
+    k = 0
+    while k < len(order):
+        f.order.append(order[k])
+        k += 1
+    vs.skip.append(h)
+    vs.skip.append(bmap[h])
+    # The original is the copy for the rare case now.
+    k = 0
+    while k < len(blocks):
+        cold.append(blocks[k])
+        k += 1
+    return True
+
+def ssa_version(f: SsaFn, cold: list[int]) -> int:
+    """Runs the pass; returns the number of loops that were given a copy. The
+    block graph is rebuilt after every copy. `cold` receives the blocks of the
+    originals (entered only when a guard fails)."""
+    vs: SsaVer = SsaVer()
+    done: int = 0
+    again: bool = True
+    while again and done < SSA_VER_LOOPS:
+        again = False
+        c: SsaCfg = SsaCfg()
+        ssa_cfg_build(f, c)
+        st: SsaLicm = SsaLicm()
+        k: int = 0
+        while k < c.nb:
+            st.inloop.append(0)
+            k += 1
+        inner: list[int] = []
+        k = 0
+        while k < c.nb:
+            inner.append(0)
+            k += 1
+        k = 0
+        while k < len(c.headers):
+            if c.loop_up[c.headers[k]] >= 0:
+                inner[c.loop_up[c.headers[k]]] = 1
+            k += 1
+        hi: int = 0
+        while hi < len(c.headers) and not again:
+            h: int = c.headers[hi]
+            skipped: bool = inner[h] != 0
+            k = 0
+            while k < len(vs.skip):
+                if vs.skip[k] == h:
+                    skipped = True
+                k += 1
+            if not skipped:
+                pre: int = ssa_loop_collect(f, c, st, h)
+                if pre >= 0 and ssa_version_loop(f, c, st, vs, h, pre, cold):
+                    done += 1
+                    again = True
+                else:
+                    vs.skip.append(h)
+            hi += 1
+    return done
