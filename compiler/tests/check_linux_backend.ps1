@@ -7,7 +7,8 @@
 #   2. builds the same program for Windows x64 and runs the exe,
 # and requires both outputs to equal the expected file (the Windows output
 # when the file was recorded). A missing optional linux_gap_<name>.args.txt
-# is not read; a linux_gap_<name>.exit.txt holds an expected exit code.
+# is not read; a linux_gap_<name>.exit.txt holds an expected exit code; a
+# linux_gap_<name>.linux-only marker skips the Windows run (libc.so.6 programs).
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File check_linux_backend.ps1 -Compiler <daomai.exe> [-Only a,b]
 #
@@ -58,7 +59,8 @@ foreach ($exp in (Get-ChildItem (Join-Path $tests "linux_gap_*.expected.txt") | 
     Write-Host "$status $name (linux, exit $code)"
     if ($status -eq "FAIL") { Set-Content -Encoding ascii (Join-Path $scratch "$name.linux.out") $got }
 
-    if (-not $NoWindows) {
+    $linuxOnly = Test-Path (Join-Path $tests "$name.linux-only")
+    if (-not $NoWindows -and -not $linuxOnly) {
         $exe = Join-Path $scratch "$name.exe"
         Remove-Item $exe -ErrorAction SilentlyContinue
         & $Compiler build $src -o $exe *> $null
