@@ -95,7 +95,7 @@ try {
     }
     [IO.File]::WriteAllText((Join-Path $scratch "wasm.job"), $job)
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $driverLog = & $Tigr run (Join-Path $testsDir "wasm_driver.tg") | Out-String
+    $driverLog = & $Tigr run --path $scratch --path (Join-Path $selfHosting "wasm") (Join-Path $testsDir "wasm_driver.tg") | Out-String
     Write-Host $driverLog.TrimEnd()
     Write-Host ("wasm back end: {0} program(s) compiled under tigr run in {1:N2} s" -f $names.Count, $sw.Elapsed.TotalSeconds)
     Write-Host ""
@@ -166,7 +166,7 @@ try {
         Write-Host ""
         Write-Host "self-host measurement: compiling the front end to wasm under the interpreter ..."
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        $selfLog = (& $Tigr run (Join-Path $testsDir "wasm_driver.tg") | Out-String).TrimEnd()
+        $selfLog = (& $Tigr run --path $scratch --path (Join-Path $selfHosting "wasm") (Join-Path $testsDir "wasm_driver.tg") | Out-String).TrimEnd()
         Write-Host $selfLog
         Write-Host ("self-host measurement: driver finished in {0:N0} s" -f $sw.Elapsed.TotalSeconds)
         $wasm = Join-Path $selfDir "frontend.wasm"
