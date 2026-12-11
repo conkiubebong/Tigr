@@ -64,10 +64,7 @@ def build_installer(makensis: Path, source: Path, work: Path, out: Path, version
     payload = work / "payload"
     shutil.copytree(out / f"tigr-v{version}-windows-x64", payload)
     shutil.copyfile(source / "compiler/packaging/windows/user-path.ps1", payload / "user-path.ps1")
-    notice = makensis.resolve().parent / "COPYING"
-    if not notice.is_file():
-        notice = makensis.resolve().parent.parent / "COPYING"
-    shutil.copyfile(notice, payload / "LICENSES" / "NSIS-COPYING.txt")
+    shutil.copyfile(source / "compiler/packaging/windows/NSIS-COPYING.txt", payload / "LICENSES" / "NSIS-COPYING.txt")
     files = [path for path in sorted(payload.rglob("*")) if path.is_file()]
     folders = sorted((path for path in payload.rglob("*") if path.is_dir()), key=lambda p: -len(p.parts))
 
