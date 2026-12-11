@@ -9,7 +9,7 @@
 // Prints `listening <port>` on stdout when it accepts connections. Every text or
 // binary message is sent back unchanged (`ECHO_PREFIX` in the environment is put in
 // front of text messages), a ping is answered with a pong, a close frame with a close
-// frame. SIGTERM / stdin end stops the server.
+// frame. Stop it with SIGTERM (or kill the process).
 
 import net from "node:net";
 import crypto from "node:crypto";
@@ -88,5 +88,3 @@ server.listen(Number(process.argv[2] || 0), "127.0.0.1", () => {
   process.stdout.write("listening " + server.address().port + "\n");
 });
 process.on("SIGTERM", () => process.exit(0));
-process.stdin.resume();
-process.stdin.on("end", () => process.exit(0));

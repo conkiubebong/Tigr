@@ -1,34 +1,30 @@
-// self_hosting/wasm/host/serve.mjs  (ONO-0408)
+// compiler/wasm/host/serve.mjs
 //
-// Minimal static file server for the browser demo (fetching a .wasm needs
-// http://, not file://). Serves <root> (default: the repository's
-// directory two levels above self_hosting) on 127.0.0.1:<port>.
-//   node serve.mjs [root] [port]
-// Only GET of files below root; .wasm is served as application/wasm.
+// A minimal static file server for trying the browser host: `node serve.mjs [root] [port]`
+// serves `root` (default: the repository folder above compiler/) on 127.0.0.1 and prints
+// `serving <root> on http://127.0.0.1:<port>/`. Port 0 (the default 8080) picks a free one.
+// Used by compiler/tests/wasm_browser_check.mjs with an explicit root.
 
-import { createServer } from "node:http";
+import http from "node:http";
 import { readFile } from "node:fs/promises";
-import { resolve, join, extname, sep } from "node:path";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const here = fileURLToPath(new URL(".", import.meta.url));
-const root = resolve(process.argv[2] || join(here, "..", "..", ".."));
-const port = Number(process.argv[3] || 8080);
-const types = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-  ".mjs": "text/javascript; charset=utf-8", ".wasm": "application/wasm", ".txt": "text/plain; charset=utf-8" };
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(process.argv[2] || path.join(here, "..", "..", ".."));
+const types = { ".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm", ".css": "text/css" };
 
-createServer(async (req, res) => {
-  const path = resolve(join(root, decodeURIComponent(new URL(req.url, "http://x").pathname)));
-  if (req.method !== "GET" || (path !== root && !path.startsWith(root + sep))) {
-    res.writeHead(403).end();
-    return;
-  }
+http.createServer(async (req, res) => {
+  const name = decodeURIComponent(new URL(req.url, "http://x").pathname);
+  const file = path.resolve(root, "." + name);
+  if (!file.startsWith(root)) { res.writeHead(403); res.end(); return; }
   try {
-    const body = await readFile(path);
-    res.writeHead(200, { "content-type": types[extname(path)] || "application/octet-stream" }).end(body);
-  } catch {
-    res.writeHead(404).end("not found");
+    const data = await readFile(file);
+    res.writeHead(200, { "Content-Type": types[path.extname(file)] || "application/octet-stream" });
+    res.end(data);
+  } catch (e) {
+    res.writeHead(404); res.end("not found");
   }
-}).listen(port, "127.0.0.1", () => {
-  console.log("serving " + root + " at http://127.0.0.1:" + port + "/");
+}).listen(Number(process.argv[3] || 8080), "127.0.0.1", function () {
+  console.log("serving " + root + " on http://127.0.0.1:" + this.address().port + "/");
 });

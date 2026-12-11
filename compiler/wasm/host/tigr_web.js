@@ -280,6 +280,18 @@
       },
       input: function (kind, a, b, c) { dispatch(kind, a, b, c); },
       memoryBytes: function () { return memory ? memory.buffer.byteLength : 0; },
+      // Forward keyboard and pointer events of a page to the program (EV.KEY, EV.POINTER).
+      attachInput: function (target) {
+        var doc = env.document;
+        if (!doc) return;
+        doc.addEventListener("keydown", function (e) { dispatch(EV.KEY, e.keyCode, 1, 0); });
+        doc.addEventListener("keyup", function (e) { dispatch(EV.KEY, e.keyCode, 0, 0); });
+        var pointer = function (e) {
+          var r = (target || canvas || doc.body).getBoundingClientRect();
+          dispatch(EV.POINTER, Math.round(e.clientX - r.left), Math.round(e.clientY - r.top), e.buttons | 0);
+        };
+        ["pointermove", "pointerdown", "pointerup"].forEach(function (name) { (target || doc).addEventListener(name, pointer); });
+      },
     };
 
     function hostImports(wasmBytes) {
