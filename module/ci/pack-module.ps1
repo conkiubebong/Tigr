@@ -13,7 +13,11 @@
 param([string]$Repo = '.', [string]$Rev = 'HEAD', [string]$Out = '', [string]$Tag = '', [switch]$CheckOnly, [string]$Git = 'git')
 
 $ErrorActionPreference = 'Stop'
-$Skip = '^(tests/|planning/|work/)|^(update\.json|\.gitignore|\.gitattributes)$|^\.github/'
+# Root-level docs (README.md, MODULE_MAP.md, LICENSE*) are for GitHub only and must NOT go
+# into the ZIP: when multiple modules are installed they all extract to the same modules/ folder
+# and identical root filenames overwrite each other. Each module keeps its LICENSE and
+# MODULE_MAP.md *inside* the import subfolder (e.g. tigr_example/LICENSE).
+$Skip = '^(tests/|planning/|work/)|^(update\.json|\.gitignore|\.gitattributes|README\.md|MODULE_MAP\.md|LICENSE[^/]*)$|^\.github/'
 $Utf8 = New-Object Text.UTF8Encoding $false
 
 function Fail([string]$Message) { [Console]::Error.WriteLine("module check failed: $Message"); exit 1 }
@@ -71,8 +75,10 @@ $files = [string[]]@($tracked | Where-Object { $_ -notmatch $Skip })
 
 # Layout checks that hold for every module
 if ($tracked -notcontains 'README.md') { Fail 'README.md is not committed' }
-if ($tracked -notcontains 'MODULE_MAP.md') { Fail 'MODULE_MAP.md is not committed' }
-if (-not ($files | Where-Object { $_ -like 'LICENSE*' })) { Fail 'no LICENSE file is committed' }
+# MODULE_MAP.md must exist either at root (legacy) or inside the import subfolder
+if ($tracked -notcontains 'MODULE_MAP.md' -and -not ($tracked | Where-Object { $_ -like '*/MODULE_MAP.md' })) { Fail 'MODULE_MAP.md is not committed (at root or in import subfolder)' }
+# LICENSE must exist either at root (legacy) or inside the import subfolder
+if (-not ($tracked | Where-Object { $_ -like 'LICENSE*' -or $_ -like '*/LICENSE*' })) { Fail 'no LICENSE file is committed (at root or in import subfolder)' }
 if (-not ($tracked | Where-Object { $_ -like 'tests/*' -and $_ -notlike '*.gitkeep' })) { Fail 'tests/ has no test file' }
 if ($tracked -notcontains 'update.json') { Fail 'update.json is not committed' }
 $update = Get-GitText @('show', "${Rev}:update.json") | ConvertFrom-Json
