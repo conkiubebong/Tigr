@@ -13,6 +13,8 @@ from wasm_program import wasm_class_ix, wasm_mro_has, wasm_resolve, wasm_has_met
 from wasm_program import WASM_A_HP, WASM_A_HEAP_END, WASM_A_EXC, WASM_A_NEWLINE, WASM_A_CLASS_TAB, WASM_A_ISA_TAB, WASM_A_CHARS, WASM_A_GLOBALS
 from wasm_emit import *
 
+WASM_A_DEPTH: int = 40
+
 # ----------------------------------------------------------------- variables
 
 def wasm_global_addr(g: WasmGen, cg: WasmCg, name: str) -> int:
@@ -206,15 +208,25 @@ def wasm_emit_mem(g: WasmGen, cg: WasmCg, name: str) -> bool:
     t1: int = wasm_t(cg, 1)
     t2: int = wasm_t(cg, 2)
     if name == "mem.alloc":
-        wasm_rt(g, cg, "wrt_alloc")
+        wasm_rt(g, cg, "wrt_mem_alloc")
         return True
     if name == "mem.free":
-        wasm_rt(g, cg, "wrt_free")
+        wasm_rt(g, cg, "wrt_mem_free")
         return True
     if name == "mem.copy" or name == "mem.fill":
         f.lset(t2)
         f.lset(t1)
         f.lset(t0)
+        if not cg.unchecked:
+            f.lget(t0)
+            f.lget(t2)
+            wasm_rt(g, cg, "wrt_mem_check")
+            f.op(OP_DROP)
+            if name == "mem.copy":
+                f.lget(t1)
+                f.lget(t2)
+                wasm_rt(g, cg, "wrt_mem_check")
+                f.op(OP_DROP)
         f.lget(t0)
         f.op(OP_I32_WRAP)
         f.lget(t1)
@@ -230,6 +242,21 @@ def wasm_emit_mem(g: WasmGen, cg: WasmCg, name: str) -> bool:
     w: str = wasm_mem_width(name)
     if w == "":
         return False
+    if w[len(w) - 1] == "s" and len(w) >= 3:
+        # mem.read_u32s(addr, list, start, count) and mem.write_u32s: bulk transfers
+        base: str = w[0:len(w) - 1]
+        bytes_per: int = wasm_fx_bits(base) // 8
+        wasm_const(f, bytes_per)
+        if wasm_fx_signed(base):
+            wasm_const(f, 1)
+        else:
+            wasm_const(f, 0)
+        if name[0:9] == "mem.read_":
+            wasm_const(f, 0)
+        else:
+            wasm_const(f, 1)
+        wasm_rt(g, cg, "wrt_mem_bulk")
+        return True
     load_op: int = OP_LOAD64
     store_op: int = OP_STORE64
     if w == "u8":
@@ -386,6 +413,59 @@ def wasm_ret_bits(ret: str) -> int:
         return 32
     return 64
 
+# ----------------------------------------------------------------- temporaries
+
+def wasm_str_operands(op: str) -> int:
+    """Bit k set: operand k (0 = the deepest) of the instruction is a str that it only reads."""
+    if wasm_in(op, " str_concat str_contains str_eq str_ne str_lt str_le str_gt str_ge "):
+        return 3
+    if wasm_in(op, " str_repeat str_len str_index str_slice str_slice_from str_ord str_byte print_str print_raw eprint_str "):
+        return 1
+    return 0
+
+def wasm_makes_fresh_str(op: str, arg: str) -> bool:
+    """The instruction pushes a new str that nothing else owns (or an immortal one)."""
+    if wasm_in(op, " str_concat str_slice str_slice_from str_repeat str_concat_list str_chr str_index "):
+        return True
+    return op == "call" and arg[0:6] == "str 1"
+
+def wasm_fresh_sync(cg: WasmCg, depth: int) -> None:
+    """The freshness flags of the operand stack, one per operand."""
+    while len(cg.fresh) > depth:
+        cg.fresh.pop()
+    while len(cg.fresh) < depth:
+        cg.fresh.append(0)
+
+def wasm_fresh_after(cg: WasmCg, op: str, arg: str, pops: int, pushes: int) -> None:
+    k: int = 0
+    while k < pops and len(cg.fresh) > 0:
+        cg.fresh.pop()
+        k += 1
+    j: int = 0
+    while j < pushes:
+        if j == pushes - 1 and wasm_makes_fresh_str(op, arg):
+            cg.fresh.append(1)
+        else:
+            cg.fresh.append(0)
+        j += 1
+
+def wasm_emit_consuming(g: WasmGen, cg: WasmCg, pos: int, keep_i32: bool, fresh_mask: int) -> None:
+    """An instruction that reads temporary strings: they are freed after it."""
+    f: WasmFn = cg.f
+    pops: int = wasm_pops(cg.ops[pos], cg.args[pos])
+    wasm_spill(cg, pops)
+    wasm_reload(cg, pops)
+    cg.inner = True
+    wasm_emit_op(g, cg, pos, keep_i32)
+    cg.inner = False
+    k: int = 0
+    while k < pops:
+        if ((fresh_mask >> k) & 1) != 0:
+            f.lget(wasm_s(cg, k))
+            wasm_rt(g, cg, "wrt_str_temp_free")
+            f.op(OP_DROP)
+        k += 1
+
 # ----------------------------------------------------------------- one instruction
 
 def wasm_emit_op(g: WasmGen, cg: WasmCg, pos: int, keep_i32: bool) -> None:
@@ -398,6 +478,19 @@ def wasm_emit_op(g: WasmGen, cg: WasmCg, pos: int, keep_i32: bool) -> None:
     t0: int = wasm_t(cg, 0)
     t1: int = wasm_t(cg, 1)
     t2: int = wasm_t(cg, 2)
+    if not cg.inner:
+        smask: int = wasm_str_operands(op)
+        if smask != 0:
+            pops0: int = wasm_pops(op, arg)
+            fmask: int = 0
+            q: int = 0
+            while q < pops0:
+                if (smask >> q) & 1 != 0 and len(cg.fresh) >= pops0 and cg.fresh[len(cg.fresh) - pops0 + q] != 0:
+                    fmask = fmask | (1 << q)
+                q += 1
+            if fmask != 0:
+                wasm_emit_consuming(g, cg, pos, keep_i32, fmask)
+                return
     if op == "iconst":
         if not wasm_is_int(arg):
             wasm_fail(g, cg, "unsupported integer literal: " + arg)
@@ -878,12 +971,7 @@ def wasm_emit_jump(g: WasmGen, cg: WasmCg, pos: int) -> None:
         wasm_fail(g, cg, "internal: no structure for the jump to " + arg)
         return
     depth: int = wasm_open_depth(g, cg, target)
-    d_label: int = 0
-    if t > pos and cg.ops[t] == "label":
-        d_label = cg.ldep[t]
     if op == "jump":
-        if d_label > 0:
-            wasm_spill(cg, d_label)
         f.br(depth)
         cg.live = False
     elif op == "exc_throw":
@@ -912,13 +1000,6 @@ def wasm_emit_jump(g: WasmGen, cg: WasmCg, pos: int) -> None:
             else:
                 wasm_const(f, 0)
                 f.op(OP_I64_NE)
-        if d_label > 0:
-            f.op(OP_I64_EXT_U)
-            f.lset(wasm_t(cg, 7))
-            wasm_spill(cg, d_label)
-            wasm_reload(cg, d_label)
-            f.lget(wasm_t(cg, 7))
-            f.op(OP_I32_WRAP)
         f.op(13)
         f.u(depth)
 
@@ -1024,8 +1105,11 @@ def wasm_structure(g: WasmGen, cg: WasmCg) -> None:
     t2: int = 0
     while t2 < n:
         if bstart[t2] <= n:
+            tdep: int = cg.ldep[t2]
+            if cg.ops[t2] == "exc_label":
+                tdep = 0
             s: int = bstart[t2]
-            while s > 0 and cg.dep[s] != 0:
+            while s > 0 and cg.dep[s] != tdep:
                 s -= 1
             cg.blk[t2] = len(cg.i_kind)
             cg.i_kind.append(0)
@@ -1050,9 +1134,18 @@ def wasm_structure(g: WasmGen, cg: WasmCg) -> None:
                 if a != b and cg.i_start[a] < cg.i_start[b] and cg.i_start[b] < cg.i_end[a] and cg.i_end[a] < cg.i_end[b]:
                     if cg.i_kind[b] == 0:
                         cg.i_start[b] = cg.i_start[a]
+                        bdep: int = cg.ldep[cg.i_end[b]]
+                        if cg.ops[cg.i_end[b]] == "exc_label":
+                            bdep = 0
+                        if cg.dep[cg.i_start[b]] != bdep:
+                            wasm_fail(g, cg, "unstructured control flow: the operand depth differs where a block has to start (label " + cg.args[cg.i_end[b]] + ")")
+                            return
                         changed = True
                     else:
-                        wasm_fail(g, cg, "irreducible control flow: a jump enters a loop from outside")
+                        dump: str = ""
+                        for q in range(len(cg.i_kind)):
+                            dump = dump + " [" + str(cg.i_kind[q]) + ":" + str(cg.i_start[q]) + ".." + str(cg.i_end[q]) + "]"
+                        wasm_fail(g, cg, dump + "irreducible control flow: a jump enters the loop at " + cg.args[cg.i_start[b]] + " from outside (a jump to " + cg.args[cg.i_end[a]] + "; block " + str(cg.i_start[a]) + ".." + str(cg.i_end[a]) + ", loop " + str(cg.i_start[b]) + ".." + str(cg.i_end[b]) + ")")
                         return
                 b += 1
             a += 1
@@ -1099,8 +1192,6 @@ def wasm_emit_body(g: WasmGen, cg: WasmCg) -> None:
     p: int = 0
     cg.live = True
     while p <= n and g.error == "":
-        if p < n and cg.ops[p] == "label" and cg.ldep[p] > 0 and cg.live and cg.dep[p] >= 0:
-            wasm_spill(cg, cg.ldep[p])
         while len(cg.stack) > 0 and cg.i_end[cg.stack[len(cg.stack) - 1]] == p:
             f.op(OP_END)
             cg.stack.pop()
@@ -1126,11 +1217,15 @@ def wasm_emit_body(g: WasmGen, cg: WasmCg) -> None:
             continue
         if op == "label" or op == "exc_label":
             cg.live = True
-            if op == "label" and cg.ldep[p] > 0:
-                wasm_reload(cg, cg.ldep[p])
-        elif op == "return":
+            cg.fresh = []
+            wasm_fresh_sync(cg, cg.dep[p])
+            p += 1
+            continue
+        wasm_fresh_sync(cg, cg.dep[p])
+        if op == "return":
             if cg.dep[p] == 0:
                 wasm_const(f, 0)
+            wasm_depth_leave(cg)
             f.op(OP_RETURN)
             cg.live = False
         elif op == "jump" or op == "branch_false" or op == "branch_true" or op == "exc_throw" or op == "exc_check":
@@ -1141,7 +1236,37 @@ def wasm_emit_body(g: WasmGen, cg: WasmCg) -> None:
                 keep = True
             wasm_emit_op(g, cg, p, keep)
             cg.i32 = keep
+            wasm_fresh_after(cg, op, cg.args[p], wasm_pops(op, cg.args[p]), wasm_pushes(op))
         p += 1
+
+def wasm_depth_enter(g: WasmGen, cg: WasmCg) -> None:
+    """The call counter (address 40): the 100,000th nested call is a trap, as in the
+    Windows executables."""
+    f: WasmFn = cg.f
+    t: int = wasm_t(cg, 7)
+    f.i32c(WASM_A_DEPTH)
+    f.mem(OP_LOAD64, 0)
+    wasm_const(f, 1)
+    f.op(OP_I64_ADD)
+    f.lset(t)
+    f.lget(t)
+    wasm_const(f, 100000)
+    f.op(OP_I64_GE_S)
+    wasm_trap_if(g, cg, "wrt_trap_stack", -1)
+    f.i32c(WASM_A_DEPTH)
+    f.lget(t)
+    f.mem(OP_STORE64, 0)
+
+def wasm_depth_leave(cg: WasmCg) -> None:
+    if not cg.counted:
+        return
+    f: WasmFn = cg.f
+    f.i32c(WASM_A_DEPTH)
+    f.i32c(WASM_A_DEPTH)
+    f.mem(OP_LOAD64, 0)
+    wasm_const(f, 1)
+    f.op(OP_I64_SUB)
+    f.mem(OP_STORE64, 0)
 
 def wasm_new_cg(g: WasmGen, unit: int, where: str) -> WasmCg:
     cg: WasmCg = WasmCg()
@@ -1202,6 +1327,9 @@ def wasm_emit_function(g: WasmGen, u: int) -> WasmFn:
             k += 1
         wasm_load_ops(cg, p.lines, idx)
         wasm_prepare_vars(cg, p.fn_params[fi], False)
+        cg.counted = not cg.unchecked
+    if cg.counted:
+        wasm_depth_enter(g, cg)
     wasm_analyse(g, cg)
     if g.error == "":
         wasm_structure(g, cg)
@@ -1209,6 +1337,7 @@ def wasm_emit_function(g: WasmGen, u: int) -> WasmFn:
         wasm_emit_body(g, cg)
     if not is_start and g.error == "":
         wasm_const(cg.f, 0)
+        wasm_depth_leave(cg)
     wasm_finish_locals(cg)
     return cg.f
 
@@ -1360,6 +1489,8 @@ def wasm_export_type(g: WasmGen, u: int) -> int:
 
 def wasm_unit_type(g: WasmGen, u: int) -> int:
     kind: int = g.u_kind[u]
+    if (kind == UNIT_FN or kind == UNIT_CTOR or kind == UNIT_VIRT) and g.u_arity[u] > 1000:
+        wasm_gen_error(g, "unsupported on wasm32: " + g.u_name[u] + " has " + str(g.u_arity[u]) + " parameters, a WebAssembly function can have at most 1000")
     if kind == UNIT_START:
         return wasm_type_sig(g.m, [], [])
     if kind == UNIT_EXPORT:

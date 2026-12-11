@@ -40,6 +40,7 @@
     var stdout = options.stdout || function (bytes) { console.log(decoder.decode(bytes)); };
     var stderr = options.stderr || function (bytes) { console.error(decoder.decode(bytes)); };
     var startedAt = env.now();
+    var args = (options.args || ["tigr.wasm"]).slice();
 
     var instance = null;
     var memory = null;
@@ -59,9 +60,12 @@
     function text(ptr, len) { return decoder.decode(bytes(ptr, len)); }
     function copyOut(ptr, len) { return new Uint8Array(bytes(ptr, len)); }
 
+    function flush() { if (options.flush) options.flush(); }
+
     function finish(code) {
       if (ended) return;
       ended = true;
+      flush();
       status = code;
       timers.forEach(function (t) { env.clearTimeout(t); });
       timers.clear();
@@ -77,6 +81,11 @@
         finish(70);
         return;
       }
+      if (e instanceof WebAssembly.RuntimeError && /out of bounds/.test(String(e.message))) {
+        stderr(encoder.encode("trap: memory access out of bounds\n"));
+        finish(70);
+        return;
+      }
       stderr(encoder.encode("wasm trap: " + (e && e.stack ? e.stack : String(e)) + "\n"));
       finish(134);
     }
@@ -87,6 +96,7 @@
       try {
         exports.tigr_event(kind | 0, a | 0, b | 0, c | 0);
       } catch (e) { failure(e); return; }
+      flush();
       idleCheck();
     }
 
@@ -128,6 +138,14 @@
         if (level === 2) console.error(line); else if (level === 1) console.warn(line); else console.log(line);
       },
       now_ms: function () { return BigInt(Math.floor(env.now() - startedAt)); },
+      argc: function () { return args.length; },
+      argv: function (i, dst, cap) {
+        if (i < 0 || i >= args.length) return -1;
+        var raw = encoder.encode(args[i]);
+        var n = Math.min(raw.length, cap >>> 0);
+        if (n > 0) bytes(dst, n).set(raw.subarray(0, n));
+        return raw.length;
+      },
       now_us: function () { return BigInt(Math.floor((env.now() - startedAt) * 1000)); },
       math_sin: Math.sin, math_cos: Math.cos, math_exp: Math.exp, math_log: Math.log,
       // ---- timers
@@ -255,11 +273,13 @@
             try {
               exports._start();
             } catch (e) { failure(e); return; }
+            flush();
             idleCheck();
           }, failure);
         });
       },
       input: function (kind, a, b, c) { dispatch(kind, a, b, c); },
+      memoryBytes: function () { return memory ? memory.buffer.byteLength : 0; },
     };
 
     function hostImports(wasmBytes) {

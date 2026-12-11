@@ -28,6 +28,11 @@
 #   640 .. 2687     256 cached one-character strings
 #   2688 ..         module-level variables, then the data segment, then the heap
 #
+# Ownership. Strings, lists, tuples, objects and closures are counted: the compiler emits
+# retain / release / destroy for them. A routine that returns one returns a fresh
+# object (count 0) or an immortal one (the empty string, the one-character strings,
+# literals), never its argument.
+#
 # Objects.
 #   block         [size class payload bytes][payload ...]; the address is the payload
 #   str           [tag][byte length][bytes][0]. tag = 1 | 256 if every byte < 128 | 512
@@ -46,6 +51,14 @@ def host_write_raw(fd: int, ptr: int, n: int) -> None:
 
 @extern("C", dll="tigr", name="exit")
 def host_exit(code: int) -> None:
+    pass
+
+@extern("C", dll="tigr", name="argc")
+def host_argc() -> u32:
+    pass
+
+@extern("C", dll="tigr", name="argv")
+def host_argv(i: int, dst: int, cap: int) -> u32:
     pass
 
 @extern("C", dll="wasm", name="str_data")
@@ -145,24 +158,26 @@ def wrt_trap_stack() -> None:
 # ------------------------------------------------------------------ allocator
 
 def wrt_size_class(n: int) -> int:
-    """Payload size of the class that holds n bytes (16 .. 512 in steps of 16, then
-    powers of two from 1024)."""
-    if n <= 16:
-        return 16
-    if n <= 512:
-        return (n + 15) // 16 * 16
-    size: int = 1024
+    """Payload size of the class that holds n bytes: 8 + 16 k up to 504, then 2 ** k - 8.
+    A block is its 8-byte size word and the payload, so every block is a multiple of
+    16 bytes and every payload address is 8 modulo 16 (objects, which put a count
+    word first, are 16-byte aligned)."""
+    if n <= 8:
+        return 8
+    if n <= 504:
+        return (n + 7) // 16 * 16 + 8
+    size: int = 1016
     while size < n:
-        size = size * 2
+        size = (size + 8) * 2 - 8
     return size
 
 def wrt_class_index(size: int) -> int:
-    if size <= 512:
-        return size // 16
-    idx: int = 33
-    s: int = 1024
+    if size <= 504:
+        return (size - 8) // 16
+    idx: int = 32
+    s: int = 1016
     while s < size:
-        s = s * 2
+        s = (s + 8) * 2 - 8
         idx += 1
     return idx
 
@@ -202,6 +217,23 @@ def wrt_alloc(n: int) -> int:
     mem.write_u64(hp, size)
     return hp + 8
 
+def wrt_mem_alloc(n: int) -> int:
+    """mem.alloc: a zero-filled block, 16-byte aligned. A bad size is a trap (70)."""
+    if n < 0 or n > 2147483000:
+        wrt_trap("trap: mem.alloc: bad size or no memory\n")
+    return wrt_alloc(n + 8) + 8
+
+def wrt_mem_free(p: int) -> int:
+    if p != 0:
+        wrt_free(p - 8)
+    return 0
+
+def wrt_mem_check(addr: int, n: int) -> int:
+    """mem.copy / mem.fill: a negative length, or the address 0 with bytes to move."""
+    if n < 0 or (n > 0 and addr == 0):
+        wrt_trap("trap: mem: bad address or length\n")
+    return 0
+
 def wrt_free(p: int) -> None:
     """Return a block of wrt_alloc to its free list. 0 does nothing."""
     if p == 0:
@@ -219,6 +251,13 @@ def wrt_obj_alloc(n: int) -> int:
     """A counted object: an 8-byte count word (0 = one owner, negative = immortal)
     before the address that is returned."""
     return wrt_alloc(n + 8) + 8
+
+def wrt_str_temp_free(p: int) -> int:
+    """The compiler knows that p was made by the previous instruction and only read by
+    this one: free it, unless it is immortal or has another owner."""
+    if p != 0 and mem.read_u64(p - 8) == 0:
+        wrt_free_obj(p)
+    return 0
 
 def wrt_free_obj(p: int) -> None:
     wrt_free(p - 8)
@@ -334,11 +373,9 @@ def wrt_cp_offset(s: int, k: int) -> int:
 
 def wrt_str_concat(a: int, b: int) -> int:
     lb: int = mem.read_u64(b + 8)
-    if lb == 0:
-        return a
     la: int = mem.read_u64(a + 8)
-    if la == 0:
-        return b
+    if la + lb == 0:
+        return wrt_empty()
     ta: int = mem.read_u64(a)
     tb: int = mem.read_u64(b)
     tag: int = 1
@@ -359,7 +396,7 @@ def wrt_str_repeat(s: int, n: int) -> int:
         return wrt_empty()
     blen: int = mem.read_u64(s + 8)
     if blen == 0:
-        return s
+        return wrt_empty()
     if n * blen > 2147483000 or (n > 1 and blen > 2147483000 // n):
         wrt_oom()
     tag: int = mem.read_u64(s)
@@ -525,8 +562,6 @@ def wrt_str_slice(s: int, a: int, b: int) -> int:
         hi = n
     if lo >= hi:
         return wrt_empty()
-    if lo == 0 and hi == n:
-        return s
     tag: int = mem.read_u64(s)
     if (tag & 256) != 0:
         p: int = wrt_str_new(hi - lo, 257)
@@ -858,6 +893,43 @@ def wrt_buf_resize(l: int, n: int) -> int:
     mem.write_u64(l + 8, n)
     return 0
 
+def wrt_mem_bulk(addr: int, l: int, start: int, count: int, w: int, signed: int, write: int) -> int:
+    """mem.read_Ws / mem.write_Ws: count elements of w bytes at addr to or from the list."""
+    if start < 0 or count < 0 or start + count > mem.read_u64(l + 8):
+        wrt_trap("trap: mem: start and count are out of range for the list\n")
+    if addr == 0:
+        wrt_trap_null()
+    slots: int = mem.read_u64(l + 24) + start * 8
+    k: int = 0
+    while k < count:
+        a: int = addr + k * w
+        if write == 0:
+            v: int = 0
+            if w == 1:
+                v = mem.read_u8(a)
+            elif w == 2:
+                v = mem.read_u16(a)
+            elif w == 4:
+                v = mem.read_u32(a)
+            else:
+                v = mem.read_u64(a)
+            if signed != 0 and w < 8:
+                sh: int = 64 - w * 8
+                v = (v << sh) >> sh
+            mem.write_u64(slots + k * 8, v)
+        else:
+            x: int = mem.read_u64(slots + k * 8)
+            if w == 1:
+                mem.write_u8(a, x)
+            elif w == 2:
+                mem.write_u16(a, x)
+            elif w == 4:
+                mem.write_u32(a, x)
+            else:
+                mem.write_u64(a, x)
+        k += 1
+    return 0
+
 # ------------------------------------------------------------------ fixed-width helpers
 
 def wrt_sat(op: int, a: int, b: int, tindex: int) -> int:
@@ -895,6 +967,13 @@ def wrt_sat(op: int, a: int, b: int, tindex: int) -> int:
             r = a - b
         else:
             r = a * b
+        if signed == 0:
+            # an unsigned product of two 32-bit values can use all 64 bits
+            if op == 1 and wrt_ult(a, b) != 0:
+                return 0
+            if op != 1 and wrt_ult(hi, r) != 0:
+                return hi
+            return r
         if r < lo:
             return lo
         if r > hi:
@@ -939,6 +1018,14 @@ def wrt_sat(op: int, a: int, b: int, tindex: int) -> int:
         return 0
     if wrt_umul_overflows(a, b) != 0:
         return -1
+    return a * b
+
+def wrt_umul(a: int, b: int) -> int:
+    """a * b of two unsigned words, checked."""
+    if a == 0 or b == 0:
+        return 0
+    if wrt_umul_overflows(a, b) != 0:
+        wrt_trap_overflow(2)
     return a * b
 
 def wrt_ult(a: int, b: int) -> int:
@@ -1159,7 +1246,7 @@ def wrt_ishl(a: int, c: int) -> int:
         wrt_trap_shift_neg()
     if a == 0:
         return 0
-    if c >= 63:
+    if c >= 64:
         wrt_trap_overflow(4)
     r: int = a << c
     if (r >> c) != a:
@@ -1186,9 +1273,16 @@ def wrt_bswap(x: int, bytes: int) -> int:
     return v
 
 def wrt_argv() -> int:
-    l: int = wrt_list_new(1)
-    mem.write_u64(mem.read_u64(l + 24), wrt_empty())
-    mem.write_u64(l + 8, 1)
+    """sys.argv: the host gives the arguments (the program first)."""
+    n: int = int(host_argc())
+    l: int = wrt_list_new(n)
+    k: int = 0
+    while k < n:
+        size: int = int(host_argv(k, 0, 0))
+        s: int = wrt_str_new(size, 1)
+        host_argv(k, s + 16, size)
+        mem.write_u64(mem.read_u64(l + 24) + k * 8, s)
+        k += 1
     return l
 
 def wrt_trap_null() -> None:
@@ -1257,6 +1351,11 @@ def wrt_all() -> None:
     wrt_buf_copy_all(0, 0)
     wrt_buf_resize(0, 0)
     wrt_sat(0, 0, 0, 0)
+    wrt_umul(0, 0)
+    wrt_mem_bulk(0, 0, 0, 0, 0, 0, 0)
+    wrt_mem_alloc(0)
+    wrt_mem_free(0)
+    wrt_mem_check(0, 0)
     wrt_next_pow2(0, 0)
     wrt_retain(0)
     wrt_release(0)
@@ -1274,5 +1373,6 @@ def wrt_all() -> None:
     wrt_obj_alloc(0)
     wrt_free_obj(0)
     wrt_immortal(0)
+    wrt_str_temp_free(0)
 
 wrt_all()

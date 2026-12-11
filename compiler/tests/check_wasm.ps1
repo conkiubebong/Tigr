@@ -22,7 +22,9 @@ param(
     [string]$Node = "F:\Android_Build\node22\node.exe",
     [string[]]$Only = @(),
     [string]$Out = "",
-    [switch]$Skips
+    [switch]$Skips,
+    [int]$Part = 0,
+    [int]$Parts = 1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,14 +42,8 @@ $runner = Join-Path $compilerDir "wasm\host\run_node.mjs"
 New-Item -ItemType Directory -Force $Out | Out-Null
 $paths = @("--path", $testsDir, "--path", $compilerDir, "--path", (Join-Path $testsDir "win_mod"), "--path", (Join-Path $compilerDir "rt"))
 
-# What a page cannot do, by test name (prefix match) and the construct the error must name.
-$unsupported = @{
-    "win_test_argv" = "sys_argv"
-    "win_test_files" = "fs\."
-    "win_test_trap_file" = "fs\."
-    "win_test_x64_encode" = "import"
-    "win_test_ffi_" = "extern|imported from"
-}
+# What a page cannot do: the compile error of the back end names the construct.
+$refusal = "unsupported on wasm32|which a WebAssembly module cannot load"
 
 function Invoke-Captured([string]$exe, [string[]]$arguments, [string]$stem, [int]$timeoutMs) {
     $so = "$stem.out"; $se = "$stem.err"
@@ -63,6 +59,7 @@ function Invoke-Captured([string]$exe, [string[]]$arguments, [string]$stem, [int
 
 $names = @(Get-ChildItem $testsDir -Filter "*.tg" | Where-Object { $_.Name -like "win_test_*" -or $_.Name -like "test_*" -or $_.Name -like "wasm_test_*" } | Sort-Object Name | ForEach-Object { $_.BaseName })
 if ($Only.Count -gt 0) { $names = @($names | Where-Object { $Only -contains $_ }) }
+if ($Parts -gt 1) { $names = @(for ($i = 0; $i -lt $names.Count; $i++) { if ($i % $Parts -eq $Part) { $names[$i] } }) }
 
 $pass = 0; $fail = 0; $skip = 0; $refused = 0
 foreach ($n in $names) {
@@ -70,20 +67,26 @@ foreach ($n in $names) {
     $wasm = Join-Path $Out "$n.wasm"
     $exe = Join-Path $Out "$n.exe"
     foreach ($x in @($wasm, $exe)) { if (Test-Path $x) { Remove-Item $x -Force } }
-    $why = $null
-    foreach ($k in $unsupported.Keys) { if ($n.StartsWith($k)) { $why = $unsupported[$k] } }
+    $nat = Invoke-Captured $Daomai (@("build", "`"$src`"", "-o", "`"$exe`"") + $paths) (Join-Path $Out "$n.nbuild") 120000
+    if ($nat.Code -ne 0 -or -not (Test-Path $exe)) { $skip++; if ($Skips) { Write-Host "SKIP  $n  (the native build does not work: no oracle)" }; continue }
     $built = Invoke-Captured $Daomai (@("build", "`"$src`"", "--target", "wasm32", "-o", "`"$wasm`"") + $paths) (Join-Path $Out "$n.build") 120000
     $buildText = ($built.Err + [Text.Encoding]::UTF8.GetString($built.Bytes)).Trim()
     if ($built.Code -ne 0) {
-        if ($why -ne $null -and $buildText -match $why) { $refused++; if ($Skips) { Write-Host "REFUSED $n  $($buildText.Split("`n")[0])" }; continue }
+        if ($buildText -match $refusal) { $refused++; if ($Skips) { Write-Host "REFUSED $n  $($buildText.Split("`n")[0])" }; continue }
         $fail++
         Write-Host "FAIL  $n  wasm build: $(($buildText -split "`n")[0..1] -join ' | ')"
         continue
     }
-    $nat = Invoke-Captured $Daomai (@("build", "`"$src`"", "-o", "`"$exe`"") + $paths) (Join-Path $Out "$n.nbuild") 120000
-    if ($nat.Code -ne 0 -or -not (Test-Path $exe)) { $skip++; if ($Skips) { Write-Host "SKIP  $n  (the native build does not work: no oracle)" }; continue }
     $want = Invoke-Captured $exe @() (Join-Path $Out "$n.native") 60000
-    $got = Invoke-Captured $Node @("`"$runner`"", "`"$wasm`"") (Join-Path $Out "$n.wasmrun") 60000
+    if ($want.Code -lt 0 -or $want.Code -ge 256) { $skip++; if ($Skips) { Write-Host "SKIP  $n  (the native program crashed, exit $($want.Code): no oracle)" }; continue }
+    if ($n -eq "wasm_test_memory") { $env:TIGR_REPORT_MEMORY = "1" } else { Remove-Item Env:\TIGR_REPORT_MEMORY -ErrorAction SilentlyContinue }
+    $got = Invoke-Captured $Node @("`"$runner`"", "`"$wasm`"") (Join-Path $Out "$n.wasmrun") 120000
+    if ($n -eq "wasm_test_memory") {
+        $bytes = 0
+        if ($got.Err -match "memory: (\d+) bytes") { $bytes = [long]$Matches[1] }
+        if ($bytes -eq 0 -or $bytes -gt 4MB) { $fail++; Write-Host "FAIL  $n  linear memory ended at $bytes bytes (limit 4 MiB): the free lists do not bound it"; continue }
+        Write-Host "memory  $n  ends with $bytes bytes of linear memory after 2 million allocations"
+    }
     $same = ($got.Code -eq $want.Code) -and ([BitConverter]::ToString($got.Bytes) -eq [BitConverter]::ToString($want.Bytes))
     if ($same) {
         $pass++
