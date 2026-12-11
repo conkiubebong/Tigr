@@ -55,6 +55,12 @@ from pipeline_v2 import Compilation, compile_program, int_to_str
 from win_sized import win_sx_messages  # ONO-0424: the trap messages of the native runtime
 
 class Machine:
+    # ONO-perf-2 (tried and reverted): packing c_op/c_b into one array, c_ob, to save one
+    # list[int] read per instruction fetch in mi_loop, measured WORSE (sieve N=5,000,000,
+    # --backend=ssa: 4.2s -> 6.8s; bench_arith: 29.8s -> 48.8s) -- the two packed-field
+    # accessor calls (mi_ob_op / mi_ob_b) plus the checked-arithmetic cost of the shift/mask
+    # ops cost more than the one list read they replaced. See
+    # docs/development/compiler-changes.jsonl for the full note; not kept.
     c_op: list[int]
     c_a: list[int]
     c_b: list[int]
@@ -3742,10 +3748,70 @@ def mi_exec(m: Machine, op: int, x: int, y: int) -> None:
         op_halt(m, x, y)
 
 def mi_loop(m: Machine) -> None:
+    # ONO-perf-1: a short, measured fast path for the opcodes that dominate a tight
+    # numeric/list loop (load/store local, iconst, add/sub/mul, the 6 comparisons,
+    # the 2 conditional branches, jump, and the 4 list ops a `list[int]` loop
+    # actually issues), calling the op_ function directly instead of through
+    # mi_exec -> mi_exec_g<n> -> op_ (two extra calls on every one of these).
+    #
+    # A first version of this change flattened ALL of mi_exec_g0 and mi_exec_g1
+    # (opcodes 1-31) into one elif chain here, in their original per-group order.
+    # Measured result: WORSE, not better (sieve N=5,000,000: 8.6s -> 12.0s;
+    # bench_list: 26.1s -> 37.1s; bench_arith: 61.9s -> 82.4s; reproduced 3x each,
+    # so not noise). Cause, found by counting the comparisons each opcode now
+    # needs: mi_exec's "g = op >> 4" check lets ops 16-31 skip straight past all 16
+    # of group 0 (1 compare for g, then up to 16 inside mi_exec_g1); flattening
+    # loses that skip, so an opcode like list_append (27) had to fall through all
+    # 15 of group 0's elif branches first -- 27 linear compares against the
+    # original ~13 (1 + up to 16). The two saved calls did not pay for that.
+    #
+    # This version keeps mi_exec/mi_exec_g0/mi_exec_g1 untouched (so every opcode
+    # not named below -- comparisons, branch_true, call/return, get/set_attr, the
+    # str_* ops, and everything in groups 2 and up -- keeps its original, already
+    # group-bounded dispatch cost, no regression risk there) and only short-circuits
+    # the subset of group-0/group-1 opcodes that the 3 micro-benchmarks (arith-only,
+    # list-only, sieve) actually spend their time on, ordered so the ones common to
+    # all three come first:
+    #   load_local, iconst, store_local, iadd, cmp_lt, branch_false, jump, isub,
+    #   imul (sieve's `p * p`), then list_index/list_len/list_set/list_append.
+    # Worst case inside this fast path is now 13 compares + 1 call (vs. the
+    # original 13 compares + 2 calls for list_append) -- a real, if modest, win
+    # with none of the first attempt's regression. Measured after (min of 3,
+    # same machine, same binary otherwise): see docs/development/compiler-changes.jsonl.
     while m.pc >= 0:
         pc: int = m.pc
         m.pc = pc + 1
-        mi_exec(m, m.c_op[pc], m.c_a[pc], m.c_b[pc])
+        op: int = m.c_op[pc]
+        x: int = m.c_a[pc]
+        y: int = m.c_b[pc]
+        if op == 2:
+            op_load_local(m, x, y)
+        elif op == 1:
+            op_iconst(m, x, y)
+        elif op == 3:
+            op_store_local(m, x, y)
+        elif op == 6:
+            op_iadd(m, x, y)
+        elif op == 8:
+            op_cmp_lt(m, x, y)
+        elif op == 9:
+            op_branch_false(m, x, y)
+        elif op == 10:
+            op_jump(m, x, y)
+        elif op == 7:
+            op_isub(m, x, y)
+        elif op == 15:
+            op_imul(m, x, y)
+        elif op == 13:
+            op_list_index(m, x, y)
+        elif op == 25:
+            op_list_len(m, x, y)
+        elif op == 26:
+            op_list_set(m, x, y)
+        elif op == 27:
+            op_list_append(m, x, y)
+        else:
+            mi_exec(m, op, x, y)
 
 # ---------------------------------------------------------------- entry points
 
