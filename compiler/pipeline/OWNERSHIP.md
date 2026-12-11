@@ -457,14 +457,14 @@ A1-A14 (the lowerer), B3, C2-C5, D and E are still open.
 
 **E. WebAssembly back end (6)**
 
-- [ ] E1 `wasm/wasm_runtime.tg` `wasm_rt_emit_core`: replace the bump `rt.alloc` with a
+- [x] (done in the rewritten back end, `rt/wasm_rt.tg` and `wasm/wasm_body.tg`; see `wasm/README_WASM.md`) E1 `wasm/wasm_runtime.tg` `wasm_rt_emit_core`: replace the bump `rt.alloc` with a
       free-list allocator (block header with the size; first fit or size classes; zero on
       reuse) and add `rt.free`.
-- [ ] E2 `WasmRt` + `wasm_rt_declare`: `f_free`, `f_free_list`; emit `rt.free_list`.
-- [ ] E3 `wasm_rt_emit_coll`: growing a list or dict frees the old backing store.
-- [ ] E4 `wasm/wasm_codegen.tg` `wasm_scan`: as D1 (`wasm_scan_field`).
-- [ ] E5 `wasm_cg_line`: the seven instructions, as D2 and D3.
-- [ ] E6 `README_WASM.md`: memory model.
+- [x] E2 `WasmRt` + `wasm_rt_declare`: `f_free`, `f_free_list`; emit `rt.free_list`.
+- [x] E3 `wasm_rt_emit_coll`: growing a list or dict frees the old backing store.
+- [x] E4 `wasm/wasm_codegen.tg` `wasm_scan`: as D1 (`wasm_scan_field`).
+- [x] E5 `wasm_cg_line`: the seven instructions, as D2 and D3.
+- [x] E6 `README_WASM.md`: memory model.
 
 **Order.** A1-A14, B, C can land first with the drop instructions switched off (a lowerer
 flag): the checker then only reports errors, and both back ends keep working. D and E turn

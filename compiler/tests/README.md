@@ -13,7 +13,10 @@ with `TMP`/`TEMP` on `F:\tigr-target\tmp` (the scripts set it when that folder e
 | `check_native_win.ps1` | L1 | Every test program compiled natively; stdout and exit status equal the Rust-hosted path, tie-broken by `tigr run`. With `-Compiler` the images must equal the interpreted compiler's. Verdicts PASS, DIFF-REF, FAIL. |
 | `check_interp.ps1` | L2 | `tigrc run <program>` equals the native executable (stdout, stderr, exit status). FFI programs are skipped, listed. |
 | `check_ownership.ps1` | L4 | Verdicts and drop points of `ownership.tg` against the Rust-hosted checker (`-Tigr` is the build with the reference checker, `.scratch\bin-own`). |
-| `check_wasm.ps1` | L2/L11 | WebAssembly back end under Node against the oracle. |
+| `check_wasm.ps1` | L2/L11 | The wasm32 target: every test program built with `daomai build --target wasm32` and run under Node; stdout and exit status equal the Windows executable of the same compiler. Programs a page cannot run are refused with a message that names the construct. `-Daomai <compiler>`. |
+| `check_wasm_demo.ps1` | L11 | Real-time WebSocket echo (Node, and a headless Chrome or Edge over the DevTools protocol) and tigr-task driven by host timers. |
+| `check_wasm_modules.ps1` | L11 | Released modules (tigr-json, tigr-bytes, tigr-websocket, tigr-cbor, tigr-url) compiled to wasm32 and compared with the Windows build. |
+| `bench_wasm.ps1` | - | Sizes, start-up and throughput of wasm32 against Windows x64 (the table of `compiler/wasm/README_WASM.md`). |
 | `check_determinism.ps1` | L9 | The native compiler compiles itself and five programs six ways (twice, other cwd, other TMP, two copies of the sources under paths with a space and non-ASCII characters); all outputs byte-identical to the first. |
 | `record_cost.ps1` | L10 | Stage-2 compile time (median of 5), compiler size, peak working set; appends a line to `cost_history.jsonl`, flags changes above 20 %. Never fails. |
 | `bootstrap_from_seed.ps1 -Seed <tigrc.exe>` | L0 | seed -> A -> B -> C from a native seed; B == C required; B must equal the Rust-seeded stage 2 (convergence). On failure it prints the first diagnostics of the seed: the construct the previous release cannot compile. |

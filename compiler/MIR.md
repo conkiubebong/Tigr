@@ -7,6 +7,11 @@ This is the contract between the front end written in Tigr
 - `native/win_codegen.tg`, the Windows x64 back end written in Tigr. It
   accepts exactly the instructions listed here; anything else is a compile
   error (`unsupported MIR instruction: ...`).
+- `wasm/wasm_codegen.tg` and its files, the WebAssembly back end (`daomai build --target wasm32`,
+  `wasm/README_WASM.md`). It implements every instruction of this file except the calls into C
+  libraries (`call_c` of an `@extern` that names a DLL, `call_c_indirect`) and the file system
+  (`fs.*`); the statements below that "the WebAssembly back end does not know" an instruction are
+  from before it was rewritten.
 - `crates/tigr_cli/src/ir_bridge.rs` (Rust, `tigr dev self-host-compile`),
   which reads the same instruction strings out of the JSON that
   `Codegen.emit` wraps them in. It knows the older, untyped subset; the

@@ -78,8 +78,8 @@ $layers += @{ Id = "L9"; Name = "determinism"; Script = "check_determinism.ps1";
 $layers += @{ Id = "L8"; Name = "fuzz"; Script = "check_fuzz.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
 $layers += @{ Id = "L10"; Name = "cost"; Script = "record_cost.ps1"; Needs = @("L0"); Gates = "round full"; RecordOnly = $true
               Args = @("-Compiler", $compiler) }
-$layers += @{ Id = "L2w"; Name = "wasm"; Script = "check_wasm.ps1"; Needs = @(); Gates = "full"
-              Args = @("-Tigr", $Tigr) }
+$layers += @{ Id = "L2w"; Name = "wasm"; Script = "check_wasm.ps1"; Needs = @("L0"); Gates = "full"
+              Args = @("-Daomai", $compiler) }
 $layers += @{ Id = "L4s"; Name = "own-self"; Script = "check_ownership.ps1"; Needs = @(); Gates = "full"
               Args = @("-Tigr", $OwnTigr, "-SelfCheck"); RequiresOwn = $true }
 
