@@ -10,8 +10,11 @@ print(base64.b64_encode([84, 105, 103, 114]))
 
 Save the example as `app.tg`. On Windows x64 and Linux x64, use
 `daomai install tigr-base64` in the project directory. The [README](../README.md#modules)
-describes HTTPS and authentication requirements. For manual installation, place
-the source under `modules/` and keep its layout, such as `modules/base64.tg` or
+describes the HTTPS requirements. For a private module release, set
+`DAOMAI_GITHUB_AUTH` in the current process to an `Authorization: Bearer <token>`
+header for a token with read access to the module repository, and keep the
+credential outside project files. For manual installation, place the source under
+`modules/` and keep its layout, such as `modules/base64.tg` or
 `modules/base64/__init__.tg`.
 
 ```sh

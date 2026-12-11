@@ -113,12 +113,7 @@ daomai run app.tg
 daomai build app.tg -o app
 ```
 
-For a private module release, set `DAOMAI_GITHUB_AUTH` in the current process to
-an `Authorization: Bearer <token>` header for a token with read access to the module
-repository. Keep the credential outside project files. DaoMai also imports
-modules manually extracted under the project's `modules/` directory. Library
-authors can expose either `example.tg` or `example/__init__.tg`. See the
-[module guide](docs/modules.md).
+See the [module guide](docs/modules.md) for manual installation, private releases and library layout.
 
 ## Native targets
 
