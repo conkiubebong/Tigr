@@ -17,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 # into the ZIP: when multiple modules are installed they all extract to the same modules/ folder
 # and identical root filenames overwrite each other. Each module keeps its LICENSE and
 # MODULE_MAP.md *inside* the import subfolder (e.g. tigr_example/LICENSE).
-$Skip = '^(tests/|planning/|work/)|^(update\.json|\.gitignore|\.gitattributes|README\.md|MODULE_MAP\.md|LICENSE[^/]*)$|^\.github/'
+$Skip = '^(tests/|planning/|work/)|^(update\.json|\.gitignore|\.gitattributes|MODULE_MAP\.md)$|^\.github/'
 $Utf8 = New-Object Text.UTF8Encoding $false
 
 function Fail([string]$Message) { [Console]::Error.WriteLine("module check failed: $Message"); exit 1 }
@@ -83,8 +83,12 @@ if (-not ($tracked | Where-Object { $_ -like 'tests/*' -and $_ -notlike '*.gitke
 if ($tracked -notcontains 'update.json') { Fail 'update.json is not committed' }
 $update = Get-GitText @('show', "${Rev}:update.json") | ConvertFrom-Json
 if ($update.name -ne $name) { Fail "update.json name is '$($update.name)', the repository is '$name'" }
+$primaryImport = @($update.imports)[0]
 foreach ($import in @($update.imports)) {
-    if ($files -notcontains "$import.tg" -and $files -notcontains "$import/__init__.tg") { Fail "import '$import' has neither $import.tg nor $import/__init__.tg" }
+    # Accept: <import>.tg at root, <import>/__init__.tg, or <primary>/<import>.tg (new multi-import layout)
+    if ($files -notcontains "$import.tg" -and $files -notcontains "$import/__init__.tg" -and $files -notcontains "$primaryImport/$import.tg") {
+        Fail "import '$import' has neither $import.tg nor $import/__init__.tg nor $primaryImport/$import.tg"
+    }
 }
 if (@($update.imports).Count -eq 0) { Fail 'update.json has no imports' }
 foreach ($file in $tracked) {
@@ -94,6 +98,27 @@ if ($CheckOnly) { 'layout ok'; exit 0 }
 
 $blobs = New-Object 'byte[][]' $files.Count
 for ($i = 0; $i -lt $files.Count; $i++) { $blobs[$i] = Invoke-GitBytes @('cat-file', 'blob', "${Rev}:$($files[$i])") }
+
+# If no root-level LICENSE file is committed, inject a copy from the import subfolder
+# so that daomai's root-license check passes. The subfolder copy remains for per-module
+# attribution after installation.
+if (-not ($files | Where-Object { $_ -like 'LICENSE*' -and $_ -notlike '*/*' })) {
+    $subLicense = $files | Where-Object { $_ -like '*/LICENSE*' } | Select-Object -First 1
+    if ($subLicense) {
+        $rootName = [IO.Path]::GetFileName($subLicense)
+        if ($files -notcontains $rootName) {
+            $srcIdx = [Array]::IndexOf($files, $subLicense)
+            $insertIdx = [Array]::BinarySearch($files, $rootName, [StringComparer]::Ordinal)
+            if ($insertIdx -lt 0) { $insertIdx = -($insertIdx + 1) }
+            $filesList = [System.Collections.Generic.List[string]]$files
+            $blobsList = [System.Collections.Generic.List[byte[]]]$blobs
+            $filesList.Insert($insertIdx, $rootName)
+            $blobsList.Insert($insertIdx, $blobs[$srcIdx])
+            $files = $filesList.ToArray()
+            $blobs = $blobsList.ToArray()
+        }
+    }
+}
 $bytes = [TigrZip]::Build($files, $blobs)
 $digest = ([BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-', '').ToLower()
 if ($Out) { [IO.File]::WriteAllBytes($Out, $bytes) }
