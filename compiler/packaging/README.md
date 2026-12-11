@@ -1,5 +1,17 @@
 # Self-hosted release packaging
 
+## Building a release
+
+Pushing a tag `vX.Y.Z` that matches `DAOMAI_VERSION` runs the [release workflow](../../.github/workflows/release.yml): it builds every host from that revision, tests the Windows, Linux and macOS packages, and publishes a pre-release. Test the Android archives on a device with `smoke.sh`, then mark the release latest. Run the workflow manually for the same build and tests without publishing.
+
+To build the same assets locally on Windows:
+
+```sh
+python compiler/packaging/build-release.py --seed daomai.exe --output <empty-dir> --makensis makensis.exe
+```
+
+## Individual steps
+
 Run `stage-release.py` from a build host to generate a guarded compiler entry
 and its CLI modules for each target. Build the staged `tigrc.tg` with the existing self-hosted
 compiler and its usual source search paths. Name the outputs `daomai.exe` on

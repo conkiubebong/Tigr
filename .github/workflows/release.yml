@@ -1,0 +1,133 @@
+# Pushing a tag vX.Y.Z builds every host from that revision, smoke-tests the packages and
+# publishes a pre-release. Test the Android archives on a device, then mark it latest.
+# A manual run does the same build and tests but publishes nothing.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.assets.outputs.version }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download the latest released compiler as the seed
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern "*-windows-x64-embeddable.zip" --dir seed
+          Expand-Archive (Get-ChildItem seed/*.zip).FullName seed/home
+          & seed/home/daomai.exe --version
+      - name: Build all assets
+        id: assets
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { @("--tag", $env:GITHUB_REF_NAME) } else { @() }
+          python -B compiler/packaging/build-release.py --seed seed/home/daomai.exe --output "$env:RUNNER_TEMP/release" --makensis "${env:ProgramFiles(x86)}\NSIS\makensis.exe" @tag
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item "$env:RUNNER_TEMP/release/out" assets -Recurse
+          $setup = (Get-ChildItem assets/setup-tigr-v*.exe).Name
+          "version=$($setup -replace '^setup-tigr-v|\.exe$')" >> $env:GITHUB_OUTPUT
+      - name: Smoke-test the Windows ZIP and installer
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.assets.outputs.version }}
+        run: |
+          function Test-Compiler($exe, $dir, $extra) {
+              New-Item -ItemType Directory -Force $dir | Out-Null
+              Push-Location $dir
+              Set-Content app.tg 'items: list[int] = [2, 3, 5]', 'print("smoke", sum(items))'
+              if ((& $exe --version) -notmatch [regex]::Escape($env:VERSION)) { throw "wrong version" }
+              if ((& $exe run app.tg) -ne "smoke 10") { throw "run failed" }
+              & $exe build app.tg @extra -o app.exe
+              if ((& ./app.exe) -ne "smoke 10") { throw "build failed" }
+              Pop-Location
+          }
+          $zip = "$env:RUNNER_TEMP\zip"
+          Expand-Archive "assets/tigr-v$env:VERSION-windows-x64-embeddable.zip" $zip
+          Test-Compiler "$zip\daomai.exe" "$env:RUNNER_TEMP\zip-work" @("--path", $zip)
+          python -B compiler/tests/lib_fault_probe_host.py "$zip\daomai.exe" "$env:RUNNER_TEMP\fault" --path $zip
+          if ($LASTEXITCODE -ne 0) { throw "library fault probe failed" }
+
+          $dir = "$env:LOCALAPPDATA\Programs\Tigr\SelfHost"
+          $p = Start-Process "assets/setup-tigr-v$env:VERSION.exe" -ArgumentList "/S", "/ADDTOPATH" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "install failed" }
+          Test-Compiler "$dir\daomai.exe" "$env:RUNNER_TEMP\installed-work" @()
+          $p = Start-Process "$dir\uninstall.exe" -ArgumentList "/S", "_?=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path "$dir\daomai.exe")) { throw "uninstall failed" }
+          exit 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assets
+          path: assets
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: linux-x64
+          - runner: macos-15-intel
+            target: macos-x64
+          - runner: macos-14
+            target: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets
+          path: assets
+      - name: Verify checksums and run the packaged compiler
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          if command -v sha256sum >/dev/null; then check="sha256sum -c"; else check="shasum -a 256 -c"; fi
+          (cd assets && $check SHA256SUMS)
+          tar -xzf "assets/tigr-v$VERSION-$TARGET.tar.gz" -C "$RUNNER_TEMP"
+          home="$RUNNER_TEMP/tigr-v$VERSION-$TARGET"
+          mkdir "$RUNNER_TEMP/work"
+          (cd "$RUNNER_TEMP/work" && sh "$GITHUB_WORKSPACE/compiler/packaging/smoke.sh" "$home" "$VERSION")
+          if [ "$TARGET" = linux-x64 ]; then
+            cmp "assets/daomai-v$VERSION-linux-x64" "$home/daomai"
+            python3 -B compiler/tests/lib_fault_probe_host.py "$home/daomai" "$RUNNER_TEMP/fault" --path "$home"
+          fi
+
+  publish:
+    needs: [build, smoke]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets
+          path: assets
+      - name: Publish the pre-release and verify the downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" --prerelease --verify-tag \
+            --title "DaoMai ${GITHUB_REF_NAME#v}" --generate-notes
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir downloaded
+          (cd downloaded && sha256sum -c SHA256SUMS)
+          test "$(ls downloaded | wc -l)" = "$(ls assets | wc -l)"
