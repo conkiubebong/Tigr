@@ -1,788 +1,18 @@
-# compiler/wasm/wasm_codegen.tg  (ONO-0408)
+# compiler/wasm/wasm_codegen.tg
 #
-# Typed MIR (compiler/MIR.md) -> a WebAssembly module, in Tigr.
+# The WebAssembly back end: typed MIR (compiler/MIR.md) plus the MIR of the run time
+# (wasm_rt.tg) -> the bytes of a `.wasm` module. The method is in wasm_emit.tg (values,
+# control flow, the two emission passes) and README_WASM.md (the host ABI).
 #
-# Input: the flat instruction list of the self-hosted front end
-# (`Mir.instrs` of pipeline_v2.tg), the same input native/win_codegen.tg
-# reads. Output: the bytes of a `.wasm` file (wasm_build_module).
+# `wasm_build_module(program_mir, runtime_mir, result)` is the entry point.
 #
-# Values. Every MIR value is one wasm i64 (ints, bools, None and
-# addresses alike; see wasm_runtime.tg for the object model). MIR variables
-# are wasm locals (parameters and stored names of a function) or mutable
-# i64 globals (names stored at module level). The MIR operand stack maps
-# directly onto the wasm operand stack: `iadd` is `i64.add`, `load x` is
-# `local.get`, a call is a `call` with the operands already in place.
-#
-# Control flow. MIR has labels and jumps; wasm only has structured
-# blocks. Each function is split at its labels into segments 0..N
-# (segment j > 0 starts at the j-th label) and laid out as
-#
-#     loop                                   only when there is a backward jump
-#       block B_N ... block B_1 [block B_0
-#         local.get $pc  br_table 0 1 .. N   dispatcher, only with the loop
-#       end]
-#         segment 0
-#       end B_1
-#         segment 1
-#       ...
-#       end B_N
-#         segment N
-#     end
-#
-# Segment k sits inside B_{k+1} .. B_N and the loop. A jump forward to
-# segment j > k is `br (j - k - 1)`: leaving B_j lands exactly at the start
-# of segment j. A jump backward (j <= k) stores j into the i32 local $pc and
-# branches to the loop (`br (N - k)`), whose head dispatches with
-# `br_table` on $pc. Falling into a label is falling out of a block. This
-# is correct for any MIR control-flow graph (no structuring analysis, no
-# irreducibility problem). Cost: a forward jump is one `br`; a backward
-# jump (one per loop iteration) is a local.set, a `br` and a `br_table`;
-# blocks nest N deep.
-#
-# Operands at labels. MIR.md guarantees that every path reaches a label
-# with the same stack depth, and that depth is 0 except at the join labels
-# of `and` / `or` used as values inside an expression. wasm blocks here
-# have no parameters, so on every edge into a label with depth d > 0 the d
-# values are stored to scratch locals $s0..$s(d-1) and reloaded at the
-# label. Code after a `jump` / `return` up to the next label is dead and
-# is not emitted.
-#
-# Nothing runs at import time. Top-level names start with `wasm_` / `Wasm`.
+# Top-level names start with `wasm_` / `Wasm` / `WASM_`.
 
-from wasm_module import WasmFn, WasmModule, wasm_add_func, wasm_add_body, wasm_type_index, wasm_add_global, wasm_add_export
-from wasm_module import wasm_module_bytes, wasm_data_end
-from wasm_module import WASM_I32, WASM_I64, WASM_DROP, WASM_LOOP, WASM_VOID, WASM_BR_TABLE
-from wasm_module import WASM_I64_EQZ, WASM_I64_EQ, WASM_I64_NE, WASM_I64_LT_S, WASM_I64_GT_S, WASM_I64_LE_S, WASM_I64_GE_S
-from wasm_module import WASM_I64_ADD, WASM_I64_SUB, WASM_I64_MUL, WASM_I64_EXTEND_I32_U
-from wasm_runtime import WasmRt, wasm_rt_declare, wasm_rt_emit, wasm_rt_globals, wasm_rt_string
-
-# ------------------------------------------------------------ text helpers
-
-def wasm_op(line: str) -> str:
-    """The opcode of a MIR line: the text before the first space."""
-    n: int = len(line)
-    i: int = 0
-    while i < n:
-        if line[i] == " ":
-            return line[0:i]
-        i += 1
-    return line
-
-def wasm_arg(line: str) -> str:
-    """The operand of a MIR line: everything after the first space."""
-    n: int = len(line)
-    i: int = 0
-    while i < n:
-        if line[i] == " ":
-            return line[i + 1:n]
-        i += 1
-    return ""
-
-def wasm_split(text: str, sep: str, parts: list[str]) -> None:
-    """Append the `sep`-separated pieces of `text` to `parts`."""
-    n: int = len(text)
-    start: int = 0
-    i: int = 0
-    while i < n:
-        if text[i] == sep:
-            parts.append(text[start:i])
-            start = i + 1
-        i += 1
-    parts.append(text[start:n])
-
-def wasm_is_int(text: str) -> bool:
-    """An optional '-' and 1 to 19 digits, magnitude at most 2**63 - 1."""
-    n: int = len(text)
-    first: int = 0
-    if n > 0 and text[0] == "-":
-        first = 1
-    digits: int = n - first
-    if digits < 1 or digits > 19:
-        return False
-    i: int = first
-    while i < n:
-        c: int = ord(text[i])
-        if c < 48 or c > 57:
-            return False
-        i += 1
-    if digits == 19:
-        magnitude: str = text[first:n]
-        return magnitude <= "9223372036854775807"
-    return True
-
-def wasm_parse_int(text: str) -> int:
-    n: int = len(text)
-    i: int = 0
-    negative: bool = False
-    if n > 0 and text[0] == "-":
-        negative = True
-        i = 1
-    value: int = 0
-    while i < n:
-        value = value * 10 + (ord(text[i]) - 48)
-        i += 1
-    if negative:
-        return 0 - value
-    return value
-
-def wasm_put(d: dict[str, int], key: str, value: int) -> None:
-    """d[key] = value (a store through a field, d = obj.field, is not accepted directly)."""
-    d[key] = value
-
-# ----------------------------------------------------------------- program
-
-class WasmProgram:
-    """What the first pass over the MIR finds. `globals` maps a module-level
-    name to its wasm global index; `fields` a field name to its slot."""
-
-    fn_names: list[str]
-    fn_params: list[str]
-    fn_arity: list[int]
-    fn_first: list[int]
-    fn_last: list[int]
-    fn_wasm: list[int]
-    fn_pos: dict[str, int]
-    top: list[int]
-    class_names: list[str]
-    class_pos: dict[str, int]
-    ctor_wasm: list[int]
-    ctor_arity: list[int]
-    fields: dict[str, int]
-    field_count: int
-    globals: dict[str, int]
-    global_names: list[str]
-    error: str
-
-    def __init__(self) -> None:
-        self.fn_names = []
-        self.fn_params = []
-        self.fn_arity = []
-        self.fn_first = []
-        self.fn_last = []
-        self.fn_wasm = []
-        self.fn_pos = {}
-        self.top = []
-        self.class_names = []
-        self.class_pos = {}
-        self.ctor_wasm = []
-        self.ctor_arity = []
-        self.fields = {}
-        self.field_count = 0
-        self.globals = {}
-        self.global_names = []
-        self.error = ""
-
-def wasm_scan_error(p: WasmProgram, message: str) -> None:
-    if p.error == "":
-        p.error = message
-
-def wasm_scan_field(p: WasmProgram, name: str) -> None:
-    if not (name in p.fields):
-        wasm_put(p.fields, name, p.field_count)
-        p.field_count += 1
-
-def wasm_scan(lines: list[str]) -> WasmProgram:
-    """First pass: functions (body = lines[fn_first[i] : fn_last[i]]), the
-    module-level lines, classes, field names, globals."""
-    p: WasmProgram = WasmProgram()
-    current: int = -1
-    n: int = len(lines)
-    i: int = 0
-    while i < n:
-        line: str = lines[i]
-        op: str = wasm_op(line)
-        if op == "func_begin":
-            arg: str = wasm_arg(line)
-            name: str = wasm_op(arg)
-            params: str = wasm_arg(arg)
-            if current >= 0:
-                wasm_scan_error(p, "nested function definition: " + name)
-            if name in p.fn_pos:
-                wasm_scan_error(p, "function defined twice: " + name)
-            arity: int = 0
-            if params != "":
-                words: list[str] = []
-                wasm_split(params, " ", words)
-                arity = len(words)
-            wasm_put(p.fn_pos, name, len(p.fn_names))
-            p.fn_names.append(name)
-            p.fn_params.append(params)
-            p.fn_arity.append(arity)
-            p.fn_first.append(i + 1)
-            p.fn_last.append(i + 1)
-            current = len(p.fn_names) - 1
-        elif op == "func_end":
-            if current < 0:
-                wasm_scan_error(p, "func_end without func_begin")
-            else:
-                p.fn_last[current] = i
-            current = -1
-        else:
-            if current < 0:
-                p.top.append(i)
-                if op == "store":
-                    gname: str = wasm_arg(line)
-                    if not (gname in p.globals):
-                        wasm_put(p.globals, gname, 2 + len(p.global_names))
-                        p.global_names.append(gname)
-            if op == "get_attr" or op == "set_attr":
-                wasm_scan_field(p, wasm_arg(line))
-            elif op == "class_def":
-                pieces: list[str] = []
-                wasm_split(wasm_arg(line), " ", pieces)
-                cls: str = pieces[0]
-                if cls in p.class_pos:
-                    wasm_scan_error(p, "class defined twice: " + cls)
-                wasm_put(p.class_pos, cls, len(p.class_names))
-                p.class_names.append(cls)
-                if len(pieces) > 1 and pieces[1] != "":
-                    declared: list[str] = []
-                    wasm_split(pieces[1], ",", declared)
-                    for fname in declared:
-                        wasm_scan_field(p, fname)
-        i += 1
-    if current >= 0:
-        wasm_scan_error(p, "func_begin without func_end")
-    return p
-
-# ----------------------------------------------------------------- codegen
-
-class WasmCg:
-    """State of the function being compiled. Locals: parameters, then the
-    stored names, then $pc (i32), then the scratch locals."""
-
-    depth: int
-    is_top: bool
-    vars: dict[str, int]
-    var_count: int
-    pc: int
-    scratch: int
-    scratch_used: int
-    label_seg: dict[str, int]
-    seg_depth: list[int]
-    nlabels: int
-    seg: int
-    dead: bool
-    has_back: bool
-    where: str
-    error: str
-
-    def __init__(self) -> None:
-        self.depth = 0
-        self.is_top = True
-        self.vars = {}
-        self.var_count = 0
-        self.pc = 0
-        self.scratch = 0
-        self.scratch_used = 0
-        self.label_seg = {}
-        self.seg_depth = []
-        self.nlabels = 0
-        self.seg = 0
-        self.dead = False
-        self.has_back = False
-        self.where = ""
-        self.error = ""
-
-def wasm_cg_error(cg: WasmCg, message: str) -> None:
-    if cg.error == "":
-        cg.error = message + " (in " + cg.where + ")"
-
-def wasm_cg_need(cg: WasmCg, count: int, what: str) -> bool:
-    if cg.depth < count:
-        wasm_cg_error(cg, "operand stack underflow at " + what)
-        return False
-    return True
-
-def wasm_cg_s(cg: WasmCg, k: int) -> int:
-    """Index of scratch local k."""
-    if k + 1 > cg.scratch_used:
-        cg.scratch_used = k + 1
-    return cg.scratch + k
-
-def wasm_cg_spill(f: WasmFn, cg: WasmCg, d: int) -> None:
-    """Move the top d operands into $s0..$s(d-1) (the deepest into $s0)."""
-    k: int = d - 1
-    while k >= 0:
-        f.lset(wasm_cg_s(cg, k))
-        k -= 1
-
-def wasm_cg_reload(f: WasmFn, cg: WasmCg, d: int) -> None:
-    k: int = 0
-    while k < d:
-        f.lget(wasm_cg_s(cg, k))
-        k += 1
-
-def wasm_cg_target(cg: WasmCg, name: str, d: int) -> int:
-    """Segment of label `name`, reached with operand depth d."""
-    if not (name in cg.label_seg):
-        wasm_cg_error(cg, "jump to an undefined label: " + name)
-        return 0
-    j: int = cg.label_seg[name]
-    if cg.seg_depth[j] < 0:
-        cg.seg_depth[j] = d
-    elif cg.seg_depth[j] != d:
-        wasm_cg_error(cg, "operand stack depth differs between the paths to label " + name)
-    return j
-
-def wasm_cg_jump(f: WasmFn, cg: WasmCg, j: int, extra: int) -> None:
-    """Unconditional transfer to segment j from the current segment, from
-    inside `extra` additional enclosing structures."""
-    k: int = cg.seg
-    if j > k:
-        f.br(j - k - 1 + extra)
-    else:
-        f.i32c(j)
-        f.lset(cg.pc)
-        f.br(cg.nlabels - k + extra)
-
-def wasm_cg_var(f: WasmFn, p: WasmProgram, cg: WasmCg, name: str, is_store: bool) -> None:
-    if not cg.is_top:
-        if name in cg.vars:
-            if is_store:
-                f.lset(cg.vars[name])
-            else:
-                f.lget(cg.vars[name])
-            return
-    if not (name in p.globals):
-        if is_store:
-            wasm_cg_error(cg, "store to an unknown name: " + name)
-        else:
-            wasm_cg_error(cg, "undefined name: " + name)
-        return
-    if is_store:
-        f.gset(p.globals[name])
-    else:
-        f.gget(p.globals[name])
-
-def wasm_cg_call_rt(f: WasmFn, cg: WasmCg, argc: int, target: int, what: str) -> None:
-    """A runtime routine taking the top `argc` operands, pushing one value."""
-    if wasm_cg_need(cg, argc, what):
-        f.call(target)
-        cg.depth = cg.depth - argc + 1
-
-def wasm_cg_call_named(f: WasmFn, r: WasmRt, p: WasmProgram, cg: WasmCg, name: str, argc: int) -> None:
-    if not wasm_cg_need(cg, argc, "call " + name):
-        return
-    if name in p.fn_pos:
-        fi: int = p.fn_pos[name]
-        if p.fn_arity[fi] != argc:
-            wasm_cg_error(cg, "wrong number of arguments in a call of " + name)
-            return
-        f.call(p.fn_wasm[fi])
-        cg.depth = cg.depth - argc + 1
-        return
-    if name in p.class_pos:
-        ci: int = p.class_pos[name]
-        if p.ctor_arity[ci] != argc:
-            wasm_cg_error(cg, "wrong number of arguments for the constructor of " + name)
-            return
-        f.call(p.ctor_wasm[ci])
-        cg.depth = cg.depth - argc + 1
-        return
-    if name == "print" and argc == 1:
-        wasm_cg_call_rt(f, cg, 1, r.f_print_int, "print")
-    elif name == "str" and argc == 1:
-        wasm_cg_call_rt(f, cg, 1, r.f_int_to_str, "str")
-    else:
-        wasm_cg_error(cg, "call of an unknown function: " + name)
-
-def wasm_cg_compare(f: WasmFn, cg: WasmCg, op: str) -> None:
-    """The six comparisons of two i64 on the stack, as a 0/1 i64."""
-    if op == "eq":
-        f.op(WASM_I64_EQ)
-    elif op == "ne":
-        f.op(WASM_I64_NE)
-    elif op == "lt":
-        f.op(WASM_I64_LT_S)
-    elif op == "le":
-        f.op(WASM_I64_LE_S)
-    elif op == "gt":
-        f.op(WASM_I64_GT_S)
-    else:
-        f.op(WASM_I64_GE_S)
-    f.op(WASM_I64_EXTEND_I32_U)
-
-def wasm_cg_literal(f: WasmFn, r: WasmRt, cg: WasmCg, op: str, count: int) -> None:
-    """list_new N / new_dict N: the operands go to scratch locals, then into
-    a new collection."""
-    words: int = count
-    if op == "new_dict":
-        words = count * 2
-    if not wasm_cg_need(cg, words, op):
-        return
-    wasm_cg_spill(f, cg, words)
-    res: int = wasm_cg_s(cg, words)
-    if op == "list_new":
-        f.i64c(count)
-        f.call(r.f_list_new)
-        f.lset(res)
-        k: int = 0
-        while k < count:
-            f.addr(res)
-            f.ld(24)
-            f.wrap()
-            f.lget(wasm_cg_s(cg, k))
-            f.st(8 * k)
-            k += 1
-    else:
-        # Pair by pair through dict_set: a repeated key keeps the last value.
-        f.i64c(0)
-        f.call(r.f_dict_new)
-        f.lset(res)
-        k2: int = 0
-        while k2 < count:
-            f.lget(wasm_cg_s(cg, 2 * k2 + 1))
-            f.lget(res)
-            f.lget(wasm_cg_s(cg, 2 * k2))
-            f.call(r.f_dict_set)
-            f.op(WASM_DROP)
-            k2 += 1
-    f.lget(res)
-    cg.depth = cg.depth - words + 1
-
-def wasm_cg_control(f: WasmFn, cg: WasmCg, op: str, arg: str) -> None:
-    """label / jump / branch_false / branch_true / return."""
-    if op == "label":
-        if not (arg in cg.label_seg):
-            wasm_cg_error(cg, "unknown label: " + arg)
-            return
-        j: int = cg.label_seg[arg]
-        if cg.dead:
-            if cg.seg_depth[j] < 0:
-                cg.seg_depth[j] = 0
-        else:
-            wasm_cg_target(cg, arg, cg.depth)
-            wasm_cg_spill(f, cg, cg.depth)
-        f.end()
-        cg.seg = j
-        cg.depth = cg.seg_depth[j]
-        wasm_cg_reload(f, cg, cg.depth)
-        cg.dead = False
-    elif op == "jump":
-        j2: int = wasm_cg_target(cg, arg, cg.depth)
-        wasm_cg_spill(f, cg, cg.depth)
-        wasm_cg_jump(f, cg, j2, 0)
-        cg.depth = 0
-        cg.dead = True
-    elif op == "branch_false" or op == "branch_true":
-        if not wasm_cg_need(cg, 1, op):
-            return
-        d: int = cg.depth - 1
-        j3: int = wasm_cg_target(cg, arg, d)
-        if d > 0:
-            cond: int = wasm_cg_s(cg, d)
-            f.lset(cond)
-            wasm_cg_spill(f, cg, d)
-            wasm_cg_reload(f, cg, d)
-            f.lget(cond)
-        if op == "branch_false":
-            f.op(WASM_I64_EQZ)
-        else:
-            f.wrap()
-        cg.depth = d
-        if j3 > cg.seg:
-            f.br_if(j3 - cg.seg - 1)
-        else:
-            f.if_()
-            wasm_cg_jump(f, cg, j3, 1)
-            f.end()
-    else:
-        # return
-        if cg.depth < 1:
-            f.i64c(0)
-        f.ret()
-        cg.depth = 0
-        cg.dead = True
-
-def wasm_cg_line(f: WasmFn, m: WasmModule, r: WasmRt, p: WasmProgram, cg: WasmCg, line: str) -> None:
-    """Code for one MIR instruction."""
-    op: str = wasm_op(line)
-    if cg.dead and op != "label":
-        return
-    arg: str = wasm_arg(line)
-    if op == "iconst":
-        if not wasm_is_int(arg):
-            wasm_cg_error(cg, "unsupported integer literal: " + arg)
-            return
-        f.i64c(wasm_parse_int(arg))
-        cg.depth += 1
-    elif op == "bconst":
-        if arg == "true":
-            f.i64c(1)
-        else:
-            f.i64c(0)
-        cg.depth += 1
-    elif op == "none":
-        f.i64c(0)
-        cg.depth += 1
-    elif op == "sconst":
-        f.i64c(wasm_rt_string(m, r, arg))
-        cg.depth += 1
-    elif op == "load":
-        wasm_cg_var(f, p, cg, arg, False)
-        cg.depth += 1
-    elif op == "store":
-        if wasm_cg_need(cg, 1, op):
-            wasm_cg_var(f, p, cg, arg, True)
-            cg.depth -= 1
-    elif op == "pop":
-        if wasm_cg_need(cg, 1, op):
-            f.op(WASM_DROP)
-            cg.depth -= 1
-    elif op == "iadd" or op == "isub" or op == "imul":
-        if wasm_cg_need(cg, 2, op):
-            if op == "iadd":
-                f.op(WASM_I64_ADD)
-            elif op == "isub":
-                f.op(WASM_I64_SUB)
-            else:
-                f.op(WASM_I64_MUL)
-            cg.depth -= 1
-    elif op == "ifloordiv":
-        wasm_cg_call_rt(f, cg, 2, r.f_floordiv, op)
-    elif op == "imod":
-        wasm_cg_call_rt(f, cg, 2, r.f_mod, op)
-    elif op == "ineg":
-        if wasm_cg_need(cg, 1, op):
-            f.i64c(-1)
-            f.op(WASM_I64_MUL)
-    elif op == "cmp_eq" or op == "cmp_ne" or op == "cmp_lt" or op == "cmp_le" or op == "cmp_gt" or op == "cmp_ge":
-        if wasm_cg_need(cg, 2, op):
-            wasm_cg_compare(f, cg, op[4:6])
-            cg.depth -= 1
-    elif op == "bool_not":
-        if wasm_cg_need(cg, 1, op):
-            f.op(WASM_I64_EQZ)
-            f.op(WASM_I64_EXTEND_I32_U)
-    elif op == "label" or op == "jump" or op == "branch_false" or op == "branch_true" or op == "return":
-        wasm_cg_control(f, cg, op, arg)
-    elif op == "call":
-        callee: str = wasm_op(arg)
-        count_text: str = wasm_arg(arg)
-        if not wasm_is_int(count_text):
-            wasm_cg_error(cg, "malformed call: " + line)
-            return
-        wasm_cg_call_named(f, r, p, cg, callee, wasm_parse_int(count_text))
-    elif op == "get_attr":
-        if wasm_cg_need(cg, 1, op):
-            f.wrap()
-            f.ld(16 + 8 * p.fields[arg])
-    elif op == "set_attr":
-        if wasm_cg_need(cg, 2, op):
-            obj: int = wasm_cg_s(cg, 0)
-            val: int = wasm_cg_s(cg, 1)
-            f.lset(obj)
-            f.lset(val)
-            f.addr(obj)
-            f.lget(val)
-            f.st(16 + 8 * p.fields[arg])
-            cg.depth -= 2
-    elif op == "str_len" or op == "list_len" or op == "dict_len":
-        if wasm_cg_need(cg, 1, op):
-            f.wrap()
-            f.ld(8)
-    elif op == "str_concat":
-        wasm_cg_call_rt(f, cg, 2, r.f_str_concat, op)
-    elif op == "str_repeat":
-        wasm_cg_call_rt(f, cg, 2, r.f_str_repeat, op)
-    elif op == "str_index":
-        wasm_cg_call_rt(f, cg, 2, r.f_str_index, op)
-    elif op == "str_eq" or op == "str_ne":
-        if wasm_cg_need(cg, 2, op):
-            wasm_cg_call_rt(f, cg, 2, r.f_str_eq, op)
-            if op == "str_ne":
-                f.op(WASM_I64_EQZ)
-                f.op(WASM_I64_EXTEND_I32_U)
-    elif op == "str_lt" or op == "str_le" or op == "str_gt" or op == "str_ge":
-        if wasm_cg_need(cg, 2, op):
-            wasm_cg_call_rt(f, cg, 2, r.f_str_cmp, op)
-            f.i64c(0)
-            wasm_cg_compare(f, cg, op[4:6])
-    elif op == "str_contains":
-        wasm_cg_call_rt(f, cg, 2, r.f_str_contains, op)
-    elif op == "str_ord":
-        wasm_cg_call_rt(f, cg, 1, r.f_str_ord, op)
-    elif op == "str_chr":
-        wasm_cg_call_rt(f, cg, 1, r.f_str_chr, op)
-    elif op == "print_str":
-        wasm_cg_call_rt(f, cg, 1, r.f_print_str, op)
-    elif op == "print_bool":
-        wasm_cg_call_rt(f, cg, 1, r.f_print_bool, op)
-    elif op == "str_slice":
-        wasm_cg_call_rt(f, cg, 3, r.f_str_slice, op)
-    elif op == "list_slice":
-        wasm_cg_call_rt(f, cg, 3, r.f_list_slice, op)
-    elif op == "str_slice_from" or op == "list_slice_from":
-        # No upper bound: any bound >= the length means "to the end".
-        if wasm_cg_need(cg, 2, op):
-            f.i64c(4611686018427387904)
-            cg.depth += 1
-            if op == "str_slice_from":
-                wasm_cg_call_rt(f, cg, 3, r.f_str_slice, op)
-            else:
-                wasm_cg_call_rt(f, cg, 3, r.f_list_slice, op)
-    elif op == "list_new" or op == "new_dict":
-        if not wasm_is_int(arg):
-            wasm_cg_error(cg, "malformed collection literal: " + line)
-            return
-        wasm_cg_literal(f, r, cg, op, wasm_parse_int(arg))
-    elif op == "list_index":
-        wasm_cg_call_rt(f, cg, 2, r.f_list_get, op)
-    elif op == "list_append":
-        wasm_cg_call_rt(f, cg, 2, r.f_list_append, op)
-    elif op == "list_pop":
-        wasm_cg_call_rt(f, cg, 1, r.f_list_pop, op)
-    elif op == "list_contains":
-        wasm_cg_call_rt(f, cg, 2, r.f_list_contains, op)
-    elif op == "list_contains_str":
-        wasm_cg_call_rt(f, cg, 2, r.f_list_contains_str, op)
-    elif op == "dict_get":
-        wasm_cg_call_rt(f, cg, 2, r.f_dict_get, op)
-    elif op == "dict_contains":
-        wasm_cg_call_rt(f, cg, 2, r.f_dict_contains, op)
-    elif op == "list_set" or op == "dict_set":
-        if wasm_cg_need(cg, 3, op):
-            if op == "list_set":
-                f.call(r.f_list_set)
-            else:
-                f.call(r.f_dict_set)
-            f.op(WASM_DROP)
-            cg.depth -= 3
-    elif op == "class_def":
-        pass
-    else:
-        wasm_cg_error(cg, "unsupported MIR instruction: " + line)
-
-def wasm_cg_body(m: WasmModule, r: WasmRt, p: WasmProgram, cg: WasmCg, lines: list[str], idx: list[int], params: str, is_top: bool, where: str) -> WasmFn:
-    """One function (or the module-level code) as a wasm body."""
-    f: WasmFn = WasmFn()
-    cg.depth = 0
-    cg.is_top = is_top
-    cg.where = where
-    cg.dead = False
-    cg.has_back = False
-    cg.seg = 0
-    cg.scratch_used = 0
-    no_vars: dict[str, int] = {}
-    no_labels: dict[str, int] = {}
-    no_depths: list[int] = [-1]
-    cg.vars = no_vars
-    cg.label_seg = no_labels
-    cg.seg_depth = no_depths
-    nparams: int = 0
-    if params != "":
-        names: list[str] = []
-        wasm_split(params, " ", names)
-        for pname in names:
-            wasm_put(cg.vars, pname, nparams)
-            nparams += 1
-    count: int = nparams
-    n: int = len(idx)
-    # Pass 1: locals (Python scoping) and labels.
-    nlabels: int = 0
-    i: int = 0
-    while i < n:
-        line: str = lines[idx[i]]
-        op: str = wasm_op(line)
-        if op == "store" and not is_top:
-            stored: str = wasm_arg(line)
-            if not (stored in cg.vars):
-                wasm_put(cg.vars, stored, count)
-                count += 1
-        elif op == "label":
-            nlabels += 1
-            label: str = wasm_arg(line)
-            if label in cg.label_seg:
-                wasm_cg_error(cg, "label defined twice: " + label)
-            wasm_put(cg.label_seg, label, nlabels)
-            cg.seg_depth.append(-1)
-        i += 1
-    cg.nlabels = nlabels
-    # Pass 2: is there a backward jump?
-    seg: int = 0
-    i = 0
-    while i < n:
-        line2: str = lines[idx[i]]
-        op2: str = wasm_op(line2)
-        if op2 == "label":
-            seg += 1
-        elif op2 == "jump" or op2 == "branch_false" or op2 == "branch_true":
-            target: str = wasm_arg(line2)
-            if target in cg.label_seg:
-                if cg.label_seg[target] <= seg:
-                    cg.has_back = True
-        i += 1
-    cg.var_count = count
-    cg.pc = count
-    cg.scratch = count + 1
-    # Header.
-    if cg.has_back:
-        f.loop()
-        k: int = 0
-        while k <= nlabels:
-            f.block()
-            k += 1
-        f.lget(cg.pc)
-        f.op(WASM_BR_TABLE)
-        f.u(nlabels + 1)
-        k = 0
-        while k <= nlabels:
-            f.u(k)
-            k += 1
-        f.u(0)
-        f.end()
-    else:
-        k3: int = 0
-        while k3 < nlabels:
-            f.block()
-            k3 += 1
-    # Pass 3: code.
-    i = 0
-    while i < n and cg.error == "":
-        wasm_cg_line(f, m, r, p, cg, lines[idx[i]])
-        i += 1
-    if cg.error == "" and not cg.dead and cg.depth != 0:
-        wasm_cg_error(cg, "operands left on the stack at the end of the body")
-    if cg.has_back:
-        f.end()
-    f.i64c(0)
-    # Local declarations: stored names (i64), $pc (i32), scratch (i64).
-    v: int = nparams
-    while v < count:
-        f.extra.append(WASM_I64)
-        v += 1
-    f.extra.append(WASM_I32)
-    f.locals_i64(cg.scratch_used)
-    return f
-
-def wasm_cg_ctor(r: WasmRt, p: WasmProgram, ci: int) -> WasmFn:
-    """Constructor of class ci: allocate, set the header, call __init__ with
-    the object and the arguments, return the object."""
-    f: WasmFn = WasmFn()
-    argc: int = p.ctor_arity[ci]
-    obj: int = argc
-    f.locals_i64(1)
-    f.i64c(16 + 8 * p.field_count)
-    f.call(r.f_alloc)
-    f.lset(obj)
-    f.addr(obj)
-    f.i64c(4)
-    f.st(0)
-    f.addr(obj)
-    f.i64c(ci)
-    f.st(8)
-    init: str = p.class_names[ci] + ".__init__"
-    if init in p.fn_pos:
-        f.lget(obj)
-        k: int = 0
-        while k < argc:
-            f.lget(k)
-            k += 1
-        f.call(p.fn_wasm[p.fn_pos[init]])
-        f.op(WASM_DROP)
-    f.lget(obj)
-    return f
+from wasm_module import WasmFn, WasmModule, wasm_type_sig, wasm_add_func, wasm_add_import, wasm_add_body, wasm_add_export, wasm_add_data, wasm_module_bytes, wasm_u
+from wasm_module import WASM_I32, WASM_I64, WASM_F64
+from wasm_program import *
+from wasm_emit import *
+from wasm_body import *
 
 class WasmBuild:
     """Result details of wasm_build_module."""
@@ -790,84 +20,195 @@ class WasmBuild:
     error: str
     code_size: int
     functions: int
+    imports: int
 
     def __init__(self) -> None:
         self.error = ""
         self.code_size = 0
         self.functions = 0
+        self.imports = 0
 
-def wasm_build_module(lines: list[str], result: WasmBuild) -> list[int]:
-    """The bytes of the .wasm module for a MIR program; on failure
-    result.error is set and the list is empty."""
+def wasm_import_type(g: WasmGen, key: str) -> int:
+    sig: str = g.imp_sigs[key]
+    if sig == "f":
+        return wasm_type_sig(g.m, [WASM_F64], [WASM_F64])
+    parts: list[str] = []
+    wasm_split(sig, ":", parts)
+    n: int = wasm_parse_int(parts[0])
+    ps: list[int] = []
+    k: int = 0
+    while k < n:
+        ps.append(WASM_I32)
+        k += 1
+    rs: list[int] = []
+    if parts[1] == "i":
+        rs.append(WASM_I32)
+    elif parts[1] == "l":
+        rs.append(WASM_I64)
+    return wasm_type_sig(g.m, ps, rs)
+
+def wasm_add_export_unit(g: WasmGen, name: str, func: str, ret: str, params: str) -> None:
+    x: int = len(g.x_names)
+    g.x_names.append(name)
+    g.x_funcs.append(func)
+    g.x_rets.append(ret)
+    g.x_params.append(params)
+    n: int = 0
+    if params != "":
+        pieces: list[str] = []
+        wasm_split(params, ",", pieces)
+        n = len(pieces)
+    wasm_unit(g, UNIT_EXPORT, x, name, n, "x:" + name)
+
+def wasm_build_module(user: list[str], rt: list[str], result: WasmBuild) -> list[int]:
+    """The bytes of the .wasm module for a MIR program; on failure result.error is set
+    and the list is empty."""
     empty: list[int] = []
+    lines: list[str] = wasm_merge_runtime(user, rt)
     p: WasmProgram = wasm_scan(lines)
     if p.error != "":
         result.error = p.error
         return empty
-    m: WasmModule = WasmModule()
-    r: WasmRt = WasmRt()
-    wasm_rt_declare(m, r)
-    wasm_rt_emit(m, r)
-    # Declare user functions, constructors, the module-level code, _start.
-    nf: int = len(p.fn_names)
-    i: int = 0
-    while i < nf:
-        t: int = wasm_type_index(m, p.fn_arity[i], WASM_I64, 1)
-        p.fn_wasm.append(wasm_add_func(m, t, p.fn_names[i]))
-        i += 1
-    nc: int = len(p.class_names)
-    c: int = 0
-    while c < nc:
-        arity: int = 0
-        init: str = p.class_names[c] + ".__init__"
-        if init in p.fn_pos:
-            arity = p.fn_arity[p.fn_pos[init]] - 1
-        p.ctor_arity.append(arity)
-        tc: int = wasm_type_index(m, arity, WASM_I64, 1)
-        p.ctor_wasm.append(wasm_add_func(m, tc, p.class_names[c] + ".new"))
-        c += 1
-    top_index: int = wasm_add_func(m, wasm_type_index(m, 0, WASM_I64, 1), "_top")
-    start_index: int = wasm_add_func(m, wasm_type_index(m, 0, WASM_I64, 0), "_start")
-    # Bodies, in the same order.
-    cg: WasmCg = WasmCg()
-    i = 0
-    while i < nf and cg.error == "":
-        idx: list[int] = []
-        k: int = p.fn_first[i]
-        while k < p.fn_last[i]:
-            idx.append(k)
-            k += 1
-        body: WasmFn = wasm_cg_body(m, r, p, cg, lines, idx, p.fn_params[i], False, "function " + p.fn_names[i])
-        wasm_add_body(m, p.fn_arity[i], body)
-        i += 1
-    c = 0
-    while c < nc:
-        ctor: WasmFn = wasm_cg_ctor(r, p, c)
-        wasm_add_body(m, p.ctor_arity[c], ctor)
-        c += 1
-    if cg.error == "":
-        top: WasmFn = wasm_cg_body(m, r, p, cg, lines, p.top, "", True, "module level")
-        wasm_add_body(m, 0, top)
-    if cg.error != "":
-        result.error = cg.error
+    g: WasmGen = WasmGen()
+    g.p = p
+    g.m = WasmModule()
+    base: int = WASM_A_GLOBALS + 8 * len(p.global_names)
+    g.data_base = (base + 15) // 16 * 16
+    # roots: module-level code, the callbacks, the allocator for the host
+    wasm_unit(g, UNIT_START, 0, "_start", 0, "_start")
+    k: int = 0
+    while k < len(p.cb_funcs):
+        if p.cb_funcs[k] in p.fn_pos:
+            wasm_add_export_unit(g, p.cb_funcs[k], p.cb_funcs[k], p.cb_ret[k], p.cb_params[k])
+        k += 1
+    wasm_add_export_unit(g, "tigr_alloc", "wrt_alloc", "u32", "u32")
+    wasm_add_export_unit(g, "tigr_free", "wrt_free", "void", "u32")
+    # pass 1: everything reachable
+    u: int = 0
+    dels_added: bool = False
+    del_units: list[int] = []
+    while g.error == "":
+        while u < len(g.u_kind) and g.error == "":
+            wasm_emit_unit(g, u)
+            u += 1
+        if g.error != "":
+            break
+        if (not dels_added) and ("0:wrt_destroy" in g.u_pos):
+            dels_added = True
+            c: int = 0
+            while c < len(p.class_names):
+                d: str = wasm_resolve(p, c, "__del__")
+                du: int = -1
+                if d != "":
+                    du = wasm_unit_of_fn(g, d)
+                del_units.append(du)
+                c += 1
+        else:
+            break
+    if g.error != "":
+        result.error = g.error
         return empty
-    start: WasmFn = WasmFn()
-    start.call(top_index)
-    start.op(WASM_DROP)
-    wasm_add_body(m, 0, start)
-    # Globals: heap pointer and trap message, then one per module-level name.
-    heap: int = wasm_data_end(m)
-    wasm_rt_globals(m, heap)
-    for gname in p.global_names:
-        wasm_add_global(m, WASM_I64, 0)
-    m.memory_pages = heap // 65536 + 2
+    if not dels_added:
+        c2: int = 0
+        while c2 < len(p.class_names):
+            del_units.append(-1)
+            c2 += 1
+    # the function table and the imports
+    table_units: list[int] = []
+    for x in range(len(g.u_kind)):
+        for t in g.info[x].trefs:
+            if not (t in table_units):
+                table_units.append(t)
+    for du2 in del_units:
+        if du2 >= 0 and not (du2 in table_units):
+            table_units.append(du2)
+    for ti in range(len(table_units)):
+        g.table_index[table_units[ti]] = ti
+    keys: list[str] = []
+    for y in range(len(g.u_kind)):
+        for key in g.info[y].imps:
+            if not (key in keys):
+                keys.append(key)
+    nunits: int = len(g.u_kind)
+    ni: int = len(keys)
+    for z in range(nunits):
+        g.func_index[z] = ni + z
+    # pass 2
+    g.phase = 2
+    g.data = []
+    g.str_pos = {}
+    g.vt_addr = {}
+    m: WasmModule = g.m
+    for kix in range(ni):
+        wasm_put(g.imp_pos, keys[kix], kix)
+        wasm_add_import(m, g.imp_mod[keys[kix]], g.imp_sym[keys[kix]], wasm_import_type(g, keys[kix]), g.imp_mod[keys[kix]] + "." + g.imp_sym[keys[kix]])
+    for z2 in range(nunits):
+        wasm_add_func(m, wasm_unit_type(g, z2), g.u_name[z2])
+    # class table: [slots][reference mask][__del__ table index]; ancestors of every class
+    nclasses: int = len(p.class_names)
+    g.class_tab = g.data_base
+    for c3 in range(nclasses):
+        wasm_data_u64(g, p.class_size[c3])
+        wasm_data_u64(g, p.class_refmask[c3])
+        di: int = 0
+        if del_units[c3] >= 0:
+            di = g.table_index[del_units[c3]]
+        wasm_data_u64(g, di)
+    isa_lists: list[int] = []
+    for c4 in range(nclasses):
+        isa_lists.append(g.data_base + len(g.data))
+        wasm_data_u64(g, p.mro_n[c4])
+        for j in range(p.mro_n[c4]):
+            wasm_data_u64(g, p.mro_flat[p.mro_at[c4] + j])
+    g.isa_tab = g.data_base + len(g.data)
+    for c5 in range(nclasses):
+        wasm_data_u64(g, isa_lists[c5])
+    for z3 in range(nunits):
+        if g.error != "":
+            break
+        f: WasmFn = wasm_emit_unit(g, z3)
+        wasm_add_body(m, g.u_arity[z3], f)
+    if g.error != "":
+        result.error = g.error
+        return empty
+    for tu in table_units:
+        m.table_funcs.append(g.func_index[tu])
+    # exports
     wasm_add_export(m, "memory", 2, 0)
-    wasm_add_export(m, "_start", 0, start_index)
-    wasm_add_export(m, "tigr_trap", 3, 1)
-    result.code_size = len(m.bodies)
-    result.functions = m.import_count + len(m.func_types)
+    for z4 in range(nunits):
+        if g.u_kind[z4] == UNIT_START:
+            wasm_add_export(m, "_start", 0, g.func_index[z4])
+        elif g.u_kind[z4] == UNIT_EXPORT:
+            wasm_add_export(m, g.u_name[z4], 0, g.func_index[z4])
+    # memory: state, data, heap
+    wasm_data_align(g, 16)
+    heap_start: int = g.data_base + len(g.data)
+    pages: int = (heap_start + 65536 + 65535) // 65536
+    m.memory_pages = pages
+    state: list[int] = []
+    wasm_state_word(state, heap_start)
+    wasm_state_word(state, pages * 65536)
+    wasm_state_word(state, 0)
+    wasm_state_word(state, 0)
+    wasm_state_word(state, 0)
+    wasm_state_word(state, 0)
+    wasm_state_word(state, g.class_tab)
+    wasm_state_word(state, g.isa_tab)
+    wasm_add_data(m, WASM_A_HP, state)
+    wasm_add_data(m, g.data_base, g.data)
     out: list[int] = wasm_module_bytes(m)
     if m.error != "":
         result.error = m.error
         return empty
+    result.code_size = len(m.bodies)
+    result.functions = nunits
+    result.imports = ni
     return out
+
+def wasm_state_word(out: list[int], v: int) -> None:
+    x: int = v
+    k: int = 0
+    while k < 8:
+        out.append(x & 255)
+        x = x >> 8
+        k += 1

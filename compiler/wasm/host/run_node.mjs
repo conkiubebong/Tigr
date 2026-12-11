@@ -1,16 +1,21 @@
-// self_hosting/wasm/host/run_node.mjs  (ONO-0408)
+// compiler/wasm/host/run_node.mjs
 //
-// Generic Node.js host for modules made by the Tigr WebAssembly back end:
+// Node.js host for modules made by `daomai build --target wasm32`:
 //   node run_node.mjs <program.wasm>
-// Provides the two imports of module `env` (write(ptr, len) -> stdout,
-// exit(code)), runs the export `_start`, and exits with the program's
-// status: 0 when _start returns, the code given to env.exit otherwise.
-// When the program stops through env.exit with a non-zero status and the
-// exported global `tigr_trap` holds the address of a str object, that
-// message is printed to stderr. An engine trap (a bug in generated code)
-// prints the engine's message and exits with 134.
+// It is tigr_web.js (the same host code as in the browser) with stdout and stderr
+// connected to the process, the global WebSocket and fetch of Node 22, and timers from
+// the Node event loop. It runs `_start`, keeps running while a timer, a socket or a
+// request is pending, and exits with the status of the program: 0 when everything
+// ended, the code given to tigr.exit otherwise (70 for a trap, with its message on
+// stderr), 134 for an engine trap (a bug in generated code).
+// The canvas and DOM imports of the ABI do nothing here, except that
+// TIGR_TRACE_DOM=1 prints dom_set_text calls as `dom <id>: <text>` lines.
 
 import { readFileSync, writeSync } from "node:fs";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const TigrHost = require("./tigr_web.js");
 
 const path = process.argv[2];
 if (!path) {
@@ -18,39 +23,20 @@ if (!path) {
   process.exit(2);
 }
 
-class TigrExit {
-  constructor(code) { this.code = code; }
-}
-
-let memory = null;
-const env = {
-  write(ptr, len) {
-    if (len > 0) writeSync(1, new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0));
-  },
-  exit(code) {
-    throw new TigrExit(code);
-  },
-};
-
-let status = 0;
-let exports = null;
-try {
-  const { instance } = await WebAssembly.instantiate(readFileSync(path), { env });
-  exports = instance.exports;
-  memory = exports.memory;
-  exports._start();
-} catch (e) {
-  if (e instanceof TigrExit) {
-    status = e.code;
-    const trap = exports && exports.tigr_trap ? exports.tigr_trap.value >>> 0 : 0;
-    if (status !== 0 && trap !== 0) {
-      const view = new DataView(memory.buffer);
-      const len = view.getUint32(trap + 8, true);
-      process.stderr.write(Buffer.from(new Uint8Array(memory.buffer, trap + 16, len)));
+function writeAll(fd, bytes) {
+  let off = 0;
+  while (off < bytes.length) {
+    try {
+      off += writeSync(fd, bytes, off, bytes.length - off);
+    } catch (e) {
+      if (e.code !== "EAGAIN") throw e;
     }
-  } else {
-    process.stderr.write("wasm trap: " + (e && e.stack ? e.stack : String(e)) + "\n");
-    status = 134;
   }
 }
-process.exitCode = status;
+
+const host = TigrHost.create({
+  stdout: (bytes) => writeAll(1, bytes),
+  stderr: (bytes) => writeAll(2, bytes),
+  domText: process.env.TIGR_TRACE_DOM ? (id, text) => writeAll(1, Buffer.from("dom " + id + ": " + text + "\n")) : undefined,
+});
+process.exitCode = await host.run(readFileSync(path));

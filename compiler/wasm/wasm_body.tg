@@ -1,0 +1,1391 @@
+# compiler/wasm/wasm_body.tg
+#
+# The instructions of the MIR and the structure of a function body (see wasm_emit.tg
+# for the method), and the units that are not MIR functions: constructors, virtual
+# dispatchers, the exports and _start.
+#
+# Top-level names start with `wasm_` / `Wasm` / `WASM_`.
+
+from wasm_module import WasmFn, WasmModule, wasm_type_sig, wasm_utf8
+from wasm_module import WASM_I32, WASM_I64, WASM_F64, WASM_VOID
+from wasm_program import WasmProgram, wasm_op, wasm_arg, wasm_split, wasm_is_int, wasm_parse_int, wasm_put
+from wasm_program import wasm_class_ix, wasm_mro_has, wasm_resolve, wasm_has_method
+from wasm_program import WASM_A_HP, WASM_A_HEAP_END, WASM_A_EXC, WASM_A_NEWLINE, WASM_A_CLASS_TAB, WASM_A_ISA_TAB, WASM_A_CHARS, WASM_A_GLOBALS
+from wasm_emit import *
+
+# ----------------------------------------------------------------- variables
+
+def wasm_global_addr(g: WasmGen, cg: WasmCg, name: str) -> int:
+    if name in g.p.globals:
+        return WASM_A_GLOBALS + 8 * g.p.globals[name]
+    wasm_fail(g, cg, "unknown variable: " + name)
+    return WASM_A_GLOBALS
+
+def wasm_var_get(g: WasmGen, cg: WasmCg, name: str) -> None:
+    if (not cg.is_top) and name in cg.vars:
+        cg.f.lget(cg.vars[name])
+    else:
+        cg.f.i32c(wasm_global_addr(g, cg, name))
+        cg.f.mem(OP_LOAD64, 0)
+
+def wasm_var_set(g: WasmGen, cg: WasmCg, name: str, force_global: bool) -> None:
+    f: WasmFn = cg.f
+    if (not cg.is_top) and (not force_global) and name in cg.vars:
+        f.lset(cg.vars[name])
+    else:
+        f.lset(wasm_t(cg, 0))
+        f.i32c(wasm_global_addr(g, cg, name))
+        f.lget(wasm_t(cg, 0))
+        f.mem(OP_STORE64, 0)
+
+# ----------------------------------------------------------------- spills
+
+def wasm_spill(cg: WasmCg, k: int) -> None:
+    """Move the top k operands into spill slots 0 .. k-1 (the deepest into slot 0)."""
+    i: int = k - 1
+    while i >= 0:
+        cg.f.lset(wasm_s(cg, i))
+        i -= 1
+
+def wasm_reload(cg: WasmCg, k: int) -> None:
+    i: int = 0
+    while i < k:
+        cg.f.lget(wasm_s(cg, i))
+        i += 1
+
+# ----------------------------------------------------------------- tables of ops
+
+def wasm_rt_op(op: str) -> str:
+    """The run-time routine that implements a MIR instruction, or ""."""
+    if op == "str_concat":
+        return "wrt_str_concat"
+    if op == "str_repeat":
+        return "wrt_str_repeat"
+    if op == "str_len":
+        return "wrt_str_len"
+    if op == "str_index":
+        return "wrt_str_index"
+    if op == "str_slice":
+        return "wrt_str_slice"
+    if op == "str_slice_from":
+        return "wrt_str_slice_from"
+    if op == "str_contains":
+        return "wrt_str_contains"
+    if op == "str_ord":
+        return "wrt_str_ord"
+    if op == "str_chr":
+        return "wrt_str_chr"
+    if op == "str_byte":
+        return "wrt_str_byte"
+    if op == "str_concat_list":
+        return "wrt_str_concat_list"
+    if op == "print_str":
+        return "wrt_print_str"
+    if op == "print_raw":
+        return "wrt_print_raw"
+    if op == "eprint_str":
+        return "wrt_eprint_str"
+    if op == "str_trap":
+        return "wrt_str_trap"
+    if op == "print_bool":
+        return "wrt_print_bool"
+    if op == "str_eq" or op == "str_ne":
+        return "wrt_str_eq"
+    if op == "list_index":
+        return "wrt_list_index"
+    if op == "list_set":
+        return "wrt_list_set"
+    if op == "list_append":
+        return "wrt_list_append"
+    if op == "list_pop":
+        return "wrt_list_pop"
+    if op == "list_slice":
+        return "wrt_list_slice"
+    if op == "list_slice_from":
+        return "wrt_list_slice_from"
+    if op == "list_contains":
+        return "wrt_list_contains"
+    if op == "list_contains_str":
+        return "wrt_list_contains_str"
+    if op == "list_clear":
+        return "wrt_list_clear"
+    if op == "buf_new":
+        return "wrt_buf_new"
+    if op == "buf_fill":
+        return "wrt_buf_fill_all"
+    if op == "buf_fill_range":
+        return "wrt_buf_fill"
+    if op == "buf_copy":
+        return "wrt_buf_copy_all"
+    if op == "buf_copy_range":
+        return "wrt_buf_copy"
+    if op == "buf_resize":
+        return "wrt_buf_resize"
+    if op == "retain":
+        return "wrt_retain"
+    if op == "release":
+        return "wrt_release"
+    if op == "destroy":
+        return "wrt_destroy"
+    if op == "list_swap":
+        return "wrt_list_swap"
+    if op == "sys_argv":
+        return "wrt_argv"
+    return ""
+
+def wasm_cmp_opcode(op: str) -> int:
+    if op == "cmp_eq":
+        return OP_I64_EQ
+    if op == "cmp_ne":
+        return OP_I64_NE
+    if op == "cmp_lt":
+        return OP_I64_LT_S
+    if op == "cmp_le":
+        return OP_I64_LE_S
+    if op == "cmp_gt":
+        return OP_I64_GT_S
+    if op == "cmp_ge":
+        return OP_I64_GE_S
+    if op == "cmp_ult":
+        return OP_I64_LT_U
+    if op == "cmp_ule":
+        return OP_I64_LE_U
+    if op == "cmp_ugt":
+        return OP_I64_GT_U
+    if op == "cmp_uge":
+        return OP_I64_GE_U
+    return -1
+
+def wasm_fcmp_opcode(op: str) -> int:
+    if op == "fcmp_eq":
+        return OP_F64_EQ
+    if op == "fcmp_ne":
+        return OP_F64_NE
+    if op == "fcmp_lt":
+        return OP_F64_LT
+    if op == "fcmp_le":
+        return OP_F64_LE
+    if op == "fcmp_gt":
+        return OP_F64_GT
+    if op == "fcmp_ge":
+        return OP_F64_GE
+    return -1
+
+def wasm_is_compare(op: str) -> bool:
+    return wasm_cmp_opcode(op) >= 0 or wasm_fcmp_opcode(op) >= 0 or op == "bool_not"
+
+# ----------------------------------------------------------------- calls
+
+def wasm_unit_for_call(g: WasmGen, cg: WasmCg, callee: str, argc: int) -> int:
+    """The unit that `call callee argc` runs: a function or a constructor; -1 after an error."""
+    p: WasmProgram = g.p
+    if callee in p.fn_pos:
+        fi: int = p.fn_pos[callee]
+        if p.fn_arity[fi] != argc:
+            wasm_fail(g, cg, "call of " + callee + " with " + str(argc) + " argument(s), it takes " + str(p.fn_arity[fi]))
+            return -1
+        return wasm_unit(g, UNIT_FN, fi, callee, argc, callee)
+    if callee in p.class_pos:
+        c: int = p.class_pos[callee]
+        return wasm_unit(g, UNIT_CTOR, c, callee + ".new", argc, callee + "/" + str(argc))
+    wasm_fail(g, cg, "call of an unknown function: " + callee)
+    return -1
+
+def wasm_mem_width(name: str) -> str:
+    """`read_u8` -> `u8` for the mem.* functions; "" for the others."""
+    if name[0:9] == "mem.read_":
+        return name[9:len(name)]
+    if name[0:10] == "mem.write_":
+        return name[10:len(name)]
+    return ""
+
+def wasm_emit_mem(g: WasmGen, cg: WasmCg, name: str) -> bool:
+    """`call mem.*`: raw loads and stores. False when `name` is not one of them."""
+    f: WasmFn = cg.f
+    t0: int = wasm_t(cg, 0)
+    t1: int = wasm_t(cg, 1)
+    t2: int = wasm_t(cg, 2)
+    if name == "mem.alloc":
+        wasm_rt(g, cg, "wrt_alloc")
+        return True
+    if name == "mem.free":
+        wasm_rt(g, cg, "wrt_free")
+        return True
+    if name == "mem.copy" or name == "mem.fill":
+        f.lset(t2)
+        f.lset(t1)
+        f.lset(t0)
+        f.lget(t0)
+        f.op(OP_I32_WRAP)
+        f.lget(t1)
+        f.op(OP_I32_WRAP)
+        f.lget(t2)
+        f.op(OP_I32_WRAP)
+        if name == "mem.copy":
+            f.memcopy()
+        else:
+            f.memfill()
+        wasm_const(f, 0)
+        return True
+    w: str = wasm_mem_width(name)
+    if w == "":
+        return False
+    load_op: int = OP_LOAD64
+    store_op: int = OP_STORE64
+    if w == "u8":
+        load_op = OP_LOAD8_U
+        store_op = OP_STORE8
+    elif w == "i8":
+        load_op = OP_LOAD8_S
+        store_op = OP_STORE8
+    elif w == "u16":
+        load_op = OP_LOAD16_U
+        store_op = OP_STORE16
+    elif w == "i16":
+        load_op = OP_LOAD16_S
+        store_op = OP_STORE16
+    elif w == "u32":
+        load_op = OP_LOAD32_U
+        store_op = OP_STORE32
+    elif w == "i32":
+        load_op = OP_LOAD32_S
+        store_op = OP_STORE32
+    elif w != "u64" and w != "i64":
+        return False
+    if name[0:9] == "mem.read_":
+        if not cg.unchecked:
+            f.lset(t0)
+            wasm_null_check(g, cg, t0)
+            f.lget(t0)
+        f.op(OP_I32_WRAP)
+        f.mem(load_op, 0)
+    else:
+        f.lset(t1)
+        f.lset(t0)
+        if not cg.unchecked:
+            wasm_null_check(g, cg, t0)
+        f.lget(t0)
+        f.op(OP_I32_WRAP)
+        f.lget(t1)
+        f.mem(store_op, 0)
+        wasm_const(f, 0)
+    return True
+
+def wasm_emit_call(g: WasmGen, cg: WasmCg, arg: str) -> None:
+    f: WasmFn = cg.f
+    callee: str = wasm_op(arg)
+    count_text: str = wasm_arg(arg)
+    if not wasm_is_int(count_text):
+        wasm_fail(g, cg, "malformed call: " + arg)
+        return
+    argc: int = wasm_parse_int(count_text)
+    if callee == "print":
+        wasm_rt(g, cg, "wrt_print_int")
+    elif callee == "str":
+        wasm_rt(g, cg, "wrt_int_to_str")
+    elif callee == "sys.exit":
+        wasm_rt(g, cg, "wrt_exit")
+    elif callee[0:4] == "mem.":
+        if not wasm_emit_mem(g, cg, callee):
+            wasm_fail(g, cg, "unsupported on wasm32: " + callee)
+    elif callee[0:3] == "fs." or callee[0:4] == "sys.":
+        wasm_fail(g, cg, "unsupported on wasm32: " + callee + " (a page has no file system; use the host API of tigr_web)")
+    else:
+        u: int = wasm_unit_for_call(g, cg, callee, argc)
+        if u >= 0:
+            wasm_call(g, f, u)
+
+def wasm_emit_call_c(g: WasmGen, cg: WasmCg, arg: str) -> None:
+    """`call_c NAME N RET`: an intrinsic of the `wasm` module or a host import."""
+    f: WasmFn = cg.f
+    parts: list[str] = []
+    wasm_split(arg, " ", parts)
+    if len(parts) != 3:
+        wasm_fail(g, cg, "malformed call_c: " + arg)
+        return
+    name: str = parts[0]
+    n: int = wasm_parse_int(parts[1])
+    ret: str = parts[2]
+    p: WasmProgram = g.p
+    if not (name in p.ext_pos):
+        wasm_fail(g, cg, "call of an undeclared extern function: " + name)
+        return
+    x: int = p.ext_pos[name]
+    dll: str = p.ext_dll[x]
+    sym: str = p.ext_sym[x]
+    t0: int = wasm_t(cg, 0)
+    t1: int = wasm_t(cg, 1)
+    if dll == "wasm":
+        if sym == "memory_grow":
+            f.op(OP_I32_WRAP)
+            f.op(64)
+            f.op(0)
+            f.op(OP_I64_EXT_S)
+        elif sym == "memory_size":
+            f.op(63)
+            f.op(0)
+            f.op(OP_I64_EXT_U)
+        elif sym == "str_data":
+            f.op(OP_DROP)
+        elif sym == "call1":
+            f.lset(t1)
+            f.lset(t0)
+            f.lget(t1)
+            f.lget(t0)
+            f.op(OP_I32_WRAP)
+            f.call_indirect(wasm_type_sig(g.m, [WASM_I64], [WASM_I64]))
+        else:
+            wasm_fail(g, cg, "unknown wasm intrinsic: " + sym)
+        return
+    low: str = dll.lower()
+    if len(low) > 4 and (low[len(low) - 4:len(low)] == ".dll" or low[len(low) - 3:len(low)] == ".so" or low[len(low) - 6:len(low)] == ".dylib"):
+        wasm_fail(g, cg, "extern function " + name + " is imported from " + dll + ", which a WebAssembly module cannot load; declare it with @extern(\"C\", dll=\"tigr\") or another host module")
+        return
+    # the host import: every parameter is an i32 (the low 32 bits of the word)
+    kind: str = "i"
+    if ret == "void":
+        kind = "v"
+    elif ret == "i64" or ret == "u64":
+        kind = "l"
+    sig: str = str(n) + ":" + kind
+    key: str = wasm_import_key(g, dll, sym, sig)
+    i: int = n - 1
+    while i >= 0:
+        f.lset(wasm_s(cg, i))
+        i -= 1
+    i = 0
+    while i < n:
+        f.lget(wasm_s(cg, i))
+        f.op(OP_I32_WRAP)
+        i += 1
+    f.call(wasm_import_ref(g, key))
+    if ret == "void":
+        wasm_const(f, 0)
+    elif ret == "i64" or ret == "u64":
+        pass
+    elif ret == "i32" or ret == "i16" or ret == "i8":
+        f.op(OP_I64_EXT_S)
+        wasm_wrap_to(f, wasm_ret_bits(ret), True)
+    elif ret == "bool":
+        f.op(OP_I64_EXT_U)
+        wasm_const(f, 255)
+        f.op(OP_I64_AND)
+        wasm_const(f, 0)
+        f.op(OP_I64_NE)
+        f.op(OP_I64_EXT_U)
+    else:
+        f.op(OP_I64_EXT_U)
+        wasm_wrap_to(f, wasm_ret_bits(ret), False)
+
+def wasm_ret_bits(ret: str) -> int:
+    if ret == "u8" or ret == "i8" or ret == "bool":
+        return 8
+    if ret == "u16" or ret == "i16":
+        return 16
+    if ret == "u32" or ret == "i32":
+        return 32
+    return 64
+
+# ----------------------------------------------------------------- one instruction
+
+def wasm_emit_op(g: WasmGen, cg: WasmCg, pos: int, keep_i32: bool) -> None:
+    """The code of the non-control instruction at `pos`. With keep_i32 a comparison
+    leaves its i32 flag on the stack (the branch that follows consumes it)."""
+    op: str = cg.ops[pos]
+    arg: str = cg.args[pos]
+    f: WasmFn = cg.f
+    p: WasmProgram = g.p
+    t0: int = wasm_t(cg, 0)
+    t1: int = wasm_t(cg, 1)
+    t2: int = wasm_t(cg, 2)
+    if op == "iconst":
+        if not wasm_is_int(arg):
+            wasm_fail(g, cg, "unsupported integer literal: " + arg)
+            return
+        wasm_const(f, wasm_parse_int(arg))
+    elif op == "bconst":
+        if arg == "true":
+            wasm_const(f, 1)
+        else:
+            wasm_const(f, 0)
+    elif op == "none":
+        wasm_const(f, 0)
+    elif op == "fconst":
+        wasm_const(f, wasm_parse_int(arg))
+    elif op == "sconst":
+        raw: list[int] = []
+        wasm_utf8(raw, arg)
+        wasm_const(f, wasm_str_literal(g, "s:" + arg, raw, False))
+    elif op == "bytes_const":
+        braw: list[int] = []
+        k: int = 0
+        while k + 1 < len(arg):
+            braw.append(wasm_hex_pair(arg[k:k + 2]))
+            k += 2
+        wasm_const(f, wasm_str_literal(g, "b:" + arg, braw, True))
+    elif op == "load":
+        wasm_var_get(g, cg, arg)
+    elif op == "store":
+        wasm_var_set(g, cg, arg, False)
+    elif op == "store_global":
+        wasm_var_set(g, cg, arg, True)
+    elif op == "pop":
+        f.op(OP_DROP)
+    elif op == "iadd":
+        if cg.unchecked:
+            f.op(OP_I64_ADD)
+        else:
+            f.lset(t1)
+            f.lset(t0)
+            wasm_emit_checked_addsub(g, cg, True, t0, t1)
+    elif op == "isub":
+        if cg.unchecked:
+            f.op(OP_I64_SUB)
+        else:
+            f.lset(t1)
+            f.lset(t0)
+            wasm_emit_checked_addsub(g, cg, False, t0, t1)
+    elif op == "imul":
+        if cg.unchecked:
+            f.op(OP_I64_MUL)
+        else:
+            wasm_rt(g, cg, "wrt_imul")
+    elif op == "ifloordiv":
+        if cg.unchecked:
+            f.op(OP_I64_DIV_S)
+        else:
+            wasm_rt(g, cg, "wrt_floordiv")
+    elif op == "imod":
+        if cg.unchecked:
+            f.op(OP_I64_REM_S)
+        else:
+            wasm_rt(g, cg, "wrt_mod")
+    elif op == "ishl":
+        if cg.unchecked:
+            f.op(OP_I64_SHL)
+        else:
+            wasm_rt(g, cg, "wrt_ishl")
+    elif op == "ishr":
+        if cg.unchecked:
+            f.op(OP_I64_SHR_S)
+        else:
+            wasm_rt(g, cg, "wrt_ishr")
+    elif op == "ineg":
+        f.lset(t0)
+        if not cg.unchecked:
+            f.lget(t0)
+            wasm_const(f, 0 - 9223372036854775807 - 1)
+            f.op(OP_I64_EQ)
+            wasm_trap_if(g, cg, "wrt_trap_overflow", 1)
+        wasm_const(f, 0)
+        f.lget(t0)
+        f.op(OP_I64_SUB)
+    elif op == "iand":
+        f.op(OP_I64_AND)
+    elif op == "ior":
+        f.op(OP_I64_OR)
+    elif op == "ixor":
+        f.op(OP_I64_XOR)
+    elif op == "inot":
+        wasm_const(f, -1)
+        f.op(OP_I64_XOR)
+    elif wasm_cmp_opcode(op) >= 0:
+        f.op(wasm_cmp_opcode(op))
+        if not keep_i32:
+            f.op(OP_I64_EXT_U)
+    elif op == "bool_not":
+        f.op(OP_I64_EQZ)
+        if not keep_i32:
+            f.op(OP_I64_EXT_U)
+    elif wasm_fcmp_opcode(op) >= 0:
+        f.lset(t1)
+        f.op(OP_F64_REINTERPRET)
+        f.lget(t1)
+        f.op(OP_F64_REINTERPRET)
+        f.op(wasm_fcmp_opcode(op))
+        if not keep_i32:
+            f.op(OP_I64_EXT_U)
+    elif op == "fadd" or op == "fsub" or op == "fmul":
+        f.lset(t1)
+        f.op(OP_F64_REINTERPRET)
+        f.lget(t1)
+        f.op(OP_F64_REINTERPRET)
+        if op == "fadd":
+            f.op(OP_F64_ADD)
+        elif op == "fsub":
+            f.op(OP_F64_SUB)
+        else:
+            f.op(OP_F64_MUL)
+        f.op(OP_I64_REINTERPRET)
+    elif op == "fdiv":
+        f.lset(t1)
+        f.lset(t0)
+        f.lget(t1)
+        wasm_const(f, 9223372036854775807)
+        f.op(OP_I64_AND)
+        f.op(OP_I64_EQZ)
+        wasm_trap_if(g, cg, "wrt_trap_fdiv", -1)
+        f.lget(t0)
+        f.op(OP_F64_REINTERPRET)
+        f.lget(t1)
+        f.op(OP_F64_REINTERPRET)
+        f.op(OP_F64_DIV)
+        f.op(OP_I64_REINTERPRET)
+    elif op == "fneg":
+        wasm_const(f, 0 - 9223372036854775807 - 1)
+        f.op(OP_I64_XOR)
+    elif op == "fabs":
+        wasm_const(f, 9223372036854775807)
+        f.op(OP_I64_AND)
+    elif op == "itof":
+        f.op(OP_F64_CONVERT_I64_S)
+        f.op(OP_I64_REINTERPRET)
+    elif op == "fcall":
+        key: str = wasm_import_key(g, "tigr", "math_" + arg, "f")
+        f.op(OP_F64_REINTERPRET)
+        f.call(wasm_import_ref(g, key))
+        f.op(OP_I64_REINTERPRET)
+    elif op == "u32_from_int":
+        f.ltee(t0)
+        wasm_const(f, 4294967295)
+        f.op(OP_I64_GT_U)
+        wasm_trap_if(g, cg, "wrt_trap_range", 2)
+        f.lget(t0)
+    elif op == "u64_from_int" or op == "u64_to_int":
+        f.ltee(t0)
+        wasm_const(f, 0)
+        f.op(OP_I64_LT_S)
+        if op == "u64_from_int":
+            wasm_trap_if(g, cg, "wrt_trap_range", 3)
+        else:
+            wasm_trap_if(g, cg, "wrt_trap_range", 7)
+        f.lget(t0)
+    elif op == "u32_wshl" or op == "u32_wshr" or op == "u64_wshl" or op == "u64_wshr":
+        t: str = "u32"
+        if op[0:3] == "u64":
+            t = "u64"
+        o: str = "fx_wshl"
+        if op[4:8] == "wshr":
+            o = "fx_wshr"
+        wasm_emit_fx(g, cg, o, t)
+    elif wasm_rt_op(op) != "" and op != "str_ne":
+        wasm_rt(g, cg, wasm_rt_op(op))
+        if wasm_pushes(op) == 0:
+            f.op(OP_DROP)
+    elif op == "str_ne":
+        wasm_rt(g, cg, "wrt_str_eq")
+        f.op(OP_I64_EQZ)
+        f.op(OP_I64_EXT_U)
+    elif op == "str_lt" or op == "str_le" or op == "str_gt" or op == "str_ge":
+        wasm_rt(g, cg, "wrt_str_cmp")
+        wasm_const(f, 0)
+        if op == "str_lt":
+            f.op(OP_I64_LT_S)
+        elif op == "str_le":
+            f.op(OP_I64_LE_S)
+        elif op == "str_gt":
+            f.op(OP_I64_GT_S)
+        else:
+            f.op(OP_I64_GE_S)
+        f.op(OP_I64_EXT_U)
+    elif op == "list_len":
+        wasm_load(f, 8)
+    elif op == "list_new" or op == "tuple_new":
+        wasm_emit_new_sequence(g, cg, op, wasm_parse_int(arg))
+    elif op == "tuple_get":
+        wasm_load(f, 16 + 8 * wasm_parse_int(arg))
+    elif op == "mark_refs":
+        f.ltee(t0)
+        wasm_load(f, 0)
+        wasm_const(f, 1024)
+        f.op(OP_I64_OR)
+        f.lset(t1)
+        f.lget(t0)
+        f.op(OP_I32_WRAP)
+        f.lget(t1)
+        f.mem(OP_STORE64, 0)
+        f.lget(t0)
+    elif op == "buf_read":
+        flags: int = wasm_accessor_flags(arg)
+        if flags < 0:
+            wasm_fail(g, cg, "unknown accessor `read_" + arg + "`")
+            return
+        wasm_const(f, flags)
+        wasm_rt(g, cg, "wrt_buf_read")
+    elif op == "buf_write":
+        wflags: int = wasm_accessor_flags(arg)
+        if wflags < 0:
+            wasm_fail(g, cg, "unknown accessor `write_" + arg + "`")
+            return
+        wasm_const(f, wflags)
+        wasm_rt(g, cg, "wrt_buf_write")
+    elif op == "get_attr" or op == "set_attr" or op == "swap_attr":
+        wasm_emit_attr(g, cg, op, arg)
+    elif op == "instance_of":
+        ci: int = wasm_class_ix(p, arg)
+        if ci < 0:
+            wasm_fail(g, cg, "instance_of an unknown class: " + arg)
+            return
+        wasm_const(f, ci)
+        wasm_rt(g, cg, "wrt_instance_of")
+    elif op == "exc_match":
+        names: list[str] = []
+        wasm_split(arg, ",", names)
+        f.op(OP_I32_WRAP)
+        f.mem(OP_LOAD64, 8)
+        f.lset(t0)
+        first: bool = True
+        for cname in names:
+            cx: int = wasm_class_ix(p, cname)
+            if cx >= 0:
+                f.lget(t0)
+                wasm_const(f, cx)
+                f.op(OP_I64_EQ)
+                if not first:
+                    f.op(OP_I32_OR)
+                first = False
+        if first:
+            f.i32c(0)
+        f.op(OP_I64_EXT_U)
+    elif op == "exc_take":
+        f.i32c(WASM_A_EXC)
+        f.mem(OP_LOAD64, 0)
+        f.i32c(WASM_A_EXC)
+        wasm_const(f, 0)
+        f.mem(OP_STORE64, 0)
+    elif op == "call":
+        wasm_emit_call(g, cg, arg)
+    elif op == "call_virtual":
+        wasm_emit_virtual(g, cg, arg)
+    elif op == "fn_make":
+        wasm_emit_fn_make(g, cg, arg)
+    elif op == "fn_env":
+        wasm_load(f, 24 + 8 * wasm_parse_int(arg))
+    elif op == "fn_call":
+        wasm_emit_fn_call(g, cg, wasm_parse_int(arg))
+    elif op == "callback_addr":
+        u: int = wasm_unit_of_fn(g, arg)
+        if u < 0:
+            wasm_fail(g, cg, "callback_address of an unknown function: " + arg)
+            return
+        wasm_const(f, wasm_tref(g, u))
+    elif op == "call_c":
+        wasm_emit_call_c(g, cg, arg)
+    elif op == "c_str_args":
+        f.lset(t0)
+        f.lget(t0)
+        wasm_const(f, 16)
+        f.op(OP_I64_ADD)
+        f.lget(t0)
+        wasm_load(f, 8)
+    elif op == "c_list_addr":
+        wasm_load(f, 24)
+    elif op == "call_c_indirect" or op == "callback_c" or op == "extern_c":
+        if op == "call_c_indirect":
+            wasm_fail(g, cg, "unsupported on wasm32: indirect calls of C code")
+    elif op == "class_def" or op == "class_refs":
+        pass
+    elif wasm_fx_op(op):
+        if not wasm_emit_fx(g, cg, op, arg):
+            wasm_fail(g, cg, "unsupported MIR instruction: " + op + " " + arg)
+    elif op == "new_dict" or op == "dict_len" or op == "dict_get" or op == "dict_set" or op == "dict_contains":
+        wasm_fail(g, cg, "internal: " + op + " should have been rewritten to the hash-table routines")
+    else:
+        wasm_fail(g, cg, "unsupported MIR instruction: " + op + " " + arg)
+
+def wasm_fx_op(op: str) -> bool:
+    return op[0:3] == "fx_"
+
+def wasm_hex_pair(s: str) -> int:
+    hi: int = ord(s[0])
+    lo: int = ord(s[1])
+    if hi > 57:
+        hi = hi - 87
+    else:
+        hi = hi - 48
+    if lo > 57:
+        lo = lo - 87
+    else:
+        lo = lo - 48
+    return hi * 16 + lo
+
+def wasm_accessor_flags(name: str) -> int:
+    """`u32_le` .. `i64_be` -> byte count + 256 * big-endian + 512 * signed; -1 if bad."""
+    n: int = len(name)
+    if n < 6:
+        return -1
+    order: str = name[n - 3:n]
+    width: str = name[0:n - 3]
+    flags: int = 0
+    if order == "_be":
+        flags = 256
+    elif order != "_le":
+        return -1
+    if width == "u16" or width == "i16":
+        flags += 2
+    elif width == "u32" or width == "i32":
+        flags += 4
+    elif width == "u64" or width == "i64":
+        flags += 8
+    else:
+        return -1
+    if width[0] == "i":
+        flags += 512
+    return flags
+
+def wasm_emit_new_sequence(g: WasmGen, cg: WasmCg, op: str, n: int) -> None:
+    """list_new N / tuple_new N: the N values are on the stack."""
+    f: WasmFn = cg.f
+    t0: int = wasm_t(cg, 0)
+    t1: int = wasm_t(cg, 1)
+    wasm_spill(cg, n)
+    wasm_const(f, n)
+    if op == "list_new":
+        wasm_rt(g, cg, "wrt_list_new")
+        f.lset(t0)
+        f.lget(t0)
+        wasm_load(f, 24)
+        f.lset(t1)
+        base: int = 0
+        k: int = 0
+        while k < n:
+            f.lget(t1)
+            f.op(OP_I32_WRAP)
+            f.lget(wasm_s(cg, k))
+            f.mem(OP_STORE64, 8 * k)
+            k += 1
+    else:
+        wasm_rt(g, cg, "wrt_tuple_new")
+        f.lset(t0)
+        k2: int = 0
+        while k2 < n:
+            f.lget(t0)
+            f.op(OP_I32_WRAP)
+            f.lget(wasm_s(cg, k2))
+            f.mem(OP_STORE64, 16 + 8 * k2)
+            k2 += 1
+    f.lget(t0)
+
+def wasm_field_slot(g: WasmGen, cg: WasmCg, name: str) -> int:
+    if name in g.p.field_pos:
+        return g.p.field_slots[g.p.field_pos[name]]
+    wasm_fail(g, cg, "unknown field: " + name)
+    return 0
+
+def wasm_emit_attr(g: WasmGen, cg: WasmCg, op: str, arg: str) -> None:
+    f: WasmFn = cg.f
+    t0: int = wasm_t(cg, 0)
+    t1: int = wasm_t(cg, 1)
+    t2: int = wasm_t(cg, 2)
+    off: int = 16 + 8 * wasm_field_slot(g, cg, arg)
+    if op == "get_attr":
+        f.lset(t0)
+        wasm_null_check(g, cg, t0)
+        f.lget(t0)
+        wasm_load(f, off)
+    else:
+        f.lset(t0)
+        f.lset(t1)
+        wasm_null_check(g, cg, t0)
+        if op == "swap_attr":
+            f.lget(t0)
+            wasm_load(f, off)
+            f.lset(t2)
+        f.lget(t0)
+        f.op(OP_I32_WRAP)
+        f.lget(t1)
+        f.mem(OP_STORE64, off)
+        if op == "swap_attr":
+            f.lget(t2)
+
+def wasm_emit_fn_make(g: WasmGen, cg: WasmCg, arg: str) -> None:
+    """fn_make F K: the K captures are on the stack."""
+    f: WasmFn = cg.f
+    t0: int = wasm_t(cg, 0)
+    callee: str = wasm_op(arg)
+    k: int = wasm_parse_int(wasm_arg(arg))
+    u: int = wasm_unit_of_fn(g, callee)
+    if u < 0:
+        wasm_fail(g, cg, "fn_make of an unknown function: " + callee)
+        return
+    wasm_spill(cg, k)
+    wasm_const(f, wasm_tref(g, u))
+    wasm_const(f, k)
+    wasm_rt(g, cg, "wrt_closure_new")
+    f.lset(t0)
+    i: int = 0
+    while i < k:
+        f.lget(t0)
+        f.op(OP_I32_WRAP)
+        f.lget(wasm_s(cg, i))
+        f.mem(OP_STORE64, 24 + 8 * i)
+        i += 1
+    f.lget(t0)
+
+def wasm_emit_fn_call(g: WasmGen, cg: WasmCg, n: int) -> None:
+    """fn_call N: the function value and N arguments are on the stack; the code is
+    called with the value first."""
+    f: WasmFn = cg.f
+    wasm_spill(cg, n + 1)
+    f.lget(wasm_s(cg, 0))
+    f.op(OP_I64_EQZ)
+    wasm_trap_if(g, cg, "wrt_trap_none", -1)
+    wasm_reload(cg, n + 1)
+    f.lget(wasm_s(cg, 0))
+    wasm_load(f, 8)
+    f.op(OP_I32_WRAP)
+    ps: list[int] = []
+    k: int = 0
+    while k < n + 1:
+        ps.append(WASM_I64)
+        k += 1
+    f.call_indirect(wasm_type_sig(g.m, ps, [WASM_I64]))
+
+def wasm_emit_virtual(g: WasmGen, cg: WasmCg, arg: str) -> None:
+    """call_virtual C.m N: through the dispatcher unit of C.m."""
+    spec: str = wasm_op(arg)
+    n: int = wasm_parse_int(wasm_arg(arg))
+    u: int = wasm_unit(g, UNIT_VIRT, n, spec, n, spec + "/" + str(n))
+    wasm_call(g, cg.f, u)
+
+# ----------------------------------------------------------------- jumps
+
+def wasm_open_depth(g: WasmGen, cg: WasmCg, interval: int) -> int:
+    """How many structures are open inside `interval` (the br depth to reach it)."""
+    k: int = len(cg.stack) - 1
+    while k >= 0:
+        if cg.stack[k] == interval:
+            return len(cg.stack) - 1 - k
+        k -= 1
+    wasm_fail(g, cg, "internal: a jump target is not open")
+    return 0
+
+def wasm_emit_jump(g: WasmGen, cg: WasmCg, pos: int) -> None:
+    """jump / branch_false / branch_true / exc_throw / exc_check at `pos`."""
+    op: str = cg.ops[pos]
+    arg: str = cg.args[pos]
+    f: WasmFn = cg.f
+    if not (arg in cg.lpos):
+        wasm_fail(g, cg, "jump to an undefined label: " + arg)
+        return
+    t: int = cg.lpos[arg]
+    target: int = -1
+    if t > pos:
+        target = cg.blk[t]
+    else:
+        target = cg.lop[t]
+    if target < 0:
+        wasm_fail(g, cg, "internal: no structure for the jump to " + arg)
+        return
+    depth: int = wasm_open_depth(g, cg, target)
+    d_label: int = 0
+    if t > pos and cg.ops[t] == "label":
+        d_label = cg.ldep[t]
+    if op == "jump":
+        if d_label > 0:
+            wasm_spill(cg, d_label)
+        f.br(depth)
+        cg.live = False
+    elif op == "exc_throw":
+        f.lset(wasm_t(cg, 0))
+        f.i32c(WASM_A_EXC)
+        f.lget(wasm_t(cg, 0))
+        f.mem(OP_STORE64, 0)
+        f.br(depth)
+        cg.live = False
+    elif op == "exc_check":
+        f.i32c(WASM_A_EXC)
+        f.mem(OP_LOAD64, 0)
+        wasm_const(f, 0)
+        f.op(OP_I64_NE)
+        f.op(13)
+        f.u(depth)
+    else:
+        # branch_false / branch_true: the condition is on top
+        if cg.i32:
+            if op == "branch_false":
+                f.op(OP_I32_EQZ)
+            cg.i32 = False
+        else:
+            if op == "branch_false":
+                f.op(OP_I64_EQZ)
+            else:
+                wasm_const(f, 0)
+                f.op(OP_I64_NE)
+        if d_label > 0:
+            f.op(OP_I64_EXT_U)
+            f.lset(wasm_t(cg, 7))
+            wasm_spill(cg, d_label)
+            wasm_reload(cg, d_label)
+            f.lget(wasm_t(cg, 7))
+            f.op(OP_I32_WRAP)
+        f.op(13)
+        f.u(depth)
+
+# ----------------------------------------------------------------- function body
+
+def wasm_fail_at(g: WasmGen, cg: WasmCg, message: str) -> None:
+    wasm_fail(g, cg, message)
+
+def wasm_analyse(g: WasmGen, cg: WasmCg) -> None:
+    """Operand depth before every instruction (-1 when unreachable), the depth at
+    every label, and the label positions."""
+    n: int = cg.n
+    i: int = 0
+    while i < n:
+        cg.dep.append(-1)
+        cg.ldep.append(-1)
+        cg.blk.append(-1)
+        cg.lop.append(-1)
+        if cg.ops[i] == "label" or cg.ops[i] == "exc_label":
+            wasm_put(cg.lpos, cg.args[i], i)
+        i += 1
+    d: int = 0
+    i = 0
+    while i < n and g.error == "":
+        op: str = cg.ops[i]
+        arg: str = cg.args[i]
+        if op == "exc_label":
+            d = 0
+            cg.ldep[i] = 0
+            cg.dep[i] = 0
+        elif op == "label":
+            if d >= 0:
+                if cg.ldep[i] >= 0 and cg.ldep[i] != d:
+                    wasm_fail(g, cg, "operand stack depth differs between the paths to label " + arg)
+                cg.ldep[i] = d
+            else:
+                if cg.ldep[i] >= 0:
+                    d = cg.ldep[i]
+                else:
+                    d = 0
+                    cg.ldep[i] = 0
+            cg.dep[i] = d
+        elif d < 0:
+            cg.dep[i] = -1
+        else:
+            cg.dep[i] = d
+            pops: int = wasm_pops(op, arg)
+            if pops < 0:
+                wasm_fail(g, cg, "unsupported MIR instruction: " + op + " " + arg)
+                return
+            if op == "return":
+                d = -1
+            else:
+                if d < pops:
+                    wasm_fail(g, cg, "operand stack underflow at " + op)
+                    return
+                d = d - pops + wasm_pushes(op)
+                if op == "jump" or op == "exc_throw":
+                    if op == "jump":
+                        wasm_note_target(g, cg, i, arg, d)
+                    d = -1
+                elif op == "branch_false" or op == "branch_true":
+                    wasm_note_target(g, cg, i, arg, d)
+        i += 1
+
+def wasm_note_target(g: WasmGen, cg: WasmCg, pos: int, label: str, d: int) -> None:
+    """A jump at `pos` reaches `label` with `d` operands."""
+    if not (label in cg.lpos):
+        wasm_fail(g, cg, "jump to an undefined label: " + label)
+        return
+    t: int = cg.lpos[label]
+    if t > pos:
+        if cg.ldep[t] < 0:
+            cg.ldep[t] = d
+        elif cg.ldep[t] != d and cg.ops[t] == "label":
+            wasm_fail(g, cg, "operand stack depth differs between the paths to label " + label)
+
+def wasm_structure(g: WasmGen, cg: WasmCg) -> None:
+    """The blocks and loops of the function."""
+    n: int = cg.n
+    bstart: list[int] = []
+    lend: list[int] = []
+    i: int = 0
+    while i < n:
+        bstart.append(n + 1)
+        lend.append(-1)
+        i += 1
+    i = 0
+    while i < n:
+        op: str = cg.ops[i]
+        if cg.dep[i] >= 0 and (op == "jump" or op == "branch_false" or op == "branch_true" or op == "exc_throw" or op == "exc_check"):
+            if not (cg.args[i] in cg.lpos):
+                wasm_fail(g, cg, "jump to an undefined label: " + cg.args[i])
+                return
+            t: int = cg.lpos[cg.args[i]]
+            if t > i:
+                if i < bstart[t]:
+                    bstart[t] = i
+            else:
+                if i > lend[t]:
+                    lend[t] = i
+        i += 1
+    t2: int = 0
+    while t2 < n:
+        if bstart[t2] <= n:
+            s: int = bstart[t2]
+            while s > 0 and cg.dep[s] != 0:
+                s -= 1
+            cg.blk[t2] = len(cg.i_kind)
+            cg.i_kind.append(0)
+            cg.i_start.append(s)
+            cg.i_end.append(t2)
+        if lend[t2] >= 0:
+            cg.lop[t2] = len(cg.i_kind)
+            cg.i_kind.append(1)
+            cg.i_start.append(t2)
+            cg.i_end.append(lend[t2] + 1)
+        t2 += 1
+    # blocks and loops that cross: move the start of a block earlier
+    changed: bool = True
+    rounds: int = 0
+    while changed and rounds < 1000:
+        changed = False
+        rounds += 1
+        a: int = 0
+        while a < len(cg.i_kind):
+            b: int = 0
+            while b < len(cg.i_kind):
+                if a != b and cg.i_start[a] < cg.i_start[b] and cg.i_start[b] < cg.i_end[a] and cg.i_end[a] < cg.i_end[b]:
+                    if cg.i_kind[b] == 0:
+                        cg.i_start[b] = cg.i_start[a]
+                        changed = True
+                    else:
+                        wasm_fail(g, cg, "irreducible control flow: a jump enters a loop from outside")
+                        return
+                b += 1
+            a += 1
+
+def wasm_open_order(cg: WasmCg, p: int) -> list[int]:
+    """The intervals that start at position p, the outermost first."""
+    found: list[int] = []
+    k: int = 0
+    while k < len(cg.i_kind):
+        if cg.i_start[k] == p:
+            found.append(k)
+        k += 1
+    # selection sort: larger end first, a block before a loop
+    out: list[int] = []
+    while len(found) > 0:
+        best: int = 0
+        j: int = 1
+        while j < len(found):
+            x: int = found[j]
+            y: int = found[best]
+            if cg.i_end[x] > cg.i_end[y] or (cg.i_end[x] == cg.i_end[y] and cg.i_kind[x] < cg.i_kind[y]):
+                best = j
+            j += 1
+        out.append(found[best])
+        rest: list[int] = []
+        j = 0
+        while j < len(found):
+            if j != best:
+                rest.append(found[j])
+            j += 1
+        found = rest
+    return out
+
+def wasm_emit_body(g: WasmGen, cg: WasmCg) -> None:
+    """The structured code of the function: `cg.f` receives it."""
+    f: WasmFn = cg.f
+    n: int = cg.n
+    # which positions start an interval
+    starts: dict[str, int] = {}
+    k: int = 0
+    while k < len(cg.i_kind):
+        wasm_put(starts, str(cg.i_start[k]), 1)
+        k += 1
+    p: int = 0
+    cg.live = True
+    while p <= n and g.error == "":
+        if p < n and cg.ops[p] == "label" and cg.ldep[p] > 0 and cg.live and cg.dep[p] >= 0:
+            wasm_spill(cg, cg.ldep[p])
+        while len(cg.stack) > 0 and cg.i_end[cg.stack[len(cg.stack) - 1]] == p:
+            f.op(OP_END)
+            cg.stack.pop()
+        k = 0
+        while k < len(cg.stack):
+            if cg.i_end[cg.stack[k]] == p:
+                wasm_fail(g, cg, "internal: blocks do not nest")
+                return
+            k += 1
+        if str(p) in starts:
+            order: list[int] = wasm_open_order(cg, p)
+            for iv in order:
+                if cg.i_kind[iv] == 0:
+                    f.block()
+                else:
+                    f.loop()
+                cg.stack.append(iv)
+        if p == n:
+            break
+        op: str = cg.ops[p]
+        if cg.dep[p] < 0:
+            p += 1
+            continue
+        if op == "label" or op == "exc_label":
+            cg.live = True
+            if op == "label" and cg.ldep[p] > 0:
+                wasm_reload(cg, cg.ldep[p])
+        elif op == "return":
+            if cg.dep[p] == 0:
+                wasm_const(f, 0)
+            f.op(OP_RETURN)
+            cg.live = False
+        elif op == "jump" or op == "branch_false" or op == "branch_true" or op == "exc_throw" or op == "exc_check":
+            wasm_emit_jump(g, cg, p)
+        else:
+            keep: bool = False
+            if wasm_is_compare(op) and p + 1 < n and cg.dep[p + 1] >= 0 and (cg.ops[p + 1] == "branch_false" or cg.ops[p + 1] == "branch_true"):
+                keep = True
+            wasm_emit_op(g, cg, p, keep)
+            cg.i32 = keep
+        p += 1
+
+def wasm_new_cg(g: WasmGen, unit: int, where: str) -> WasmCg:
+    cg: WasmCg = WasmCg()
+    cg.f = WasmFn()
+    cg.unit = unit
+    cg.where = where
+    return cg
+
+def wasm_load_ops(cg: WasmCg, lines: list[str], idx: list[int]) -> None:
+    for k in idx:
+        line: str = lines[k]
+        cg.ops.append(wasm_op(line))
+        cg.args.append(wasm_arg(line))
+    cg.n = len(cg.ops)
+
+def wasm_prepare_vars(cg: WasmCg, params: str, is_top: bool) -> None:
+    if params != "":
+        names: list[str] = []
+        wasm_split(params, " ", names)
+        for nm in names:
+            wasm_put(cg.vars, nm, cg.np)
+            cg.np += 1
+    if is_top:
+        return
+    i: int = 0
+    while i < cg.n:
+        if cg.ops[i] == "store" and not (cg.args[i] in cg.vars):
+            wasm_put(cg.vars, cg.args[i], cg.np + cg.nvars)
+            cg.nvars += 1
+        i += 1
+
+def wasm_finish_locals(cg: WasmCg) -> None:
+    """Declare the temporaries and spill slots after the variables."""
+    k: int = 0
+    total: int = cg.nvars + WASM_NTEMP + cg.spill_max - cg.nvars
+    cg.f.locals_i64(cg.nvars + WASM_NTEMP + cg.spill_max)
+
+# ----------------------------------------------------------------- units
+
+def wasm_emit_function(g: WasmGen, u: int) -> WasmFn:
+    """A MIR function (or the module-level code for UNIT_START)."""
+    p: WasmProgram = g.p
+    is_start: bool = g.u_kind[u] == UNIT_START
+    cg: WasmCg = wasm_new_cg(g, u, "")
+    if is_start:
+        cg.where = "module level"
+        cg.is_top = True
+        wasm_load_ops(cg, p.lines, p.top)
+        wasm_prepare_vars(cg, "", True)
+    else:
+        fi: int = g.u_ix[u]
+        cg.where = "function " + p.fn_names[fi]
+        cg.unchecked = p.fn_names[fi][0:4] == "wrt_"
+        idx: list[int] = []
+        k: int = p.fn_first[fi]
+        while k < p.fn_last[fi]:
+            idx.append(k)
+            k += 1
+        wasm_load_ops(cg, p.lines, idx)
+        wasm_prepare_vars(cg, p.fn_params[fi], False)
+    wasm_analyse(g, cg)
+    if g.error == "":
+        wasm_structure(g, cg)
+    if g.error == "":
+        wasm_emit_body(g, cg)
+    if not is_start and g.error == "":
+        wasm_const(cg.f, 0)
+    wasm_finish_locals(cg)
+    return cg.f
+
+def wasm_emit_ctor(g: WasmGen, u: int) -> WasmFn:
+    """`C.new`: allocate the object, run the nearest __init__, return the object."""
+    p: WasmProgram = g.p
+    c: int = g.u_ix[u]
+    n: int = g.u_arity[u]
+    cg: WasmCg = wasm_new_cg(g, u, "constructor of " + p.class_names[c])
+    cg.np = n
+    f: WasmFn = cg.f
+    wasm_const(f, c)
+    wasm_const(f, p.class_size[c])
+    wasm_rt(g, cg, "wrt_obj_new")
+    f.lset(wasm_t(cg, 0))
+    init: str = wasm_resolve(p, c, "__init__")
+    if init != "":
+        iu: int = wasm_unit_of_fn(g, init)
+        if iu < 0:
+            wasm_fail(g, cg, "the __init__ of " + p.class_names[c] + " is missing: " + init)
+        else:
+            if g.u_arity[iu] != n + 1:
+                wasm_fail(g, cg, "constructor call of " + p.class_names[c] + " with " + str(n) + " argument(s), __init__ takes " + str(g.u_arity[iu] - 1))
+            f.lget(wasm_t(cg, 0))
+            k: int = 0
+            while k < n:
+                f.lget(k)
+                k += 1
+            wasm_call(g, f, iu)
+            f.op(OP_DROP)
+    elif n != 0:
+        wasm_fail(g, cg, "class " + p.class_names[c] + " has no __init__ but is called with " + str(n) + " argument(s)")
+    f.lget(wasm_t(cg, 0))
+    wasm_finish_locals(cg)
+    return f
+
+def wasm_emit_virtual_unit(g: WasmGen, u: int) -> WasmFn:
+    """The dispatcher of `call_virtual C.m N`: the receiver's class id picks an entry of
+    a table of function-table indices."""
+    p: WasmProgram = g.p
+    n: int = g.u_arity[u]
+    spec: str = g.u_name[u]
+    cg: WasmCg = wasm_new_cg(g, u, "dispatch of " + spec)
+    cg.np = n
+    f: WasmFn = cg.f
+    dot: int = len(spec) - 1
+    while dot >= 0 and spec[dot] != ".":
+        dot -= 1
+    cname: str = spec[0:dot]
+    method: str = spec[dot + 1:len(spec)]
+    base: int = wasm_class_ix(p, cname)
+    if base < 0:
+        wasm_fail(g, cg, "call_virtual of an unknown class: " + cname)
+        return f
+    # the table: one i32 per class id
+    addr: int = 0
+    if g.phase == 2:
+        wasm_data_align(g, 4)
+        addr = g.data_base + len(g.data)
+        wasm_put(g.vt_addr, spec + "/" + str(n), addr)
+    c: int = 0
+    while c < len(p.class_names):
+        entry: int = 0
+        if wasm_mro_has(p, c, base):
+            target: str = wasm_resolve(p, c, method)
+            if target != "":
+                tu: int = wasm_unit_of_fn(g, target)
+                if tu >= 0:
+                    entry = wasm_tref(g, tu)
+        if g.phase == 2:
+            wasm_data_u32(g, entry)
+        c += 1
+    f.lget(0)
+    f.op(OP_I64_EQZ)
+    wasm_trap_if(g, cg, "wrt_trap_none", -1)
+    k: int = 0
+    while k < n:
+        f.lget(k)
+        k += 1
+    f.lget(0)
+    wasm_load(f, 8)
+    f.op(OP_I32_WRAP)
+    f.i32c(2)
+    f.op(OP_I32_SHL)
+    f.i32c(addr)
+    f.op(OP_I32_ADD)
+    f.mem(OP_I32_LOAD, 0)
+    ps: list[int] = []
+    j: int = 0
+    while j < n:
+        ps.append(WASM_I64)
+        j += 1
+    f.call_indirect(wasm_type_sig(g.m, ps, [WASM_I64]))
+    wasm_finish_locals(cg)
+    return f
+
+def wasm_width_is_i64(w: str) -> bool:
+    return w == "i64" or w == "u64" or w == "usize" or w == "isize"
+
+def wasm_emit_export(g: WasmGen, u: int) -> WasmFn:
+    """A host-callable wrapper: i32 parameters become words, the result is cut."""
+    x: int = g.u_ix[u]
+    cg: WasmCg = wasm_new_cg(g, u, "export " + g.x_names[x])
+    f: WasmFn = cg.f
+    widths: list[str] = []
+    if g.x_params[x] != "":
+        wasm_split(g.x_params[x], ",", widths)
+    k: int = 0
+    while k < len(widths):
+        f.lget(k)
+        w: str = widths[k]
+        if not wasm_width_is_i64(w):
+            if w == "i32" or w == "i16" or w == "i8":
+                f.op(OP_I64_EXT_S)
+            else:
+                f.op(OP_I64_EXT_U)
+        k += 1
+    fu: int = wasm_unit_of_fn(g, g.x_funcs[x])
+    if fu < 0:
+        wasm_fail(g, cg, "the exported function " + g.x_funcs[x] + " does not exist")
+        return f
+    wasm_call(g, f, fu)
+    ret: str = g.x_rets[x]
+    if ret == "void":
+        f.op(OP_DROP)
+    elif not wasm_width_is_i64(ret):
+        f.op(OP_I32_WRAP)
+    return f
+
+def wasm_export_type(g: WasmGen, u: int) -> int:
+    x: int = g.u_ix[u]
+    widths: list[str] = []
+    if g.x_params[x] != "":
+        wasm_split(g.x_params[x], ",", widths)
+    ps: list[int] = []
+    for w in widths:
+        if wasm_width_is_i64(w):
+            ps.append(WASM_I64)
+        else:
+            ps.append(WASM_I32)
+    rs: list[int] = []
+    ret: str = g.x_rets[x]
+    if ret != "void":
+        if wasm_width_is_i64(ret):
+            rs.append(WASM_I64)
+        else:
+            rs.append(WASM_I32)
+    return wasm_type_sig(g.m, ps, rs)
+
+def wasm_unit_type(g: WasmGen, u: int) -> int:
+    kind: int = g.u_kind[u]
+    if kind == UNIT_START:
+        return wasm_type_sig(g.m, [], [])
+    if kind == UNIT_EXPORT:
+        return wasm_export_type(g, u)
+    ps: list[int] = []
+    k: int = 0
+    while k < g.u_arity[u]:
+        ps.append(WASM_I64)
+        k += 1
+    return wasm_type_sig(g.m, ps, [WASM_I64])
+
+def wasm_emit_unit(g: WasmGen, u: int) -> WasmFn:
+    g.cur_calls = []
+    g.cur_trefs = []
+    g.cur_imps = []
+    kind: int = g.u_kind[u]
+    f: WasmFn = WasmFn()
+    if kind == UNIT_FN or kind == UNIT_START:
+        f = wasm_emit_function(g, u)
+    elif kind == UNIT_CTOR:
+        f = wasm_emit_ctor(g, u)
+    elif kind == UNIT_VIRT:
+        f = wasm_emit_virtual_unit(g, u)
+    else:
+        f = wasm_emit_export(g, u)
+    g.info[u].calls = g.cur_calls
+    g.info[u].trefs = g.cur_trefs
+    g.info[u].imps = g.cur_imps
+    return f
