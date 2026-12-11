@@ -15459,6 +15459,15 @@ def exc_mir_raises(op: str) -> bool:
         return True  # ONO-0465: ZeroDivisionError("float division by zero")
     return op == "u32_wshl" or op == "u32_wshr" or op == "u64_wshl" or op == "u64_wshr"
 
+def exc_mir_faults(op: str) -> bool:
+    """True for the instructions that trap at run time and that a library build turns
+    into catchable exceptions, so that a fault does not end the host process."""
+    if op == "str_trap" or op == "list_index" or op == "str_index" or op == "list_set" or op == "list_swap":
+        return True
+    if op == "list_pop" or op == "dict_get" or op == "dict_get_int" or op == "dict_del" or op == "dict_del_int":
+        return True
+    return op == "iadd" or op == "isub" or op == "imul" or op == "ineg" or op == "str_chr"
+
 def exc_is_stmt(kind: int) -> bool:
     """True for the statement kinds of this block."""
     return kind == N_TRY or kind == N_RAISE or kind == N_ASSERT or kind == N_WITH
@@ -20524,7 +20533,7 @@ class MirLowerer:
                 arg = exc_int(mir_arg_of(line))
             elif op == "@uncut":
                 kind = 6
-            elif op == "@raise" or exc_mir_raises(op):
+            elif op == "@raise" or exc_mir_raises(op) or (self.library and exc_mir_faults(op)):
                 kind = 7
             if kind != 0:
                 ev_kind.append(kind)
@@ -20652,6 +20661,9 @@ class MirLowerer:
             elif pending and exc_mir_raises(op):
                 self.exc_expand(op, line, target, out)
                 outside = len(pads) == 0
+            elif pending and self.library and exc_mir_faults(op):
+                self.exc_fault_expand(op, line, target, out)
+                outside = len(pads) == 0
             else:
                 out.append(line)
             if outside:
@@ -20714,10 +20726,177 @@ class MirLowerer:
             out.append("call ValueError 1")
         out.append("exc_throw " + target)
         out.append("label " + fine)
+        # A library build also raises for the results that do not fit (see exc_mir_faults).
+        if self.library and (op == "ifloordiv" or op == "ishl"):
+            fits: str = self.fresh_label("fault_ok")
+            out.append("load __exc_a")
+            out.append("load __exc_b")
+            out.append("call rt_fault_" + ("div" if op == "ifloordiv" else "shl") + " 2")
+            out.append("branch_false " + fits)
+            out.append("sconst integer overflow in '" + ("//" if op == "ifloordiv" else "<<") + "'")
+            self.exc_fault_throw("OverflowError", target, fits, out)
         out.append("load __exc_a")
         out.append("load __exc_b")
         out.append(line)
 
+    def exc_fault_throw(self, kind: str, target: str, fine: str, out: list[str]) -> None:
+        """(message ->) Raises `kind` with the message on the stack, then opens `fine`."""
+        out.append("call " + kind + " 1")
+        out.append("exc_throw " + target)
+        out.append("label " + fine)
+
+    def exc_fault_test(self, left: str, right: str, compare: str, label: str, out: list[str]) -> None:
+        """Jumps to `label` when `left compare right` holds. The operands are instructions."""
+        out.append(left)
+        out.append(right)
+        out.append(compare)
+        out.append("branch_true " + label)
+
+    def exc_fault_overflow(self, op: str, constant: str, target: str, fine: str, out: list[str]) -> None:
+        """__exc_a (op) __exc_b: raise when the result does not fit an int. The tests are
+        compares in line; only an unusual multiplication calls rt_fault_mul. `constant`
+        is the `iconst` that produced the right operand, or "" (one compare then does)."""
+        bad: str = self.fresh_label("fault_bad")
+        a: str = "load __exc_a"
+        b: str = "load __exc_b"
+        if op == "imul":
+            slow: str = self.fresh_label("fault_slow")
+            for operand in [a, b]:
+                self.exc_fault_test(operand, "iconst 3037000499", "cmp_gt", slow, out)
+                self.exc_fault_test(operand, "iconst -3037000499", "cmp_lt", slow, out)
+            out.append("jump " + fine)
+            out.append("label " + slow)
+            out.append(a)
+            out.append(b)
+            out.append("call rt_fault_mul 2")
+            out.append("branch_false " + fine)
+            out.append("sconst integer overflow in '*'")
+            self.exc_fault_throw("OverflowError", target, fine, out)
+            return
+        # a + b overflows upward for b > 0 when a > MAX - b, downward when a < MIN - b;
+        # a - b the other way round, with MAX + b and MIN + b.
+        adding: bool = op == "iadd"
+        adjust: str = "isub" if adding else "iadd"
+        negative: bool = constant.startswith("iconst -")
+        negate: str = self.fresh_label("fault_neg")
+        if constant == "":
+            self.exc_fault_test(b, "iconst 0", "cmp_lt", negate, out)
+        for side in [False, True]:
+            if constant != "" and side != negative:
+                continue
+            if constant == "" and side:
+                out.append("label " + negate)
+            # The limit on this side of zero for the sign of b.
+            upward: bool = adding != side
+            out.append(a)
+            out.append("iconst 9223372036854775807" if upward else "iconst -9223372036854775807")
+            if not upward:
+                out.append("iconst 1")
+                out.append("isub")
+            out.append(b)
+            out.append(adjust)
+            out.append("cmp_gt" if upward else "cmp_lt")
+            out.append("branch_true " + bad)
+            out.append("jump " + fine)
+        out.append("label " + bad)
+        out.append("sconst integer overflow in '+'" if adding else "sconst integer overflow in '-'")
+        self.exc_fault_throw("OverflowError", target, fine, out)
+
+    def exc_fault_expand(self, op: str, line: str, target: str, out: list[str]) -> None:
+        """A trapping instruction of a library build (see exc_mir_faults): test the
+        operands first and raise instead of trapping."""
+        if op == "str_trap":
+            # The runtime library's own checks: (message -> None), never returns.
+            out.append("call rt_fault 1")
+            out.append("exc_throw " + target)
+            out.append("none")
+            return
+        fine: str = self.fresh_label("fault_ok")
+        bad: str = self.fresh_label("fault_bad")
+        if op == "list_index" or op == "str_index" or op == "list_set" or op == "list_swap":
+            seq: str = "__fault_str" if op == "str_index" else "__fault_list"
+            length: str = "str_len" if op == "str_index" else "list_len"
+            out.append("store __fault_at")
+            out.append("store " + seq)
+            # In range: -len <= at < len.
+            out.append("load __fault_at")
+            out.append("load " + seq)
+            out.append(length)
+            out.append("cmp_ge")
+            out.append("branch_true " + bad)
+            out.append("load __fault_at")
+            out.append("iconst 0")
+            out.append("load " + seq)
+            out.append(length)
+            out.append("isub")
+            out.append("cmp_ge")
+            out.append("branch_true " + fine)
+            out.append("label " + bad)
+            if op == "str_index":
+                out.append("sconst string index out of range")
+            elif op == "list_index":
+                out.append("sconst list index out of range")
+            else:
+                out.append("sconst list assignment index out of range")
+            self.exc_fault_throw("IndexError", target, fine, out)
+            out.append("load " + seq)
+            out.append("load __fault_at")
+        elif op == "list_pop":
+            out.append("store __fault_list")
+            out.append("load __fault_list")
+            out.append("list_len")
+            out.append("iconst 0")
+            out.append("cmp_ne")
+            out.append("branch_true " + fine)
+            out.append("sconst pop from empty list")
+            self.exc_fault_throw("IndexError", target, fine, out)
+            out.append("load __fault_list")
+        elif op == "dict_get" or op == "dict_get_int" or op == "dict_del" or op == "dict_del_int":
+            numeric: bool = op == "dict_get_int" or op == "dict_del_int"
+            key: str = "__fault_ikey" if numeric else "__fault_skey"
+            out.append("store " + key)
+            out.append("store __fault_dict")
+            out.append("load " + key)
+            out.append("load __fault_dict")
+            out.append("dict_contains_int" if numeric else "dict_contains")
+            out.append("branch_true " + fine)
+            out.append("load " + key)
+            out.append("call rt_fault_key_int 1" if numeric else "call rt_fault_key_str 1")
+            self.exc_fault_throw("KeyError", target, fine, out)
+            out.append("load __fault_dict")
+            out.append("load " + key)
+        elif op == "str_chr":
+            out.append("store __exc_a")
+            self.exc_fault_test("load __exc_a", "iconst 0", "cmp_lt", bad, out)
+            out.append("load __exc_a")
+            out.append("iconst 1114111")
+            out.append("cmp_gt")
+            out.append("branch_false " + fine)
+            out.append("label " + bad)
+            out.append("sconst chr() arg not in range(0x110000)")
+            self.exc_fault_throw("ValueError", target, fine, out)
+            out.append("load __exc_a")
+        elif op == "ineg":
+            out.append("store __exc_a")
+            out.append("load __exc_a")
+            out.append("iconst -9223372036854775807")
+            out.append("iconst 1")
+            out.append("isub")
+            out.append("cmp_ne")
+            out.append("branch_true " + fine)
+            out.append("sconst integer overflow in '-'")
+            self.exc_fault_throw("OverflowError", target, fine, out)
+            out.append("load __exc_a")
+        else:
+            constant: str = ""
+            if len(out) > 0 and mir_op_of(out[len(out) - 1]) == "iconst":
+                constant = out[len(out) - 1]
+            out.append("store __exc_b")
+            out.append("store __exc_a")
+            self.exc_fault_overflow(op, constant, target, fine, out)
+            out.append("load __exc_a")
+            out.append("load __exc_b")
+        out.append(line)
     def exc_report_function(self, info: TypeInfo, out: list[str]) -> None:
         """`__exc_report(exc)`: what happens to an exception nobody catches. Writes
         `<Class>: <message>` (just `<Class>` for an empty message) to standard error

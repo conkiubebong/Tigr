@@ -657,7 +657,29 @@ therefore compiled as an **exception boundary**, exactly like the program's top 
   printed so far is flushed first. Control never returns to the C caller.
 * A **trap** (index out of range, integer overflow, failed `assert`, ...) ends the process with
   the normal trap report, including the source location, and exit status 70, as it does
-  anywhere else.
+  anywhere else. **A library build differs**, see below.
+
+### Run-time faults in a library build
+
+A trap in a shared library would end the host process, so `daomai build --lib` (DaoMai 0.2.4 and
+later) raises an exception instead wherever a `try` is open: in the function itself or in any
+caller inside the library. Catch it in the callback and report it to C.
+
+| Fault | Exception |
+| --- | --- |
+| list or str index out of range, `pop()` from an empty list | `IndexError` |
+| missing dict key in `d[k]` or `del d[k]` | `KeyError` |
+| `int()` or `float()` of invalid text, `chr()` out of range, `list.remove` of an absent value, `max()`/`min()` of an empty list | `ValueError` |
+| `int` overflow in `+`, `-`, `*`, `//`, unary `-`, `<<`, `**` | `OverflowError` |
+| other checks of the runtime library | `RuntimeError`, or `OSError` for `fs` |
+
+Not covered, and still ending the process: overflow of the fixed-width types (`i32`, `u64`, ...),
+exhausted memory or stack, and invalid raw memory access. Without an open `try` a fault traps as
+before. The checks cost time in code that runs under a `try`: about twice as long in a loop that
+does nothing but index and add. Values held by the frames an exception leaves are not released
+early, so a host that provokes faults repeatedly retains that memory.
+
+Executables are unaffected.
 
 No frame of the C caller is ever unwound: in both cases the process exits from inside the
 callback (`ExitProcess`), the same way an uncaught exception or trap ends a program that never
