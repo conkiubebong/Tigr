@@ -1,0 +1,178 @@
+# Reusable workflow: test, package and publish a Tigr module.
+#
+# A module repository calls it with a short workflow (see module/ci/caller-release.yml):
+#   * a push or pull request on main checks the layout and runs tests/run_tests.ps1 when the module has one;
+#   * a pushed tag vX.Y.Z packs the ZIP, requires update.json at the tag to describe exactly that ZIP,
+#     tests it, publishes the GitHub Release, downloads it again to compare the SHA-256 and installs it with
+#     daomai in clean folders.
+# Nothing is published unless every earlier step passed.
+name: module-release
+
+on:
+  workflow_call:
+    inputs:
+      daomai-release:
+        description: DaoMai release whose Windows and Linux packages run the tests and the install check
+        type: string
+        default: v0.2.4
+
+permissions:
+  contents: write
+
+env:
+  DAOMAI_RELEASE: ${{ inputs.daomai-release }}
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.pack.outputs.name }}
+      version: ${{ steps.pack.outputs.version }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: conkiubebong/Tigr
+          path: .tigr-ci
+          sparse-checkout: module/ci
+      - name: Check the layout and build the ZIP
+        id: pack
+        shell: pwsh
+        run: |
+          $name = "${{ github.event.repository.name }}"
+          if ("${{ github.ref_type }}" -eq "tag") {
+              $tag = "${{ github.ref_name }}"
+              $out = & ./.tigr-ci/module/ci/pack-module.ps1 -Repo . -Rev HEAD -Tag $tag -Out "$env:RUNNER_TEMP/$name-$tag.zip"
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+              $out
+              $sha = ($out | Select-String '^sha256=(.+)$').Matches[0].Groups[1].Value
+              "name=$name" >> $env:GITHUB_OUTPUT
+              "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
+              "sha256=$sha" >> $env:GITHUB_OUTPUT
+          } else {
+              & ./.tigr-ci/module/ci/pack-module.ps1 -Repo . -Rev HEAD -CheckOnly
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: package
+          path: ${{ runner.temp }}/*.zip
+          if-no-files-found: error
+
+  test:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            blocking: true
+          - runner: ubuntu-latest
+            blocking: false
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ !matrix.blocking }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get DaoMai
+        shell: pwsh
+        run: |
+          $home_dir = Join-Path $env:RUNNER_TEMP 'daomai-home'
+          New-Item -ItemType Directory $home_dir | Out-Null
+          if ($IsWindows) {
+              gh release download $env:DAOMAI_RELEASE --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $home_dir
+              Expand-Archive (Get-ChildItem "$home_dir/*.zip")[0].FullName "$home_dir/x"
+              "DAOMAI=$home_dir/x/daomai.exe" >> $env:GITHUB_ENV
+          } else {
+              gh release download $env:DAOMAI_RELEASE --repo conkiubebong/Tigr --pattern '*-linux-x64.tar.gz' --dir $home_dir
+              tar -xzf (Get-ChildItem "$home_dir/*.tar.gz")[0].FullName -C $home_dir
+              $exe = (Get-ChildItem $home_dir -Recurse -Filter daomai -File | Select-Object -First 1).FullName
+              chmod +x $exe
+              "DAOMAI=$exe" >> $env:GITHUB_ENV
+          }
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Run the module's tests
+        shell: pwsh
+        run: |
+          if (Test-Path tests/run_tests.ps1) {
+              & ./tests/run_tests.ps1
+              if ($LASTEXITCODE -ne 0) { exit 1 }
+          } else {
+              "::notice::tests/run_tests.ps1 not found: nothing to run (add it to enable the test gate)"
+          }
+
+  publish:
+    needs: [pack, test]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: package
+      - name: Publish the release and compare the downloaded asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.pack.outputs.name }}
+          TAG: ${{ github.ref_name }}
+          SHA256: ${{ needs.pack.outputs.sha256 }}
+        run: |
+          set -eu
+          zip="package/$NAME-$TAG.zip"
+          test "$(sha256sum "$zip" | cut -d' ' -f1)" = "$SHA256"
+          description="$(jq -r .description update.json)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG exists: checking its asset instead of replacing it"
+          else
+            gh release create "$TAG" "$zip" --title "$NAME $TAG" --notes "$description" --verify-tag
+          fi
+          mkdir downloaded
+          gh release download "$TAG" --pattern "$NAME-$TAG.zip" --dir downloaded
+          test "$(sha256sum "downloaded/$NAME-$TAG.zip" | cut -d' ' -f1)" = "$SHA256"
+          echo "published and verified $NAME $TAG ($SHA256)"
+
+  install-check:
+    needs: [pack, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            blocking: true
+          - runner: ubuntu-latest
+            blocking: false
+    runs-on: ${{ matrix.runner }}
+    continue-on-error: ${{ !matrix.blocking }}
+    steps:
+      - name: daomai install in a clean folder
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.pack.outputs.name }}
+          VERSION: ${{ needs.pack.outputs.version }}
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'daomai-home'
+          New-Item -ItemType Directory $dir | Out-Null
+          if ($IsWindows) {
+              gh release download $env:DAOMAI_RELEASE --repo conkiubebong/Tigr --pattern '*-windows-x64-embeddable.zip' --dir $dir
+              Expand-Archive (Get-ChildItem "$dir/*.zip")[0].FullName "$dir/x"
+              $daomai = "$dir/x/daomai.exe"
+          } else {
+              gh release download $env:DAOMAI_RELEASE --repo conkiubebong/Tigr --pattern '*-linux-x64.tar.gz' --dir $dir
+              tar -xzf (Get-ChildItem "$dir/*.tar.gz")[0].FullName -C $dir
+              $daomai = (Get-ChildItem $dir -Recurse -Filter daomai -File | Select-Object -First 1).FullName
+              chmod +x $daomai
+          }
+          $project = Join-Path $env:RUNNER_TEMP 'project'
+          New-Item -ItemType Directory $project | Out-Null
+          Push-Location $project
+          & $daomai install "$env:NAME-$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "daomai install failed" }
+          $found = @(Get-ChildItem modules -Recurse -Filter '*.tg')
+          if ($found.Count -eq 0) { throw "nothing was installed" }
+          "installed $($found.Count) .tg files"
