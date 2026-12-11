@@ -113,10 +113,11 @@ from win_runtime import TargetEnv, win_obj_append_immortal, win_str_tag_of, WIN_
 from win_runtime import win_rt_emit_depth, win_rt_raise_with, win_str_chars_table
 from win_runtime import win_rt_emit_ascii_pattern_count
 from win_pe import win_append_utf8
+from win_runtime import WIN_TAG_STR, WIN_STR_ASCII
 from win_runtime import WIN_STR_CACHE_SLOTS  # ONO-0439; LINUX-GC: sizes e.rf.g_cache's bss region
 from win_codegen import WinProgram, win_scan, win_op, win_arg, win_ix, win_resolve, win_emit_stubs, win_is_int, win_parse_int
 from win_ffi import win_ffi_width
-from win_sized import win_sx_messages, win_sx_is_exception, win_sx_arity
+from win_sized import win_sx_messages, win_sx_is_exception, win_sx_arity, win_sx_hex_digit, win_sx_emit_read_write, win_sx_emit_fill_copy, win_sx_emit_resize, WIN_SX_L_COPY
 from win_gc import WinGc, win_gc_bss_size, win_gc_del_offset, win_gc_declare, win_gc_emit, win_gc_emit_class_table  # LINUX-GC (ONO-0495, ONO-0504 M6)
 from ssa_ir import SsaBackend
 from ssa_driver import ssa_backend_functions, ssa_backend_data, ssa_backend_classes, ssa_backend_mro
@@ -332,6 +333,10 @@ def linux_ssa_op_allowed(op: str) -> bool:
         i += 1
     return False
 
+def linux_sized_op(op: str) -> bool:
+    """True for every ONO-0424 instruction (scalar, byte-buffer uf_*, ytes_const)."""
+    return op == "bytes_const" or win_sx_arity(op) >= 0
+
 def linux_sized_scalar_op(op: str) -> bool:
     """True for the fixed-width scalar instructions of ONO-0424 / ONO-0482
     (`fx_*`, `cmp_ult` .. `cmp_uge`): the byte-buffer family (`buf_*`) and
@@ -339,6 +344,19 @@ def linux_sized_scalar_op(op: str) -> bool:
     if op.startswith("buf_") or op == "bytes_const":
         return False
     return win_sx_arity(op) >= 0
+
+def linux_add_bytes(elf: ElfImage, hex_text: str) -> int:
+    """A ytes_const operand (hex text) as a str-shaped object flagged ASCII, as win_sx_add_box does; returns its rodata offset."""
+    box: list[int] = []
+    win_obj_append_immortal(box)
+    count: int = len(hex_text) // 2
+    linux_append_u64(box, WIN_TAG_STR + WIN_STR_ASCII)
+    linux_append_u64(box, count)
+    h: int = 0
+    while h + 1 < len(hex_text):
+        box.append(win_sx_hex_digit(hex_text[h]) * 16 + win_sx_hex_digit(hex_text[h + 1]))
+        h += 2
+    return elf_add_rdata(elf, box, 8) + WIN_OBJ_HEADER
 
 def linux_ssa_call_allowed(p: WinProgram, line: str) -> bool:
     """`call NAME ARGC`: allowed when NAME is `print`/1 (-> e.l_print_int,
@@ -482,10 +500,11 @@ def linux_ssa_region_ok(p: WinProgram, lines: list[str], idx: list[int], calls: 
             if decl < 0:
                 return line
             calls.used[decl] = True
-        elif linux_sized_scalar_op(op):
-            # Every fixed-width scalar instruction (fx_*, cmp_u*) is emitted by
-            # the shared win_sx_emit with CPU registers only; its trap stubs are
-            # laid out by _posix_x64_build_image whenever the program has one.
+        elif linux_sized_op(op):
+            # Every ONO-0424 instruction (fx_*, cmp_u*, buf_*, bytes_const) is
+            # emitted by the shared win_sx_emit; its trap stubs, byte-buffer
+            # routines and blobs are laid out by _posix_x64_build_image whenever
+            # the program has one.
             pass
         elif not linux_ssa_op_allowed(op):
             return line
@@ -747,9 +766,21 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
     sized_messages: list[str] = win_sx_messages()
     sized_message_count: int = 4
     for line in lines:
-        if linux_sized_scalar_op(win_op(line)):
+        if linux_sized_op(win_op(line)):
             sized_message_count = len(sized_messages)
             break
+    needs_buf: bool = False
+    blob_keys: list[str] = []
+    blob_offsets: list[int] = []
+    for line in lines:
+        sx_op: str = win_op(line)
+        if sx_op.startswith("buf_"):
+            needs_buf = True
+        elif sx_op == "bytes_const":
+            hex_text: str = win_arg(line)
+            if win_ffi_find(blob_keys, hex_text) < 0:
+                blob_keys.append(hex_text)
+                blob_offsets.append(linux_add_bytes(elf, hex_text))
     sized_message_offsets: list[int] = []
     m: int = 0
     while m < sized_message_count:
@@ -893,6 +924,9 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
     e.g_argv = elf_bss_rva(elf, argv_off)
     for offset in sized_message_offsets:
         e.sx_msgs.append(elf_rdata_rva(elf, offset))
+    for blob in range(len(blob_keys)):
+        e.sx_blob_keys.append(blob_keys[blob])
+        e.sx_blob_rvas.append(elf_rdata_rva(elf, blob_offsets[blob]))
     e.msg_index = elf_rdata_rva(elf, msg_index_off)
     e.msg_div = elf_rdata_rva(elf, msg_div_off)
     e.msg_mod = elf_rdata_rva(elf, msg_mod_off)
@@ -945,6 +979,9 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
     if "call __rt_host_stdout_ansi 0" in lines:
         e.l_host_stdout_ansi = a.new_label()
     linux_tcp_declare(a, e, lines)
+    if needs_buf:
+        for routine in range(WIN_SX_L_COPY + 3):
+            e.sx_labels.append(a.new_label())
     if sized_message_count > 4:
         m = 0
         while m < sized_message_count:
@@ -1064,6 +1101,10 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
         else:
             win_rt_fail_with(a, e, e.sx_msgs[m])
         m += 1
+    if needs_buf:
+        win_sx_emit_read_write(a, e)
+        win_sx_emit_fill_copy(a, e)
+        win_sx_emit_resize(a, e, True)
     if e.l_linux_tcp_connect != 0:
         linux_socket_emit_connect(a, e, False)
     if e.l_linux_tcp_listen != 0:
