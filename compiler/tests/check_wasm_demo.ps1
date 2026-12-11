@@ -72,7 +72,21 @@ try {
         if ($LASTEXITCODE -eq 0) { Write-Host "PASS  websocket echo in headless $(Split-Path $browser -Leaf): $result" }
         else { $failed++; Write-Host "FAIL  websocket echo in headless $(Split-Path $browser -Leaf): $result" }
     }
-} finally {
+    # 3. tigr-task (the cooperative scheduler) driven by host timers
+    $taskRepo = "E:\github\tigr-task"
+    if (-not (Test-Path $taskRepo)) {
+        Write-Host "SKIP  tigr-task demo: $taskRepo does not exist"
+    } else {
+        $taskWasm = Join-Path $out "task_demo.wasm"
+        & $Daomai build (Join-Path $compilerDir "wasm\demo\task_demo.tg") --target wasm32 --path (Join-Path $compilerDir "wasm\lib") --path $taskRepo --path (Join-Path $compilerDir "rt") -o $taskWasm
+        if ($LASTEXITCODE -ne 0) { $failed++; Write-Host "FAIL  tigr-task demo: the build failed" }
+        else {
+            $taskOut = (& $Node (Join-Path $compilerDir "wasm\host\run_node.mjs") $taskWasm | ForEach-Object { "$_" }) -join "`n"
+            $taskWant = "tick 1`ntick 2`njob 0`ntick 3`ntick 4`njob 1`ntick 5`njob 2`nreceiver: channel closed`nall tasks done after at least 250 ms: True"
+            if ($LASTEXITCODE -eq 0 -and $taskOut -ceq $taskWant) { Write-Host "PASS  tigr-task scheduler driven by host timers: ticks and jobs in real-time order" }
+            else { $failed++; Write-Host ("FAIL  tigr-task demo: exit {0}: {1}" -f $LASTEXITCODE, ($taskOut -replace "`n", " | ")) }
+        }
+    }} finally {
     try { $server.Kill() } catch {}
 }
 Write-Host ""

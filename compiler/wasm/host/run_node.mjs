@@ -71,7 +71,7 @@ if (isMainThread) {
   }
   const worker = new Worker(new URL(import.meta.url), {
     workerData: { path, extraArgs: process.argv.slice(3) },
-    resourceLimits: { stackSizeMb: 256, maxOldGenerationSizeMb: 4096 },
+    resourceLimits: { stackSizeMb: 256 },
     stdout: false,
     stderr: false,
   });
