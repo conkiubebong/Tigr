@@ -105,3 +105,4 @@ if ($Tag) {
 }
 "files=$($files.Count) bytes=$($bytes.Length)"
 "sha256=$digest"
+exit 0
