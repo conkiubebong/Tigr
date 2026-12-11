@@ -13,4 +13,6 @@
 | `android-arm64` | ARM64 | ELF64 |
 | `android-armv7` | ARMv7 | ELF32 |
 
+The development compiler also lists `wasm32` (WebAssembly module, `.wasm`), a target for browsers and Node.js rather than for a native host: `daomai build entry.tg --target wasm32 -o app.wasm`. A program a page cannot run (files, C libraries, sockets) is refused at compile time with a message that names the construct. The host interface and the event model are in [compiler/wasm/README_WASM.md](../compiler/wasm/README_WASM.md).
+
 The [release downloads](https://github.com/conkiubebong/Tigr/releases) identify the platforms on which each DaoMai distribution runs.

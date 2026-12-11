@@ -1,5 +1,5 @@
 import fs
-from pipeline_v2 import Compilation, compile_locate, int_to_str, mir_text_line, mod_display, pipeline_set_runtime_target
+from pipeline_v2 import Compilation, compile_locate, int_to_str, mir_text_line, mod_display, pipeline_set_runtime_target, path_dir, path_join
 from win_pe import WinBuild, win_build_image
 from linux_codegen import LinuxBuild, linux_build_image, macos_x64_build_image
 from arm64_codegen import Arm64Build, arm64_build_image
@@ -8,6 +8,7 @@ from ssa_driver import ssa_backend_options, ssa_backend_report
 from ownership import OwnOptions, own_compile
 from build_reporting import BuildReporting
 from __rt_host_artifact import host_write_executable
+from wasm_codegen import WasmBuild, wasm_build_module
 
 
 def tigrc_mir_text(instrs: list[str]) -> str:
@@ -66,10 +67,98 @@ class BuildInvocation:
         self.library = False
 
 
+# --- WebAssembly: the run time (rt/wasm_rt.tg) is compiled with the same front end and linked ---
+def wasm_find_runtime(paths: list[str]) -> str:
+    """The run time of the WebAssembly back end: rt/wasm_rt.tg next to the compiler, or
+    in a folder above a search folder (the way the rt files are found)."""
+    bases: list[str] = []
+    args: list[str] = sys.argv
+    if len(args) > 0:
+        bases.append(path_dir(args[0]))
+    for extra in paths:
+        bases.append(extra)
+    names: list[str] = ["rt/wasm_rt.tg", "compiler/rt/wasm_rt.tg"]
+    for base in bases:
+        folder: str = base
+        going: bool = True
+        while going:
+            for name in names:
+                candidate: str = path_join(folder, name)
+                if fs.exists(candidate):
+                    return candidate
+            going = folder != ""
+            folder = path_dir(folder)
+    return ""
+
+def compile_wasm_product(source_path: str, output: str, paths: list[str], target_name: str, profile: str,
+                         invocation: BuildInvocation, reporting: BuildReporting) -> int:
+    """`daomai build --target wasm32`: the program and the run time to one .wasm module."""
+    emit_mir: str = invocation.emit_mir
+    if invocation.library:
+        return reporting.fail("daomai build: shared libraries are not supported for " + target_name, 2)
+    if invocation.verbose:
+        reporting.started(target_name, profile, output)
+    pipeline_set_runtime_target("wasm")
+    opts: OwnOptions = OwnOptions()
+    opts.drops = invocation.emit_drops != ""
+    opts.notes = invocation.own_notes
+    opts.strict = invocation.strict
+    opts.explain = invocation.explain
+    opts.lower = output != "" or emit_mir != ""
+    frontend_start: int = reporting.timestamp()
+    comp: Compilation = own_compile(source_path, paths, opts)
+    reporting.phase("frontend", frontend_start)
+    tigrc_print_lines(opts.note_lines)
+    tigrc_print_lines(opts.explain_lines)
+    failed: int = len(comp.errors)
+    if failed > 0:
+        k: int = 0
+        while k < failed:
+            reporting.diagnostic(comp.errors[k])
+            k += 1
+        if reporting.format == "human":
+            print("daomai: " + int_to_str(failed) + " error(s), nothing written")
+        reporting.finished(False)
+        return 1
+    if invocation.emit_drops != "":
+        fs.write_text(invocation.emit_drops, opts.dump)
+    if emit_mir != "":
+        fs.write_text(emit_mir, tigrc_mir_text(comp.mir.instrs))
+    if output == "":
+        reporting.finished(True)
+        return 0
+    codegen_start: int = reporting.timestamp()
+    rt_path: str = wasm_find_runtime(paths)
+    if rt_path == "":
+        return reporting.fail("daomai: the WebAssembly run time rt/wasm_rt.tg was not found next to the compiler or above a search folder", 1)
+    rt_opts: OwnOptions = OwnOptions()
+    rt_opts.lower = True
+    no_paths: list[str] = []
+    rt_comp: Compilation = own_compile(rt_path, no_paths, rt_opts)
+    if len(rt_comp.errors) > 0:
+        return reporting.fail("daomai: internal: the WebAssembly run time does not compile: " + rt_comp.errors[0], 1)
+    built: WasmBuild = WasmBuild()
+    module: list[int] = wasm_build_module(comp.mir.instrs, rt_comp.mir.instrs, built)
+    reporting.phase("codegen", codegen_start)
+    if built.error != "":
+        located: str = compile_locate(comp, built.error)
+        if located != "":
+            return reporting.fail(located, 1)
+        return reporting.fail("daomai: " + source_path + ": " + mod_display(built.error), 1)
+    write_start: int = reporting.timestamp()
+    fs.write_bytes(output, module)
+    reporting.phase("write", write_start)
+    reporting.artifact(target_name, profile, output)
+    reporting.finished(True)
+    return 0
+# --- end WebAssembly ---
+
 def compile_native_product(source_path: str, output: str, paths: list[str], ssa_args: list[str], target: str,
                     target_name: str, profile: str, invocation: BuildInvocation, reporting: BuildReporting,
                     bootstrap_compiler: bool = False) -> int:
     """Compile one resolved product with the shared build settings."""
+    if target_name == "wasm32":
+        return compile_wasm_product(source_path, output, paths, target_name, profile, invocation, reporting)
     verbose: bool = invocation.verbose
     quiet: bool = invocation.quiet
     structured: bool = reporting.format == "json"
