@@ -47,8 +47,7 @@ daomai build hello.tg -o hello
 ./hello
 ```
 
-On Windows use `-o hello.exe`, then run `.\hello.exe`. A single-file program
-can run or build without `tigr.toml`.
+On Windows use `-o hello.exe`, then run `.\hello.exe`.
 
 ## Commands
 
