@@ -1,0 +1,204 @@
+"""Build every release asset of one revision with an existing DaoMai.
+
+Runs on Windows x64 (the icon is attached with Windows APIs). All six host images are
+cross-built from a clean export of the revision, by a compiler that revision built.
+Needs git, and NSIS for the installer.
+
+usage: build_release --seed DAOMAI.exe --output EMPTY_DIR [--repo .] [--rev HEAD]
+                     [--tag vX.Y.Z] [--makensis makensis.exe] [--git git]
+"""
+
+import fs
+import sys
+from release_host import copy_file, copy_folder, exists, full_path, is_folder, make_folder, run, stop, system_program, tree
+from release_icon import embed_icon
+from release_stage import TARGETS, stage_entries
+from release_xz import xz_compress
+from sha256 import sha256_hex
+
+SEARCH: list[str] = ["compiler", "compiler/native", "compiler/pipeline", "compiler/interp", "compiler/rt",
+    "vendor/tigr-pe", "vendor/tigr-bytesutil", "vendor/tigr-sha256"]
+USAGE: str = "usage: build_release --seed DAOMAI.exe --output EMPTY_DIR [--repo .] [--rev HEAD] [--tag vX.Y.Z] [--makensis makensis.exe] [--git git]"
+
+
+def source_paths() -> list[str]:
+    """The --path options of an ordinary compiler build."""
+    result: list[str] = []
+    for folder in SEARCH:
+        result.append("--path")
+        result.append(folder)
+    return result
+
+
+def command_name(target: str) -> str:
+    """The compiler's file name in the package of `target`."""
+    return "daomai.exe" if target == "windows-x64" else "daomai"
+
+
+def build_images(seed: str, source: str, work: str) -> str:
+    """Self-build the revision, then build the named compiler for every host."""
+    boot: str = work + "\\boot"
+    make_folder(boot)
+    stage1: str = boot + "\\stage1.exe"
+    stage2: str = boot + "\\stage2.exe"
+    run([seed, "build", "cli/daomai.tg"] + source_paths() + ["-o", stage1], source)
+    run([stage1, "build", "cli/daomai.tg"] + source_paths() + ["-o", stage2], source)
+    stage: str = work + "\\stage"
+    stage_entries(source, stage)
+    images: str = work + "\\images"
+    for target in TARGETS:
+        image: str = images + "\\" + target + "\\" + command_name(target)
+        make_folder(images + "\\" + target)
+        entry: str = stage + "\\" + target + "\\tigrc.tg"
+        if target.startswith("macos-") or target.startswith("android-"):
+            # --host-compiler leaves out the Windows-only in-memory run.
+            command: list[str] = [stage2, "__bootstrap-" + target, "--host-compiler", "--path=" + stage + "\\" + target]
+            for folder in SEARCH:
+                command.append("--path=" + folder)
+            run(command + [entry, image], source)
+        else:
+            run([stage2, "build", entry, "--path", stage + "\\" + target] + source_paths()
+                + ["--target", target, "-o", image], source)
+        print("built " + target + " " + str(len(fs.read_bytes(image))) + " bytes")
+    embed_icon(images + "\\windows-x64\\daomai.exe", source + "\\assets\\branding\\compiler.ico")
+    return images
+
+
+def package_folder(source: str, images: str, folder: str, version: str, target: str) -> None:
+    """The contents of one portable package: command, runtime modules, branding and notices."""
+    command: str = command_name(target)
+    make_folder(folder)
+    copy_file(images + "\\" + target + "\\" + command, folder + "\\" + command)
+    fs.write_text(folder + "\\VERSION", version + "\n")
+    copy_folder(source + "\\LICENSES", folder + "\\LICENSES")
+    make_folder(folder + "\\rt")
+    for module in fs.list_dir(source + "\\compiler\\rt"):
+        if module.endswith(".tg"):
+            copy_file(source + "\\compiler\\rt\\" + module, folder + "\\rt\\" + module)
+    make_folder(folder + "\\branding")
+    branding: list[str] = ["logo.png"]
+    if target.startswith("macos-"):
+        branding.append("compiler.icns")
+    if target == "windows-x64":
+        branding.append("compiler.ico")
+    for name in branding:
+        copy_file(source + "\\assets\\branding\\" + name, folder + "\\branding\\" + name)
+    fs.write_text(folder + "\\README.md", "# Tigr " + version + " for " + target + "\n\n"
+        + "Extract the entire archive and run `" + command + " target list` from its directory. "
+        + "Keep the executable's filename and the sibling `rt` directory. "
+        + "Use `daomai build app.tg --path <extracted-directory>` to make the runtime "
+        + "search path explicit when building from another directory.\n")
+
+
+def archive_folder(git: str, folder: str, index: str, out: str, label: str, target: str) -> None:
+    """ZIP the Windows folder or tar.gz a POSIX one with Git, which records the execute bit."""
+    run([git, "init", "--quiet", index])
+    base: list[str] = [git, "--git-dir=" + index + "\\.git", "--work-tree=" + folder, "-c", "core.autocrlf=false"]
+    run(base + ["add", "--all", "--force"], folder)
+    if target != "windows-x64":
+        run(base + ["update-index", "--chmod=+x", "daomai"], folder)
+    run(base + ["-c", "user.name=release", "-c", "user.email=release@localhost", "-c", "commit.gpgsign=false",
+        "commit", "--quiet", "-m", label], folder)
+    archive: list[str] = [git, "--git-dir=" + index + "\\.git", "-c", "core.autocrlf=false", "-c", "tar.umask=0022", "archive"]
+    if target == "windows-x64":
+        run(archive + ["--format=zip", "-o", out + "\\" + label + "-embeddable.zip", "HEAD"])
+    else:
+        run(archive + ["--format=tar.gz", "--prefix=" + label + "/", "-o", out + "\\" + label + ".tar.gz", "HEAD"])
+
+
+def build_installer(makensis: str, source: str, work: str, out: str, version: str) -> None:
+    """Package the Windows folder, the PATH helper and the NSIS notice with an explicit uninstall list."""
+    payload: str = work + "\\payload"
+    windows: str = source + "\\compiler\\packaging\\windows"
+    copy_folder(work + "\\package\\tigr-v" + version + "-windows-x64", payload)
+    copy_file(windows + "\\user-path.ps1", payload + "\\user-path.ps1")
+    copy_file(windows + "\\NSIS-COPYING.txt", payload + "\\LICENSES\\NSIS-COPYING.txt")
+    lines: list[str] = []
+    folders: list[str] = []
+    for relative in tree(payload):
+        if is_folder(payload + "\\" + relative):
+            folders.append(relative)
+        else:
+            lines.append("Delete \"$INSTDIR\\" + relative + "\"")
+    # A folder precedes its contents in `folders`, so remove them from the end.
+    for position in range(len(folders)):
+        lines.append("RMDir \"$INSTDIR\\" + folders[len(folders) - 1 - position] + "\"")
+    lines.append("Delete \"$INSTDIR\\.path-owned\"")
+    removal: str = work + "\\remove-files.nsh"
+    fs.write_text(removal, "\n".join(lines) + "\n")
+    run([makensis, "/V2", "/DPAYLOAD=" + payload, "/DOUTPUT=" + out + "\\setup-tigr-v" + version + ".exe",
+        "/DRELEASE_VERSION=" + version, "/DREMOVE_FILES=" + removal, windows + "\\setup.nsi"])
+
+
+def declared_version(source: str) -> str:
+    """DAOMAI_VERSION of the exported revision."""
+    prefix: str = "DAOMAI_VERSION = \""
+    for line in fs.read_text(source + "\\cli\\tool_update.tg").split("\n"):
+        if line.startswith(prefix):
+            return line[len(prefix):].split("\"")[0]
+    stop("cli/tool_update.tg has no DAOMAI_VERSION")
+    return ""
+
+
+def option(arguments: list[str], name: str, fallback: str) -> str:
+    """The value that follows `name` on the command line."""
+    for index in range(1, len(arguments) - 1, 2):
+        if arguments[index] == name:
+            return arguments[index + 1]
+    return fallback
+
+
+def main(arguments: list[str]) -> None:
+    """Export the revision, build, package and write SHA256SUMS into <output>/out."""
+    known: list[str] = ["--seed", "--output", "--repo", "--rev", "--tag", "--makensis", "--git"]
+    if len(arguments) % 2 == 0:
+        stop(USAGE)
+    for index in range(1, len(arguments), 2):
+        if arguments[index] not in known:
+            stop("unknown option " + arguments[index] + "\n" + USAGE)
+    seed: str = option(arguments, "--seed", "")
+    output: str = option(arguments, "--output", "")
+    if seed == "" or output == "":
+        stop(USAGE)
+    git: str = option(arguments, "--git", "git")
+    revision: str = option(arguments, "--rev", "HEAD")
+    tag: str = option(arguments, "--tag", "")
+    makensis: str = option(arguments, "--makensis", "")
+    repository: str = full_path(option(arguments, "--repo", "."))
+    work: str = full_path(output)
+    if exists(work) and len(fs.list_dir(work)) != 0:
+        stop("output directory is not empty: " + work)
+    source: str = work + "\\src"
+    out: str = work + "\\out"
+    make_folder(source)
+    make_folder(out)
+    export: list[str] = [git, "-c", "core.autocrlf=false", "-C", repository, "archive"]
+    run(export + ["--format=tar", "-o", work + "\\src.tar", revision])
+    run([system_program("tar.exe"), "-xf", work + "\\src.tar", "-C", source])
+
+    version: str = declared_version(source)
+    if tag != "" and tag != "v" + version:
+        stop("tag " + tag + " does not match DAOMAI_VERSION " + version)
+
+    images: str = build_images(full_path(seed), source, work)
+    for target in TARGETS:
+        label: str = "tigr-v" + version + "-" + target
+        folder: str = work + "\\package\\" + label
+        package_folder(source, images, folder, version, target)
+        archive_folder(git, folder, work + "\\index\\" + target, out, label, target)
+    copy_file(images + "\\linux-x64\\daomai", out + "\\daomai-v" + version + "-linux-x64")
+    prefix: str = "--prefix=tigr-v" + version + "/"
+    run(export + ["--format=tar.gz", prefix, "-o", out + "\\tigr-v" + version + "-source.tar.gz", revision])
+    run(export + ["--format=tar", prefix, "-o", work + "\\source.tar", revision])
+    fs.write_bytes(out + "\\tigr-v" + version + "-source.tar.xz", xz_compress(fs.read_bytes(work + "\\source.tar")))
+    if makensis != "":
+        build_installer(makensis, source, work, out, version)
+
+    sums: str = ""
+    for name in sorted(fs.list_dir(out)):
+        sums += sha256_hex(fs.read_bytes(out + "\\" + name)) + "  " + name + "\n"
+    fs.write_text(out + "\\SHA256SUMS", sums)
+    print(str(len(fs.list_dir(out))) + " assets in " + out)
+
+
+main(sys.argv)

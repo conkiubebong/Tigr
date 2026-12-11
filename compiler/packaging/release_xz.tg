@@ -1,0 +1,371 @@
+"""A small .xz writer: one block, one LZMA2 filter, CRC32 check.
+
+The match search is greedy (hash chains, and a repeat of the last distance), so the
+output is somewhat larger than `xz -9`, but every xz decoder reads it.
+"""
+
+from crc32 import crc32
+
+_WINDOW: int = 8388608
+_WINDOW_MASK: int = 8388607
+_DICT_PROPERTY: int = 22  # 8 MiB
+_HASH_SIZE: int = 1048576
+_CHAIN_LIMIT: int = 48
+_MAX_MATCH: int = 273
+# Small enough that a chunk of incompressible input still fits the 64 KiB packed limit.
+_CHUNK: int = 32768
+_TOP: int = 16777216
+
+
+def _probabilities(count: int) -> list[int]:
+    values: list[int] = []
+    for index in range(count):
+        values.append(1024)
+    return values
+
+
+class _Range:
+    """The binary range encoder of LZMA, restarted for every chunk."""
+
+    low: int
+    width: int
+    cache: int
+    pending: int
+    out: list[int]
+
+    def __init__(self) -> None:
+        self.low = 0
+        self.width = 4294967295
+        self.cache = 0
+        self.pending = 1
+        self.out = []
+
+    def shift_low(self) -> None:
+        if self.low < 4278190080 or self.low >= 4294967296:
+            carry: int = self.low >> 32
+            byte: int = self.cache
+            while self.pending > 0:
+                self.out.append((byte + carry) & 255)
+                byte = 255
+                self.pending -= 1
+            self.cache = (self.low >> 24) & 255
+        self.pending += 1
+        self.low = (self.low & 16777215) << 8
+
+    def bit(self, probs: list[int], index: int, bit: int) -> None:
+        p: int = probs[index]
+        bound: int = (self.width >> 11) * p
+        if bit == 0:
+            self.width = bound
+            probs[index] = p + ((2048 - p) >> 5)
+        else:
+            self.low += bound
+            self.width -= bound
+            probs[index] = p - (p >> 5)
+        while self.width < _TOP:
+            self.width = self.width << 8
+            self.shift_low()
+
+    def direct(self, value: int, count: int) -> None:
+        index: int = count - 1
+        while index >= 0:
+            self.width = self.width >> 1
+            if ((value >> index) & 1) != 0:
+                self.low += self.width
+            while self.width < _TOP:
+                self.width = self.width << 8
+                self.shift_low()
+            index -= 1
+
+    def tree(self, probs: list[int], base: int, value: int, count: int) -> None:
+        node: int = 1
+        index: int = count - 1
+        while index >= 0:
+            bit: int = (value >> index) & 1
+            self.bit(probs, base + node, bit)
+            node = node * 2 + bit
+            index -= 1
+
+    def reverse_tree(self, probs: list[int], base: int, value: int, count: int) -> None:
+        node: int = 1
+        for index in range(count):
+            bit: int = (value >> index) & 1
+            self.bit(probs, base + node, bit)
+            node = node * 2 + bit
+
+    def finish(self) -> None:
+        for index in range(5):
+            self.shift_low()
+
+
+class _Lengths:
+    choice: list[int]
+    low: list[int]
+    middle: list[int]
+    high: list[int]
+
+    def __init__(self) -> None:
+        self.choice = _probabilities(2)
+        self.low = _probabilities(32)
+        self.middle = _probabilities(32)
+        self.high = _probabilities(256)
+
+    def encode(self, coder: _Range, length: int, position_state: int) -> None:
+        value: int = length - 2
+        if value < 8:
+            coder.bit(self.choice, 0, 0)
+            coder.tree(self.low, position_state * 8, value, 3)
+            return
+        coder.bit(self.choice, 0, 1)
+        if value < 16:
+            coder.bit(self.choice, 1, 0)
+            coder.tree(self.middle, position_state * 8, value - 8, 3)
+            return
+        coder.bit(self.choice, 1, 1)
+        coder.tree(self.high, 0, value - 16, 8)
+
+
+class _Model:
+    """LZMA probabilities and state (lc=3, lp=0, pb=2); they carry over between chunks."""
+
+    state: int
+    last: int
+    literals: list[int]
+    is_match: list[int]
+    is_repeat: list[int]
+    is_repeat0: list[int]
+    is_long: list[int]
+    slots: list[int]
+    special: list[int]
+    align: list[int]
+    lengths: _Lengths
+    repeat_lengths: _Lengths
+
+    def __init__(self) -> None:
+        self.state = 0
+        self.last = 0
+        self.literals = _probabilities(6144)
+        self.is_match = _probabilities(192)
+        self.is_repeat = _probabilities(12)
+        self.is_repeat0 = _probabilities(12)
+        self.is_long = _probabilities(192)
+        self.slots = _probabilities(256)
+        self.special = _probabilities(128)
+        self.align = _probabilities(16)
+        self.lengths = _Lengths()
+        self.repeat_lengths = _Lengths()
+
+    def literal(self, coder: _Range, data: list[int], position: int) -> None:
+        coder.bit(self.is_match, self.state * 16 + (position & 3), 0)
+        previous: int = data[position - 1] if position > 0 else 0
+        base: int = (previous >> 5) * 768
+        byte: int = data[position]
+        matched: bool = self.state >= 7
+        expected: int = data[position - self.last - 1] if matched else 0
+        node: int = 1
+        index: int = 7
+        while index >= 0:
+            bit: int = (byte >> index) & 1
+            slot: int = node
+            if matched:
+                expected_bit: int = (expected >> index) & 1
+                slot += (1 + expected_bit) * 256
+                matched = expected_bit == bit
+            coder.bit(self.literals, base + slot, bit)
+            node = node * 2 + bit
+            index -= 1
+        if self.state < 4:
+            self.state = 0
+        elif self.state < 10:
+            self.state -= 3
+        else:
+            self.state -= 6
+
+    def repeat(self, coder: _Range, position: int, length: int) -> None:
+        """A match at the same distance as the previous one."""
+        position_state: int = position & 3
+        coder.bit(self.is_match, self.state * 16 + position_state, 1)
+        coder.bit(self.is_repeat, self.state, 1)
+        coder.bit(self.is_repeat0, self.state, 0)
+        coder.bit(self.is_long, self.state * 16 + position_state, 1)
+        self.repeat_lengths.encode(coder, length, position_state)
+        self.state = 8 if self.state < 7 else 11
+
+    def match(self, coder: _Range, position: int, length: int, distance: int) -> None:
+        position_state: int = position & 3
+        coder.bit(self.is_match, self.state * 16 + position_state, 1)
+        coder.bit(self.is_repeat, self.state, 0)
+        self.lengths.encode(coder, length, position_state)
+        self.state = 7 if self.state < 7 else 10
+        value: int = distance - 1
+        self.last = value
+        slot: int = value
+        if value >= 4:
+            top: int = 2
+            while (value >> (top + 1)) != 0:
+                top += 1
+            slot = top * 2 + ((value >> (top - 1)) & 1)
+        coder.tree(self.slots, min(length - 2, 3) * 64, slot, 6)
+        if slot < 4:
+            return
+        footer: int = (slot >> 1) - 1
+        base: int = (2 | (slot & 1)) << footer
+        rest: int = value - base
+        if slot < 14:
+            coder.reverse_tree(self.special, base - slot - 1, rest, footer)
+        else:
+            coder.direct(rest >> 4, footer - 4)
+            coder.reverse_tree(self.align, 0, rest & 15, 4)
+
+
+class _Finder:
+    """Hash chains over the three bytes at each position."""
+
+    heads: list[int]
+    previous: list[int]
+    length: int
+    distance: int
+
+    def __init__(self, size: int) -> None:
+        self.heads = []
+        for index in range(_HASH_SIZE):
+            self.heads.append(-1)
+        self.previous = []
+        for index in range(min(size, _WINDOW)):
+            self.previous.append(-1)
+        self.length = 0
+        self.distance = 0
+
+    def hash(self, data: list[int], position: int) -> int:
+        return (data[position] * 506832829 + data[position + 1] * 2654435 + data[position + 2]) & (_HASH_SIZE - 1)
+
+    def insert(self, data: list[int], position: int) -> None:
+        if position + 2 >= len(data):
+            return
+        slot: int = self.hash(data, position)
+        self.previous[position & _WINDOW_MASK] = self.heads[slot]
+        self.heads[slot] = position
+
+    def search(self, data: list[int], position: int, limit: int) -> None:
+        """Leave the longest match of at least 3 bytes in `length` and `distance`."""
+        self.length = 0
+        self.distance = 0
+        if limit < 3:
+            return
+        best: int = 2
+        candidate: int = self.heads[self.hash(data, position)]
+        trials: int = 0
+        while candidate >= 0 and position - candidate <= _WINDOW and trials < _CHAIN_LIMIT:
+            if data[candidate + best] == data[position + best]:
+                matched: int = 0
+                while matched < limit and data[candidate + matched] == data[position + matched]:
+                    matched += 1
+                if matched > best:
+                    best = matched
+                    self.length = matched
+                    self.distance = position - candidate
+                    if matched == limit:
+                        return
+            following: int = self.previous[candidate & _WINDOW_MASK]
+            if following >= candidate:
+                return
+            candidate = following
+            trials += 1
+
+
+def _encode_chunk(model: _Model, finder: _Finder, data: list[int], start: int, end: int) -> list[int]:
+    coder: _Range = _Range()
+    position: int = start
+    while position < end:
+        limit: int = min(end - position, _MAX_MATCH)
+        repeated: int = 0
+        source: int = position - model.last - 1
+        if source >= 0:
+            while repeated < limit and data[source + repeated] == data[position + repeated]:
+                repeated += 1
+        finder.search(data, position, limit)
+        advance: int = 1
+        if repeated >= 2 and repeated + 1 >= finder.length:
+            model.repeat(coder, position, repeated)
+            advance = repeated
+        elif finder.length >= 4 or (finder.length == 3 and finder.distance < 4096):
+            model.match(coder, position, finder.length, finder.distance)
+            advance = finder.length
+        else:
+            model.literal(coder, data, position)
+        for index in range(position, position + advance):
+            finder.insert(data, index)
+        position += advance
+    coder.finish()
+    return coder.out
+
+
+def _word(out: list[int], value: int) -> None:
+    for index in range(4):
+        out.append((value >> (8 * index)) & 255)
+
+
+def _number(out: list[int], value: int) -> None:
+    while value >= 128:
+        out.append((value & 127) | 128)
+        value = value >> 7
+    out.append(value)
+
+
+def _extend(out: list[int], more: list[int]) -> None:
+    for byte in more:
+        out.append(byte)
+
+
+def xz_compress(data: list[int]) -> list[int]:
+    """The .xz file holding `data` (a list of bytes)."""
+    flags: list[int] = [0, 1]
+    out: list[int] = [253, 55, 122, 88, 90, 0]
+    _extend(out, flags)
+    _word(out, crc32(flags))
+
+    header: list[int] = [2, 0, 33, 1, _DICT_PROPERTY, 0, 0, 0]
+    _extend(out, header)
+    _word(out, crc32(header))
+
+    body: int = len(out)
+    size: int = len(data)
+    model: _Model = _Model()
+    finder: _Finder = _Finder(size)
+    start: int = 0
+    while start < size:
+        end: int = min(start + _CHUNK, size)
+        packed: list[int] = _encode_chunk(model, finder, data, start, end)
+        unpacked: int = end - start - 1
+        control: int = 224 if start == 0 else 128
+        out.append(control | (unpacked >> 16))
+        out.append((unpacked >> 8) & 255)
+        out.append(unpacked & 255)
+        out.append((len(packed) - 1) >> 8)
+        out.append((len(packed) - 1) & 255)
+        if start == 0:
+            out.append(93)
+        _extend(out, packed)
+        start = end
+    out.append(0)
+    unpadded: int = len(out) - body + len(header) + 8
+    while (len(out) - body) % 4 != 0:
+        out.append(0)
+    _word(out, crc32(data))
+
+    index: list[int] = [0, 1]
+    _number(index, unpadded)
+    _number(index, size)
+    while len(index) % 4 != 0:
+        index.append(0)
+    _extend(out, index)
+    _word(out, crc32(index))
+
+    footer: list[int] = []
+    _word(footer, (len(index) + 4) // 4 - 1)
+    _extend(footer, flags)
+    _word(out, crc32(footer))
+    _extend(out, footer)
+    out.append(89)
+    out.append(90)
+    return out

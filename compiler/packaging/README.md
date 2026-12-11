@@ -7,25 +7,23 @@ Pushing a tag `vX.Y.Z` that matches `DAOMAI_VERSION` runs the [release workflow]
 To build the same assets locally on Windows:
 
 ```sh
-python compiler/packaging/build-release.py --seed daomai.exe --output <empty-dir> --makensis makensis.exe
+daomai build compiler/packaging/build_release.tg --path compiler/packaging --path compiler/rt --path vendor/tigr-bytesutil --path vendor/tigr-checksums --path vendor/tigr-sha256 -o build_release.exe
+build_release.exe --seed daomai.exe --output <empty-dir> --makensis makensis.exe
 ```
 
-## Individual steps
+The tool needs Git, and NSIS for the installer. `--rev` selects the revision (default `HEAD`) and `--git` the Git program. The assets are written to `<empty-dir>/out`.
 
-Run `stage-release.py` from a build host to generate a guarded compiler entry
-and its CLI modules for each target. Build the staged `tigrc.tg` with the existing self-hosted
-compiler and its usual source search paths. Name the outputs `daomai.exe` on
-Windows and `daomai` on Linux, macOS and Android. Developer builds can
-continue to use the main entry in the parent directory.
+## What it does
 
-Run `portable-release.py <compiled-images> <output> <version> <targets…>`
-to assemble the portable distributions. On Windows, first run
-`windows/embed-icon.py` on a copy of the compiler with the project's
-`compiler.ico`. The installer payload also includes `windows/user-path.ps1`
-and the NSIS distribution's `COPYING` in `LICENSES/NSIS-COPYING.txt`.
-Build the installer with NSIS using its `PAYLOAD`, `OUTPUT`,
-`RELEASE_VERSION` and `REMOVE_FILES` definitions. The uninstall include
-must list the payload files and directories explicitly.
+| Module | Work |
+| --- | --- |
+| [build_release.tg](build_release.tg) | Exports the revision, self-builds it, builds the six compilers, assembles the packages, the installer, the source archives and `SHA256SUMS`. |
+| [release_stage.tg](release_stage.tg) | Generates the guarded compiler entry of each target. Release executables are named `daomai.exe` on Windows and `daomai` elsewhere; developer builds keep the main entry in `cli`. |
+| [release_icon.tg](release_icon.tg) | Attaches `compiler.ico` to the Windows compiler. |
+| [release_xz.tg](release_xz.tg) | Writes the `.tar.xz` source archive. Its output is about a tenth larger than `xz -9`. |
+| [release_host.tg](release_host.tg) | The Windows file and process calls. |
+
+Git writes the ZIP and `.tar.gz` archives, which records the execute bit of the POSIX command. The installer payload also holds `windows/user-path.ps1` and the NSIS notice in `LICENSES/NSIS-COPYING.txt`, and the uninstaller lists the payload files and directories explicitly.
 
 Verify the archives after extraction on their target systems. Run a source
 file, build it and run the result. A renamed compiler must report the
