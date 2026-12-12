@@ -127,6 +127,9 @@ $worker = {
         if (($mr.Err -replace "`r`n", "`n") -ne $sErr -or $mr.Code -ne $s1.Code) { $problems += "run --native --mem-stats differs: exit=$($mr.Code) stderr=$(($mr.Err -replace "`r?`n", '\n'))" }
         if ($n -eq "win_test_memstats_exit" -and $s1.Code -ne 3) { $problems += "exit status $($s1.Code), expected 3" }
         if ($n -eq "win_test_memstats_uncaught" -and $s1.Code -ne 1) { $problems += "exit status $($s1.Code), expected 1" }
+        if ($n -eq "win_test_memstats_bytearray_lifetime" -and $line -notmatch '^mem: alloc=[1-9]\d* free=\d+ live=0 ') {
+            $problems += "bytearray scopes did not free every allocation: $line"
+        }
         if ($n -eq "win_test_memstats_file_paths") {
             if ($line -match ' alloc=(\d+) free=\d+ live=(\d+) peak=') {
                 # The repeated Win32 filename conversions must leave only startup allocations live.
