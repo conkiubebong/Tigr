@@ -80,6 +80,18 @@ def check(driver: Path, work: Path, qemu: str) -> None:
             assert symbol in imports, symbol
     print("PASS Apple Silicon signed Mach-O with typed libSystem imports")
 
+    exceptions = Path(__file__).with_name("arm_exception_probe.tg")
+    paths = f"--path={exceptions.resolve().parents[1]}"
+    subprocess.run([driver, paths, exceptions, elf, "linux"], check=True)
+    subprocess.run([driver, paths, exceptions, macho, "macos"], check=True)
+    check_macho(macho)
+    elf.chmod(0o700)
+    handled = subprocess.run([qemu, elf] + ['handled'], capture_output=True, check=True)
+    assert handled.stdout == b"cleanup\narm propagation\n9000000001\nhandled\n" and not handled.stderr, handled
+    uncaught = subprocess.run([qemu, elf] + ['uncaught'], capture_output=True, check=False)
+    assert uncaught.returncode == 1 and uncaught.stdout == b"cleanup\n", uncaught
+    assert uncaught.stderr == b"ValueError: arm propagation\n", uncaught
+
     _check_argv(driver, work, qemu, elf, macho)
     _check_files(driver, work, qemu, elf, macho)
     _check_file_text_index(driver, work, qemu, elf, macho)
