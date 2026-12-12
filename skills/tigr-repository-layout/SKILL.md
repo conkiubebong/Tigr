@@ -79,6 +79,76 @@ tigr-<name>/
 
 Create a folder only when it has content. A UI toolkit that others install keeps `update.json` and leaves `examples/` out of its release ZIP.
 
+## Large application
+
+A production application with multiple sub-applications, a layered domain, and a UI. Keep the top-level flat: aim for 8–12 folders. Merge related responsibilities before creating a new top-level name.
+
+```text
+<app>/
+├── app/                 all UI for the main window
+│   ├── widgets/         reusable controls (theme, icons, shared widgets)
+│   ├── features/        one subfolder per user-facing screen or mode
+│   │   ├── <view_a>/
+│   │   └── <view_b>/
+│   ├── <panel>/         complex panels that don't fit a single feature folder
+│   └── platform/        window creation, input, OS dialogs
+│
+├── core/                business logic — no UI, no device I/O
+│   ├── devices/         device discovery and state
+│   ├── video/           codec, decode pipeline, frame types
+│   └── shell/           shell ops, background workers
+│
+├── <sub-app>/           a full sub-application with its own src/, tests/, entry point
+│
+├── native_logic/        platform-native helpers (prefs, OS state, permissions)
+├── updater/             self-update flow (separate deployable)
+│
+├── docs/
+├── tests/               integration tests
+├── tools/               dev scripts, code-map, audit helpers
+│
+├── main.tg              application entry point
+├── build_native_*.ps1   build helpers (one per host)
+└── run_tests.ps1
+```
+
+**Rules:**
+- `app/` absorbs all UI folders (`gui/`, `control_panel/`, `single_device_view/`, widget libraries). Never create a new top-level folder for a UI view — put it in `app/features/<view>/`.
+- `core/` absorbs all stateless domain folders (`video/`, `devices/`, `shell/`, `workers/`). A folder goes into `core/` when it has no window, dialog, or platform-window dependency.
+- A sub-application (its own window and entry point) gets its own top-level folder, not a subfolder of `app/`.
+- Private or vendored packages belong in `package/` (gitignored); public installed modules belong in `modules/` (gitignored). Neither appears in imports — use module names.
+- `.gitignore` must cover: `work/`, `planning/`, `package/`, `modules/`, `out/`, `__tgcache__/`, `*.exe`, `*.zip`. Agent notes, porting plans and build output never enter git.
+- Porting notes (`PORT_*.md`), one-off repros (`repros/`), and agent working dirs (`.agents/`) belong in `work/` or are deleted — not committed to the repo root.
+
+**Example — DaoMaiViewPhone-Tigr (905 .tg files, Android remote-control app):**
+
+```text
+DaoMaiViewPhone-Tigr/
+├── app/
+│   ├── widgets/           (was: ui_library/)
+│   ├── features/
+│   │   ├── control_panel/ (was: control_panel_zoom/)
+│   │   ├── device_view/   (was: single_device_view/)
+│   │   └── wall/          (was: wall/)
+│   ├── fnpanel/           (was: gui/fnpanel/)
+│   ├── wiring/            (was: gui/wiring/)
+│   └── platform/          (was: gui/ — window_windows.tg etc.)
+├── core/
+│   ├── devices/           (was: devices/)
+│   ├── video/             (was: video/)
+│   └── shell/             (was: shell/ + workers/)
+├── active-viewcontrol/    sub-app: own entry point, AVC server, TLS
+├── native_logic/
+├── updater/
+├── docs/
+├── tests/
+├── tools/
+├── app_main.tg
+├── build_native_windows.ps1
+├── build_native_linux.sh
+└── run_tests.ps1
+```
+
 ## Dependencies between modules
 
 - Declare every module that the released sources import directly, under that version's `dependencies` in `update.json`. Do not rely on a dependency of a dependency.
