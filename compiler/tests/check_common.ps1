@@ -71,7 +71,7 @@ function Get-ModulePaths([hashtable]$paths) {
     # ONO-0488: tigr-sha256 and tigr-checksums hold modules (sha256, crc32/adler32) that some
     # library-corpus programs import alongside hexcodec/byteints/strbytes (already covered by
     # tigr-bytesutil); kept here too so every --path/TIGR_PATH list this test tooling builds agrees.
-    return @((Join-Path $paths.SelfHosting "pipeline"), (Join-Path $paths.SelfHosting "native"), (Join-Path $paths.SelfHosting "interp"),
+    return @((Join-Path $paths.SelfHosting "pipeline"), (Join-Path $paths.SelfHosting "native"), (Join-Path $paths.SelfHosting "interp"), (Join-Path $paths.SelfHosting "wasm"),
              (Join-Path $paths.NewRepos "tigr-pe"), (Join-Path $paths.NewRepos "tigr-bytesutil"),
              (Join-Path $paths.NewRepos "tigr-sha256"), (Join-Path $paths.NewRepos "tigr-checksums"))
 }
