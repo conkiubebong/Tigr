@@ -718,19 +718,27 @@ values (comparisons instead of handles, counters and tick counts).
 - No unwind data (`.pdata`) for generated code or thunks, as before: C code
   cannot unwind through a Tigr frame, and a hardware fault below a callback
   ends the process without a report.
-- `tigrc run` (ONO-0425) does not interpret the instructions of this section:
-  it stops before the program starts with `tigrc run: unsupported instruction
-  extern_c ...` (or `call_c ...`, `call mem.alloc 1`, ...), and
-  `check_interp.ps1` / `check_wasm.ps1` print `SKIP` for `win_test_ffi_*`.
-  What the interpreter needs, now that the compiler it is built with has an
-  FFI: `mem.*` mapped to its own `mem` calls; for `call_c`, `LoadLibraryW` +
-  `GetProcAddress` (two `@extern` imports of the interpreter) and one
-  `@extern("C", indirect=True)` declaration per argument count, every word
-  passed as `int` and the result cut to RET by the interpreter; `str` and
-  list arguments copied to `mem` blocks for the call (its values live in
-  arenas, not at C addresses) and copied back; and for `callback_addr` a pool
-  of pre-declared `@callback` functions of each arity that re-enter the
-  interpreter loop for the MIR function bound to them.
+- `daomai run` (ONO-0425) interprets `call_c` / `call_c_indirect` for real as
+  of ONO-0510 (item 1 of the interp-ffi plan), exactly along the lines sketched
+  below: `extern_c` is resolved at decode time through `win_memrun.tg`'s own
+  `LoadLibraryA` / `GetProcAddress` (a second `@extern` of the same (dll,
+  symbol) pair under a different Tigr name was tried first and found to
+  corrupt the resulting PE image, `STATUS_ENTRYPOINT_NOT_FOUND` -- a real bug
+  in this back end's import-table construction for a duplicate `extern_c`,
+  left unfixed; the name buffers are instead built with `mem.alloc` +
+  `mem.write_u8`, which sidesteps it with no new import), and each call site
+  is dispatched by argument count (0..9) to one of ten
+  `@extern("C", indirect=True)` stub functions declared in `mir_interp.tg`
+  itself, every word an `int` and the result cut to RET by the interpreter
+  (`interp_ffi_truncate`). Still not interpreted, and still an "unsupported
+  instruction" / "C calls are not interpreted" stop exactly as before:
+  `c_str_args`, `c_list_addr` (str / list arguments: need copying to a `mem`
+  block for the call and back, as sketched here before ONO-0510), `callback_addr`
+  (needs a pool of pre-declared `@callback` functions of each arity that
+  re-enter the interpreter loop for the MIR function bound to them), `mem.*`
+  itself, and float/double arguments or results. `check_interp.ps1` /
+  `check_wasm.ps1` still print `SKIP` for `win_test_ffi_*`: every one of those
+  programs also exercises at least one of the gaps above.
 - Same thread only, as `docs/ffi.md` says: the runtime has no locks.
 - Top-level names are global to a program here, so two files of one program
   cannot both declare the same `@extern` function (each of the real libraries
