@@ -1,7 +1,8 @@
 """AArch64 list allocation, growth and checked element operations."""
 
 from arm64_asm import Arm64Asm, ARM64_SP, ARM64_XZR
-from arm64_asm import ARM64_EQ, ARM64_NE, ARM64_GE, ARM64_HS, ARM64_LT, ARM64_AND, arm64_clamp_slice_bound
+from arm64_asm import ARM64_EQ, ARM64_NE, ARM64_GE, ARM64_HS, ARM64_LT, ARM64_HI, ARM64_LO, ARM64_LS, ARM64_AND
+from arm64_asm import arm64_clamp_slice_bound
 from arm64_heap import arm64_save_frame, arm64_restore_frame
 from win_runtime import TargetEnv, WIN_TAG_LIST, WIN_FLAG_REFS
 
@@ -9,9 +10,9 @@ LIST_INLINE_LIMIT: u64 = u64(1152921504606846970)  # Exclusive limit for 48 + co
 LIST_GROW_LIMIT: u64 = u64(576460752303423487)  # Exclusive limit for 16 + count * 16.
 
 
-def arm64_emit_lists(a: Arm64Asm, e: TargetEnv, free: int, bounds: int, fail: int) -> None:
+def arm64_emit_lists(a: Arm64Asm, e: TargetEnv, free: int, bounds: int, fail: int, negative_buffer_length: int) -> None:
     """Emit AAPCS64 operations using the shared list header and ownership rules."""
-    _new_list(a, e, fail)
+    _new_list(a, e, fail, negative_buffer_length)
     _append(a, e, free, bounds, fail)
     _elements(a, e, bounds)
 
@@ -103,10 +104,12 @@ def arm64_emit_list_slice(a: Arm64Asm, e: TargetEnv, null_object: int) -> None:
     a.ret()
 
 
-def _new_list(a: Arm64Asm, e: TargetEnv, fail: int) -> None:
+def _new_list(a: Arm64Asm, e: TargetEnv, fail: int, negative_buffer_length: int) -> None:
     space: int = a.new_label()
-    zero: int = a.new_label()
-    done: int = a.new_label()
+    if negative_buffer_length != 0:
+        a.bind(e.l_buf_new)
+        a.alu_imm(ARM64_XZR, 0, 0, True, True)
+        a.branch_if(negative_buffer_length, ARM64_LT)
     a.bind(e.l_list_new)
     arm64_save_frame(a, 32)
     a.mem64(0, ARM64_SP, 16, True)
@@ -130,14 +133,6 @@ def _new_list(a: Arm64Asm, e: TargetEnv, fail: int) -> None:
     a.mem64(10, 0, 16, True)
     a.alu_imm(10, 0, 32, False, False)
     a.mem64(10, 0, 24, True)
-    a.bind(zero)
-    a.alu_imm(ARM64_XZR, 9, 0, True, True)
-    a.branch_if(done, ARM64_EQ)
-    a.mem64(ARM64_XZR, 10, 0, True)
-    a.alu_imm(10, 10, 8, False, False)
-    a.alu_imm(9, 9, 1, True, False)
-    a.branch(zero)
-    a.bind(done)
     arm64_restore_frame(a, 32)
     a.ret()
 
@@ -164,7 +159,7 @@ def _append(a: Arm64Asm, e: TargetEnv, free: int, bounds: int, fail: int) -> Non
     arm64_save_frame(a, 64)
     a.mem64(0, ARM64_SP, 16, True)
     a.mem64(1, ARM64_SP, 24, True)
-    _grow(a, e, free, fail)
+    _grow(a, e, free, fail, False)
     a.mem64(0, ARM64_SP, 16, False)
     a.mem64(1, ARM64_SP, 24, False)
     a.mem64(9, 0, 8, False)
@@ -172,20 +167,24 @@ def _append(a: Arm64Asm, e: TargetEnv, free: int, bounds: int, fail: int) -> Non
     a.branch(fast)
 
 
-def _grow(a: Arm64Asm, e: TargetEnv, free: int, fail: int) -> None:
-    minimum: int = a.new_label()
+def _grow(a: Arm64Asm, e: TargetEnv, free: int, fail: int, exact: bool) -> None:
+    # Both callers save the list at sp+16. Resize also saves its checked length at sp+24.
     copy: int = a.new_label()
     publish: int = a.new_label()
     ready: int = a.new_label()
-    a.mem64(9, 0, 16, False)
-    a.mov_u64(10, LIST_GROW_LIMIT)
-    a.alu_reg(ARM64_XZR, 9, 10, True, True)
-    a.branch_if(fail, ARM64_HS)
-    a.alu_reg(9, 9, 9, False, False)
-    a.alu_imm(ARM64_XZR, 9, 4, True, True)
-    a.branch_if(minimum, ARM64_GE)
-    a.mov_u64(9, u64(4))
-    a.bind(minimum)
+    if exact:
+        a.mem64(9, ARM64_SP, 24, False)
+    else:
+        minimum: int = a.new_label()
+        a.mem64(9, 0, 16, False)
+        a.mov_u64(10, LIST_GROW_LIMIT)
+        a.alu_reg(ARM64_XZR, 9, 10, True, True)
+        a.branch_if(fail, ARM64_HS)
+        a.alu_reg(9, 9, 9, False, False)
+        a.alu_imm(ARM64_XZR, 9, 4, True, True)
+        a.branch_if(minimum, ARM64_GE)
+        a.mov_u64(9, u64(4))
+        a.bind(minimum)
     a.mem64(9, ARM64_SP, 32, True)
     a.mov_u64(10, u64(8))
     a.mul(0, 9, 10)
@@ -216,6 +215,116 @@ def _grow(a: Arm64Asm, e: TargetEnv, free: int, fail: int) -> None:
     a.branch_if(ready, ARM64_EQ)
     a.branch(free, True)
     a.bind(ready)
+
+
+def arm64_emit_buf_resize(a: Arm64Asm, e: TargetEnv, free: int, bounds: int, fail: int, negative: int) -> None:
+    """Resize a scalar list in place and zero newly visible slots."""
+    grow: int = a.new_label()
+    zero: int = a.new_label()
+    publish: int = a.new_label()
+    a.bind(e.l_buf_resize)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(bounds, ARM64_EQ)
+    a.alu_imm(ARM64_XZR, 1, 0, True, True)
+    a.branch_if(negative, ARM64_LT)
+    a.mem64(9, 0, 16, False)
+    a.alu_reg(ARM64_XZR, 1, 9, True, True)
+    a.branch_if(grow, ARM64_HI)
+    a.mem64(9, 0, 8, False)
+    a.alu_reg(10, 1, 9, True, True)
+    a.branch_if(publish, ARM64_LS)
+    _slot_address(a, 9)
+    a.bind(zero)
+    a.mem64(ARM64_XZR, 11, 0, True)
+    a.alu_imm(11, 11, 8, False, False)
+    a.alu_imm(10, 10, 1, True, True)
+    a.branch_if(zero, ARM64_NE)
+    a.bind(publish)
+    a.mem64(1, 0, 8, True)
+    a.mov_u64(0, u64(0))
+    a.ret()
+
+    a.bind(grow)
+    a.mov_u64(9, LIST_INLINE_LIMIT)
+    a.alu_reg(ARM64_XZR, 1, 9, True, True)
+    a.branch_if(fail, ARM64_HS)
+    arm64_save_frame(a, 64)
+    a.mem64(0, ARM64_SP, 16, True)
+    a.mem64(1, ARM64_SP, 24, True)
+    _grow(a, e, free, fail, True)
+    a.mem64(0, ARM64_SP, 16, False)
+    a.mem64(1, ARM64_SP, 24, False)
+    arm64_restore_frame(a, 64)
+    a.branch(publish)
+
+
+def arm64_emit_buf_copy(a: Arm64Asm, e: TargetEnv, bounds: int) -> None:
+    """Copy scalar slots with half-open range checks and memmove ordering."""
+    check: int = a.new_label()
+    forward: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_buf_copy)
+    a.alu_imm(ARM64_XZR, 1, 0, True, True)
+    a.branch_if(bounds, ARM64_EQ)
+    a.mov_u64(2, u64(0))
+    a.mov_u64(3, u64(0))
+    a.mem64(4, 1, 8, False)
+    a.branch(check)
+    a.bind(e.l_buf_copy_range)
+    a.alu_imm(ARM64_XZR, 1, 0, True, True)
+    a.branch_if(bounds, ARM64_EQ)
+    a.bind(check)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(bounds, ARM64_EQ)
+    _copy_bound(a, 1, 2, bounds)
+    _copy_bound(a, 0, 3, bounds)
+    a.alu_imm(ARM64_XZR, 4, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+
+    a.mov_u64(9, u64(8))
+    a.mem64(10, 1, 24, False)
+    a.mem64(11, 0, 24, False)
+    a.mul(2, 2, 9)
+    a.mul(3, 3, 9)
+    a.alu_reg(10, 10, 2, False, False)
+    a.alu_reg(11, 11, 3, False, False)
+    a.alu_reg(ARM64_XZR, 11, 10, True, True)
+    a.branch_if(done, ARM64_EQ)
+    a.branch_if(forward, ARM64_LO)
+    a.alu_reg(12, 11, 10, True, False)
+    a.mul(2, 4, 9)
+    a.alu_reg(ARM64_XZR, 12, 2, True, True)
+    a.branch_if(forward, ARM64_HS)
+
+    a.alu_imm(2, 2, 8, True, False)
+    a.alu_reg(10, 10, 2, False, False)
+    a.alu_reg(11, 11, 2, False, False)
+    _copy_slots(a, True)
+    a.branch(done)
+    a.bind(forward)
+    _copy_slots(a, False)
+    a.bind(done)
+    a.mov_u64(0, u64(0))
+    a.ret()
+
+
+def _copy_bound(a: Arm64Asm, buffer: int, offset: int, bounds: int) -> None:
+    a.mem64(9, buffer, 8, False)
+    a.alu_reg(9, 9, offset, True, True)
+    a.branch_if(bounds, ARM64_LO)
+    a.alu_reg(ARM64_XZR, 4, 9, True, True)
+    a.branch_if(bounds, ARM64_HI)
+
+
+def _copy_slots(a: Arm64Asm, backward: bool) -> None:
+    loop: int = a.new_label()
+    a.bind(loop)
+    a.mem64(12, 10, 0, False)
+    a.mem64(12, 11, 0, True)
+    a.alu_imm(10, 10, 8, backward, False)
+    a.alu_imm(11, 11, 8, backward, False)
+    a.alu_imm(4, 4, 1, True, True)
+    a.branch_if(loop, ARM64_NE)
 
 
 def _elements(a: Arm64Asm, e: TargetEnv, bounds: int) -> None:

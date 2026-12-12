@@ -11,6 +11,8 @@ import struct
 import subprocess
 import tempfile
 
+from check_arm_buffers import check_buffers
+
 
 def check(driver: Path, work: Path, qemu: str) -> None:
     """Verify paired words, stacked calls, checked overflow and clean failures."""
@@ -112,6 +114,13 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     uncaught = subprocess.run(command + ['uncaught'], capture_output=True, check=False)
     assert uncaught.returncode == 1 and uncaught.stdout == b"cleanup\n", uncaught
     assert uncaught.stderr == b"ValueError: arm propagation\n", uncaught
+
+    buffers = Path(__file__).with_name("arm_buffer_probe.tg")
+    subprocess.run([driver, paths, buffers, elf, "linux"], check=True)
+    subprocess.run([driver, paths, buffers, android, "android"], check=True)
+    elf.chmod(0o700)
+    check_buffers(command)
+    print("PASS ARMv7 scalar buffer resize, copy and bounds")
 
     subprocess.run([driver, f"--path={root}", root / "tests/arm64_list_text_probe.tg", elf, "linux"], check=True)
     elf.chmod(0o700)

@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tempfile
 
+from check_arm_buffers import check_buffers
 from check_macos_macho import check_signature
 
 
@@ -91,6 +92,14 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     uncaught = subprocess.run([qemu, elf] + ['uncaught'], capture_output=True, check=False)
     assert uncaught.returncode == 1 and uncaught.stdout == b"cleanup\n", uncaught
     assert uncaught.stderr == b"ValueError: arm propagation\n", uncaught
+
+    buffers = Path(__file__).with_name("arm_buffer_probe.tg")
+    subprocess.run([driver, paths, buffers, elf, "linux"], check=True)
+    subprocess.run([driver, paths, buffers, macho, "macos"], check=True)
+    check_macho(macho)
+    elf.chmod(0o700)
+    check_buffers([qemu, elf])
+    print("PASS ARM64 scalar buffer resize, copy and bounds")
 
     _check_argv(driver, work, qemu, elf, macho)
     _check_files(driver, work, qemu, elf, macho)

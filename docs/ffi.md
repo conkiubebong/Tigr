@@ -271,6 +271,8 @@ A "buffer list" is a list whose elements are `int`, `float`, `bool` or a fixed-w
 at most 64 bits: the lists an `@extern` function can receive. `resize`, `fill` and `copy_from`
 count in elements, not bytes.
 
+ARM64 and ARMv7 native builds provide `bytearray(n)`, `resize(n)`, and both forms of `copy_from`.
+
 The integer accessors are `read_` / `write_`, then `u16`, `u32`, `u64`, `i16`, `i32` or `i64`,
 then `_le` (little-endian, what Windows structures use) or `_be` (big-endian, network order). A
 single byte is just `buf[i]`.
