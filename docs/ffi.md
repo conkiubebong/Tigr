@@ -339,6 +339,9 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
 | `mem.free(addr)` | | frees a block of `mem.alloc`; `mem.free(0)` does nothing |
 | `mem.address_of(buf)` | `int` | the address of element 0 of a buffer list |
+| `mem.map(n, prot)` | `int` | the address of a new block of `n` zero bytes mapped with page permission `prot` |
+| `mem.protect(addr, n, prot)` | | changes the page permission of a block of `mem.map` |
+| `mem.unmap(addr, n)` | | releases a block of `mem.map`; `mem.unmap(0, n)` does nothing |
 
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,
@@ -394,6 +397,35 @@ What is checked, and what is not:
   by that API's own function: `CoTaskMemFree`, `LocalFree`, ...).
 * Use it for out-parameters that are not arrays (`IStream** out`), for structures C fills, and
   for anything C keeps after the call.
+
+`mem.map(n, prot)`, `mem.protect(addr, n, prot)`, `mem.unmap(addr, n)`:
+
+* A real page mapping (`VirtualAlloc`/`VirtualProtect`/`VirtualFree` on Windows, `mmap`/
+  `mprotect`/`munmap` on Linux), distinct from `mem.alloc`'s process-heap block: the memory
+  can be made executable, which a JIT needs and `mem.alloc` cannot give (the process heap is
+  never executable). `prot` is a bitmask of `1` (read), `2` (write) and `4` (exec); pass `0`
+  through `7`. A value outside `0..7` traps (`mem.map: invalid protection flags <value>`), as
+  Windows has no write-only page: a combination that includes `2` but not `4` is mapped
+  read-write.
+* `mem.map(n, prot)` returns the address of a new block of `max(n, 1)` zero bytes, reserved and
+  committed with permission `prot`. It never moves, lives until `mem.unmap`, and is never
+  confused with a `mem.alloc` block: free each with its own function.
+* `mem.protect(addr, n, prot)` changes the permission of an existing `mem.map` block (or a
+  range inside one) to `prot`, without moving or zeroing it. The JIT pattern this exists for:
+  map read-write, write the generated code, `mem.protect` to read-exec, then call through the
+  address. A negative `n` traps (`mem.protect: negative size <value>`); a null `addr` traps
+  (`mem.protect: null address`); an `addr`/`n` that VirtualProtect/mprotect itself refuses
+  traps (`mem.protect: the address is not a live block of mem.map`).
+* `mem.unmap(addr, n)` releases a block of `mem.map`; `mem.unmap(0, n)` does nothing, for any
+  `n`. `n` is otherwise only validated (Windows releases the whole region regardless of the
+  byte count passed; Linux's `munmap` uses it). Freeing an address `mem.map` did not return, or
+  freeing one twice, traps (`mem.unmap: the address is not a live block of mem.map`) rather
+  than corrupting memory silently, unlike most other `mem` misuse.
+* A write to memory whose current permission forbids it (no `2` bit) or a jump into memory
+  without `4` is a hardware fault like any other invalid access (see "What is checked, and
+  what is not" above): the process ends with the platform's own report, not a Tigr trap.
+* Native builds only, like the rest of `mem`; `daomai build --lib` and `tigr run` reject it the
+  same way as `mem.alloc`.
 
 `mem.address_of(buf)`:
 

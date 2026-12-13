@@ -28,9 +28,9 @@
 
 from win_x64 import X64Asm
 from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RBX, X64_RSP, X64_RBP, X64_RSI, X64_RDI
-from win_x64 import X64_R8, X64_R9, X64_R12, X64_R13, X64_R14, X64_R15
+from win_x64 import X64_R8, X64_R9, X64_R10, X64_R12, X64_R13, X64_R14, X64_R15
 from win_x64 import X64_SUB, X64_CMP, X64_TEST
-from win_x64 import X64_I_ADD, X64_I_AND, X64_I_SUB
+from win_x64 import X64_I_ADD, X64_I_AND, X64_I_SUB, X64_I_CMP
 from win_x64 import X64_CC_AE, X64_CC_A, X64_CC_E, X64_CC_NE, X64_CC_BE, X64_CC_NS
 from win_runtime import TargetEnv, win_rt_enter, win_rt_leave, win_rt_fail_with, win_rt_format_int, win_rt_zx32
 from x64_luma import x64_emit_rgba8_luma
@@ -65,6 +65,13 @@ class WinFfi:
     bulk_names: list[str]
     bulk_labels: list[int]
     error: str
+    # DAOMAIVM-PREREQ-1: True when mem.map / mem.protect / mem.unmap is called:
+    # VirtualAlloc/VirtualProtect/VirtualFree (mmap/mprotect/munmap on the POSIX
+    # back ends) are imported and the three routines are emitted.
+    uses_map: bool
+    l_map: int
+    l_protect: int
+    l_unmap: int
 
     def __init__(self) -> None:
         self.ext_names = []
@@ -86,6 +93,10 @@ class WinFfi:
         self.bulk_names = []
         self.bulk_labels = []
         self.error = ""
+        self.uses_map = False
+        self.l_map = 0
+        self.l_protect = 0
+        self.l_unmap = 0
 
 # ------------------------------------------------------------ text helpers
 
@@ -192,6 +203,39 @@ def win_ffi_msg_alloc_oom() -> str:
 def win_ffi_msg_free() -> str:
     return "trap: mem.free: the address is not a live block of mem.alloc\n"
 
+# DAOMAIVM-PREREQ-1: mem.map / mem.protect / mem.unmap (real VirtualAlloc /
+# VirtualProtect / VirtualFree on Windows, mmap / mprotect / munmap on the
+# POSIX back ends). `prot` is a bitmask: 1 = read, 2 = write, 4 = exec (the
+# mmap PROT_* convention), validated to be in 0..7.
+
+def win_ffi_msg_map_neg() -> str:
+    return "trap: mem.map: negative size "
+
+def win_ffi_msg_map_oom() -> str:
+    return "trap: mem.map: out of memory\n"
+
+def win_ffi_msg_bad_prot(name: str) -> str:
+    return "trap: " + name + ": invalid protection flags "
+
+def win_ffi_msg_protect_neg() -> str:
+    return "trap: mem.protect: negative size "
+
+def win_ffi_msg_protect_fail() -> str:
+    return "trap: mem.protect: the address is not a live block of mem.map\n"
+
+def win_ffi_msg_unmap_neg() -> str:
+    return "trap: mem.unmap: negative size "
+
+def win_ffi_msg_unmap_fail() -> str:
+    return "trap: mem.unmap: the address is not a live block of mem.map\n"
+
+def win_ffi_prot_table_bytes() -> list[int]:
+    """Index: a 1(R)/2(W)/4(X) bitmask. Value: the Windows PAGE_* protection
+    constant for that combination (Windows has no write-only page state, so
+    `W` alone maps to PAGE_READWRITE, as does every other combination that
+    includes `W` but not `X`)."""
+    return [0x01, 0x02, 0x04, 0x04, 0x10, 0x20, 0x40, 0x40]
+
 def win_ffi_note(strings: list[str], text: str) -> None:
     if win_ffi_find(strings, text) < 0:
         strings.append(text)
@@ -285,6 +329,21 @@ def win_ffi_scan(f: WinFfi, strings: list[str], op: str, arg: str) -> None:
         elif name == "mem.free":
             f.uses_rt = True
             win_ffi_note(strings, win_ffi_msg_free())
+        elif name == "mem.map":
+            f.uses_map = True
+            win_ffi_note(strings, win_ffi_msg_map_neg())
+            win_ffi_note(strings, win_ffi_msg_bad_prot(name))
+            win_ffi_note(strings, win_ffi_msg_map_oom())
+        elif name == "mem.protect":
+            f.uses_map = True
+            win_ffi_note(strings, win_ffi_msg_null(name))
+            win_ffi_note(strings, win_ffi_msg_protect_neg())
+            win_ffi_note(strings, win_ffi_msg_bad_prot(name))
+            win_ffi_note(strings, win_ffi_msg_protect_fail())
+        elif name == "mem.unmap":
+            f.uses_map = True
+            win_ffi_note(strings, win_ffi_msg_unmap_neg())
+            win_ffi_note(strings, win_ffi_msg_unmap_fail())
 
 # ----------------------------------------------------------------- imports
 
@@ -484,6 +543,10 @@ def win_ffi_declare(a: X64Asm, f: WinFfi) -> None:
     f.l_copy = a.new_label()
     f.l_fill = a.new_label()
     f.l_fail_num = a.new_label()
+    if f.uses_map:
+        f.l_map = a.new_label()
+        f.l_protect = a.new_label()
+        f.l_unmap = a.new_label()
     j: int = 0
     while j < len(f.bulk_names):
         f.bulk_labels.append(a.new_label())
@@ -580,6 +643,116 @@ def win_ffi_emit_mem(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rva
     win_rt_leave(a)
 
     win_ffi_emit_copy_fill(a, e, f, strings, rvas)
+
+def win_ffi_emit_prot_lookup(a: X64Asm, e: TargetEnv, prot_reg: int, out_reg: int) -> None:
+    """`out_reg` = the Windows PAGE_* constant for the validated (0..7) bitmask
+    in `prot_reg`, via the 8-byte table win_ffi_prot_table_bytes / e.prot_table."""
+    a.lea_rip(X64_R10, e.prot_table)
+    a.leax(out_reg, X64_R10, prot_reg, 0, 0)
+    a.load_byte(out_reg, out_reg, 0)
+
+def win_ffi_check_prot(a: X64Asm, f: WinFfi, strings: list[str], rvas: list[int], name: str, prot_reg: int) -> None:
+    """Trap when `prot_reg` is outside 0..7 (an unsigned compare also rejects a
+    negative value)."""
+    ok: int = a.new_label()
+    a.alu_ri(X64_I_CMP, prot_reg, 7)
+    a.jcc(X64_CC_BE, ok)
+    win_ffi_fail_num(a, f, win_ffi_msg_rva(strings, rvas, win_ffi_msg_bad_prot(name)), prot_reg)
+    a.bind(ok)
+
+def win_ffi_emit_map(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int]) -> None:
+    """DAOMAIVM-PREREQ-1: mem.map / mem.protect / mem.unmap, real page mappings
+    with permission control (VirtualAlloc / VirtualProtect / VirtualFree)."""
+    # mem_map(rcx = size, rdx = prot) -> the address of a new block of
+    # max(size, 1) zero-filled bytes, reserved and committed with the given
+    # page protection. Never moves; released with mem.unmap.
+    m_nonneg: int = a.new_label()
+    m_sized: int = a.new_label()
+    m_ok: int = a.new_label()
+    a.bind(f.l_map)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.alu_rr(X64_TEST, X64_RBX, X64_RBX)
+    a.jcc(X64_CC_NS, m_nonneg)
+    win_ffi_fail_num(a, f, win_ffi_msg_rva(strings, rvas, win_ffi_msg_map_neg()), X64_RBX)
+    a.bind(m_nonneg)
+    a.jcc(X64_CC_NE, m_sized)
+    a.mov_ri(X64_RBX, 1)
+    a.bind(m_sized)
+    win_ffi_check_prot(a, f, strings, rvas, "mem.map", X64_R12)
+    win_ffi_emit_prot_lookup(a, e, X64_R12, X64_R9)
+    a.mov_ri(X64_RCX, 0)
+    a.mov_rr(X64_RDX, X64_RBX)
+    a.mov_ri(X64_R8, 0x3000)  # MEM_COMMIT | MEM_RESERVE
+    a.call_rip(e.iat_valloc)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, m_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_map_oom()))
+    a.bind(m_ok)
+    win_rt_leave(a)
+
+    # mem_protect(rcx = address, rdx = size, r8 = prot). Returns None.
+    p_addr_ok: int = a.new_label()
+    p_nonneg: int = a.new_label()
+    p_ok: int = a.new_label()
+    a.bind(f.l_protect)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.alu_rr(X64_TEST, X64_RBX, X64_RBX)
+    a.jcc(X64_CC_NE, p_addr_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null("mem.protect")))
+    a.bind(p_addr_ok)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_NS, p_nonneg)
+    win_ffi_fail_num(a, f, win_ffi_msg_rva(strings, rvas, win_ffi_msg_protect_neg()), X64_R12)
+    a.bind(p_nonneg)
+    win_ffi_check_prot(a, f, strings, rvas, "mem.protect", X64_R13)
+    win_ffi_emit_prot_lookup(a, e, X64_R13, X64_RAX)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_rr(X64_RDX, X64_R12)
+    a.mov_rr(X64_R8, X64_RAX)
+    a.lea(X64_R9, X64_RBP, -56)  # PDWORD lpflOldProtect: the routine's own scratch qword
+    a.call_rip(e.iat_vprotect)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, p_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_protect_fail()))
+    a.bind(p_ok)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # mem_unmap(rcx = address of a block of mem.map, or 0; rdx = its size, only
+    # validated here: VirtualFree(MEM_RELEASE) always releases the whole
+    # region). Returns None.
+    u_nonneg: int = a.new_label()
+    u_go: int = a.new_label()
+    u_ok: int = a.new_label()
+    u_done: int = a.new_label()
+    a.bind(f.l_unmap)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.alu_rr(X64_TEST, X64_RBX, X64_RBX)
+    a.jcc(X64_CC_NE, u_nonneg)
+    a.jmp(u_done)
+    a.bind(u_nonneg)
+    a.alu_rr(X64_TEST, X64_R12, X64_R12)
+    a.jcc(X64_CC_NS, u_go)
+    win_ffi_fail_num(a, f, win_ffi_msg_rva(strings, rvas, win_ffi_msg_unmap_neg()), X64_R12)
+    a.bind(u_go)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_ri(X64_RDX, 0)
+    a.mov_ri(X64_R8, 0x8000)  # MEM_RELEASE
+    a.call_rip(e.iat_vfree)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, u_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_unmap_fail()))
+    a.bind(u_ok)
+    a.bind(u_done)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
 
 def win_ffi_emit_copy_fill(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int]) -> None:
     """mem.copy and mem.fill: pure x64, no OS call (shared with the POSIX back ends, linux_mem.tg)."""
@@ -784,8 +957,14 @@ def win_ffi_emit_thunk(a: X64Asm, label: int, target: int, widths: list[str]) ->
 def win_ffi_emit(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int], fn_names: list[str], fn_labels: list[int]) -> None:
     """Append the memory routines (when the program uses them) and one entry
     thunk per callback."""
-    if f.uses_rt:
+    if f.uses_rt or f.uses_map:
+        # win_ffi_emit_mem binds f.l_fail_num (used by mem.map / mem.protect /
+        # mem.unmap too) along with mem.alloc / free / copy / fill; those are
+        # always importable (win_pe.tg's unconditional HeapAlloc/HeapFree), so
+        # emitting them even when only mem.map is used is a few harmless bytes.
         win_ffi_emit_mem(a, e, f, strings, rvas)
+    if f.uses_map:
+        win_ffi_emit_map(a, e, f, strings, rvas)
     j: int = 0
     while j < len(f.bulk_names):
         win_ffi_emit_bulk(a, e, f, strings, rvas, j)
