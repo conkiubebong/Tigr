@@ -76,8 +76,8 @@ function Invoke-Probe([string]$Program, [string[]]$Command) {
     }
 }
 
-function Invoke-Image([string]$File, [string]$Target) {
-    if ($Target -eq 'windows') { return Invoke-Probe $File @() }
+function Invoke-Image([string]$File, [string]$Target, [string[]]$Command = @()) {
+    if ($Target -eq 'windows') { return Invoke-Probe $File $Command }
     $guest = Invoke-Probe 'wsl.exe' @('-d', $Wsl, '--', 'wslpath', '-a', $File.Replace('\','/'))
     if ($guest.Code) { throw "Unable to resolve WSL path: $($guest.Err)" }
     $image = $guest.Out
@@ -88,7 +88,7 @@ function Invoke-Image([string]$File, [string]$Target) {
         $mode = Invoke-Probe 'wsl.exe' @('-d', $Wsl, '--exec', 'chmod', '+x', '--', $image)
         if ($mode.Code) { throw "Unable to set stage execute permission: $($mode.Err)" }
     }
-    return Invoke-Probe 'wsl.exe' @('-d', $Wsl, '--exec', $image)
+    return Invoke-Probe 'wsl.exe' (@('-d', $Wsl, '--exec', $image) + $Command)
 }
 
 foreach ($target in 'windows', 'linux') {
@@ -156,6 +156,32 @@ foreach ($target in 'windows', 'linux') {
         }
         "$target $label overflow build=0 run=70 output=before"
     }
+    $listFixture = Join-Path $PSScriptRoot 'win_test_ssa_f64_list_add.tg'
+    $sseMessage = '(?m)^x64: SSE2 float64 list addition\r?$'
+    $spanMessage = '(?m)^x64: SSE2 float64 list span addition\r?$'
+    foreach ($function in 'add_values', 'add_span', 'add_shifted') {
+        $file = Join-Path $path "$target-$function.$suffix"
+        $command = @('build', $listFixture, "--target=$target", '--path', $self, '--release',
+            '--strict', "--ssa-dump=$function", '-o', $file)
+        $build = Invoke-Probe $Compiler $command
+        if ($build.Code -or $build.Out -notmatch "(?m)^ssa $function \(optimised\):" -or
+            (($build.Out -match $sseMessage) -ne ($function -eq 'add_values')) -or
+            (($build.Out -match $spanMessage) -ne ($function -eq 'add_span'))) {
+            throw "$target incorrect float64 list lowering for ${function}`n$($build.Out) $($build.Err)"
+        }
+        $run = Invoke-Image $file $target
+        if ($run.Code -ne 0 -or $run.Out -ne 'float64 list addition' -or $run.Err) {
+            throw "$target float64 list fixture failed $($run.Out) $($run.Err)"
+        }
+        if ($function -ne 'add_shifted') {
+            $shortMode = if ($function -eq 'add_span') { 'shortspan' } else { 'short' }
+            $short = Invoke-Image $file $target @($shortMode)
+            if ($short.Code -ne 70 -or $short.Out -or $short.Err -ne 'trap: index out of range') {
+                throw "$target float64 list fallback failed $($short.Out) $($short.Err)"
+            }
+        }
+    }
+    "$target SSE2 whole-list and span addition, aliasing, bounds fallback and shifted-index rejection passed"
 }
 foreach ($flag in '--backend=stack', '--ssa-range=0:1') {
     $file = Join-Path $path 'forbidden.elf'

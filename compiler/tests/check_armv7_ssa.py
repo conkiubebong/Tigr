@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 from check_arm_buffers import check_buffers
+from check_arm_float import check_float
 
 
 def check(driver: Path, work: Path, qemu: str) -> None:
@@ -133,10 +134,11 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     _check_worker(driver, work, elf, android, command)
     _check_ffi_image(driver, work, android, qemu)
 
-    probe.write_text("def add(a: float, b: float) -> float:\n    return a + b\nprint(add(1.5, 2.0))\n", encoding="utf-8")
-    invalid = work / "unsupported.elf"
-    result = subprocess.run([driver, probe, invalid, "android"], capture_output=True, check=False)
-    assert result.returncode == 1 and not invalid.exists(), result
+    floating = Path(__file__).with_name("arm_float_probe.tg")
+    subprocess.run([driver, paths, floating, elf, "linux"], check=True)
+    subprocess.run([driver, paths, floating, android, "android"], check=True)
+    elf.chmod(0o700)
+    check_float(command)
     print("PASS ARMv7 scalar SSA, 64-bit carry and borrow, AAPCS32 calls and checked overflow")
 
 

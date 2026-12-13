@@ -334,6 +334,7 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.write_u8(addr, v)` ... `mem.write_u64`, `mem.write_i8` ... `mem.write_i64` | | stores the low 8/16/32/64 bits of the `int` `v` |
 | `mem.write_f32(addr, v)`, `mem.write_f64(addr, v)` | | stores the `float` `v` (rounded to a C `float` for `f32`) |
 | `mem.copy(dst, src, n)` | | copies `n` bytes; the ranges may overlap (`memmove`) |
+| `mem.diff_row_u8(left, right, n, tolerance, bounds)` | `int` | counts unsigned-byte differences greater than `tolerance`. A positive count writes two i64 bounds at `bounds` |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
 | `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
@@ -370,6 +371,15 @@ src: list[u8] = "payload".encode_utf8z()
 dst: bytearray = bytearray(len(src))
 mem.copy(mem.address_of(dst), mem.address_of(src), len(src))    # no RtlMoveMemory needed
 ```
+
+`mem.diff_row_u8` compares two readable spans of `n` bytes. Its tolerance is
+an inclusive allowance from 0 through 255. A positive result writes the
+zero-based first changed index and one past the last changed index to a
+writable two-word buffer. A zero result leaves the bounds unchanged.
+It returns -1 for a negative length, an out-of-range tolerance, a null bounds
+address or a null input address on a nonempty comparison. Unaligned addresses
+are supported. Native x64 builds use SSE2. The interpreter uses scalar
+comparison.
 
 What is checked, and what is not:
 

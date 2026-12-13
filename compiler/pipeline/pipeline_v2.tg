@@ -4433,7 +4433,7 @@ def mod_builtin_provides(module: str, member: str) -> bool:
     elif module == "path":
         members = ["exists", "join", "dirname", "basename"]
     elif module == "mem":
-        members = ["read_u8", "read_u16", "read_u32", "read_u64", "read_i8", "read_i16", "read_i32", "read_i64", "read_f32", "read_f64", "write_u8", "write_u16", "write_u32", "write_u64", "write_i8", "write_i16", "write_i32", "write_i64", "write_f32", "write_f64", "copy", "fill", "rgba8_luma", "alloc", "free", "address_of", "cstr", "wstr", "map", "protect", "unmap", "atomic_load", "atomic_store", "atomic_add", "atomic_cas", "fence"]  # DAOMAIVM-PREREQ-1, DAOMAIVM-PREREQ-2
+        members = ["read_u8", "read_u16", "read_u32", "read_u64", "read_i8", "read_i16", "read_i32", "read_i64", "read_f32", "read_f64", "write_u8", "write_u16", "write_u32", "write_u64", "write_i8", "write_i16", "write_i32", "write_i64", "write_f32", "write_f64", "copy", "fill", "rgba8_luma", "alloc", "free", "address_of", "cstr", "wstr", "map", "protect", "unmap", "atomic_load", "atomic_store", "atomic_add", "atomic_cas", "fence", "diff_row_u8"]  # DAOMAIVM-PREREQ-1, DAOMAIVM-PREREQ-2
     elif module == "compression":
         members = ["gzip_compress", "gzip_decompress"]
     elif module == "time":
@@ -16326,6 +16326,7 @@ class MirLowerer:
     exc_used: bool
     exc_open: int
     exc_cur: list[str]
+    exc_discards: bool  # an anonymous handler can discard a freshly constructed built-in
     exc_fin_node: list[int]
     exc_fin_loops: list[int]
     exc_fin_open: list[int]
@@ -16366,6 +16367,7 @@ class MirLowerer:
         self.exc_used = False
         self.exc_open = 0
         self.exc_cur = []
+        self.exc_discards = False
         self.exc_fin_node = []
         self.exc_fin_loops = []
         self.exc_fin_open = []
@@ -20169,7 +20171,10 @@ class MirLowerer:
                 if depth <= self.exc_cur_base:
                     self.fail(ast, stmt, "a bare `raise` outside an `except` clause")
                     return True
-                out.append("load " + self.exc_cur[depth - 1])
+                current: str = self.exc_cur[depth - 1]
+                out.append("load " + current)
+                out.append("@reraise " + current)
+                return True
             elif info.node_type[stmt] != T_UNKNOWN:
                 # `raise C` is `raise C()`: the default values of its __init__.
                 cname: str = ast.nodes[value].text
@@ -20181,7 +20186,10 @@ class MirLowerer:
                 out.append("call " + cname + " " + int_to_str(extra))
             else:
                 self.lower_expr(ast, info, value, out, imports)
-            out.append("@raise")
+            if self.drops.m8_on and self.exc_literal_raise(ast, info, stmt, value):
+                out.append("@raise fresh")
+            else:
+                out.append("@raise")
             self.exc_used = True
             return True
         if kind == N_ASSERT:
@@ -20231,6 +20239,23 @@ class MirLowerer:
                 out.append("jump " + self.continue_labels[loops - 1])
             return True
         return False
+
+    def exc_literal_raise(self, ast: Ast, info: TypeInfo, stmt: int, value: int) -> bool:
+        """A direct built-in constructor with an immortal message, whose object cannot escape."""
+        name: str = ast.nodes[value].text
+        if info.node_type[stmt] == T_UNKNOWN:
+            if ast.nodes[value].kind != N_CALL or ast.nodes[value].n1 > 1:
+                return False
+            if ast.nodes[value].n1 == 1 and ast.nodes[ast.kid1(value, 0)].kind != N_STR:
+                return False
+            callee: int = ast.nodes[value].a
+            if ast.nodes[callee].kind != N_NAME:
+                return False
+            name = ast.nodes[callee].text
+            if info.resolve_name(self.cur_fi, name) != -1 or info.find_fn(name) >= 0:
+                return False
+        ci: int = info.find_class(name)
+        return info.exc_is_class(ci) and exc_builtin_index(name) >= 0
 
     def exc_die(self, status: int, out: list[str]) -> None:
         """(str ->) Writes the line on the stack to standard error and ends the program
@@ -20365,9 +20390,8 @@ class MirLowerer:
                 self.lower_body(ast, info, else_node, out, imports)
             out.append("jump " + done)
             out.append("exc_label " + pad)
-            out.append("exc_take")
             cur: str = "__exc_cur_" + number
-            out.append("store " + cur)
+            out.append("@exc_take " + cur)
             self.exc_cur.append(cur)
             catch_all: bool = False
             h: int = 0
@@ -20381,10 +20405,26 @@ class MirLowerer:
                     out.append("load " + cur)
                     out.append("exc_match " + family)
                     out.append("branch_false " + skip)
+                entry: int = -1
                 if ast.nodes[handler].text != "":
+                    out.append("@exc_escape " + cur)
                     out.append("load " + cur)
                     out.append(self.store_instr(info, ast.nodes[handler].text))
+                elif self.drops.m8_on:
+                    entry = len(out)
+                    out.append("@exc_drop " + cur)
                 self.lower_body(ast, info, handler, out, imports)
+                if entry >= 0:
+                    # The unnamed handler can observe its current exception only through a bare raise.
+                    # Its body (including return, break and continue) can run after an early drop.
+                    bare: str = "@reraise " + cur
+                    i: int = entry + 1
+                    while i < len(out) and out[i] != bare:
+                        i += 1
+                    if i == len(out):
+                        self.exc_discards = True
+                    else:
+                        out[entry] = "@exc_keep"
                 out.append("jump " + done)
                 if family != "":
                     out.append("label " + skip)
@@ -20392,7 +20432,7 @@ class MirLowerer:
             self.exc_cur.pop()
             if not catch_all:
                 out.append("load " + cur)
-                out.append("@raise")
+                out.append("@raise " + cur)
             if fin >= 0:
                 out.append("@endtry")
                 self.exc_open -= 1
@@ -20405,12 +20445,11 @@ class MirLowerer:
             self.lower_body(ast, info, fin, out, imports)
             out.append("jump " + tail)
             out.append("exc_label " + fin_pad)
-            out.append("exc_take")
             pending: str = "__exc_sv_" + number
-            out.append("store " + pending)
+            out.append("@exc_take " + pending)
             self.lower_body(ast, info, fin, out, imports)
             out.append("load " + pending)
-            out.append("@raise")
+            out.append("@raise " + pending)
             out.append("label " + tail)
 
     def exc_callee(self, info: TypeInfo, name: str, fn_index: dict[str, int]) -> int:
@@ -20556,7 +20595,7 @@ class MirLowerer:
                 arg = exc_int(mir_arg_of(line))
             elif op == "@uncut":
                 kind = 6
-            elif op == "@raise" or exc_mir_raises(op) or (self.library and exc_mir_faults(op)):
+            elif op == "@raise" or op == "@reraise" or exc_mir_raises(op) or (self.library and exc_mir_faults(op)):
                 kind = 7
             if kind != 0:
                 ev_kind.append(kind)
@@ -20607,9 +20646,24 @@ class MirLowerer:
                 j += 1
         return self.exc_rewrite(info, instrs, fn_index, groups, under, can)
 
+    def exc_emit_throw(self, owner: str, target: str, out: list[str]) -> None:
+        """Move the exception already on the stack, with its discard eligibility, to the pending slot."""
+        if self.exc_discards:
+            if owner == "" or owner == "fresh":
+                out.append("iconst 1" if owner == "fresh" else "iconst 0")
+            else:
+                out.append("load " + owner + "#fresh")
+            out.append("store_global __exc_pending#fresh")
+        out.append("exc_throw " + target)
+
     def exc_rewrite(self, info: TypeInfo, instrs: list[str], fn_index: dict[str, int], groups: dict[str, int], under: list[bool], can: list[bool]) -> list[str]:
         """The instruction list without markers (see exc_finish)."""
         out: list[str] = []
+        if self.exc_discards:
+            # The pending exception is a program-wide runtime word. Only code on
+            # the exception path accesses its companion eligibility bit.
+            out.append("iconst 0")
+            out.append("store __exc_pending#fresh")
         pads: list[str] = []
         held: list[str] = []
         held_counts: list[int] = []
@@ -20659,9 +20713,31 @@ class MirLowerer:
                 while back > 0:
                     pads.append(held.pop())
                     back -= 1
-            elif op == "@raise":
+            elif op == "@exc_take":
+                name: str = mir_arg_of(line)
+                out.append("exc_take")
+                out.append("store " + name)
+                if self.exc_discards:
+                    out.append("load __exc_pending#fresh")
+                    out.append("store " + name + "#fresh")
+            elif op == "@exc_escape":
+                if self.exc_discards:
+                    out.append("iconst 0")
+                    out.append("store " + mir_arg_of(line) + "#fresh")
+            elif op == "@exc_drop":
+                if self.exc_discards:
+                    name2: str = mir_arg_of(line)
+                    skip: str = self.fresh_label("exc_skip_drop")
+                    out.append("load " + name2 + "#fresh")
+                    out.append("branch_false " + skip)
+                    out.append("load " + name2)
+                    out.append("destroy")
+                    out.append("label " + skip)
+            elif op == "@exc_keep":
+                pass
+            elif op == "@raise" or op == "@reraise":
                 if pending:
-                    out.append("exc_throw " + target)
+                    self.exc_emit_throw(mir_arg_of(line), target, out)
                     outside = len(pads) == 0
                 else:
                     out.append("call __exc_report 1")
@@ -20723,7 +20799,7 @@ class MirLowerer:
             out.append("branch_true " + fine)
             out.append("sconst float division by zero")
             out.append("call ZeroDivisionError 1")
-            out.append("exc_throw " + target)
+            self.exc_emit_throw("fresh", target, out)
             out.append("label " + fine)
             out.append("load __exc_fa")
             out.append("load __exc_fb")
@@ -20747,7 +20823,7 @@ class MirLowerer:
             out.append("branch_true " + fine)
             out.append("sconst negative shift count")
             out.append("call ValueError 1")
-        out.append("exc_throw " + target)
+        self.exc_emit_throw("fresh", target, out)
         out.append("label " + fine)
         # A library build also raises for the results that do not fit (see exc_mir_faults).
         if self.library and (op == "ifloordiv" or op == "ishl"):
@@ -20765,7 +20841,7 @@ class MirLowerer:
     def exc_fault_throw(self, kind: str, target: str, fine: str, out: list[str]) -> None:
         """(message ->) Raises `kind` with the message on the stack, then opens `fine`."""
         out.append("call " + kind + " 1")
-        out.append("exc_throw " + target)
+        self.exc_emit_throw("", target, out)
         out.append("label " + fine)
 
     def exc_fault_test(self, left: str, right: str, compare: str, label: str, out: list[str]) -> None:
@@ -20831,7 +20907,7 @@ class MirLowerer:
         if op == "str_trap":
             # The runtime library's own checks: (message -> None), never returns.
             out.append("call rt_fault 1")
-            out.append("exc_throw " + target)
+            self.exc_emit_throw("", target, out)
             out.append("none")
             return
         fine: str = self.fresh_label("fault_ok")
@@ -23588,6 +23664,9 @@ def ffi_check_mem(tc: TypeChecker, ast: Ast, node: int, mname: str, arg_types: l
             want = 2
     elif mname == "copy" or mname == "fill" or mname == "rgba8_luma":
         want = 3
+    elif mname == "diff_row_u8":
+        want = 5
+        result = T_INT
     elif mname == "alloc":
         want = 1
         result = T_INT
