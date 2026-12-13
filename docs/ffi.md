@@ -625,9 +625,65 @@ The offsets are yours to compute, with the C rules: each field is aligned to its
 the struct is padded to a multiple of its largest field (pointers and `SIZE_T` are 8 bytes on
 x64).
 
-### Design for `@struct` (not implemented)
+### `@struct("C")`: C-compatible layout (DAOMAIVM-PREREQ-4)
 
-The intended declaration, recorded here so the offset arithmetic above can be retired:
+The decorator exists, but **not** with the "zero-copy view, class-static `size` /
+`offset_of`, `WAVEHDR.at(addr)`" shape sketched in an earlier draft of this section (kept
+below for comparison). That shape needs two things this compiler does not have: classes
+usable as values (`WAVEHDR.at(...)`, `WAVEHDR.size`) and a second, non-counted runtime
+representation for a class instance. Building either is its own compiler project; this
+decision record trades the zero-copy property for landing on what exists today
+(`compiler/pipeline/pipeline_v2.tg`'s `struct_c_*` functions, next to `cp_dataclass_*`,
+which they follow for precedent: AST synthesis before `size_nodes`, not a second pass).
+
+```python
+@struct("C", pack=1)          # pack=1: no padding; omit for the platform C alignment rules
+class PackedHdr:
+    tag: u8                   # 1 byte at 0
+    flags: u16                # 2 bytes at 1 (pack=1: no padding before it)
+    value: u32                # 4 bytes at 3
+    big: u64                  # 8 bytes at 7; sizeof == 15
+
+    def __init__(self, tag: u8, flags: u16, value: u32, big: u64) -> None:
+        self.tag = tag
+        self.flags = flags
+        self.value = value
+        self.big = big
+```
+
+* A `@struct("C")` (or `@struct("C", pack=1)`) class stays an ordinary Tigr class: normal
+  heap-allocated construction, normal `__init__`, normal field reads/writes, normal
+  refcounting. Nothing about its Tigr-side representation changes.
+* Fields are restricted to `u8`/`i8`/`u16`/`i16`/`u32`/`i32`/`u64`/`i64`, or another
+  `@struct("C")` class embedded by value (declared **earlier in the same file**: layout is
+  computed in source order, one file at a time). `int`, `float`, `bool`, `str`, lists,
+  plain classes, and `Array[T, N]` (no such generic exists in this language) are all
+  rejected (an error citing DAOMAIVM-PREREQ-4). Pointer-sized fields: use `u64`/`i64`, not
+  `int` — `int` is excluded so every field keeps the exact mem-module suffix (`u32`/`i32`/
+  ...) its own width round-trips through without a signedness mismatch.
+* The decorator synthesizes three methods, the same way `@dataclass` synthesizes
+  `__init__`/`__eq__` (skipped if you write your own of the same name):
+  * `to_c(self, addr: int) -> None` writes every field to C memory at `addr`, one
+    `mem.write_<width>(addr + offset, int(self.field))` per field (a nested struct field
+    recurses: `self.field.to_c(addr + offset)`).
+  * `from_c(self, addr: int) -> None` is the reverse: one `self.field =
+    <width>(mem.read_<width>(addr + offset))` per field (nested: `self.field.from_c(addr +
+    offset)`); it mutates the fields of the already-constructed `self`, including any
+    nested struct instance, in place.
+  * `c_layout(self) -> str` is `"field:offset:type,...;size=N;pack=0|1"` — the computed
+    layout as data, mainly for tests to assert against a hand-computed expectation (see
+    `compiler/tests/win_test_struct_c_packed.tg` and `win_test_struct_c_aligned.tg`).
+* A `@struct("C")` instance passed to an `@extern` function is not yet accepted as a
+  parameter type; pass `.to_c`'s `addr: int` (a `mem.alloc` block you filled) instead, the
+  same as the `mem.alloc` form above. Structs by value, and the zero-copy view sketched
+  below, remain future work.
+
+Because `to_c`/`from_c` compile to the already-working `mem.read_*`/`mem.write_*` calls
+(ffi_lower_mem_float and the generic `mem.<name>` call path in `pipeline_v2.tg`), this needed
+no native-codegen change on any platform: it works everywhere `mem.*` already does.
+
+<details>
+<summary>Earlier draft: a zero-copy view type (not implemented; kept for contrast)</summary>
 
 ```python
 @struct("C")
@@ -642,23 +698,16 @@ class WAVEHDR:
     reserved: int          # 8 bytes at 40; sizeof == 48
 ```
 
-* Fields are `int`, `float`, fixed-width integers, another `@struct("C")` class (embedded by
-  value) and `Array[T, N]` of those; `bool`, `str`, lists and ordinary classes are rejected.
-  Layout follows the platform C rules; `@struct("C", pack=1)` for packed structures.
-* `WAVEHDR.size` and `WAVEHDR.offset_of("dwFlags")` are compile-time `int` constants.
-* The class is a **view over memory, not a value**: `WAVEHDR.at(addr)` views the bytes at an
-  address (a `mem.alloc` block, a pointer C returned), and `hdr.dwFlags` / `hdr.dwFlags = v`
-  compile to exactly the `mem.read_u32(addr + 24)` / `mem.write_u32(addr + 24, v)` that is
-  written by hand today. `hdr.address` gives the `int` to pass to C. No copy, no ownership: the
-  lifetime of the memory stays with whoever allocated it.
+* `WAVEHDR.size` and `WAVEHDR.offset_of("dwFlags")` would be compile-time `int` constants.
+* The class would be a **view over memory, not a value**: `WAVEHDR.at(addr)` views the bytes
+  at an address (a `mem.alloc` block, a pointer C returned), and `hdr.dwFlags` /
+  `hdr.dwFlags = v` would compile to exactly the `mem.read_u32(addr + 24)` /
+  `mem.write_u32(addr + 24, v)` of the hand-written and (now) `to_c`/`from_c` forms above.
+  `hdr.address` would give the `int` to pass to C. No copy, no ownership: the lifetime of
+  the memory stays with whoever allocated it.
 * `WAVEHDR.alloc()` would be `mem.alloc(WAVEHDR.size)` viewed, freed with `mem.free`.
-* A `@struct("C")` parameter of an `@extern` function is the address (struct by pointer).
-  Structs **by value** as arguments or results need the Win64 rules (1, 2, 4 and 8-byte structs
-  in a register, larger ones by hidden pointer) and are a second step.
 
-Because a view is only an address plus constant offsets, the feature needs no new runtime
-support beyond the `mem` operations that exist now; the work is in the front end (the decorator,
-layout computation, field access lowering to `MemCall`).
+</details>
 
 ## Callbacks
 

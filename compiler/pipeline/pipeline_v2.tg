@@ -8658,6 +8658,7 @@ class TypeChecker:
         """Infers the types of the module at `root`. Returns the number of errors; their
         text is in `errors`, one `file:line: message` per entry."""
         cp_dataclass_pass(self, ast, root)  # ONO-0458: adds nodes, so before size_nodes
+        struct_c_pass(self, ast, root)  # DAOMAIVM-PREREQ-4: adds nodes, so before size_nodes
         self.info.size_nodes(len(ast.nodes))
         self.info.float_setup()
         # --- ONO-0419: exceptions ---
@@ -16289,6 +16290,7 @@ class MirLowerer:
     native_str_count_node: int
     native_dict_hash_node: int
     native_dict_probe_node: int
+    native_dict_index_insert_node: int
     library: bool
     # First lowering error ("" = none). The pipeline reports it instead of emitting IR.
     error: str
@@ -16355,6 +16357,7 @@ class MirLowerer:
         self.native_str_count_node = -1
         self.native_dict_hash_node = -1
         self.native_dict_probe_node = -1
+        self.native_dict_index_insert_node = -1
         self.library = False
         self.hd_on = False  # ONO-0440
         self.dflt_globals = []
@@ -17050,6 +17053,8 @@ class MirLowerer:
             out.append("label __native_dict_hash")
         elif node == self.native_dict_probe_node:
             out.append("label __native_dict_probe")
+        elif node == self.native_dict_index_insert_node:
+            out.append("label __native_dict_index_insert")
         # ONO-0420: which function this is (super(), cls(...)); a closure is not a method.
         self.cur_fn = self.cur_fi
         self.cur_recv = ""
@@ -23325,7 +23330,10 @@ def ffi_check_class_decorators(tc: TypeChecker, ast: Ast, root: int) -> None:
             d: int = 0
             while d < ast.nodes[group].n1:
                 deco: int = ast.kid1(group, d)
-                if not cp_is_dataclass_deco(ast, deco):  # ONO-0458: checked by cp_dataclass_pass
+                if struct_c_is_deco(ast, deco):  # DAOMAIVM-PREREQ-4: checked by struct_c_pass
+                    if not struct_c_deco_ok(ast, deco):
+                        tc.err(ast, deco, "malformed `@struct` on class `" + ast.nodes[stmt].text + "`: expected @struct(\"C\") or @struct(\"C\", pack=1) (DAOMAIVM-PREREQ-4)")
+                elif not cp_is_dataclass_deco(ast, deco):  # ONO-0458: checked by cp_dataclass_pass
                     tc.err(ast, deco, "unknown decorator `@" + ast.nodes[deco].text + "` on class `" + ast.nodes[stmt].text + "`")
                 d += 1
         k += 1
@@ -24657,11 +24665,16 @@ def compile_lower(out: Compilation) -> None:
         hash_node: int = out.checker.info.fn_node[dict_hash]
         if out.loader.sources.name_of(hash_node, out.path) == out.loader.mod_files[collections]:
             lowerer.native_dict_hash_node = hash_node
-    dict_probe: int = out.checker.info.find_fn("rt_coll_hd_probe")
+    dict_probe: int = out.checker.info.find_fn("rt_coll_hd_index_probe")
     if collections >= 0 and dict_probe >= 0:
         probe_node: int = out.checker.info.fn_node[dict_probe]
         if out.loader.sources.name_of(probe_node, out.path) == out.loader.mod_files[collections]:
             lowerer.native_dict_probe_node = probe_node
+    index_insert: int = out.checker.info.find_fn("rt_coll_hd_index_insert")
+    if collections >= 0 and index_insert >= 0:
+        insert_node: int = out.checker.info.fn_node[index_insert]
+        if out.loader.sources.name_of(insert_node, out.path) == out.loader.mod_files[collections]:
+            lowerer.native_dict_index_insert_node = insert_node
     k: int = 0
     while k < len(out.loader.sources.names):
         lowerer.sources.add(out.loader.sources.names[k], out.loader.sources.starts[k])
@@ -25033,6 +25046,225 @@ def cp_dataclass_methods(ast: Ast, cls: int) -> None:
         body.append(ast.add_lists(N_FUNCDEF, "__eq__", rbool, -1, -1, eq_params, eq_body, line))
     ast.mod_set_body(cls, body)
 # --- end ONO-0458 ---
+
+# --- DAOMAIVM-PREREQ-4: `@struct("C"[, pack=1])` ---
+#
+# Decision record (docs/ffi.md "Structs" sketches `WAVEHDR.at(addr)` as a zero-copy
+# *view* type with class-static `size` / `offset_of`; that needs classes-as-values and a
+# second, non-counted runtime representation for class instances, neither of which this
+# compiler has today). This implementation instead keeps a `@struct("C")` class a normal,
+# heap-allocated Tigr class (unmodified construction, fields, refcounting) and adds, by
+# synthesizing AST the same way `@dataclass` does (cp_dataclass_pass/cp_dataclass_methods
+# above), three generated methods that read/write the *C-compatible byte layout* at an
+# address through the already-working `mem.*` primitives (pipeline_v2.tg ffi_lower_mem_float
+# and the generic `mem.<name>` call path at ~18018-18031; no native codegen change needed):
+#   to_c(self, addr: int) -> None     # writes every field to C memory at `addr`
+#   from_c(self, addr: int) -> None   # reads every field from C memory at `addr`
+#   c_layout(self) -> str             # "field:offset:type,...;size=N;pack=0|1" (for tests)
+# Supported field types: u8/i8/u16/i16/u32/i32/u64/i64, and another `@struct("C")` class
+# embedded by value (recursed through its own to_c/from_c at `addr + offset`); the nested
+# class must be declared earlier in the file. `int`, `float`, `bool`, `str`, lists and plain
+# classes are rejected (E-DMV4). `Array[T, N]` fields are not implemented (no such generic
+# exists in this language yet).
+
+def struct_c_is_deco(ast: Ast, deco: int) -> bool:
+    return ast.nodes[deco].text == "struct"
+
+def struct_c_deco_ok(ast: Ast, deco: int) -> bool:
+    """`@struct("C")` or `@struct("C", pack=1)`."""
+    if ast.nodes[deco].n1 != 1:
+        return False
+    first: int = ast.kid1(deco, 0)
+    if ast.nodes[first].kind != N_STR or ast.nodes[first].text != "C":
+        return False
+    if ast.nodes[deco].n2 == 0:
+        return True
+    if ast.nodes[deco].n2 != 1:
+        return False
+    kw: int = ast.kid2(deco, 0)
+    if ast.nodes[kw].text != "pack":
+        return False
+    value: int = ast.nodes[kw].b
+    return ast.nodes[value].kind == N_INT and ast.nodes[value].text == "1"
+
+def struct_c_pack_of(ast: Ast, deco: int) -> int:
+    if ast.nodes[deco].n2 == 1:
+        return 1
+    return 0
+
+def struct_c_find_deco(ast: Ast, cls: int) -> int:
+    """-1, or the node of class `cls`'s `@struct(...)` decorator."""
+    group: int = ast.nodes[cls].c
+    if group < 0:
+        return -1
+    d: int = 0
+    while d < ast.nodes[group].n1:
+        deco: int = ast.kid1(group, d)
+        if struct_c_is_deco(ast, deco):
+            return deco
+        d += 1
+    return -1
+
+def struct_c_fixed_width(tname: str) -> int:
+    """Bytes of a fixed-width integer annotation name; -1 for anything else."""
+    if tname == "u8" or tname == "i8":
+        return 1
+    if tname == "u16" or tname == "i16":
+        return 2
+    if tname == "u32" or tname == "i32":
+        return 4
+    if tname == "u64" or tname == "i64":
+        return 8
+    return -1
+
+def struct_c_pass(tc: TypeChecker, ast: Ast, root: int) -> None:
+    """Validates and lowers every `@struct("C"[, pack=1))` class of the module, in source
+    order (a nested struct field must be declared earlier in the file than its embedder)."""
+    names: list[str] = []
+    sizes: list[int] = []
+    packs: list[int] = []
+    k: int = 0
+    while k < ast.nodes[root].n2:
+        stmt: int = ast.kid2(root, k)
+        if ast.nodes[stmt].kind == N_CLASSDEF:
+            deco: int = struct_c_find_deco(ast, stmt)
+            if deco >= 0 and struct_c_deco_ok(ast, deco):
+                struct_c_build(tc, ast, stmt, struct_c_pack_of(ast, deco), names, sizes, packs)
+        k += 1
+
+def struct_c_build(tc: TypeChecker, ast: Ast, cls: int, pack: int, names: list[str], sizes: list[int], packs: list[int]) -> None:
+    cname: str = ast.nodes[cls].text
+    line: int = ast.nodes[cls].line
+    fnames: list[str] = []
+    offsets: list[int] = []
+    ftypes: list[str] = []
+    nested: list[int] = []  # 1 when ftypes[i] is another @struct("C") class, else 0
+    offset: int = 0
+    max_align: int = 1
+    ok: bool = True
+    m: int = 0
+    while m < ast.nodes[cls].n2:
+        member: int = ast.kid2(cls, m)
+        if ast.nodes[member].kind == N_ANNASSIGN and ast.nodes[ast.nodes[member].a].kind == N_NAME:
+            fname: str = ast.nodes[ast.nodes[member].a].text
+            tnode: int = ast.nodes[member].c
+            tname: str = ""
+            if tnode >= 0:
+                tname = ast.nodes[tnode].text
+            width: int = struct_c_fixed_width(tname)
+            is_nested: bool = False
+            align: int = width
+            if width < 0:
+                ni: int = 0
+                found: int = -1
+                while ni < len(names):
+                    if names[ni] == tname:
+                        found = ni
+                    ni += 1
+                if found >= 0:
+                    is_nested = True
+                    width = sizes[found]
+                    align = 8
+                    if packs[found] == 1:
+                        align = 1
+            if width < 0:
+                tc.err(ast, member, "field `" + fname + "` of `@struct(\"C\")` class `" + cname + "` must be a fixed-width integer (u8/i8/u16/i16/u32/i32/u64/i64) or another, earlier-declared `@struct(\"C\")` class (DAOMAIVM-PREREQ-4)")
+                ok = False
+            else:
+                if pack == 0:
+                    if align > 1 and offset % align != 0:
+                        offset = offset + (align - offset % align)
+                    if align > max_align:
+                        max_align = align
+                fnames.append(fname)
+                offsets.append(offset)
+                ftypes.append(tname)
+                if is_nested:
+                    nested.append(1)
+                else:
+                    nested.append(0)
+                offset = offset + width
+        m += 1
+    if pack == 0 and max_align > 1 and offset % max_align != 0:
+        offset = offset + (max_align - offset % max_align)
+    if not ok:
+        return
+    names.append(cname)
+    sizes.append(offset)
+    packs.append(pack)
+    struct_c_synth(ast, cls, line, fnames, offsets, ftypes, nested, offset, pack)
+
+def struct_c_synth(ast: Ast, cls: int, line: int, fnames: list[str], offsets: list[int], ftypes: list[str], nested: list[int], size: int, pack: int) -> None:
+    body: list[int] = []
+    m: int = 0
+    while m < ast.nodes[cls].n2:
+        body.append(ast.kid2(cls, m))
+        m += 1
+    if not cp_has_member(ast, cls, "to_c"):
+        body.append(struct_c_method(ast, line, fnames, offsets, ftypes, nested, True))
+    if not cp_has_member(ast, cls, "from_c"):
+        body.append(struct_c_method(ast, line, fnames, offsets, ftypes, nested, False))
+    if not cp_has_member(ast, cls, "c_layout"):
+        body.append(struct_c_layout_method(ast, line, fnames, offsets, ftypes, size, pack))
+    ast.mod_set_body(cls, body)
+
+def struct_c_method(ast: Ast, line: int, fnames: list[str], offsets: list[int], ftypes: list[str], nested: list[int], writing: bool) -> int:
+    none: list[int] = []
+    params: list[int] = []
+    params.append(ast.add(N_PARAM, "self", -1, -1, -1, line))
+    params.append(ast.add(N_PARAM, "addr", ast.add(N_TYPE, "int", -1, -1, -1, line), -1, -1, line))
+    stmts: list[int] = []
+    i: int = 0
+    while i < len(fnames):
+        off: int = offsets[i]
+        addr_expr: int = ast.add(N_NAME, "addr", -1, -1, -1, line)
+        if off != 0:
+            addr_expr = ast.add(N_BINOP, "+", addr_expr, ast.add(N_INT, int_to_str(off), -1, -1, -1, line), -1, line)
+        self_attr: int = ast.add(N_ATTR, fnames[i], ast.add(N_NAME, "self", -1, -1, -1, line), -1, -1, line)
+        if nested[i] == 1:
+            method: str = "to_c"
+            if not writing:
+                method = "from_c"
+            call: int = ast.add_lists(N_CALL, "", ast.add(N_ATTR, method, self_attr, -1, -1, line), -1, -1, [addr_expr], none, line)
+            stmts.append(ast.add(N_EXPR, "", call, -1, -1, line))
+        elif writing:
+            # mem.write_* always takes a plain `int` (docs/ffi.md "Raw memory"): convert
+            # the fixed-width field value with `int(...)` first.
+            as_int: int = ast.add_lists(N_CALL, "", ast.add(N_NAME, "int", -1, -1, -1, line), -1, -1, [self_attr], none, line)
+            mem_fn: int = ast.add(N_ATTR, "write_" + ftypes[i], ast.add(N_NAME, "mem", -1, -1, -1, line), -1, -1, line)
+            call2: int = ast.add_lists(N_CALL, "", mem_fn, -1, -1, [addr_expr, as_int], none, line)
+            stmts.append(ast.add(N_EXPR, "", call2, -1, -1, line))
+        else:
+            # mem.read_* always returns a plain `int`: convert it back to the field's own
+            # fixed-width type with `<type>(...)`.
+            mem_fn2: int = ast.add(N_ATTR, "read_" + ftypes[i], ast.add(N_NAME, "mem", -1, -1, -1, line), -1, -1, line)
+            call3: int = ast.add_lists(N_CALL, "", mem_fn2, -1, -1, [addr_expr], none, line)
+            as_fixed: int = ast.add_lists(N_CALL, "", ast.add(N_NAME, ftypes[i], -1, -1, -1, line), -1, -1, [call3], none, line)
+            stmts.append(ast.add(N_ASSIGN, "", self_attr, as_fixed, -1, line))
+        i += 1
+    if len(stmts) == 0:
+        stmts.append(ast.add(N_PASS, "", -1, -1, -1, line))
+    name: str = "to_c"
+    if not writing:
+        name = "from_c"
+    rnone: int = ast.add(N_TYPE, "None", -1, -1, -1, line)
+    return ast.add_lists(N_FUNCDEF, name, rnone, -1, -1, params, stmts, line)
+
+def struct_c_layout_method(ast: Ast, line: int, fnames: list[str], offsets: list[int], ftypes: list[str], size: int, pack: int) -> int:
+    text: str = ""
+    i: int = 0
+    while i < len(fnames):
+        if i > 0:
+            text = text + ","
+        text = text + fnames[i] + ":" + int_to_str(offsets[i]) + ":" + ftypes[i]
+        i += 1
+    text = text + ";size=" + int_to_str(size) + ";pack=" + int_to_str(pack)
+    params: list[int] = []
+    params.append(ast.add(N_PARAM, "self", -1, -1, -1, line))
+    ret: int = ast.add(N_RETURN, "", ast.add(N_STR, text, -1, -1, -1, line), -1, -1, line)
+    rstr: int = ast.add(N_TYPE, "str", -1, -1, -1, line)
+    return ast.add_lists(N_FUNCDEF, "c_layout", rstr, -1, -1, params, [ret], line)
+# --- end DAOMAIVM-PREREQ-4 ---
 
 def check_program(loader: ModuleLoader, root: int, path: str, loaded: list[str], db_retain_file: str = "") -> TypeChecker:
     """Type-checks the merged program at `root`; `loaded` are the rt features in it."""
