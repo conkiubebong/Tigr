@@ -350,6 +350,7 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.fence()` | | a full memory barrier |
 | `mem.thread_create(entry, arg)` | `int` | starts a new OS thread running `entry(arg)`; returns its handle |
 | `mem.thread_join(handle)` | | waits for a thread of `mem.thread_create` to finish, then closes its handle |
+| `mem.linux_syscall(nr, a1, a2, a3, a4, a5, a6)` | `int` | a raw Linux x64 syscall: `nr` in `rax`, `a1`..`a6` in `rdi`/`rsi`/`rdx`/`r10`/`r8`/`r9`, then the `syscall` instruction; returns whatever ends up in `rax` |
 
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,
@@ -499,6 +500,53 @@ native builds only):
   threads (unlike `mem.map`'s `mmap`/`VirtualAlloc` pair above), so this was not ported there;
   a program that calls `mem.thread_create`/`mem.thread_join` on a back end without it fails to
   compile rather than silently miscompiling.
+
+`mem.linux_syscall(nr, a1, a2, a3, a4, a5, a6)` (DAOMAIVM-PREREQ-5, Linux x64 native builds
+only):
+
+* A direct `syscall` instruction with the Linux x64 convention (`rax`=`nr`, `rdi`=`a1`,
+  `rsi`=`a2`, `rdx`=`a3`, `r10`=`a4`, `r8`=`a5`, `r9`=`a6`), built on the same raw-syscall
+  plumbing as `mem.map`/`mem.protect`/`mem.unmap` (`posix_x64.tg`'s `posix_x64_call`). There is
+  always exactly 6 argument slots; pass `0` for any the call does not use.
+* **Nothing is checked, not even a null check.** `nr` and every argument are passed to the
+  kernel exactly as given; the result is exactly what the kernel put in `rax`, including a
+  negative value (`-errno`) on failure, the same raw convention `mem.map` et al. check against
+  `0` internally. There is no equivalent of C's `errno` global: a negative result is the error
+  code already, negated (`-9` is `EBADF`, `-22` is `EINVAL`, and so on, the kernel's own numbers).
+* This is the lowest-level escape hatch the `mem` module has: a syscall this module has no
+  dedicated primitive for (`ioctl`, `ptrace`, anything KVM/`/dev/kvm` needs) is one call away
+  without an `@extern` declaration, a `.so` to link against, or libc at all. It is also the
+  least safe: a wrong `nr` or a wrong argument is a kernel-level misuse exactly as in C, up to
+  and including corrupting the process's own memory (a wrong `mmap`/`munmap` number, for
+  example) with no Tigr-level diagnostic of any kind.
+* **Linux x64 only.** Rejected at compile time everywhere else: Windows (`win_pe.tg`) because
+  the raw Linux syscall numbers and the kernel's `syscall` entry convention do not exist there
+  at all (Windows' own `syscall`-adjacent mechanism is a different ABI with different numbers,
+  reached through `ntdll`, not a bare instruction); macOS (`linux_codegen.tg`'s
+  `macos_x64_build_image`) because Darwin's BSD syscall numbers and classing (the top bits of
+  `rax` select BSD/Mach/machdep) differ from Linux's and no adapter exists. Both report a clear
+  compile-time error naming `mem.linux_syscall`, rather than silently emitting Linux syscall
+  numbers into a non-Linux binary.
+
+```python
+import mem
+
+text: str = "hi\n"
+size: int = len(text)
+msg: int = mem.alloc(size)
+i: int = 0
+while i < size:
+    mem.write_u8(msg + i, ord(text[i]))
+    i += 1
+n: int = mem.linux_syscall(1, 1, msg, size, 0, 0, 0)   # write(1, msg, size)
+mem.free(msg)
+print(n)                                                # 3
+```
+
+`compiler/tests/linux_gap_syscall.tg` is the complete fixture (a `write(2)` proof case, and an
+`ioctl(2)` call on a deliberately invalid file descriptor to show the kernel's raw negative-errno
+result with no real device touched); it carries a `.linux-only` marker because there is no
+Windows build to compare against (the feature does not exist there by design).
 
 `mem.address_of(buf)`:
 
