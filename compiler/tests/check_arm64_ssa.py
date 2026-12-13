@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 
 from check_arm_buffers import check_buffers
+from check_arm_float import check_float
 from check_macos_macho import check_signature
 
 
@@ -35,7 +36,7 @@ def check_macho(path: Path) -> None:
 
 
 def check(driver: Path, work: Path, qemu: str) -> None:
-    """Run valid, checked-overflow and unsupported-lowering cases."""
+    """Run scalar source, checked overflow and data layout cases."""
     source = Path(__file__).with_name("arm64_ssa_source_probe.tg")
     elf, macho = work / "sample.elf", work / "sample.macho"
     subprocess.run([driver, source, elf, "linux"], check=True)
@@ -159,8 +160,6 @@ def check(driver: Path, work: Path, qemu: str) -> None:
         assert run.returncode == 70, (expression, run)
         assert run.stderr == b"trap: integer overflow\n", (expression, run)
 
-    unsupported = work / "unsupported.tg"
-    output = work / "unsupported.elf"
     portable = work / "print_args.tg"
     portable.write_text('print("left", "right")\n', encoding="utf-8")
     subprocess.run([driver, portable, elf, "linux"], check=True)
@@ -203,13 +202,12 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     elf.chmod(0o700)
     run = subprocess.run([qemu, elf], capture_output=True, check=False)
     assert run.returncode == 70 and run.stdout == b"" and run.stderr.startswith(b"trap: ValueError:"), run
-    for code, expected in (
-        ('def sum_float(x: float, y: float) -> float:\n    return x + y\nprint(sum_float(2.5, 3.1))\n',
-         b"ARM64 unsupported"),
-    ):
-        unsupported.write_text(code, encoding="utf-8")
-        run = subprocess.run([driver, paths, unsupported, output, "linux"], capture_output=True, check=False)
-        assert run.returncode == 1 and expected in run.stdout and not output.exists(), run
+    floating = Path(__file__).with_name("arm_float_probe.tg")
+    subprocess.run([driver, paths, floating, elf, "linux"], check=True)
+    subprocess.run([driver, paths, floating, macho, "macos"], check=True)
+    check_macho(macho)
+    elf.chmod(0o700)
+    check_float([qemu, elf])
     print("PASS ARM64 scalar SSA, output, checked overflow and 16 KiB static PIE layout")
 
 
