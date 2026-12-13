@@ -16818,6 +16818,322 @@ class MirLowerer:
             self.tmp_depth -= 1
     # --- end unnamed temporaries ---
 
+    # --- unnamed temporaries as arguments of user functions, constructors and methods ---
+    # A temporary is released after the call only when every callee provably keeps the
+    # parameter alive if it keeps it at all: each use is a read, or a store that retains
+    # (m8_keep, the binding protocol), or a pass to another such parameter. Anything this
+    # walk does not know (nested def, lambda, comprehension, match, function value,
+    # external code, ...) is unsafe, and the temporary leaks as before.
+    def lower_args_held(self, ast: Ast, info: TypeInfo, call: int, targets: list[int], given: int, holds: list[str], ops: list[str], out: list[str], imports: list[str]) -> None:
+        """lower_args for a call of the functions `targets` (more than one: dynamic
+        dispatch), whose first `given` parameters are not among the arguments."""
+        k: int = 0
+        while k < ast.nodes[call].n1:
+            e: int = ast.kid1(call, k)
+            self.lower_expr(ast, info, e, out, imports)
+            k += 1
+            op: str = ""
+            if self.temp_str(ast, info, e):
+                op = "release"
+            elif self.temp_list(ast, info, e):
+                op = "release" if self.drops.counted_type(info.node_type[e]) else "destroy"
+            if op == "" or len(targets) == 0:
+                continue
+            seen: list[str] = []
+            safe: bool = True
+            for fi in targets:
+                safe = safe and self.param_safe(ast, info, fi, k - 1 + given, info.node_type[e], seen)
+            if safe:
+                holds.append(self.temp_save(out))
+                ops.append(op)
+
+    def free_held(self, holds: list[str], ops: list[str], out: list[str]) -> None:
+        k: int = len(holds) - 1
+        while k >= 0:
+            self.temp_free(holds[k], ops[k], out)
+            k -= 1
+
+    def method_targets(self, info: TypeInfo, ci: int, mname: str) -> list[int]:
+        """The method `mname` of class `ci` and every override a subclass may run."""
+        found: list[int] = []
+        x: int = 0
+        while x < len(info.cls_name):
+            if info.is_subclass(x, ci):
+                fi: int = info.find_method(x, mname)
+                if fi >= 0:
+                    found.append(fi)
+            x += 1
+        return found
+
+    def param_safe(self, ast: Ast, info: TypeInfo, fi: int, j: int, t: int, seen: list[str]) -> bool:
+        """Parameter `j` of function `fi`, given a value of type `t`, never outlives the
+        call without a count of its own. A pair already in `seen` is taken as safe: any
+        unsafe use anywhere fails the whole query."""
+        if fi < 0 or not self.m8_user_fn(info, fi) or self.drops.rt_fn(fi) or ffi_is_extern(info, fi):
+            return False
+        node: int = info.fn_node[fi]
+        if ast.nodes[node].kind != N_FUNCDEF or info.fn_closure[fi] == 1 or j >= info.fn_param_count[fi]:
+            return False
+        # A user decorator may replace the function.
+        if ast.nodes[node].c >= 0 and info.fn_kind[fi] != FK_STATIC and info.fn_kind[fi] != FK_CLASSMETHOD:
+            return False
+        vi: int = info.fn_var_start[fi] + j
+        if info.var_type[vi] != t:
+            return False
+        key: str = info.fn_name[fi] + ":" + int_to_str(j)
+        if str_list_contains(seen, key):
+            return True
+        seen.append(key)
+        return self.body_safe(ast, info, fi, node, info.var_name[vi], self.drops.counted_type(t), seen)
+
+    def body_safe(self, ast: Ast, info: TypeInfo, fi: int, owner: int, p: str, counted: bool, seen: list[str]) -> bool:
+        k: int = 0
+        while k < ast.nodes[owner].n2:
+            if not self.stmt_safe(ast, info, fi, ast.kid2(owner, k), p, counted, seen):
+                return False
+            k += 1
+        return True
+
+    def stmt_safe(self, ast: Ast, info: TypeInfo, fi: int, s: int, p: str, counted: bool, seen: list[str]) -> bool:
+        # Modes of use_safe: 0 the value may be kept (safe only for a counted type, which
+        # is retained there), 1 it is only borrowed, 2 `p` must not occur.
+        k: int = ast.nodes[s].kind
+        a: int = ast.nodes[s].a
+        b: int = ast.nodes[s].b
+        c: int = ast.nodes[s].c
+        if k == N_PASS or k == N_BREAK or k == N_CONTINUE or k == N_GLOBAL or k == N_NONLOCAL:
+            return True
+        if k == N_EXPR:
+            return self.use_safe(ast, info, fi, a, p, 1, counted, seen)
+        if k == N_RETURN:
+            return self.use_safe(ast, info, fi, a, p, 0, counted, seen)
+        if k == N_ASSERT:
+            return self.use_safe(ast, info, fi, a, p, 1, counted, seen) and self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+        if k == N_RAISE:
+            return self.use_safe(ast, info, fi, a, p, 2, counted, seen) and self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+        if k == N_IF or k == N_WHILE or k == N_ELIF or k == N_FOR:
+            if k == N_FOR and ast.nodes[s].text == p:
+                return False
+            if not self.use_safe(ast, info, fi, a, p, 1, counted, seen):
+                return False
+            if k == N_IF:
+                i: int = 0
+                while i < ast.nodes[s].n1:
+                    if not self.stmt_safe(ast, info, fi, ast.kid1(s, i), p, counted, seen):
+                        return False
+                    i += 1
+            if k != N_ELIF and c >= 0 and not self.body_safe(ast, info, fi, c, p, counted, seen):
+                return False
+            return self.body_safe(ast, info, fi, s, p, counted, seen)
+        if k == N_TRY:
+            h: int = 0
+            while h < ast.nodes[s].n1:
+                if not self.body_safe(ast, info, fi, ast.kid1(s, h), p, counted, seen):
+                    return False
+                h += 1
+            if b >= 0 and not self.body_safe(ast, info, fi, b, p, counted, seen):
+                return False
+            if c >= 0 and not self.body_safe(ast, info, fi, c, p, counted, seen):
+                return False
+            return self.body_safe(ast, info, fi, s, p, counted, seen)
+        if k == N_AUGASSIGN:
+            # `+=` / `*=` copy their operand; an object's special method is a call.
+            tk: int = ast.nodes[a].kind
+            tt: int = info.node_type[a]
+            if tt >= T_FIRST_COMPOUND and info.kind(tt) == TK_CLASS:
+                return self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+            if tk == N_ATTR or tk == N_SUBSCRIPT:
+                if not self.use_safe(ast, info, fi, ast.nodes[a].a, p, 1, counted, seen):
+                    return False
+                if tk == N_SUBSCRIPT and not self.use_safe(ast, info, fi, ast.nodes[a].b, p, 0, counted, seen):
+                    return False
+            return self.use_safe(ast, info, fi, b, p, 1, counted, seen)
+        if k != N_ASSIGN and k != N_ANNASSIGN:
+            return False
+        if b < 0:
+            return True
+        if k == N_ASSIGN and ast.nodes[s].n1 > 0:
+            return self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+        tk2: int = ast.nodes[a].kind
+        if tk2 == N_NAME:
+            if self.scalar_type(info, info.node_type[b]) or self.use_safe(ast, info, fi, b, p, 2, counted, seen):
+                return self.use_safe(ast, info, fi, b, p, 1, counted, seen)
+            name: str = ast.nodes[a].text
+            bound: bool = self.drops.is_counted(fi, name)
+            if info.is_global_in(fi, name):
+                bound = self.drops.is_counted(0, name)
+            return (bound or name == p) and self.use_safe(ast, info, fi, b, p, 0, counted, seen)
+        if tk2 == N_ATTR or tk2 == N_SUBSCRIPT:
+            base: int = ast.nodes[a].a
+            bt: int = info.node_type[base]
+            stores: bool = False
+            if bt >= T_FIRST_COMPOUND:
+                if tk2 == N_ATTR:
+                    stores = info.kind(bt) == TK_CLASS and info.find_field(info.elem(bt), ast.nodes[a].text) >= 0
+                else:
+                    stores = info.kind(bt) == TK_LIST or info.kind(bt) == TK_DICT
+            if stores:
+                if tk2 == N_SUBSCRIPT and not self.use_safe(ast, info, fi, ast.nodes[a].b, p, 0, counted, seen):
+                    return False
+                return self.use_safe(ast, info, fi, base, p, 1, counted, seen) and self.use_safe(ast, info, fi, b, p, 0, counted, seen)
+        return self.use_safe(ast, info, fi, a, p, 2, counted, seen) and self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+
+    def scalar_type(self, info: TypeInfo, t: int) -> bool:
+        return t == T_INT or t == T_BOOL or t == info.t_float
+
+    def use_safe(self, ast: Ast, info: TypeInfo, fi: int, e: int, p: str, mode: int, counted: bool, seen: list[str]) -> bool:
+        if e < 0:
+            return True
+        k: int = ast.nodes[e].kind
+        a: int = ast.nodes[e].a
+        b: int = ast.nodes[e].b
+        c: int = ast.nodes[e].c
+        if k == N_INT or k == N_STR or k == N_BOOL or k == N_NONE or k == N_BYTES or k == N_FLOAT:
+            return True
+        if k == N_NAME:
+            if ast.nodes[e].text != p:
+                return True
+            return mode == 1 or (mode == 0 and counted)
+        read: int = 2 if mode == 2 else 1
+        kept: int = 2 if mode == 2 else 0
+        if k == N_CALL:
+            return self.call_safe(ast, info, fi, e, p, mode, counted, seen)
+        if k == N_BINOP or k == N_COMPARE or k == N_UNARYOP or k == N_SUBSCRIPT or k == N_SLICE:
+            # An operand that is an object makes this a call of its special method.
+            m: int = read
+            at: int = info.node_type[a]
+            if at >= T_FIRST_COMPOUND and info.kind(at) == TK_CLASS:
+                m = 2
+            if (k == N_BINOP or k == N_COMPARE) and info.node_type[b] >= T_FIRST_COMPOUND and info.kind(info.node_type[b]) == TK_CLASS:
+                m = 2
+            if not self.use_safe(ast, info, fi, a, p, m, counted, seen):
+                return False
+            if k == N_UNARYOP:
+                return True
+            if k == N_SLICE:
+                if ast.nodes[e].n1 > 0 and not self.use_safe(ast, info, fi, ast.kid1(e, 0), p, m, counted, seen):
+                    return False
+                if not self.use_safe(ast, info, fi, c, p, m, counted, seen):
+                    return False
+            return self.use_safe(ast, info, fi, b, p, m, counted, seen)
+        if k == N_BOOLOP:
+            return self.use_safe(ast, info, fi, a, p, mode, counted, seen) and self.use_safe(ast, info, fi, b, p, mode, counted, seen)
+        if k == N_IFEXP:
+            return self.use_safe(ast, info, fi, a, p, mode, counted, seen) and self.use_safe(ast, info, fi, b, p, read, counted, seen) and self.use_safe(ast, info, fi, c, p, mode, counted, seen)
+        if k == N_FORMAT:
+            vt: int = info.node_type[a]
+            if vt >= T_FIRST_COMPOUND and info.kind(vt) == TK_CLASS:
+                return self.use_safe(ast, info, fi, a, p, 2, counted, seen)
+            return self.use_safe(ast, info, fi, a, p, mode, counted, seen)
+        if k == N_ATTR:
+            return self.use_safe(ast, info, fi, a, p, kept, counted, seen)
+        if k == N_LIST or k == N_TUPLE or k == N_SET or k == N_DICT:
+            i: int = 0
+            while i < ast.nodes[e].n1:
+                if not self.use_safe(ast, info, fi, ast.kid1(e, i), p, kept, counted, seen):
+                    return False
+                if k == N_DICT and not self.use_safe(ast, info, fi, ast.kid2(e, i), p, kept, counted, seen):
+                    return False
+                i += 1
+            return True
+        return False
+
+    def args_safe(self, ast: Ast, info: TypeInfo, fi: int, e: int, p: str, mode: int, counted: bool, seen: list[str]) -> bool:
+        """Every argument of the call `e` is used in `mode`."""
+        i: int = 0
+        while i < ast.nodes[e].n1:
+            arg: int = ast.kid1(e, i)
+            if ast.nodes[arg].kind == N_KWARG:
+                arg = ast.nodes[arg].a
+            if not self.use_safe(ast, info, fi, arg, p, mode, counted, seen):
+                return False
+            i += 1
+        return True
+
+    def passed_safe(self, ast: Ast, info: TypeInfo, fi: int, e: int, targets: list[int], given: int, p: str, counted: bool, seen: list[str]) -> bool:
+        """The arguments of the call `e` of the functions `targets`."""
+        i: int = 0
+        while i < ast.nodes[e].n1:
+            arg: int = ast.kid1(e, i)
+            i += 1
+            if ast.nodes[arg].kind == N_KWARG:
+                if not self.use_safe(ast, info, fi, ast.nodes[arg].a, p, 2, counted, seen):
+                    return False
+                continue
+            if not self.use_safe(ast, info, fi, arg, p, 1, counted, seen):
+                return False
+            if self.scalar_type(info, info.node_type[arg]) or self.use_safe(ast, info, fi, arg, p, 2, counted, seen):
+                continue
+            if len(targets) == 0:
+                return False
+            for target in targets:
+                if not self.param_safe(ast, info, target, i - 1 + given, info.node_type[arg], seen):
+                    return False
+        return True
+
+    def call_safe(self, ast: Ast, info: TypeInfo, fi: int, e: int, p: str, mode: int, counted: bool, seen: list[str]) -> bool:
+        func: int = ast.nodes[e].a
+        if mode == 2:
+            return self.use_safe(ast, info, fi, func, p, 2, counted, seen) and self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+        targets: list[int] = []
+        if ast.nodes[func].kind == N_NAME:
+            name: str = ast.nodes[func].text
+            if info.resolve_name(fi, name) != -1:
+                return name != p and self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+            ci: int = info.find_class(name)
+            if ci >= 0:
+                init: int = info.find_method(ci, "__init__")
+                if init >= 0:
+                    targets.append(init)
+                return self.passed_safe(ast, info, fi, e, targets, 1, p, counted, seen)
+            if info.find_fn(name) >= 0:
+                targets.append(info.find_fn(name))
+                return self.passed_safe(ast, info, fi, e, targets, 0, p, counted, seen)
+            # Built-ins: these may give an argument back ...
+            if name == "str" or name == "min" or name == "max":
+                return self.args_safe(ast, info, fi, e, p, mode, counted, seen)
+            # ... and these only read theirs.
+            if name == "len" or name == "print" or name == "__print" or name == "__ptext" or name == "ord" or name == "int" or name == "float" or name == "bool" or name == "repr" or name == "sorted" or name == "list" or name == "sum" or name == "isinstance" or name == "hash" or name == "abs" or name == "any" or name == "all":
+                return self.args_safe(ast, info, fi, e, p, 1, counted, seen)
+            return self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+        if ast.nodes[func].kind != N_ATTR:
+            return False
+        obj: int = ast.nodes[func].a
+        mname: str = ast.nodes[func].text
+        if ast.nodes[obj].kind == N_CALL and ast.nodes[ast.nodes[obj].a].kind == N_NAME and ast.nodes[ast.nodes[obj].a].text == "super":
+            if len(info.class_mi) == 0 and info.fn_class[fi] >= 0:
+                parent: int = info.parent_of(info.fn_class[fi])
+                if parent >= 0 and info.find_method(parent, mname) >= 0:
+                    targets.append(info.find_method(parent, mname))
+            return self.passed_safe(ast, info, fi, e, targets, 1, p, counted, seen)
+        ot: int = info.node_type[obj]
+        if ot == T_UNKNOWN and ast.nodes[obj].kind == N_NAME and info.find_class(ast.nodes[obj].text) >= 0:
+            fk: int = info.find_method(info.find_class(ast.nodes[obj].text), mname)
+            if fk < 0:
+                return self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+            targets.append(fk)
+            return self.passed_safe(ast, info, fi, e, targets, 1 if info.fn_kind[fk] == FK_CLASSMETHOD else 0, p, counted, seen)
+        ok: int = info.kind(ot)
+        if ot >= T_FIRST_COMPOUND and ok == TK_CLASS:
+            if not self.use_safe(ast, info, fi, obj, p, 0, counted, seen):
+                return False
+            mi: int = info.find_method(info.elem(ot), mname)
+            if mi < 0:
+                return self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+            targets = self.method_targets(info, info.elem(ot), mname)
+            return self.passed_safe(ast, info, fi, e, targets, 0 if info.fn_kind[mi] == FK_STATIC else 1, p, counted, seen)
+        if ot == T_STR or ot == T_BYTES:
+            return self.use_safe(ast, info, fi, obj, p, mode, counted, seen) and self.args_safe(ast, info, fi, e, p, 1, counted, seen)
+        if ot >= T_FIRST_COMPOUND and (ok == TK_LIST or ok == TK_SET or ok == TK_DICT):
+            if not self.use_safe(ast, info, fi, obj, p, 1, counted, seen):
+                return False
+            if (ok == TK_LIST and (mname == "append" or mname == "insert")) or (ok == TK_SET and mname == "add") or (ok == TK_DICT and mname == "get"):
+                return self.args_safe(ast, info, fi, e, p, 0, counted, seen)
+            if mname == "extend" or mname == "index" or mname == "count" or mname == "remove" or mname == "discard":
+                return self.args_safe(ast, info, fi, e, p, 1, counted, seen)
+        return self.use_safe(ast, info, fi, obj, p, 2, counted, seen) and self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+    # --- end temporaries as arguments ---
+
     def m8_fixup(self, ast: Ast, info: TypeInfo, e: int, out: list[str]) -> None:
         """After `e` (see m8_copy_expr) has pushed its list: retain every element and mark
         the list REFS. `list -> list`."""
@@ -18084,7 +18400,14 @@ class MirLowerer:
             if info.find_class(name) < 0 and info.find_fn(name) < 0 and not (len(name) > 5 and name[0:5] == "__rt_"):
                 if self.lower_coll_builtin(ast, info, expr, name, out, imports):
                     return
-            self.lower_args(ast, info, expr, out, imports)
+            targets: list[int] = []
+            holds: list[str] = []
+            ops: list[str] = []
+            if info.find_class(name) >= 0:
+                targets.append(info.find_method(info.find_class(name), "__init__"))
+            elif info.find_fn(name) >= 0:
+                targets.append(info.find_fn(name))
+            self.lower_args_held(ast, info, expr, targets, 1 if info.find_class(name) >= 0 else 0, holds, ops, out, imports)
             if info.find_class(name) >= 0 or info.find_fn(name) >= 0:
                 self.note_import(imports, name)
                 extra: int = 0
@@ -18095,6 +18418,7 @@ class MirLowerer:
                 else:
                     extra = self.lower_defaults(ast, info, info.find_fn(name), argc, out, imports)
                 out.append("call " + name + " " + int_to_str(argc + extra))
+                self.free_held(holds, ops, out)
                 return
             # --- ONO-0418: strings ---
             if self.lower_builtin_str(ast, info, expr, name, out, imports):
@@ -23018,11 +23342,19 @@ class MirLowerer:
             pushed_s: int = self.lower_call_args(ast, info, expr, fi, given_s, out, imports)
             out.append("call " + info.fn_name[fi] + " " + int_to_str(given_s + pushed_s))
             return True
-        count: int = 1 + self.lower_call_args(ast, info, expr, fi, 1, out, imports)
+        holds: list[str] = []
+        ops: list[str] = []
+        count: int = 1
+        if call_has_kwargs(ast, expr):
+            count += self.lower_call_args(ast, info, expr, fi, 1, out, imports)
+        else:
+            self.lower_args_held(ast, info, expr, self.method_targets(info, ci, mname), 1, holds, ops, out, imports)
+            count += argc + self.lower_defaults(ast, info, fi, argc + 1, out, imports)
         if mname != "__init__" and self.needs_dispatch(info, ci, mname):
             out.append("call_virtual " + info.cls_name[ci] + "." + mname + " " + int_to_str(count))
         else:
             out.append("call " + info.fn_name[fi] + " " + int_to_str(count))
+        self.free_held(holds, ops, out)
         return True
 
     # --- ONO-0487: super() follows the MRO of the object's class ---
