@@ -271,6 +271,12 @@ nothing), and `destroy` for a child of a unique type. A shared type never holds 
 | read `o.f`, `xs[i]`, `d[k]`, a variable | borrowed: no count |
 | `xs[a:b]`, `xs.copy()`, `xs + ys`, `xs * n` on a `REFS` list | the routine retains every copied element and marks the result `REFS` |
 
+For `dict[str, int]`, bindings use the counted binding protocol. The table borrows the key
+passed to insertion and retains it only when the key becomes a new entry. The key column is
+a `REFS` list. Deletion clears the slot before releasing the stored key. Copy and update
+borrow the source entry and use the same insertion path. String sets still use their own
+insertion path.
+
 **Borrowed reads that need no count.** A borrowed value is safe while its source cannot give it up:
 (a) the source is a local or a parameter of the current function and the consumer cannot re-bind it
 (closures capture by value, so a callee cannot); (b) the value is consumed by an instruction that calls no

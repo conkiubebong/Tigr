@@ -33,6 +33,19 @@ different OS. A zero value is possible at the host clock's resolution.
 Unavailable readings are `null` in JSON. Timings explicitly requested with
 `--quiet` are still emitted.
 
+Use `daomai build ENTRY --incremental -o OUTPUT` to reuse an unchanged native
+artifact. DaoMai still resolves imports, checks types and ownership, and lowers
+the program to MIR. It uses the MIR, compiler executable, target, profile, and
+code generation options to validate `OUTPUT.daomai-cache`. It also checks the
+artifact contents. Deleting either file forces a rebuild. A cache hit preserves
+the output file's modification time and reports `build-cache-hit` in JSON.
+`--timings` includes a `cache` phase. Options that request backend diagnostics
+run code generation so they can report its results.
+
+Keep the flag for builds that spend substantial time in code generation.
+Validating the cache can take longer than generating a small image. If DaoMai
+cannot identify its running executable, it builds the artifact normally.
+
 For a project, use `daomai build --manifest-path FILE --bin NAME` or
 `daomai run --manifest-path FILE --bin NAME -- APP_ARGS`. Omit
 `--manifest-path` to use the nearest `tigr.toml` in the current directory or

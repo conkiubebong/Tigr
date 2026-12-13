@@ -335,9 +335,19 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.write_f32(addr, v)`, `mem.write_f64(addr, v)` | | stores the `float` `v` (rounded to a C `float` for `f32`) |
 | `mem.copy(dst, src, n)` | | copies `n` bytes; the ranges may overlap (`memmove`) |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
+| `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
 | `mem.free(addr)` | | frees a block of `mem.alloc`; `mem.free(0)` does nothing |
 | `mem.address_of(buf)` | `int` | the address of element 0 of a buffer list |
+
+`mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
+The routine ignores alpha and processes four pixels at a time with SSE2,
+then handles up to three remaining pixels individually. The source must hold
+`4 * pixels` readable bytes and the destination must hold `pixels` writable
+bytes. The ranges must be disjoint or have the same starting address for
+in-place conversion. Unaligned addresses are supported. Zero pixels leave
+memory untouched. A negative count or a null address with a positive count
+traps.
 
 ```python
 import mem

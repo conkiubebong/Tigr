@@ -59,6 +59,20 @@ def check(driver: Path, work: Path, other_output: Path) -> None:
     assert "android-armv7 armv7 armeabi-v7a aapcs32-softfp 32 ELF32" in listed
     assert "macos-x64 x86_64 darwin-x86_64 sysv-amd64 64 Mach-O64" in listed
     assert "macos-arm64 aarch64 darwin-arm64 darwin-aapcs64 64 Mach-O64" in listed
+    assert "uefi-x64 x86_64 efi microsoft-x64 64 PE32+" in listed
+    firmware = work / "firmware.tg"
+    firmware.write_text("def efi_main(image: int, system_table: int) -> int:\n    return image & 1\n", encoding="utf-8")
+    report = invoke("build", firmware, "--release", "--target=uefi-x64", "--target-dir", artifacts, "--backend-stats")
+    assert "no module-level code" in report, report
+    efi = artifacts / "firmware.uefi-x64.efi"
+    assert efi.read_bytes()[:2] == b"MZ"
+    invoke("build", firmware, "--release", "--target=x86_64-unknown-uefi", "--target-dir", artifacts)
+    firmware.write_text("def efi_main() -> int:\n    return 0\n", encoding="utf-8")
+    assert "expected def efi_main" in invoke("build", firmware, "--target=uefi-x64", "--target-dir", artifacts, code=1)
+    firmware.write_text("def efi_main(image: int, system_table: int) -> int:\n    return 0\n\nprint(42)\n", encoding="utf-8")
+    assert "does not support executable statements at module scope" in invoke(
+        "build", firmware, "--target=uefi-x64", "--target-dir", artifacts, code=1,
+    )
     for name, cpu in (("macos-x64", 0x01000007), ("macos-arm64", 0x0100000C)):
         invoke("build", source, "--target", name, "--target-dir", artifacts)
         mach = artifacts / f"ví dụ.{name}.macho"
@@ -238,6 +252,10 @@ def check(driver: Path, work: Path, other_output: Path) -> None:
     ], parallel
     assert all(event["exit_code"] == 0 for event in parallel if event["reason"] == "build-worker-finished")
     assert not list(artifacts.glob("*.worker-*"))
+    cached_workspace = (*workspace_args, "--exclude=broken", "--jobs=2", "--incremental", "--message-format=json")
+    invoke("build", *cached_workspace)
+    parallel_hits = [json.loads(line) for line in invoke("build", *cached_workspace).splitlines()]
+    assert sum(event["reason"] == "build-cache-hit" for event in parallel_hits) == 2, parallel_hits
     serial = [json.loads(line) for line in invoke(
         "build", *workspace_args, "--exclude=broken", "--config=build.jobs=2", "-j", "1", "--message-format=json",
     ).splitlines()]

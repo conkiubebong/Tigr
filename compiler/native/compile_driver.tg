@@ -9,6 +9,8 @@ from ownership import OwnOptions, own_compile
 from build_reporting import BuildReporting
 from __rt_host_artifact import host_write_executable
 from wasm_codegen import WasmBuild, wasm_build_module
+from uefi_x64 import UefiBuild, uefi_entry_valid, uefi_build_x64
+from build_cache import build_cache_compiler, build_cache_key, build_cache_matches, build_cache_record
 
 
 def tigrc_mir_text(instrs: list[str]) -> str:
@@ -51,6 +53,8 @@ class BuildInvocation:
     verbose: bool
     quiet: bool
     library: bool
+    incremental: bool
+    compiler_digest: str
 
     def __init__(self) -> None:
         self.emit_mir = ""
@@ -65,6 +69,8 @@ class BuildInvocation:
         self.verbose = False
         self.quiet = False
         self.library = False
+        self.incremental = False
+        self.compiler_digest = ""
 
 
 # --- WebAssembly: the run time (rt/wasm_rt.tg) is compiled with the same front end and linked ---
@@ -158,6 +164,8 @@ def compile_native_product(source_path: str, output: str, paths: list[str], ssa_
                     bootstrap_compiler: bool = False) -> int:
     """Compile one resolved product with the shared build settings."""
     if target_name == "wasm32":
+        if invocation.incremental:
+            return reporting.fail("daomai build: --incremental is available for native images", 2)
         return compile_wasm_product(source_path, output, paths, target_name, profile, invocation, reporting)
     verbose: bool = invocation.verbose
     quiet: bool = invocation.quiet
@@ -176,6 +184,12 @@ def compile_native_product(source_path: str, output: str, paths: list[str], ssa_
     linux_result.library = invocation.library
     linux_result.host_compiler = bootstrap_compiler
     ssa_problem: str = ""
+    if target == "uefi":
+        if invocation.library or invocation.mem_stats or invocation.mem_table or invocation.mem_debug:
+            return reporting.fail("daomai build: UEFI supports applications without heap diagnostics", 2)
+        for flag in ssa_args:
+            if flag == "--backend=stack" or flag.startswith("--ssa-range="):
+                return reporting.fail("daomai build: UEFI requires the SSA backend for every function", 2)
     if target == "android" or target_name == "macos-arm64":
         # The ARM emitters consume the profile switch but not the x64 SSA reports.
         if invocation.library:
@@ -204,6 +218,8 @@ def compile_native_product(source_path: str, output: str, paths: list[str], ssa_
     opts.explain = invocation.explain
     opts.lower = output != "" or emit_mir != ""
     opts.library = invocation.library
+    if target == "uefi":
+        opts.entry_symbol = "efi_main"
     # Runtime support modules may have target-specific implementations while
     # the user's source and imports remain unchanged (for example `import net`).
     pipeline_set_runtime_target(target)
@@ -225,6 +241,8 @@ def compile_native_product(source_path: str, output: str, paths: list[str], ssa_
             print("daomai: " + int_to_str(failed) + " error(s), nothing written")
         reporting.finished(False)
         return 1
+    if target == "uefi" and not uefi_entry_valid(comp.checker.info):
+        return reporting.fail("daomai build: expected def efi_main(image: int, system_table: int) -> int", 1)
     if emit_drops != "":
         fs.write_text(emit_drops, opts.dump)
     if emit_mir != "":
@@ -232,6 +250,29 @@ def compile_native_product(source_path: str, output: str, paths: list[str], ssa_
     if output == "":
         reporting.finished(True)
         return 0
+    key: str = ""
+    if invocation.incremental:
+        cache_start: int = reporting.timestamp()
+        # Diagnostics that inspect the backend require executing it.
+        diagnostics: bool = False
+        for option in ssa_args:
+            if option == "--backend-stats" or option == "--ssa-live-check" or option.startswith("--ssa-dump=") or option.startswith("--ssa-live-dump="):
+                diagnostics = True
+        if not diagnostics:
+            if invocation.compiler_digest == "":
+                invocation.compiler_digest = build_cache_compiler()
+            flags: list[str] = [target_name, profile, str(invocation.library), str(invocation.mem_stats),
+                                str(invocation.mem_table), str(invocation.mem_debug), str(bootstrap_compiler)]
+            for option in ssa_args:
+                flags.append(option)
+            key = build_cache_key(invocation.compiler_digest, flags, comp.mir.instrs)
+        fresh: bool = build_cache_matches(output, key)
+        reporting.phase("cache", cache_start)
+        if fresh:
+            reporting.cache_hit(output, quiet)
+            reporting.artifact(target_name, profile, output)
+            reporting.finished(True)
+            return 0
     codegen_start: int = reporting.timestamp()
     if target_name == "macos-arm64" or target_name == "android-arm64" or target_name == "android-armv7":
         arm_image: list[int] = []
@@ -253,6 +294,7 @@ def compile_native_product(source_path: str, output: str, paths: list[str], ssa_
             return reporting.fail("daomai: " + source_path + ": " + mod_display(arm_error), 1)
         arm_write_start: int = reporting.timestamp()
         host_write_executable(output, arm_image)
+        build_cache_record(output, key, arm_image)
         reporting.phase("write", arm_write_start)
         reporting.artifact(target_name, profile, output)
         reporting.finished(True)
@@ -281,11 +323,18 @@ def compile_native_product(source_path: str, output: str, paths: list[str], ssa_
             fs.write_bytes(output, posix_image)
         else:
             host_write_executable(output, posix_image)
+        build_cache_record(output, key, posix_image)
         reporting.phase("write", linux_write_start)
         reporting.artifact(target_name, profile, output)
         reporting.finished(True)
         return 0
-    image: list[int] = win_build_image(comp.mir.instrs, result)
+    image: list[int] = []
+    if target == "uefi":
+        firmware: UefiBuild = UefiBuild()
+        image = uefi_build_x64(comp.mir.instrs, result.ssa, firmware)
+        result.error = firmware.error
+    else:
+        image = win_build_image(comp.mir.instrs, result)
     reporting.phase("codegen", codegen_start)
     if result.error != "":
         # ONO-0439: with the line of the place when it can be found
@@ -301,6 +350,7 @@ def compile_native_product(source_path: str, output: str, paths: list[str], ssa_
             ssa_backend_report(result.ssa)
     win_write_start: int = reporting.timestamp()
     fs.write_bytes(output, image)
+    build_cache_record(output, key, image)
     reporting.phase("write", win_write_start)
     reporting.artifact(target_name, profile, output)
     reporting.finished(True)

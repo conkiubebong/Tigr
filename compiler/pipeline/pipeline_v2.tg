@@ -4433,7 +4433,7 @@ def mod_builtin_provides(module: str, member: str) -> bool:
     elif module == "path":
         members = ["exists", "join", "dirname", "basename"]
     elif module == "mem":
-        members = ["read_u8", "read_u16", "read_u32", "read_u64", "read_i8", "read_i16", "read_i32", "read_i64", "read_f32", "read_f64", "write_u8", "write_u16", "write_u32", "write_u64", "write_i8", "write_i16", "write_i32", "write_i64", "write_f32", "write_f64", "copy", "fill", "alloc", "free", "address_of", "cstr", "wstr"]
+        members = ["read_u8", "read_u16", "read_u32", "read_u64", "read_i8", "read_i16", "read_i32", "read_i64", "read_f32", "read_f64", "write_u8", "write_u16", "write_u32", "write_u64", "write_i8", "write_i16", "write_i32", "write_i64", "write_f32", "write_f64", "copy", "fill", "rgba8_luma", "alloc", "free", "address_of", "cstr", "wstr"]
     elif module == "compression":
         members = ["gzip_compress", "gzip_decompress"]
     elif module == "time":
@@ -13702,12 +13702,14 @@ class TypeChecker:
         fallback: str = self.file
         where: str = self.sources.name_of(node, fallback)
         argc: int = len(arg_types)
-        if name == "__rt_retain" and argc == 1 and (where == self.rt_db_retain_file or str_list_contains(self.rt_files, where)):
+        if (name == "__rt_retain" or name == "__rt_release") and argc == 1 and (where == self.rt_db_retain_file or str_list_contains(self.rt_files, where)):
             t: int = arg_types[0]
-            if t != T_UNKNOWN and t != T_NONE and t != T_STR and t != T_BYTES and not mir_type_is_ref(self.info, t):
-                self.err(ast, node, "__rt_retain() needs a managed reference")
+            if t != T_UNKNOWN and t != T_NONE and t != T_STR and t != T_BYTES and not mir_type_is_ref(self.info, t) and not mir_managed_dict(self.info, t):
+                self.err(ast, node, name + "() needs a managed reference")
             return T_NONE
         if str_list_contains(self.rt_files, where):
+            if name == "__rt_mark_refs" and argc == 1 and self.info.kind(arg_types[0]) == TK_LIST and not self.info.is_array(arg_types[0]):
+                return T_NONE
             if name == "__rt_linux_tcp_connect" and argc == 2:
                 if arg_types[0] == T_INT and arg_types[1] == T_INT:
                     return T_INT
@@ -16477,7 +16479,7 @@ class MirLowerer:
     #     and marks the list REFS (MEMORY.md 5.3: "new lists copy the flag of their source",
     #     done here after the routine instead of inside it).
     def m8_ptr(self, info: TypeInfo, t: int) -> bool:
-        """`t` is a list (not an Array) or a class: a pointer `retain` / `release` accept."""
+        """Whether the type is represented by a reference with a count word."""
         if t == T_STR or t == T_BYTES:
             return True
         if t < T_FIRST_COMPOUND:
@@ -16485,7 +16487,7 @@ class MirLowerer:
         k: int = info.kind(t)
         if k == TK_LIST:
             return not info.is_array(t)
-        return k == TK_CLASS
+        return k == TK_CLASS or mir_managed_dict(info, t)
 
     def m8_counted(self, info: TypeInfo, t: int) -> bool:
         """A value of type `t` is counted here: never inside an rt routine, whose types
@@ -16601,8 +16603,13 @@ class MirLowerer:
         if self.m8_argv_expr(ast, info, e):
             return True
         k: int = ast.nodes[e].kind
-        if k == N_LIST:
+        if k == N_LIST or k == N_DICT or k == N_DICTCOMP:
             return True
+        if mir_managed_dict(info, info.node_type[e]):
+            if k == N_CALL:
+                fn: int = ast.nodes[e].a
+                if ast.nodes[fn].kind == N_ATTR and ast.nodes[fn].text == "copy" and mir_managed_dict(info, info.node_type[ast.nodes[fn].a]):
+                    return True
         if k == N_LISTCOMP:
             return ast.nodes[e].text != "set"
         if self.m8_user_call(ast, info, e):
@@ -16670,6 +16677,30 @@ class MirLowerer:
             if info.find_var(self.cur_fi, name) >= 0 and not info.is_global_in(self.cur_fi, name):
                 return self.drops.is_counted(self.cur_fi, name)
         return self.drops.is_counted(0, name)
+
+    def owned_dict_key(self, ast: Ast, info: TypeInfo, expr: int) -> bool:
+        """Whether the key expression produced a counted temporary."""
+        return info.node_type[expr] == T_STR and self.m8_counted(info, T_STR) and self.m8_owned_expr(ast, info, expr)
+
+    def save_dict_key(self, ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> str:
+        """Keep the temporary key accessible while a table operation borrows it."""
+        if not self.owned_dict_key(ast, info, expr):
+            return ""
+        key: str = self.coll_tmp("dict_key")
+        out.append("store " + key)
+        out.append("load " + key)
+        return key
+
+    def release_saved_dict_key(self, key: str, out: list[str]) -> None:
+        """Release a temporary string key after the table has finished borrowing it."""
+        if key != "":
+            out.append("load " + key)
+            out.append("release")
+
+    def release_dict_key(self, ast: Ast, info: TypeInfo, expr: int, key: str, out: list[str]) -> None:
+        """Release a saved expression when it was an owning string key."""
+        if self.owned_dict_key(ast, info, expr):
+            self.release_saved_dict_key(key, out)
 
     def m8_fixup(self, ast: Ast, info: TypeInfo, e: int, out: list[str]) -> None:
         """After `e` (see m8_copy_expr) has pushed its list: retain every element and mark
@@ -17086,39 +17117,13 @@ class MirLowerer:
             store_ct: int = self.typed(ast, info, ast.nodes[target].a)
             ck: int = info.kind(store_ct)
             if ck == TK_DICT:
-                # MEM-M9: `d[k] = v` must retain a borrowed counted key too, not only the
-                # value (m8_before_store, above, already retains the value): the dict
-                # literal path (N_DICT, lower_expr) already retains both key and value,
-                # but this bare-subscript store never retained the key at all - a real
-                # gap (not just a safe leak): a counted key (str/bytes under the naive M9
-                # protocol) that nobody else retains is destroyed once its one real owner
-                # (e.g. a local variable) releases, leaving the dict with a dangling key.
-                # Found self-hosting mir_interp.tg's own `dict[str, int]` name tables
-                # (mi_put's `d[key] = value`), which are built with plain subscript
-                # assignment, not a literal.
-                #
-                # The retain is done through two temporaries (store/reload), not inline
-                # between the pushed `dict` and `key` operands of the `dict_set` call: a
-                # `retain` placed there (with `dict` already sitting below `key` on the
-                # stack) corrupted an unrelated interpreter-internal label table once this
-                # exact shape started actually firing (mi_put's own `key` parameter is
-                # borrowed, never "owned", so it always retains) - rt_coll_hd_rebuild
-                # ended up jumping to an "undefined label" at run time. Retaining `key`
-                # right after it alone is computed (only `value` below it on the stack,
-                # the same depth the already-working m8_before_store value-retain uses)
-                # avoids that shape entirely.
-                dict_tmp: str = self.coll_tmp("m9_dict")
+                # The table borrows the supplied key and retains it on insertion.
+                key_expr: int = ast.nodes[target].b
                 self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
-                out.append("store " + dict_tmp)
-                key_tmp: str = self.coll_tmp("m9_key")
-                self.lower_array_index(ast, info, store_ct, ast.nodes[target].b, out, imports)  # ONO-0463, ONO-0472
-                out.append("store " + key_tmp)
-                out.append("load " + key_tmp)
-                self.m8_keep(ast, info, ast.nodes[target].b, info.elem(store_ct), out)
-                out.append("pop")
-                out.append("load " + dict_tmp)
-                out.append("load " + key_tmp)
+                self.lower_array_index(ast, info, store_ct, key_expr, out, imports)
+                key_tmp: str = self.save_dict_key(ast, info, key_expr, out)
                 out.append(self.dict_op("dict_set", info.elem(store_ct)))
+                self.release_saved_dict_key(key_tmp, out)
             elif ck == TK_LIST:
                 self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
                 self.lower_array_index(ast, info, store_ct, ast.nodes[target].b, out, imports)  # ONO-0463, ONO-0472
@@ -17642,7 +17647,9 @@ class MirLowerer:
             elif info.kind(ct) == TK_LIST:
                 out.append("list_index")
             elif info.kind(ct) == TK_DICT:
+                lookup_key: str = self.save_dict_key(ast, info, ast.nodes[expr].b, out)
                 out.append(self.dict_op("dict_get", info.elem(ct)))
+                self.release_saved_dict_key(lookup_key, out)
             else:
                 self.fail(ast, expr, "this value cannot be indexed")
 
@@ -17738,9 +17745,16 @@ class MirLowerer:
             self.fail(ast, expr, "unsupported expression: " + kind_name(kind))
 
     def lower_compare(self, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
-        self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
-        self.lower_expr(ast, info, ast.nodes[expr].b, out, imports)
+        left: int = ast.nodes[expr].a
+        right: int = ast.nodes[expr].b
+        op: str = ast.nodes[expr].text
+        self.lower_expr(ast, info, left, out, imports)
+        key: str = ""
+        if (op == "in" or op == "not in") and info.kind(info.node_type[right]) == TK_DICT:
+            key = self.save_dict_key(ast, info, left, out)
+        self.lower_expr(ast, info, right, out, imports)
         self.lower_compare_op(ast, info, expr, out, imports)
+        self.release_saved_dict_key(key, out)
 
     def lower_compare_op(self, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
         """The comparison `expr` of the two operands on top of the stack."""
@@ -19313,22 +19327,13 @@ class MirLowerer:
                 key_var: str = self.coll_tmp("comp_key")
                 self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
                 out.append("store " + key_var)
-                # MEM-M9: retain a borrowed counted key right after it is saved to
-                # `key_var`, with nothing else pending on the stack (the same depth the
-                # already-working m8_before_store value-retain uses) - not later, in
-                # between `res` and `key_var` being reloaded for `dict_set`: a `retain`
-                # there, with `res` already sitting below it on the stack, corrupted an
-                # unrelated interpreter-internal label table (lower_store's dict-key fix
-                # hit the identical shape first; see its comment).
-                out.append("load " + key_var)
-                self.m8_keep(ast, info, ast.nodes[expr].a, -1, out)  # MEM-M9
-                out.append("pop")
                 self.lower_expr(ast, info, ast.nodes[expr].b, out, imports)
                 self.m8_keep(ast, info, ast.nodes[expr].b, -1, out)  # MEM-M8
                 out.append("load " + res)
                 out.append("load " + key_var)
                 key_t: int = self.typed(ast, info, ast.nodes[expr].a)
                 out.append(self.dict_op("dict_set", key_t))
+                self.release_dict_key(ast, info, ast.nodes[expr].a, key_var, out)
             elif ast.nodes[expr].text == "set":
                 # ONO-0440: a set comprehension
                 out.append("load " + res)
@@ -19388,13 +19393,13 @@ class MirLowerer:
         j: int = 0
         while j < ast.nodes[expr].n1:
             self.lower_expr(ast, info, ast.kid1(expr, j), out, imports)
-            self.m8_keep(ast, info, ast.kid1(expr, j), -1, out)  # MEM-M8
             out.append("store " + key_var)
             self.lower_expr(ast, info, ast.kid2(expr, j), out, imports)
             self.m8_keep(ast, info, ast.kid2(expr, j), -1, out)  # MEM-M8
             out.append("load " + res)
             out.append("load " + key_var)
             out.append(self.dict_op("dict_set", key_t))
+            self.release_dict_key(ast, info, ast.kid1(expr, j), key_var, out)
             j += 1
         out.append("load " + res)
 
@@ -19497,7 +19502,9 @@ class MirLowerer:
         self.lower_index(ast, info, ast.nodes[target].b, out, imports)  # ONO-0463
         ct: int = self.typed(ast, info, ast.nodes[target].a)
         if info.kind(ct) == TK_DICT:
+            removed_key: str = self.save_dict_key(ast, info, ast.nodes[target].b, out)
             out.append(self.dict_op("dict_del", info.elem(ct)))
+            self.release_saved_dict_key(removed_key, out)
         else:
             out.append(self.rt_call("rt_coll_list_del", 2))
             out.append("pop")
@@ -19790,6 +19797,9 @@ class MirLowerer:
         out.append("load " + d_var)
         out.append("load " + i_var)
         out.append("dict_key_at")
+        if info.elem(info.node_type[ast.nodes[func].a]) == T_STR:
+            # The tuple may outlive the table or a subsequent clear/delete.
+            out.append("retain")
         out.append("load " + d_var)
         out.append("load " + i_var)
         out.append("dict_value_at")
@@ -19828,6 +19838,7 @@ class MirLowerer:
             out.append("load " + d_var)
             out.append("load " + k_var)
             out.append(self.dict_op("dict_del", key_t))
+            self.release_dict_key(ast, info, ast.kid1(expr, 0), k_var, out)
             return
         miss: str = self.fresh_label("dictmiss")
         done: str = self.fresh_label("dictdone")
@@ -19853,6 +19864,7 @@ class MirLowerer:
             out.append("store " + res)
             out.append("label " + done)
             out.append("load " + res)
+            self.release_dict_key(ast, info, ast.kid1(expr, 0), k_var, out)
             return
         out.append("jump " + done)
         out.append("label " + miss)
@@ -19864,9 +19876,6 @@ class MirLowerer:
         out.append("load " + v_var)
         self.m8_keep(ast, info, ast.kid1(expr, 1), -1, out)  # MEM-M9: retain the new value
         out.append("pop")
-        out.append("load " + k_var)
-        self.m8_keep(ast, info, ast.kid1(expr, 0), -1, out)  # MEM-M9: retain the key too
-        out.append("pop")
         out.append("load " + v_var)
         out.append("load " + d_var)
         out.append("load " + k_var)
@@ -19875,6 +19884,7 @@ class MirLowerer:
         out.append("load " + d_var)
         out.append("load " + k_var)
         out.append(get_op)
+        self.release_dict_key(ast, info, ast.kid1(expr, 0), k_var, out)
     # --- end ONO-0423 ---
 
     # --- ONO-0440: sets (rt/collections.tg, rt_coll_set_*), print / str of dicts and sets ---
@@ -22371,6 +22381,14 @@ class MirLowerer:
             out.append("pop")
             out.append("none")
             return True
+        if name == "__rt_release" or name == "__rt_mark_refs":
+            if name == "__rt_release":
+                out.append("release")
+            else:
+                out.append("mark_refs")
+                out.append("pop")
+            out.append("none")
+            return True
         # ONO-0423: the entries of a dict; a word seen as another type is the same word.
         if name == "__rt_dict_key":
             out.append("dict_key_at")
@@ -23552,7 +23570,7 @@ def ffi_check_mem(tc: TypeChecker, ast: Ast, node: int, mname: str, arg_types: l
     elif n > 6 and mname[0:6] == "write_":
         if ffi_mem_width(mname[6:n]):
             want = 2
-    elif mname == "copy" or mname == "fill":
+    elif mname == "copy" or mname == "fill" or mname == "rgba8_luma":
         want = 3
     elif mname == "alloc":
         want = 1
@@ -24242,6 +24260,7 @@ class Compilation:
     # compile_front, which run no ownership check: nothing they lower changes.
     drops: DropInfo
     library: bool
+    entry_symbol: str
 
     def __init__(self) -> None:
         self.mir = Mir()
@@ -24253,6 +24272,7 @@ class Compilation:
         self.checker = TypeChecker()
         self.drops = DropInfo()  # ONO-0504
         self.library = False
+        self.entry_symbol = ""
 
 def compile_program(path: str, paths: list[str]) -> Compilation:
     """The front end for a program in files: loads `path` and the modules it imports
@@ -24613,7 +24633,7 @@ def compile_lower(out: Compilation) -> None:
         return
     mir.instrs = hd_rewrite(mir.instrs)  # ONO-0440: dicts are rt hash tables
     # --- ONO-0418: only what the module level reaches is emitted ---
-    mir.instrs = prune_unreachable(mir.instrs, out.library)
+    mir.instrs = prune_unreachable(mir.instrs, out.library, out.entry_symbol)
     if out.drops.m8_on:
         rewritten: list[str] = []
         if mir_close_scalar_list_fields(mir.instrs, out.checker.info, rewritten):
@@ -25222,7 +25242,7 @@ def mro_join(xs: list[str], sep: str) -> str:
     return out
 # --- end ONO-0487 ---
 
-def prune_unreachable(instrs: list[str], library: bool) -> list[str]:
+def prune_unreachable(instrs: list[str], library: bool, entry_symbol: str = "") -> list[str]:
     """The MIR without the functions that the module-level code cannot reach through
     calls (user functions and rt functions alike), and without the `class_def` of a
     class that is never named, has no reachable method and no kept subclass; the method
@@ -25264,6 +25284,8 @@ def prune_unreachable(instrs: list[str], library: bool) -> list[str]:
         f += 1
     used_classes: dict[str, int] = {}
     work: list[int] = []
+    if entry_symbol != "":
+        mir_mark(entry_symbol, fn_index, reach, work)
     if library:
         mir_mark("__library_detach", fn_index, reach, work)
         for instruction in instrs:
@@ -25385,6 +25407,11 @@ def class_def_kept(line: str, fn_index: dict[str, int], reach: list[int], used_c
     if cname in used_classes:
         return 1
     return 0
+
+def mir_managed_dict(info: TypeInfo, t: int) -> bool:
+    """Whether a dictionary has managed string keys and scalar integer values."""
+    return t >= T_FIRST_COMPOUND and info.kind(t) == TK_DICT and info.elem(t) == T_STR and info.value(t) == T_INT
+
 
 def mir_type_is_ref(info: TypeInfo, t: int) -> bool:
     """ONO-0504 (M6): the criterion `class_refs` / `mark_refs` masks use for "this slot

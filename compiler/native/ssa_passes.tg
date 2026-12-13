@@ -22,7 +22,7 @@
 from win_runtime import TargetEnv
 from ssa_ir import SsaBackend, SsaFn, SSA_CALL, SSA_NOP, ssa_name_id
 from ssa_ir import SSA_OFF_DIVCONST, SSA_OFF_SCCP, SSA_OFF_CSE, SSA_OFF_LICM, SSA_OFF_RANGE, SSA_OFF_VERSION, SSA_OFF_INLINING, SSA_OFF_THREAD
-from ssa_ir import SSA_LOAD, SSA_LISTGET, SSA_JUMP, SSA_LOADB, SSA_ADD, SSA_CONST
+from ssa_ir import SSA_LOAD, SSA_LISTGET, SSA_JUMP, SSA_LOADB, SSA_ADD, SSA_CONST, SSA_PARAM
 from ssa_ir import SSA_OFF_MULCONST  # ONO-OPT-STRRED
 from ssa_ir import SSA_OFF_ACCESS_BOUNDS
 from ssa_cfg import SsaCfg, ssa_cfg_build
@@ -88,52 +88,97 @@ def ssa_fuse_ord_index(f: SsaFn, e: TargetEnv) -> None:
             i = f.nxt[i]
 
 
+def ssa_file_storage_root(parent: list[int], value: int) -> int:
+    """Return the storage group for a value, shortening the traversed path."""
+    while parent[value] != value:
+        parent[value] = parent[parent[value]]
+        value = parent[value]
+    return value
+
+
+def ssa_file_storage_retain(f: SsaFn, e: TargetEnv, value: int) -> bool:
+    """Test for the generic retain call, whose result is its input object."""
+    return f.op[value] == SSA_CALL and f.imm[value] == e.gc.l_retain and f.arg_n[value] == 1 and f.names[f.aux[value]] == "rt.retain"
+
+
 def ssa_pack_local_file_reads(f: SsaFn, e: TargetEnv) -> bool:
-    """Keep the raw bytes of a fresh file read if only length, indexed reads
-    and the generic destroy are observable. Returns whether any indexed
-    reads now use the packed payload. Every other use keeps the list."""
+    """Keep file reads packed across control-flow merges and retained
+    aliases when every origin is a file read and uses accept packed storage.
+    Return whether any indexed read now uses the byte payload."""
     if "rt.fs_read_bytes" not in f.names:
         return False
+    parent: list[int] = []
+    # Per group: 0 until a file origin is found, 1 for a candidate, -1 if rejected.
     packed: list[int] = []
+    retain: list[bool] = []
     for op in f.op:
+        parent.append(len(parent))
         packed.append(0)
+        retain.append(False)
+    for block in f.order:
+        jump: int = f.b_tail[block]
+        if jump >= 0 and f.op[jump] == SSA_JUMP:
+            start: int = f.b_pat[f.imm[jump]]
+            k: int = 0
+            while k < f.arg_n[jump]:
+                parameter: int = f.bparams[start + k]
+                if parameter >= 0:
+                    incoming: int = f.pool[f.arg_at[jump] + k]
+                    src: int = ssa_file_storage_root(parent, incoming)
+                    dst: int = ssa_file_storage_root(parent, parameter)
+                    parent[src] = dst
+                k += 1
+        i: int = f.b_head[block]
+        while i >= 0:
+            if ssa_file_storage_retain(f, e, i):
+                retain[i] = True
+                source: int = f.pool[f.arg_at[i]]
+                parent[ssa_file_storage_root(parent, i)] = ssa_file_storage_root(parent, source)
+            i = f.nxt[i]
+
+    # A group needs a file read and can have no other producer. Block
+    # parameters and generic retains only carry existing values.
+    value: int = 0
+    while value < len(parent):
+        root: int = ssa_file_storage_root(parent, value)
+        parent[value] = root
+        if f.op[value] == SSA_CALL and f.imm[value] == e.l_fs_read_bytes and f.names[f.aux[value]] == "rt.fs_read_bytes":
+            if packed[root] == 0:
+                packed[root] = 1
+        elif f.op[value] != SSA_PARAM and not retain[value]:
+            packed[root] = -1
+        value += 1
+
     for block in f.order:
         i: int = f.b_head[block]
         while i >= 0:
-            if f.op[i] == SSA_CALL and f.imm[i] == e.l_fs_read_bytes and f.names[f.aux[i]] == "rt.fs_read_bytes":
-                packed[i] = 1
-            i = f.nxt[i]
-    for block in f.order:
-        i = f.b_head[block]
-        while i >= 0:
-            first: int = f.arg_at[i]
-            k: int = 0
-            while k < f.arg_n[i]:
-                v: int = f.pool[first + k]
-                if v >= 0 and packed[v] != 0:
-                    op: int = f.op[i]
-                    if op == SSA_JUMP and f.bparams[f.b_pat[f.imm[i]] + k] < 0:
-                        # Optimisation erased this parameter, not its argument slot.
-                        k += 1
-                        continue
-                    length: bool = op == SSA_LOAD and f.imm[i] == 8 and f.arg_n[i] == 1
-                    destroy: bool = op == SSA_CALL and f.imm[i] == e.gc.l_destroy and f.arg_n[i] == 1
-                    if destroy:
-                        destroy = f.names[f.aux[i]] == "rt.destroy"
-                    if k != 0 or not (op == SSA_LISTGET or length or destroy):
-                        packed[v] = 0
-                k += 1
+            op: int = f.op[i]
+            if op != SSA_JUMP:
+                start: int = f.arg_at[i]
+                k: int = 0
+                while k < f.arg_n[i]:
+                    operand: int = f.pool[start + k]
+                    if operand >= 0 and packed[parent[operand]] == 1:
+                        length: bool = op == SSA_LOAD and f.imm[i] == 8 and f.arg_n[i] == 1
+                        lifetime: bool = retain[i]
+                        if op == SSA_CALL and f.arg_n[i] == 1:
+                            if f.imm[i] == e.gc.l_destroy and f.names[f.aux[i]] == "rt.destroy":
+                                lifetime = True
+                            elif f.imm[i] == e.gc.l_release and f.names[f.aux[i]] == "rt.release":
+                                lifetime = True
+                        if k != 0 or not (op == SSA_LISTGET or length or lifetime):
+                            packed[parent[operand]] = -1
+                    k += 1
             i = f.nxt[i]
     has_packed_reads: bool = False
     for block in f.order:
-        i = f.b_head[block]
+        i: int = f.b_head[block]
         while i >= 0:
-            if packed[i] != 0:
-                # Both ops share the exact reader and length word. Only the
-                # private payload layout differs, and destroy dispatches by tag.
+            if f.op[i] == SSA_CALL and not retain[i] and packed[parent[i]] == 1:
+                # The readers share a length word. Generic destroy dispatches by tag.
                 f.imm[i] = e.l_fs_read_text
                 f.aux[i] = ssa_name_id(f, "rt.fs_read_text")
-            elif f.op[i] == SSA_LISTGET and packed[f.pool[f.arg_at[i]]] != 0:
+            elif f.op[i] == SSA_LISTGET and packed[parent[f.pool[f.arg_at[i]]]] == 1:
                 f.imm[i] = SSA_LISTGET_PACKED_BYTE
                 has_packed_reads = True
             i = f.nxt[i]
@@ -239,7 +284,7 @@ def ssa_run_passes(f: SsaFn, ssa: SsaBackend, e: TargetEnv, lines: list[str], ow
         # see ssa_div.tg for why an unproven one is left alone.
         ssa_mulconst(f)
     if not ssa_off(ssa, SSA_OFF_DIVCONST):
-        ssa_divconst(f, rg.lo)
+        ssa_divconst(f, rg.lo, rg.hi)
     if thread:
         ssa_tidy(f)
     if ranges and access_bounds:

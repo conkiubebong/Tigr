@@ -21,6 +21,7 @@ or imported once the front end is importable as a module.
 
 from pipeline_v2 import Ast, TypeInfo
 from pipeline_v2 import T_NONE, TK_LIST, TK_DICT, TK_CLASS, TK_MODULE
+from pipeline_v2 import mir_managed_dict
 from pipeline_v2 import T_STR, T_BYTES  # MEM-M9
 from pipeline_v2 import N_INT, N_STR, N_BOOL, N_NONE, N_NAME, N_BINOP, N_BOOLOP, N_COMPARE, N_UNARYOP
 from pipeline_v2 import N_CALL, N_ATTR, N_SUBSCRIPT, N_SLICE, N_LIST, N_DICT
@@ -5328,6 +5329,7 @@ class OwnOptions:
     strict: bool
     lower: bool
     library: bool
+    entry_symbol: str
     drops: bool
     notes: bool
     dump: str
@@ -5346,6 +5348,7 @@ class OwnOptions:
         self.strict = False
         self.lower = True
         self.library = False
+        self.entry_symbol = ""
         self.drops = False
         self.notes = False
         self.dump = ""
@@ -5398,11 +5401,12 @@ def own_compile(path: str, paths: list[str], opts: OwnOptions) -> Compilation:
         # Only code with the packing runtime can cache a narrow list's address.
         uses_ffi_packing: bool = comp.loader.find_module("__rt_ffipack") >= 0
         own_build_drops(oc, comp.checker.info, comp.drops, uses_ffi_packing)
-        own_build_swaps(oc, comp.loader.parser.ast, comp.checker.info, comp.root, comp.drops)  # ONO-0504 (M6)
+        own_build_swaps(oc, comp.loader.parser.ast, comp.checker.info, comp.root, comp.drops, uses_ffi_packing)  # ONO-0504 (M6)
         own_build_counts(oc, comp.checker.info, comp.drops)  # MEM-M8
         own_build_counts_m9(oc, comp.checker.info, comp.drops)  # MEM-M9
     if opts.lower:
         comp.library = opts.library
+        comp.entry_symbol = opts.entry_symbol
         compile_lower(comp)
     return comp
 
@@ -5527,7 +5531,7 @@ def own_build_drops(oc: OwnershipChecker, info: TypeInfo, drops: DropInfo, uses_
                 # else: DK_JUMP, DK_ELSE, DK_UNWIND, DK_RAISE - not wired yet (see above).
         i += 1
 
-def own_build_swaps(oc: OwnershipChecker, ast: Ast, info: TypeInfo, root: int, drops: DropInfo) -> None:
+def own_build_swaps(oc: OwnershipChecker, ast: Ast, info: TypeInfo, root: int, drops: DropInfo, uses_ffi_packing: bool) -> None:
     """ONO-0504 (M6, MEMORY.md 5.1/5.4): marks every `o.f = v` / `xs[i] = v` statement
     whose target's static type is CL_UNIQUE, so the lowerer emits `swap_attr` /
     `list_swap` instead of a plain `set_attr` / `list_set` there and destroys the value
@@ -5536,18 +5540,20 @@ def own_build_swaps(oc: OwnershipChecker, ast: Ast, info: TypeInfo, root: int, d
     `own_build_drops` this is not flow-sensitive and does not read `oc`'s drop table: a
     store's target type alone decides it, the same at every occurrence of that
     statement, so one AST walk over the whole program (the module body, then every
-    function body) is enough. Dict stores are not covered (dicts are counted in M10,
+    function body) is enough. The walk also recovers the reference element type
+    of empty list displays from their assignment or return context.
+    Dict stores are not covered (dicts are counted in M10,
     MEMORY.md step 8); a property setter or an `__setitem__` overload never reaches a
     real `set_attr` / `list_set` (MirLowerer.lower_store_attr / lower_store_item handle
     those first and return before checking `drops.is_swap`), so marking their target
     node here is harmless even though it is never consulted."""
-    own_walk_swaps(oc, ast, info, 0, root, drops)
+    own_walk_swaps(oc, ast, info, 0, root, drops, uses_ffi_packing)
     fi: int = 1
     while fi < len(info.fn_name):
-        own_walk_swaps(oc, ast, info, fi, info.fn_node[fi], drops)
+        own_walk_swaps(oc, ast, info, fi, info.fn_node[fi], drops, uses_ffi_packing)
         fi += 1
 
-def own_walk_swaps(oc: OwnershipChecker, ast: Ast, info: TypeInfo, fi: int, owner: int, drops: DropInfo) -> None:
+def own_walk_swaps(oc: OwnershipChecker, ast: Ast, info: TypeInfo, fi: int, owner: int, drops: DropInfo, uses_ffi_packing: bool) -> None:
     """Recurses into every nested statement block of `owner`, as `names_in_block` does,
     but does not look inside a nested `def` / `class` (own_build_swaps visits each
     function's own body separately). `fi` (0 = module level) is `owner`'s own function,
@@ -5555,21 +5561,31 @@ def own_walk_swaps(oc: OwnershipChecker, ast: Ast, info: TypeInfo, fi: int, owne
     k: int = 0
     while k < ast.nodes[owner].n2:
         stmt: int = ast.kid2(owner, k)
-        own_mark_swap_stmt(oc, ast, info, fi, stmt, drops)
+        own_mark_swap_stmt(oc, ast, info, fi, stmt, drops, uses_ffi_packing)
         kind: int = ast.nodes[stmt].kind
         if kind != N_FUNCDEF and kind != N_CLASSDEF:
             subs: list[int] = oc.sub_blocks(ast, stmt)
             for sub in subs:
-                own_walk_swaps(oc, ast, info, fi, sub, drops)
+                own_walk_swaps(oc, ast, info, fi, sub, drops, uses_ffi_packing)
         k += 1
 
-def own_mark_swap_stmt(oc: OwnershipChecker, ast: Ast, info: TypeInfo, fi: int, stmt: int, drops: DropInfo) -> None:
+def own_mark_swap_stmt(oc: OwnershipChecker, ast: Ast, info: TypeInfo, fi: int, stmt: int, drops: DropInfo, uses_ffi_packing: bool) -> None:
     """ONO-0504 (M6): the type checker's `assign_to` never sets `node_type` of an
     assignment's own target node (N_ATTR / N_SUBSCRIPT) - only of the fields and
     elements it reads as ordinary expressions - so the target's type is found the same
     way `TypeChecker.slot_type` does: the base's type (`node_type` of its own child,
     which IS an ordinary expression), then `find_field` / `elem`."""
-    if ast.nodes[stmt].kind != N_ASSIGN:
+    kind: int = ast.nodes[stmt].kind
+    if kind != N_ASSIGN:
+        if fi >= len(oc.rt_fn) or oc.rt_fn[fi] == 0:
+            if kind == N_RETURN and fi > 0:
+                own_mark_empty_unique_list(oc, info, ast, ast.nodes[stmt].a, info.fn_ret[fi], drops, uses_ffi_packing)
+            elif kind == N_ANNASSIGN:
+                target_name: int = ast.nodes[stmt].a
+                if ast.nodes[target_name].kind == N_NAME:
+                    slot: int = info.find_var(fi, ast.nodes[target_name].text)
+                    if slot >= 0:
+                        own_mark_empty_unique_list(oc, info, ast, ast.nodes[stmt].b, info.var_type[slot], drops, uses_ffi_packing)
         return
     target: int = ast.nodes[stmt].a
     tk: int = ast.nodes[target].kind
@@ -5604,9 +5620,29 @@ def own_mark_list_value(info: TypeInfo, ast: Ast, value: int, slot_t: int, drops
     slot's own type, already resolved by the time the ownership check runs, is not."""
     if value < 0 or ast.nodes[value].kind != N_LIST:
         return
-    if info.kind(slot_t) != TK_LIST:
+    if info.kind(slot_t) != TK_LIST or info.is_array(slot_t):
         return
     if mir_type_is_ref_own(info, info.elem(slot_t)):
+        drops.add_markrefs(value)
+
+
+def own_mark_empty_unique_list(oc: OwnershipChecker, info: TypeInfo, ast: Ast, value: int, t: int, drops: DropInfo, uses_ffi_packing: bool) -> None:
+    """Recover the missing element type of an empty display with unique children.
+
+    Shared child references are handled by the counted-store protocol. A manually
+    managed or FFI-cached child can still be referenced after the list is destroyed.
+    """
+    if value < 0 or ast.nodes[value].kind != N_LIST or ast.nodes[value].n1 != 0:
+        return
+    if info.kind(t) != TK_LIST or info.is_array(t):
+        return
+    child: int = info.elem(t)
+    if not mir_type_is_ref_own(info, child) or oc.type_class(info, child) != CL_UNIQUE:
+        return
+    if uses_ffi_packing and own_is_ffi_packed(info, child):
+        return
+    seen: list[int] = []
+    if not oc.drop_observable(info, child, seen, False):
         drops.add_markrefs(value)
 
 def mir_type_is_ref_own(info: TypeInfo, t: int) -> bool:
@@ -5681,6 +5717,9 @@ def own_build_counts_m9(oc: OwnershipChecker, info: TypeInfo, drops: DropInfo) -
         drops.m8_types.append(T_STR)
     if not drops.counted_type(T_BYTES):
         drops.m8_types.append(T_BYTES)
+    for t in range(len(info.t_kind)):
+        if mir_managed_dict(info, t):
+            drops.m8_types.append(t)
     row: int = 0
     while row < len(oc.bind_fn):
         # ONO-0504 (MEM-M9 bind-table root cause): `oc.bind_type[row]` is `slot_ty`,
@@ -5701,7 +5740,7 @@ def own_build_counts_m9(oc: OwnershipChecker, info: TypeInfo, drops: DropInfo) -
         bt: int = 0
         if slot >= 0 and slot < info.fn_var_count[fi]:
             bt = info.var_type[info.fn_var_start[fi] + slot]
-        if (bt == T_STR or bt == T_BYTES) and not own_is_hoisted_temp(oc.bind_name[row]):
+        if (bt == T_STR or bt == T_BYTES or mir_managed_dict(info, bt)) and not own_is_hoisted_temp(oc.bind_name[row]):
             is_param: bool = fi > 0 and slot < info.fn_param_count[fi]
             if fi >= len(oc.rt_fn) or oc.rt_fn[fi] == 0:  # rt code counts by hand (5.3)
                 if not drops.is_counted(fi, oc.bind_name[row]):

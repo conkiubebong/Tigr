@@ -70,6 +70,18 @@ clip + transform, animation (springs/timelines/CSS easing), per-corner rounded
 rects, strokes, lines/paths, circles/arcs/ellipses, images (`UiImages` +
 `paint_image`), first-class gradients + shadows, DSS theming, TTF text layout/
 measure/wrap/ellipsis/IME, and `views/` (table/list/tree, virtualized, sticky
+
+**Named example worth memorizing — the egui `Area::new(...).order(Order::Foreground).fixed_pos(...)`
+equivalent already exists**: `Ui.begin_overlay()` (a convenience wrapper) and the
+lower-level `Ui.begin_layer(key, owner)`/`end_layer()` with `DUI_LAYER_OVERLAY`
+(the topmost level — core/context.tg's own doc comment calls it "application
+painting on top of everything"). Confirmed in this project (2026-12-12): three
+separate agents, not knowing this existed, each hand-rolled a local
+"full-screen clip push/pop" hack to fake an overlay escaping its own
+scroll/popover clip region — duplicated effort fixing the exact problem
+`begin_overlay`/`begin_layer(DUI_LAYER_OVERLAY, ...)` already solves. Before
+reinventing any clip/z-order workaround, grep `core/context.tg` for
+`begin_layer`/`begin_overlay`/`DUI_LAYER_` first.
 headers, sorting) + `containers/` (grid/splitter/dock/flow/form/frame/tabs/
 status_bar/…) + `inputs/` (line_edit/text_area/spin/date/pin/tag w/ undo+clipboard).
 
