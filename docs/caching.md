@@ -1,0 +1,57 @@
+# MIR cache
+
+`daomai run` and `daomai build` recompile a program's whole front end
+(lexing, parsing, type checking, MIR lowering) on every invocation, even
+when nothing changed since the last one. For a short script that cost is
+negligible; for a large one (the compiler's own front end,
+`compiler/pipeline/pipeline_v2.tg`, about 25,500 lines, takes roughly
+1.9-2.0 seconds every time) it is paid again and again for no reason.
+`compiler/native/mir_cache.tg` adds a transparent on-disk cache of the result of that
+front end - the lowered MIR text (`compiler/pipeline/pipeline_v2.tg`'s
+`Mir.instrs`, the `compiler/MIR.md` on-disk form) - so a second `run`/`build`
+of an unchanged program skips straight to interpretation or native code
+generation.
+
+## Storage
+
+A `__tgcache__/` folder next to the entry source file (already in
+`.gitignore`), one `<key>.mir` file per way of compiling a program there. A
+later compile of the same kind overwrites it.
+
+## Key and validation
+
+The key covers what is known before the front end runs: a digest of the whole
+compiler executable (as `--incremental` uses), the working directory, the
+source path, the `--path` folders in order, and the mode (`run`, or `build`
+with target, library and strict).
+
+The entry records what the front end depended on, as observed by the module
+loader:
+
+- a digest of every source file it read, run-time support files included;
+- every path it looked for and did not find. A file that appears there later
+  could shadow the module chosen before, so it invalidates the entry.
+
+The entry is used only while all of these still hold. Editing a sibling module,
+adding a module that takes precedence, or reordering `--path` recompiles.
+
+## When the cache is not used
+
+- `--no-cache`.
+- The compiler was started by a bare name found through `PATH` (its own file
+  cannot be identified).
+- `--own-notes`, `--explain-shared`, `--rt-report`, `--emit-drops`.
+- UEFI builds, whose entry check needs the type information.
+- `run --native`, `graph` and `--target wasm32`.
+
+A back-end error after a cache hit runs the front end again to report the line.
+
+## Safety and limits
+
+- Each entry has a checksum, verified on the bytes before they are decoded. A
+  damaged entry is a miss.
+- Entries are published by an atomic rename. An unwritable cache folder is
+  skipped. A write that fails for another reason, such as a full disk, still
+  stops the compiler, as any failed file write does.
+- Every invocation reads and digests the compiler executable, which adds under
+  0.1 s to a very small program.
