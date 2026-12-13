@@ -72,6 +72,15 @@ class WinFfi:
     l_map: int
     l_protect: int
     l_unmap: int
+    # DAOMAIVM-PREREQ-2: True when mem.atomic_load / atomic_store / atomic_add /
+    # atomic_cas / fence is called: the five leaf routines (real LOCK XADD / LOCK
+    # CMPXCHG / MFENCE) are emitted.
+    uses_atomic: bool
+    l_atomic_load: int
+    l_atomic_store: int
+    l_atomic_add: int
+    l_atomic_cas: int
+    l_fence: int
 
     def __init__(self) -> None:
         self.ext_names = []
@@ -97,6 +106,12 @@ class WinFfi:
         self.l_map = 0
         self.l_protect = 0
         self.l_unmap = 0
+        self.uses_atomic = False
+        self.l_atomic_load = 0
+        self.l_atomic_store = 0
+        self.l_atomic_add = 0
+        self.l_atomic_cas = 0
+        self.l_fence = 0
 
 # ------------------------------------------------------------ text helpers
 
@@ -344,6 +359,11 @@ def win_ffi_scan(f: WinFfi, strings: list[str], op: str, arg: str) -> None:
             f.uses_map = True
             win_ffi_note(strings, win_ffi_msg_unmap_neg())
             win_ffi_note(strings, win_ffi_msg_unmap_fail())
+        elif name == "mem.atomic_load" or name == "mem.atomic_store" or name == "mem.atomic_add" or name == "mem.atomic_cas":
+            f.uses_atomic = True
+            win_ffi_note(strings, win_ffi_msg_null(name))
+        elif name == "mem.fence":
+            f.uses_atomic = True
 
 # ----------------------------------------------------------------- imports
 
@@ -547,6 +567,12 @@ def win_ffi_declare(a: X64Asm, f: WinFfi) -> None:
         f.l_map = a.new_label()
         f.l_protect = a.new_label()
         f.l_unmap = a.new_label()
+    if f.uses_atomic:  # DAOMAIVM-PREREQ-2
+        f.l_atomic_load = a.new_label()
+        f.l_atomic_store = a.new_label()
+        f.l_atomic_add = a.new_label()
+        f.l_atomic_cas = a.new_label()
+        f.l_fence = a.new_label()
     j: int = 0
     while j < len(f.bulk_names):
         f.bulk_labels.append(a.new_label())
@@ -753,6 +779,74 @@ def win_ffi_emit_map(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rva
     a.bind(u_done)
     a.mov_ri(X64_RAX, 0)
     win_rt_leave(a)
+
+# --- DAOMAIVM-PREREQ-2: atomics (compiler/MIR.md, "Added by DAOMAIVM-PREREQ-2") ---
+#
+# Real x86-64 atomic instructions (LOCK XADD / LOCK CMPXCHG / MFENCE), one leaf
+# routine each, callable from either back-end code generator exactly like mem.map /
+# mem.protect / mem.unmap above: no OS call, so none needs win_rt_enter / win_rt_leave
+# or any saved register. Every address is a plain `int`, as the rest of `mem` already
+# represents one (docs/ffi.md); the value is always one 64-bit word, matching
+# mem.read_u64 / mem.write_u64. `fence` is a full (mfence) barrier: no weaker
+# Acquire/Release variant is offered, since there is no real multi-threading yet to
+# make the distinction matter (compiler/native/x64_regalloc.tg's note on r15).
+
+def win_ffi_emit_atomic(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int]) -> None:
+    # mem_atomic_load(rcx = address) -> the 64-bit value there. An aligned 8-byte
+    # load is already atomic on x86-64; this is a plain load.
+    l_ok: int = a.new_label()
+    a.bind(f.l_atomic_load)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_NE, l_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null("mem.atomic_load")))
+    a.bind(l_ok)
+    a.load(X64_RAX, X64_RCX, 0)
+    a.ret()
+
+    # mem_atomic_store(rcx = address, rdx = value) -> None. An aligned 8-byte store
+    # is already atomic on x86-64; this is a plain store.
+    s_ok: int = a.new_label()
+    a.bind(f.l_atomic_store)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_NE, s_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null("mem.atomic_store")))
+    a.bind(s_ok)
+    a.store(X64_RCX, 0, X64_RDX)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # mem_atomic_add(rcx = address, rdx = delta) -> the value before the add
+    # (`fetch_add`, `lock xadd`).
+    ad_ok: int = a.new_label()
+    a.bind(f.l_atomic_add)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_NE, ad_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null("mem.atomic_add")))
+    a.bind(ad_ok)
+    a.lock_xadd(X64_RCX, 0, X64_RDX)
+    a.mov_rr(X64_RAX, X64_RDX)
+    a.ret()
+
+    # mem_atomic_cas(rcx = address, rdx = expected, r8 = new) -> the value found at
+    # address (`lock cmpxchg`). The swap happened iff the result equals `expected`;
+    # either way the value returned is what the memory held at the comparison.
+    c_ok: int = a.new_label()
+    a.bind(f.l_atomic_cas)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_NE, c_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null("mem.atomic_cas")))
+    a.bind(c_ok)
+    a.mov_rr(X64_RAX, X64_RDX)
+    a.lock_cmpxchg(X64_RCX, 0, X64_R8)
+    a.ret()
+
+    # mem_fence() -> None: a full memory barrier (`mfence`).
+    a.bind(f.l_fence)
+    a.mfence()
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+# --- end DAOMAIVM-PREREQ-2 ---
 
 def win_ffi_emit_copy_fill(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int]) -> None:
     """mem.copy and mem.fill: pure x64, no OS call (shared with the POSIX back ends, linux_mem.tg)."""
@@ -965,6 +1059,8 @@ def win_ffi_emit(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: l
         win_ffi_emit_mem(a, e, f, strings, rvas)
     if f.uses_map:
         win_ffi_emit_map(a, e, f, strings, rvas)
+    if f.uses_atomic:  # DAOMAIVM-PREREQ-2
+        win_ffi_emit_atomic(a, e, f, strings, rvas)
     j: int = 0
     while j < len(f.bulk_names):
         win_ffi_emit_bulk(a, e, f, strings, rvas, j)

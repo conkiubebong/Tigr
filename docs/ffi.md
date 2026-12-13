@@ -342,6 +342,11 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.map(n, prot)` | `int` | the address of a new block of `n` zero bytes mapped with page permission `prot` |
 | `mem.protect(addr, n, prot)` | | changes the page permission of a block of `mem.map` |
 | `mem.unmap(addr, n)` | | releases a block of `mem.map`; `mem.unmap(0, n)` does nothing |
+| `mem.atomic_load(addr)` | `int` | the 64-bit value at `addr` |
+| `mem.atomic_store(addr, v)` | | stores `v` at `addr` |
+| `mem.atomic_add(addr, delta)` | `int` | adds `delta` to the 64-bit value at `addr`, atomically; returns the value from before the add |
+| `mem.atomic_cas(addr, expected, new)` | `int` | atomically stores `new` at `addr` iff it held `expected`; always returns the value found there (compare it to `expected` to know whether the swap happened) |
+| `mem.fence()` | | a full memory barrier |
 
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,
@@ -426,6 +431,32 @@ What is checked, and what is not:
   what is not" above): the process ends with the platform's own report, not a Tigr trap.
 * Native builds only, like the rest of `mem`; `daomai build --lib` and `tigr run` reject it the
   same way as `mem.alloc`.
+
+`mem.atomic_load(addr)`, `mem.atomic_store(addr, v)`, `mem.atomic_add(addr, delta)`,
+`mem.atomic_cas(addr, expected, new)`, `mem.fence()` (DAOMAIVM-PREREQ-2, Windows x64 native
+builds only):
+
+* Real x86-64 atomic instructions on the Windows native back end: `atomic_load` / `atomic_store`
+  are a plain 64-bit load/store (already atomic for an aligned address on x86-64), `atomic_add`
+  is `lock xadd` (`fetch_add`: the result is the value from *before* the add), `atomic_cas` is
+  `lock cmpxchg` (the result is always the value found at `addr`; the exchange happened iff it
+  equals `expected`), and `fence` is `mfence`, a full barrier. There is no weaker
+  Acquire/Release/Relaxed variant: with no real native threads yet (`compiler/native/
+  x64_regalloc.tg`'s note on the reserved register `r15`, tracked by
+  `docs/development/design/daomaivm-prerequisites-scoping-2026-12-13.md` item 2), the ordering
+  distinction has no observable effect, so only the strongest form is offered.
+* `addr` is a plain `int`, exactly as the rest of `mem` represents one; a null `addr` traps
+  (`mem.atomic_load: null address`, and likewise for the other three). The value at `addr` is
+  always one 64-bit word (as `mem.read_u64` / `mem.write_u64`); there is no narrower width.
+* These five give a native program the primitives to prove single-threaded correctness of a
+  lock-free algorithm (a CAS retry loop, an increment that must not be lost to a compiler
+  reordering) before any scheduler exists to run it concurrently. They do not by themselves make
+  a program thread-safe: Tigr's native back end has no OS threads yet (item 3 of the scoping
+  document above), so nothing today actually races on these addresses.
+* Native builds only, like the rest of `mem`. Not yet implemented on the Linux or macOS native
+  back ends (only Windows x64's codegen lowers these five to real instructions at this time); a
+  program that calls one while targeting a back end without it fails to compile rather than
+  silently miscompiling.
 
 `mem.address_of(buf)`:
 
