@@ -348,6 +348,8 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.atomic_add(addr, delta)` | `int` | adds `delta` to the 64-bit value at `addr`, atomically; returns the value from before the add |
 | `mem.atomic_cas(addr, expected, new)` | `int` | atomically stores `new` at `addr` iff it held `expected`; always returns the value found there (compare it to `expected` to know whether the swap happened) |
 | `mem.fence()` | | a full memory barrier |
+| `mem.thread_create(entry, arg)` | `int` | starts a new OS thread running `entry(arg)`; returns its handle |
+| `mem.thread_join(handle)` | | waits for a thread of `mem.thread_create` to finish, then closes its handle |
 
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,
@@ -458,15 +460,45 @@ builds only):
 * `addr` is a plain `int`, exactly as the rest of `mem` represents one; a null `addr` traps
   (`mem.atomic_load: null address`, and likewise for the other three). The value at `addr` is
   always one 64-bit word (as `mem.read_u64` / `mem.write_u64`); there is no narrower width.
-* These five give a native program the primitives to prove single-threaded correctness of a
-  lock-free algorithm (a CAS retry loop, an increment that must not be lost to a compiler
-  reordering) before any scheduler exists to run it concurrently. They do not by themselves make
-  a program thread-safe: Tigr's native back end has no OS threads yet (item 3 of the scoping
-  document above), so nothing today actually races on these addresses.
+* These five give a native program the primitives to prove the correctness of a lock-free
+  algorithm (a CAS retry loop, an increment that must not be lost to a compiler reordering), and
+  since `mem.thread_create`/`mem.thread_join` below, real concurrent code can and does race on
+  these addresses.
 * Native builds only, like the rest of `mem`. Not yet implemented on the Linux or macOS native
   back ends (only Windows x64's codegen lowers these five to real instructions at this time); a
   program that calls one while targeting a back end without it fails to compile rather than
   silently miscompiling.
+
+`mem.thread_create(entry, arg)`, `mem.thread_join(handle)` (DAOMAIVM-PREREQ-3, Windows x64
+native builds only):
+
+* Real OS threads: `mem.thread_create` is `CreateThread`, `mem.thread_join` is
+  `WaitForSingleObject` (waiting forever) followed by `CloseHandle`. This is the third DaoMaiVM
+  JIT prerequisite (`docs/development/design/daomaivm-prerequisites-scoping-2026-12-13.md` item
+  3); it depends on item 2 (the atomics just above) because a thread scheduler without atomics is
+  not safe.
+* `entry` is the address of a top-level function decorated `@callback("C")` and taken with
+  `callback_address(entry)` (ONO-0422) — the same mechanism already used to pass a Tigr function
+  to `qsort` or `EnumWindows` as a C callback. Its signature must take one `int` and return one
+  `int` (the low 32 bits become the new thread's exit code, which `mem.thread_join` does not
+  report); the new thread calls it with `arg` and runs until it returns. A null `entry` traps
+  (`mem.thread_create: null address`); a `CreateThread` failure traps (`mem.thread_create:
+  CreateThread failed`).
+* `mem.thread_create` returns the new thread's handle. `mem.thread_join(handle)` blocks until
+  that thread's `entry` function returns, then closes the handle; a null `handle` traps
+  (`mem.thread_join: null address`). There is no `mem.thread_detach`: every handle
+  `mem.thread_create` returns must reach exactly one `mem.thread_join`, or it leaks like any
+  unclosed Win32 handle.
+* **What is and is not thread-safe.** `mem.atomic_*` on a raw address is safe to share between
+  threads created this way; that is what it is for. Ordinary Tigr values (lists, dicts, classes,
+  strings) are not: their reference counts are plain increments/decrements (ONO-0495's `WinGc`),
+  not atomic, so two threads retaining or releasing the same object race exactly like two threads
+  incrementing a plain `int` with `+=` instead of `mem.atomic_add`. Pass raw `mem` addresses
+  between threads, not shared Tigr objects, until a thread-safe GC exists.
+* Native builds only; Windows x64 only. No Linux or macOS native precedent exists yet for OS
+  threads (unlike `mem.map`'s `mmap`/`VirtualAlloc` pair above), so this was not ported there;
+  a program that calls `mem.thread_create`/`mem.thread_join` on a back end without it fails to
+  compile rather than silently miscompiling.
 
 `mem.address_of(buf)`:
 

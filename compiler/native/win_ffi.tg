@@ -84,6 +84,12 @@ class WinFfi:
     l_atomic_add: int
     l_atomic_cas: int
     l_fence: int
+    # DAOMAIVM-PREREQ-3: True when mem.thread_create / mem.thread_join is called:
+    # CreateThread/WaitForSingleObject/CloseHandle (Windows x64 only; no Linux/macOS
+    # native precedent exists yet for OS threads, unlike mem.map's).
+    uses_thread: bool
+    l_thread_create: int
+    l_thread_join: int
 
     def __init__(self) -> None:
         self.ext_names = []
@@ -117,6 +123,9 @@ class WinFfi:
         self.l_atomic_add = 0
         self.l_atomic_cas = 0
         self.l_fence = 0
+        self.uses_thread = False
+        self.l_thread_create = 0
+        self.l_thread_join = 0
 
 # ------------------------------------------------------------ text helpers
 
@@ -249,6 +258,12 @@ def win_ffi_msg_unmap_neg() -> str:
 def win_ffi_msg_unmap_fail() -> str:
     return "trap: mem.unmap: the address is not a live block of mem.map\n"
 
+# DAOMAIVM-PREREQ-3: mem.thread_create / mem.thread_join (real CreateThread /
+# WaitForSingleObject / CloseHandle on Windows x64).
+
+def win_ffi_msg_thread_create_fail() -> str:
+    return "trap: mem.thread_create: CreateThread failed\n"
+
 def win_ffi_prot_table_bytes() -> list[int]:
     """Index: a 1(R)/2(W)/4(X) bitmask. Value: the Windows PAGE_* protection
     constant for that combination (Windows has no write-only page state, so
@@ -369,6 +384,13 @@ def win_ffi_scan(f: WinFfi, strings: list[str], op: str, arg: str) -> None:
             win_ffi_note(strings, win_ffi_msg_null(name))
         elif name == "mem.fence":
             f.uses_atomic = True
+        elif name == "mem.thread_create":  # DAOMAIVM-PREREQ-3
+            f.uses_thread = True
+            win_ffi_note(strings, win_ffi_msg_null(name))
+            win_ffi_note(strings, win_ffi_msg_thread_create_fail())
+        elif name == "mem.thread_join":
+            f.uses_thread = True
+            win_ffi_note(strings, win_ffi_msg_null(name))
         elif name == "mem.diff_row_u8":
             f.uses_difference = True
             f.uses_rt = True
@@ -581,6 +603,9 @@ def win_ffi_declare(a: X64Asm, f: WinFfi) -> None:
         f.l_atomic_add = a.new_label()
         f.l_atomic_cas = a.new_label()
         f.l_fence = a.new_label()
+    if f.uses_thread:  # DAOMAIVM-PREREQ-3
+        f.l_thread_create = a.new_label()
+        f.l_thread_join = a.new_label()
     if f.uses_difference:
         f.l_difference = a.new_label()
     j: int = 0
@@ -858,6 +883,69 @@ def win_ffi_emit_atomic(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], 
 
 # --- end DAOMAIVM-PREREQ-2 ---
 
+# --- DAOMAIVM-PREREQ-3: native OS threads (mem.thread_create / mem.thread_join) ---
+#
+# Real Win32 threads (CreateThread / WaitForSingleObject / CloseHandle), the third
+# DaoMaiVM JIT prerequisite from docs/development/design/
+# daomaivm-prerequisites-scoping-2026-12-13.md item 3. `entry` is the address of a
+# Tigr function decorated `@callback("C")` and taken with `callback_address` (ONO-0422,
+# the same mechanism an EnumWindows procedure or a qsort comparator already uses): the
+# callback thunk already matches the x86-64 convention a new OS thread's start routine
+# needs (one argument, one word result), so no new entry-point representation was
+# invented. `mem.thread_join` waits forever and then closes the handle; there is no
+# `mem.thread_detach` (out of scope here; a detached thread's handle would otherwise
+# leak, and nothing else in this file ever discards a handle without closing it). Shared
+# mutable state between the two threads must go through mem.atomic_* (DAOMAIVM-PREREQ-2)
+# on a raw address: ordinary Tigr objects (lists, classes, dicts) use non-atomic
+# reference counts (ONO-0495, WinGc) and are not safe to share across threads created
+# this way.
+
+def win_ffi_emit_thread(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int]) -> None:
+    # mem_thread_create(rcx = entry, rdx = arg) -> a new thread's handle, running
+    # `entry(arg)` with the default stack size and no creation flags.
+    tc_ok: int = a.new_label()
+    tc_created: int = a.new_label()
+    a.bind(f.l_thread_create)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.alu_rr(X64_TEST, X64_RBX, X64_RBX)
+    a.jcc(X64_CC_NE, tc_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null("mem.thread_create")))
+    a.bind(tc_ok)
+    a.mov_ri(X64_RCX, 0)  # lpThreadAttributes = NULL
+    a.mov_ri(X64_RDX, 0)  # dwStackSize = 0 (default)
+    a.mov_rr(X64_R8, X64_RBX)  # lpStartAddress
+    a.mov_rr(X64_R9, X64_R12)  # lpParameter
+    a.store_imm(X64_RSP, 32, 0)  # dwCreationFlags = 0 (run immediately)
+    a.store_imm(X64_RSP, 40, 0)  # lpThreadId = NULL (not needed)
+    a.call_rip(e.iat_create_thread)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, tc_created)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_thread_create_fail()))
+    a.bind(tc_created)
+    win_rt_leave(a)
+
+    # mem_thread_join(rcx = handle of mem.thread_create) -> None: waits for the
+    # thread to finish, then closes the handle.
+    tj_ok: int = a.new_label()
+    a.bind(f.l_thread_join)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.alu_rr(X64_TEST, X64_RBX, X64_RBX)
+    a.jcc(X64_CC_NE, tj_ok)
+    win_rt_fail_with(a, e, win_ffi_msg_rva(strings, rvas, win_ffi_msg_null("mem.thread_join")))
+    a.bind(tj_ok)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_ri(X64_RDX, -1)  # INFINITE
+    a.call_rip(e.iat_thread_wait)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.call_rip(e.iat_close)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+# --- end DAOMAIVM-PREREQ-3 ---
+
 def win_ffi_emit_copy_fill(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: list[int]) -> None:
     """mem.copy and mem.fill: pure x64, no OS call (shared with the POSIX back ends, linux_mem.tg)."""
     # mem_copy(rcx = destination, rdx = source, r8 = byte count). Returns
@@ -1071,6 +1159,8 @@ def win_ffi_emit(a: X64Asm, e: TargetEnv, f: WinFfi, strings: list[str], rvas: l
         win_ffi_emit_map(a, e, f, strings, rvas)
     if f.uses_atomic:  # DAOMAIVM-PREREQ-2
         win_ffi_emit_atomic(a, e, f, strings, rvas)
+    if f.uses_thread:  # DAOMAIVM-PREREQ-3
+        win_ffi_emit_thread(a, e, f, strings, rvas)
     if f.uses_difference:
         x64_emit_byte_difference(a, f.l_difference)
     j: int = 0
