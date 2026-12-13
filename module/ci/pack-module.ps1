@@ -13,10 +13,10 @@
 param([string]$Repo = '.', [string]$Rev = 'HEAD', [string]$Out = '', [string]$Tag = '', [switch]$CheckOnly, [string]$Git = 'git')
 
 $ErrorActionPreference = 'Stop'
-# Root-level docs (README.md, MODULE_MAP.md, LICENSE*) are for GitHub only and must NOT go
-# into the ZIP: when multiple modules are installed they all extract to the same modules/ folder
-# and identical root filenames overwrite each other. Each module keeps its LICENSE and
-# MODULE_MAP.md *inside* the import subfolder (e.g. tigr_example/LICENSE).
+# README.md and any root LICENSE* stay in the ZIP: daomai v0.2.4 rejects an archive without them
+# at its root. Each module installs into its own modules/<name>/ folder, so root files of different
+# modules do not collide. Only a root MODULE_MAP.md is left out; the layout keeps MODULE_MAP.md and
+# LICENSE inside the import subfolder (e.g. tigr_example/LICENSE).
 $Skip = '^(tests/|planning/|work/)|^(update\.json|\.gitignore|\.gitattributes|MODULE_MAP\.md)$|^\.github/'
 $Utf8 = New-Object Text.UTF8Encoding $false
 
@@ -83,11 +83,10 @@ if (-not ($tracked | Where-Object { $_ -like 'tests/*' -and $_ -notlike '*.gitke
 if ($tracked -notcontains 'update.json') { Fail 'update.json is not committed' }
 $update = Get-GitText @('show', "${Rev}:update.json") | ConvertFrom-Json
 if ($update.name -ne $name) { Fail "update.json name is '$($update.name)', the repository is '$name'" }
-$primaryImport = @($update.imports)[0]
 foreach ($import in @($update.imports)) {
-    # Accept: <import>.tg at root, <import>/__init__.tg, or <primary>/<import>.tg (new multi-import layout)
-    if ($files -notcontains "$import.tg" -and $files -notcontains "$import/__init__.tg" -and $files -notcontains "$primaryImport/$import.tg") {
-        Fail "import '$import' has neither $import.tg nor $import/__init__.tg nor $primaryImport/$import.tg"
+    # Same entry points daomai install accepts: <import>.tg at root or <import>/__init__.tg.
+    if ($files -notcontains "$import.tg" -and $files -notcontains "$import/__init__.tg") {
+        Fail "import '$import' has neither $import.tg nor $import/__init__.tg (daomai install does not accept <primary>/$import.tg)"
     }
 }
 if (@($update.imports).Count -eq 0) { Fail 'update.json has no imports' }

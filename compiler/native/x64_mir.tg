@@ -48,7 +48,7 @@ from ssa_ir import SSA_INSTOF
 from ssa_ir import SSA_WSHIFT, SSA_RLOAD, SSA_RSTORE, SSA_STACKOP, SSA_FBITS, SSA_FWORD
 from ssa_ir import SSA_FADD, SSA_FSUB, SSA_FMUL, SSA_FDIV, SSA_FCMP, SSA_ITOF, SSA_FCALL, SSA_T_F64
 # --- end ONO-0441 ---
-from ssa_ir import SSA_MULHI, SSA_BOUNDCHK, SSA_LOADX, SSA_STOREX, SSA_IDXFIX  # ONO-0441 (opt)
+from ssa_ir import SSA_MULHI, SSA_BOUNDCHK, SSA_LOADX, SSA_STOREX, SSA_IDXFIX, SSA_DEPTH_CHECK  # ONO-0441 (opt)
 
 XM_ENTRY: int = 1       # pool: pairs (register, parameter index): the incoming arguments
 XM_MOVI: int = 2        # d = imm (a constant that does not fit 32 bits)
@@ -110,9 +110,10 @@ XM_MEM_ACCESS: int = 51
 # --- ONO-0441 (opt): machine instructions of the optimisation passes (numbers from 80) ---
 XM_MULHI: int = 80      # d = high 64 bits of a * b (signed); destroys rax, rdx
 XM_BOUNDCHK: int = 81   # trap ("index out of range") unless 0 <= a < b, one unsigned compare
-XM_LOADX: int = 82      # d = [a + 8 * b]
-XM_STOREX: int = 83     # [a + 8 * b] = c; t = temporary
+XM_LOADX: int = 82      # d = [a + 8 * b + imm]
+XM_STOREX: int = 83     # [a + 8 * b + imm] = c; t = temporary
 XM_IDXFIX: int = 84     # d = a when a >= 0, else a + b
+XM_DEPTH_CHECK: int = 85 # trap if another logical frame would reach the depth limit
 # aux = 1 on XM_ADD / XM_SUB / XM_IMUL / XM_NEG / XM_SHL: no overflow test (proven by ssa_range.tg)
 # --- end ONO-0441 (opt) ---
 
@@ -325,6 +326,23 @@ def xm_opnd(m: XmFn, s: XmSel, f: SsaFn, v: int) -> int:
         # ONO-0441: cannot happen (ssa_build.tg turns a float into its bits first).
         m.error = "an f64 value where a word is expected"
     return xm_vreg(m, s, v)
+
+def xm_index_disp(f: SsaFn, v: int) -> int:
+    """The byte displacement for a nontrapping index adjustment, or zero."""
+    op: int = f.op[v]
+    if (op != SSA_ADD and op != SSA_SUB) or f.aux[v] != 1:
+        return 0
+    at: int = f.arg_at[v]
+    base: int = f.pool[at]
+    step: int = f.pool[at + 1]
+    if f.op[base] == SSA_CONST or f.op[base] == SSA_UNDEF or f.op[step] != SSA_CONST:
+        return 0
+    offset: int = f.imm[step]
+    if offset < -268435455 or offset > 268435455:
+        return 0
+    if op == SSA_SUB:
+        return -8 * offset
+    return 8 * offset
 
 # --- ONO-0441: floats ---
 def xm_fopnd(m: XmFn, s: XmSel, f: SsaFn, v: int) -> int:
@@ -610,9 +628,11 @@ def xm_sel_ins(m: XmFn, s: XmSel, f: SsaFn, i: int, bi: int, so_kind: list[int])
         if s.fused[i] == 0:
             xm_sel_compare(m, s, f, i, XM_SETCC, xm_vreg(m, s, i))
     elif op == SSA_ADD or op == SSA_WADD64:
-        xm_sel_binary(m, s, f, i, XM_ADD, True)
+        if s.fused[i] == 0:
+            xm_sel_binary(m, s, f, i, XM_ADD, True)
     elif op == SSA_SUB:
-        xm_sel_binary(m, s, f, i, XM_SUB, False)
+        if s.fused[i] == 0:
+            xm_sel_binary(m, s, f, i, XM_SUB, False)
     elif op == SSA_MUL or op == SSA_WMUL64:
         xm_sel_binary(m, s, f, i, XM_IMUL, True)
     elif op == SSA_AND:
@@ -696,17 +716,28 @@ def xm_sel_opt(m: XmFn, s: XmSel, f: SsaFn, i: int) -> bool:
         xm_hint(m, x, X64_RAX)
     elif op == SSA_BOUNDCHK:
         xm_ins(m, XM_BOUNDCHK, -1, xm_opnd(m, s, f, f.pool[at]), xm_opnd(m, s, f, f.pool[at + 1]), -1, 0)
-    elif op == SSA_LOADX:
-        xm_ins(m, XM_LOADX, xm_indexed_result(m, s, i), xm_opnd(m, s, f, f.pool[at]), xm_opnd(m, s, f, f.pool[at + 1]), -1, 0)
-    elif op == SSA_STOREX:
-        sx: int = xm_ins(m, XM_STOREX, -1, xm_opnd(m, s, f, f.pool[at]), xm_opnd(m, s, f, f.pool[at + 1]), xm_opnd(m, s, f, f.pool[at + 2]), 0)
-        m.t[sx] = xm_new_vreg(m)
-        m.v_must[m.t[sx]] = 1
+    elif op == SSA_LOADX or op == SSA_STOREX:
+        base: int = xm_opnd(m, s, f, f.pool[at])
+        index: int = f.pool[at + 1]
+        disp: int = 0
+        if s.fused[index] != 0:
+            disp = xm_index_disp(f, index)
+            if disp != 0:
+                index = f.pool[f.arg_at[index]]
+        ix: int = xm_opnd(m, s, f, index)
+        if op == SSA_LOADX:
+            xm_ins(m, XM_LOADX, xm_indexed_result(m, s, i), base, ix, -1, disp)
+        else:
+            sx: int = xm_ins(m, XM_STOREX, -1, base, ix, xm_opnd(m, s, f, f.pool[at + 2]), disp)
+            m.t[sx] = xm_new_vreg(m)
+            m.v_must[m.t[sx]] = 1
     elif op == SSA_IDXFIX:
         fx: int = xm_opnd(m, s, f, f.pool[at])
         fd: int = xm_vreg(m, s, i)
         xm_ins(m, XM_IDXFIX, fd, fx, xm_opnd(m, s, f, f.pool[at + 1]), -1, 0)
         xm_like(m, fd, fx)
+    elif op == SSA_DEPTH_CHECK:
+        xm_ins(m, XM_DEPTH_CHECK, -1, -1, -1, -1, 0)
     else:
         return False
     return True
@@ -767,6 +798,13 @@ def xm_select(m: XmFn, f: SsaFn, so_kind: list[int]) -> None:
             cond: int = f.pool[f.arg_at[t]]
             if f.op[cond] >= SSA_EQ and f.op[cond] <= SSA_GE and s.uses[cond] == 1 and f.blk[cond] == b:
                 s.fused[cond] = 1
+        access: int = f.b_head[b]
+        while access >= 0:
+            if f.op[access] == SSA_LOADX or f.op[access] == SSA_STOREX:
+                index: int = f.pool[f.arg_at[access] + 1]
+                if s.uses[index] == 1 and xm_index_disp(f, index) != 0:
+                    s.fused[index] = 1
+            access = f.nxt[access]
         bi += 1
 
     bi = 0
@@ -914,6 +952,8 @@ def xm_op_name(op: int) -> str:
         return "storex"
     if op == XM_IDXFIX:
         return "idx_fix"
+    if op == XM_DEPTH_CHECK:
+        return "depth_check"
     # --- end ONO-0441 (opt) ---
     return "op" + str(op)
 
@@ -1001,6 +1041,8 @@ def xm_dump(m: XmFn, allocated: bool) -> None:
             if m.c[i] != XM_NONE:
                 text = text + ", " + xm_dump_opnd(m, m.c[i], allocated)
             if op == XM_MOVI or op == XM_LEASTR or op == XM_LEAFN or op == XM_GLOAD or op == XM_GSTORE or op == XM_LOAD or op == XM_STORE or op == XM_LOADB or op == XM_CALL or op == XM_INSTOF or (op >= XM_RLOAD and op <= XM_WSHIFT) or op == XM_FCMP or op == XM_FCALL:
+                text = text + " [" + str(m.imm[i]) + "]"
+            elif (op == XM_LOADX or op == XM_STOREX) and m.imm[i] != 0:
                 text = text + " [" + str(m.imm[i]) + "]"
             if m.arg_n[i] > 0:
                 text = text + " ("

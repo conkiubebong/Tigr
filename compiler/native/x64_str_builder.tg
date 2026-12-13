@@ -1,0 +1,246 @@
+# The portable loop optimizer collects pieces in a list. On x64, the same
+# private accumulator can hold UTF-8 bytes and receive formatted ints directly.
+
+from win_runtime import TargetEnv, WIN_STR_ASCII, WIN_TAG_STR
+from win_runtime import win_rt_enter, win_rt_leave, win_rt_fail_with, win_rt_format_int
+from win_memstats import win_mem_kind, WIN_MK_STR
+from win_x64 import X64Asm
+from win_x64 import X64_RAX, X64_RBX, X64_RCX, X64_RDX, X64_RBP, X64_RSI, X64_RDI
+from win_x64 import X64_R8, X64_R9, X64_R10, X64_R12, X64_R13, X64_R14
+from win_x64 import X64_ADD, X64_AND, X64_CMP, X64_SUB, X64_TEST
+from win_x64 import X64_I_OR, X64_CC_E, X64_CC_G, X64_CC_LE
+
+def _x64_str_builder_loop(lines: list[str], start: int, out: list[str]) -> int:
+    """Translate a complete MirLowerer.strbuild_loop template, or leave it intact."""
+    if start + 6 >= len(lines) or lines[start + 1] != "retain" or lines[start + 2] != "list_new 1":
+        return start
+    if lines[start + 3] != "mark_refs" or lines[start][0:5] != "load ":
+        return start
+    parts_store: str = lines[start + 4]
+    body_label: str = lines[start + 5]
+    if parts_store[0:18] != "store __str_parts_" or body_label[0:15] != "label strbuild_":
+        return start
+    parts_load: str = "load " + parts_store[6:len(parts_store)]
+    latch: str = "branch_true " + body_label[6:len(body_label)]
+    seed: str = lines[start]
+    pieces: list[str] = []
+    i: int = start + 6
+    while i + 3 < len(lines) and lines[i] == parts_load:
+        piece: str = lines[i + 1]
+        following: str = lines[i + 2]
+        op: str = "x64_strbuild_append_str"
+        i += 2
+        if (piece[0:5] == "load " or piece[0:7] == "iconst ") and following == "call str 1":
+            op = "x64_strbuild_append_int"
+            i += 1
+        elif piece[0:5] == "load " and piece != parts_load and following == "retain":
+            i += 1
+        elif piece[0:7] != "sconst ":
+            return start
+        if i + 1 >= len(lines) or lines[i] != "list_append" or lines[i + 1] != "pop":
+            return start
+        pieces.append(parts_load)
+        pieces.append(piece)
+        pieces.append(op)
+        pieces.append("pop")
+        i += 2
+    if len(pieces) == 0:
+        return start
+    tail_start: int = i
+    while i < len(lines) and lines[i] != latch:
+        line: str = lines[i]
+        if line == parts_load or line == parts_store:
+            return start
+        if line[0:5] != "load " and line[0:6] != "store " and line[0:7] != "iconst " and line[0:4] != "cmp_" and line != "iadd" and line != "isub":
+            return start
+        i += 1
+    if i + 7 >= len(lines) or lines[i + 1] != parts_load or lines[i + 2] != "str_concat_list":
+        return start
+    if lines[i + 3] != seed or lines[i + 4] != "release" or lines[i + 5] != "store " + seed[5:len(seed)]:
+        return start
+    if lines[i + 6] != parts_load or lines[i + 7] != "release":
+        return start
+    out.append(seed)
+    out.append("x64_strbuild_begin")
+    out.append(parts_store)
+    out.append(body_label)
+    for instruction in pieces:
+        out.append(instruction)
+    for instruction in lines[tail_start:i + 1]:
+        out.append(instruction)
+    out.append(parts_load)
+    out.append("x64_strbuild_finish")
+    out.append(seed)
+    out.append("release")
+    out.append(lines[i + 5])
+    return i + 8
+
+def x64_str_builder_rewrite(lines: list[str]) -> list[str]:
+    """Select byte builders for the x64 backend while retaining portable MIR."""
+    if "str_concat_list" not in lines:
+        return lines
+    # Native named calls resolve user functions and classes before built-ins.
+    for line in lines:
+        if line == "func_begin str" or line[0:15] == "func_begin str " or line == "class_def str" or line[0:14] == "class_def str ":
+            return lines
+    out: list[str] = []
+    i: int = 0
+    while i < len(lines):
+        next_line: int = _x64_str_builder_loop(lines, i, out)
+        if next_line == i:
+            out.append(lines[i])
+            i += 1
+        else:
+            i = next_line
+    return out
+
+def x64_str_builder_declare(a: X64Asm, e: TargetEnv, lines: list[str]) -> None:
+    """Assign helper labels only to images that have a byte builder."""
+    if "x64_strbuild_begin" in lines:
+        e.l_strbuild_begin = a.new_label()
+        e.l_strbuild_append_str = a.new_label()
+        e.l_strbuild_append_int = a.new_label()
+        e.l_strbuild_finish = a.new_label()
+
+# The descriptor holds [raw bytes, length, capacity, ASCII flag]. It is private
+# to one loop. Only the result of finish is a ref-counted string.
+def _x64_str_builder_reserve(a: X64Asm, e: TargetEnv, reserve: int) -> None:
+    """With rcx = builder and rdx = additional bytes, return the append address."""
+    grow: int = a.new_label()
+    overflow: int = a.new_label()
+    capacity_ready: int = a.new_label()
+    no_old_data: int = a.new_label()
+    a.bind(reserve)
+    a.load(X64_R8, X64_RCX, 8)
+    a.load(X64_R9, X64_RCX, 16)
+    a.leax(X64_R10, X64_R8, X64_RDX, 0, 0)
+    a.alu_rr(X64_CMP, X64_R10, X64_R9)
+    a.jcc(X64_CC_G, grow)
+    a.store(X64_RCX, 8, X64_R10)
+    a.load(X64_RAX, X64_RCX, 0)
+    a.alu_rr(X64_ADD, X64_RAX, X64_R8)
+    a.ret()
+
+    a.bind(grow)
+    # Cap growth below signed addition overflow, including allocator headers.
+    a.mov_ri(X64_RAX, 2305843009213693951)
+    a.alu_rr(X64_CMP, X64_R10, X64_RAX)
+    a.jcc(X64_CC_G, overflow)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_R8)
+    a.mov_rr(X64_R13, X64_R10)
+    a.store(X64_RBP, -56, X64_R9)
+    a.leax(X64_RCX, X64_R9, X64_R9, 0, 64)
+    a.alu_rr(X64_CMP, X64_RCX, X64_RAX)
+    a.cmov_rr(X64_CC_G, X64_RCX, X64_R10)
+    a.alu_rr(X64_CMP, X64_R10, X64_RCX)
+    a.jcc(X64_CC_LE, capacity_ready)
+    a.mov_rr(X64_RCX, X64_R10)
+    a.bind(capacity_ready)
+    a.store(X64_RBX, 16, X64_RCX)
+    a.call(e.l_alloc)
+    a.mov_rr(X64_R14, X64_RAX)
+    a.load(X64_RSI, X64_RBX, 0)
+    a.alu_rr(X64_TEST, X64_RSI, X64_RSI)
+    a.jcc(X64_CC_E, no_old_data)
+    a.mov_rr(X64_RDI, X64_R14)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.rep_movsb()
+    a.mov_rr(X64_RCX, X64_RSI)
+    a.alu_rr(X64_SUB, X64_RCX, X64_R12)
+    # The previous capacity is still needed by the POSIX raw allocator.
+    a.load(X64_RDX, X64_RBP, -56)
+    a.call(e.l_free)
+    a.bind(no_old_data)
+    a.store(X64_RBX, 0, X64_R14)
+    a.store(X64_RBX, 8, X64_R13)
+    a.leax(X64_RAX, X64_R14, X64_R12, 0, 0)
+    win_rt_leave(a)
+    a.bind(overflow)
+    win_rt_fail_with(a, e, e.msg_oom)
+
+def x64_str_builder_emit(a: X64Asm, e: TargetEnv) -> None:
+    """Emit private string builder helpers for Windows and POSIX x64."""
+    if e.l_strbuild_begin == 0:
+        return
+    reserve: int = a.new_label()
+    _x64_str_builder_reserve(a, e, reserve)
+
+    a.bind(e.l_strbuild_begin)
+    win_rt_enter(a)
+    a.mov_rr(X64_R12, X64_RCX)
+    a.mov_ri(X64_RCX, 32)
+    a.call(e.l_alloc)
+    a.mov_rr(X64_RBX, X64_RAX)
+    a.store_imm(X64_RBX, 24, WIN_STR_ASCII)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_rr(X64_RDX, X64_R12)
+    a.call(e.l_strbuild_append_str)
+    a.mov_rr(X64_RAX, X64_RBX)
+    win_rt_leave(a)
+
+    a.bind(e.l_strbuild_append_str)
+    done: int = a.new_label()
+    a.load(X64_R8, X64_RDX, 8)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_E, done)
+    win_rt_enter(a)
+    a.lea(X64_RSI, X64_RDX, 16)
+    a.load(X64_RAX, X64_RDX, 0)
+    a.load(X64_R9, X64_RCX, 24)
+    a.alu_rr(X64_AND, X64_R9, X64_RAX)
+    a.store(X64_RCX, 24, X64_R9)
+    a.mov_rr(X64_R12, X64_R8)
+    a.mov_rr(X64_RDX, X64_R8)
+    a.call(reserve)
+    a.mov_rr(X64_RDI, X64_RAX)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.rep_movsb()
+    win_rt_leave(a)
+    a.bind(done)
+    a.ret()
+
+    a.bind(e.l_strbuild_append_int)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_RCX, X64_RDX)
+    win_rt_format_int(a)
+    a.lea(X64_R12, X64_RBP, -64)
+    a.alu_rr(X64_SUB, X64_R12, X64_RSI)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_rr(X64_RDX, X64_R12)
+    a.call(reserve)
+    a.mov_rr(X64_RDI, X64_RAX)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.rep_movsb()
+    win_rt_leave(a)
+
+    a.bind(e.l_strbuild_finish)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.load(X64_R13, X64_RBX, 8)
+    a.lea(X64_RCX, X64_R13, 16)
+    win_mem_kind(a, e.ms, WIN_MK_STR)
+    a.call(e.l_alloc_obj)
+    a.mov_rr(X64_R12, X64_RAX)
+    a.load(X64_RCX, X64_RBX, 24)
+    a.alu_ri(X64_I_OR, X64_RCX, WIN_TAG_STR)
+    a.store(X64_R12, 0, X64_RCX)
+    a.store(X64_R12, 8, X64_R13)
+    a.lea(X64_RDI, X64_R12, 16)
+    a.load(X64_RSI, X64_RBX, 0)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.rep_movsb()
+    no_bytes: int = a.new_label()
+    a.load(X64_RCX, X64_RBX, 0)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, no_bytes)
+    a.load(X64_RDX, X64_RBX, 16)
+    a.call(e.l_free)
+    a.bind(no_bytes)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_ri(X64_RDX, 32)
+    a.call(e.l_free)
+    a.mov_rr(X64_RAX, X64_R12)
+    win_rt_leave(a)

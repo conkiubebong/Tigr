@@ -33,7 +33,9 @@
 #     two values, or through a bound: i < n and n <= len; for a block parameter
 #     (a loop variable) i < n holds when it holds for every argument where it
 #     is passed. For an index `p + i` the guard that ssa_loop.tg writes in
-#     front of a versioned loop, n <= len - p, is recognised;
+#     front of a versioned loop, n <= len - p, is recognised. A successful
+#     preceding bounds check also supplies an upper bound for a descending
+#     index and offsets within its checked starting position;
 #   - a compare whose outcome the intervals decide becomes a constant.
 # The intervals stay available (SsaRange.lo) for ssa_div.tg.
 #
@@ -685,6 +687,65 @@ def ssa_rg_below(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt, ix: int, length: 
             turn += 1
     return False
 
+def ssa_rg_nonnegative_step(f: SsaFn, value: int, op: int) -> int:
+    """Return the constant step of an exact signed add or sub, or -1."""
+    if f.op[value] == op and f.ty[value] == SSA_T_I64:
+        step: int = f.pool[f.arg_at[value] + 1]
+        if f.op[step] == SSA_CONST and f.imm[step] >= 0:
+            return f.imm[step]
+    return -1
+
+def ssa_rg_checked_upper(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt, checks: list[int], v: int, bias: int, length: int, use_block: int, depth: int) -> bool:
+    """Prove that v + bias is at most a previously checked index on each path.
+
+    The caller has independently proved the original index nonnegative. That
+    makes a signed upper bound by a successfully checked index sufficient,
+    even though the emitted bounds check compares unsigned words.
+    """
+    if bias == 0:
+        k: int = len(checks) - 1
+        while k >= 0 and len(checks) - k <= SSA_RG_HOPS:
+            check: int = checks[k]
+            at: int = f.arg_at[check]
+            if f.pool[at + 1] == length:
+                checked: int = f.pool[at]
+                if o.repl[checked] >= 0:
+                    checked = o.repl[checked]
+                if checked == v and ssa_cfg_dom(c, f.blk[check], use_block):
+                    return True
+            k -= 1
+    if depth == 0:
+        return False
+    add: int = ssa_rg_nonnegative_step(f, v, SSA_ADD)
+    if add >= 0 and bias <= st.mx - add:
+        return ssa_rg_checked_upper(f, c, st, o, checks, f.pool[f.arg_at[v]], bias + add, length, use_block, depth - 1)
+    sub: int = ssa_rg_nonnegative_step(f, v, SSA_SUB)
+    if sub >= 0:
+        return ssa_rg_checked_upper(f, c, st, o, checks, f.pool[f.arg_at[v]], ssa_rg_max(0, bias - sub), length, use_block, depth - 1)
+    if f.op[v] != SSA_PARAM:
+        return False
+    header: int = f.blk[v]
+    # The same SSA length must hold throughout each iteration.
+    if f.blk[length] == header or not ssa_cfg_dom(c, f.blk[length], header):
+        return False
+    if o.pred_n[header] == 0 or o.pred_n[header] > 4 or o.pred_n[header] != c.pr_n[header]:
+        return False
+    entry: bool = False
+    for p in range(o.pred_n[header]):
+        jump: int = o.preds[o.pred_at[header] + p]
+        pred: int = f.blk[jump]
+        incoming: int = f.pool[f.arg_at[jump] + f.imm[v]]
+        # A backedge can carry the inductive bound unchanged or lower it.
+        # Exact signed subtraction cannot wrap to a greater value.
+        if ssa_cfg_dom(c, header, pred):
+            if incoming == v or (ssa_rg_nonnegative_step(f, incoming, SSA_SUB) >= 0 and f.pool[f.arg_at[incoming]] == v):
+                continue
+        else:
+            entry = True
+        if not ssa_rg_checked_upper(f, c, st, o, checks, incoming, bias, length, pred, depth - 1):
+            return False
+    return entry
+
 # -------------------------------------------------------------------- apply
 
 def ssa_rg_length_stable(f: SsaFn, c: SsaCfg, length: int, b: int, stop: int, depth: int) -> bool:
@@ -727,7 +788,9 @@ def ssa_rg_same_length(f: SsaFn, c: SsaCfg, length: int, point: int, box: int, s
     if length == point:
         return True
     b: int = f.blk[point]
-    return ssa_cfg_dom(c, f.blk[length], b) and ssa_rg_length_stable(f, c, length, b, point, 6)
+    # A string keeps its code-point length even when a call can change a
+    # variable that refers to it. The SSA operand still names the same string.
+    return ssa_cfg_dom(c, f.blk[length], b) and (str_len >= 0 or ssa_rg_length_stable(f, c, length, b, point, 6))
 
 def ssa_rg_edge_bound(f: SsaFn, c: SsaCfg, st: SsaRange, x: int, jump: int, point: int, box: int, str_len: int) -> bool:
     """Checks a strict guard for the value supplied on one incoming edge."""
@@ -741,8 +804,7 @@ def ssa_rg_edge_bound(f: SsaFn, c: SsaCfg, st: SsaRange, x: int, jump: int, poin
                 return True
             if str_len >= 0 and f.op[n] == SSA_CALL and f.imm[n] == str_len:
                 if f.pool[f.arg_at[n]] == box and ssa_cfg_dom(c, f.blk[n], b):
-                    if ssa_rg_length_stable(f, c, n, b, jump, 6):
-                        return True
+                    return True
         a = st.cup[a]
         hops += 1
     return False
@@ -771,14 +833,6 @@ def ssa_rg_access_bound(f: SsaFn, c: SsaCfg, st: SsaRange, ix: int, use_block: i
             return False
         if str_len < 0 and (f.blk[point] == use_block or not ssa_cfg_dom(c, f.blk[point], use_block)):
             return False
-        if str_len >= 0:
-            i: int = f.b_head[use_block]
-            while i >= 0 and i != point:
-                if ssa_writes(f, i) == SSA_W_ALL:
-                    return False
-                i = f.nxt[i]
-            if i != point:
-                return False
         j: int = 0
         while j < c.pr_n[use_block]:
             jump: int = f.b_tail[c.prs[c.pr_at[use_block] + j]]
@@ -898,6 +952,7 @@ def ssa_range_apply(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt, str_len: int, 
     enable the additional collection proofs; pass -1 to disable them.
     Returns True when something changed."""
     did: bool = False
+    checks: list[int] = []
     r: int = 0
     while r < len(c.rpo):
         b: int = c.rpo[r]
@@ -965,6 +1020,8 @@ def ssa_range_apply(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt, str_len: int, 
                     below: bool = ssa_rg_below(f, c, st, o, ix, length, b)
                     if not below and str_len >= 0 and f.op[length] == SSA_LOAD and f.imm[length] == 8:
                         below = ssa_rg_access_bound(f, c, st, ix, b, length, f.pool[f.arg_at[length]], -1)
+                    if not below and str_len >= 0 and len(checks) != 0:
+                        below = ssa_rg_checked_upper(f, c, st, o, checks, ix, 0, length, b, 6)
                     if below:
                         offset: int = -1
                         if f.op[length] == SSA_LOAD and f.aux[length] == SSA_LOAD_PACKED_FILE_LENGTH:
@@ -978,6 +1035,8 @@ def ssa_range_apply(f: SsaFn, c: SsaCfg, st: SsaRange, o: SsaOpt, str_len: int, 
                         f.op[i] = SSA_NOP
                         st.n_bound += 1
                         did = True
+                if f.op[i] == SSA_BOUNDCHK:
+                    checks.append(i)
             elif op == SSA_CALL and str_index >= 0 and f.imm[i] == str_index:
                 sx: int = f.pool[at + 1]
                 ssa_rg_at(f, st, sx, b)

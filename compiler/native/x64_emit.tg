@@ -48,14 +48,14 @@ from win_x64 import X64_ADD_RM, X64_CMP_RM
 from win_x64 import X64_I_ADD, X64_I_OR, X64_I_AND, X64_I_SUB, X64_I_XOR, X64_I_CMP
 from win_x64 import X64_U_NOT, X64_U_NEG, X64_U_IDIV
 from win_x64 import X64_S_SHL, X64_S_SHR, X64_S_SAR
-from win_x64 import X64_CC_B, X64_CC_AE, X64_CC_E, X64_CC_NE, X64_CC_S, X64_CC_NS, X64_CC_LE
-from win_runtime import TargetEnv
+from win_x64 import X64_CC_B, X64_CC_AE, X64_CC_E, X64_CC_NE, X64_CC_S, X64_CC_NS, X64_CC_LE, X64_CC_GE, X64_CC_L, X64_CC_BE
+from win_runtime import TargetEnv, WIN_MAX_DEPTH, win_str_test_ascii
 from win_runtime import win_rt_fail_with, win_rt_stack_sub, win_rt_depth_enter, win_rt_depth_leave  # ONO-0439
 from win_memstats import win_mem_kind  # ONO-0481
 from ssa_ir import SsaBackend, SSA_OFF_THREAD
 from x64_list_add import x64_emit_list_add
 from x64_list_dot import x64_emit_list_dot
-from x64_mir import XmFn, xm_const_value, xm_arg_reg, xm_shift_is_plain
+from x64_mir import XmFn, XM_UNDEF, xm_const_value, xm_arg_reg, xm_shift_is_plain
 from x64_mir import XM_ENTRY, XM_MOVI, XM_LEASTR, XM_LEAFN, XM_GLOAD, XM_GSTORE
 from x64_mir import XM_ADD, XM_SUB, XM_IMUL, XM_AND, XM_OR, XM_XOR, XM_NEG, XM_NOT, XM_BOOLNOT, XM_SETCC
 from x64_mir import XM_DIV, XM_MOD, XM_SHL, XM_SHR, XM_LOAD, XM_STORE, XM_LOADB, XM_NULLCHK
@@ -69,7 +69,7 @@ from ssa_ir import SSA_SO_SIZED, SSA_SO_CCALL, SSA_SO_READ
 from win_sized import win_sx_emit
 from win_ffi import win_ffi_emit_call, win_ffi_load, win_ffi_store
 # --- end ONO-0441 ---
-from x64_mir import XM_MULHI, XM_BOUNDCHK, XM_LOADX, XM_STOREX, XM_IDXFIX  # ONO-0441 (opt)
+from x64_mir import XM_MULHI, XM_BOUNDCHK, XM_LOADX, XM_STOREX, XM_IDXFIX, XM_DEPTH_CHECK  # ONO-0441 (opt)
 
 # Where an operand is.
 XE_REG: int = 0
@@ -116,6 +116,11 @@ class XeState:
     pm_sv: list[int]
     pm_done: list[int]
     frame: int
+    frame_pointer: bool
+    entry_continuation: int
+    self_label: int
+    private_entry: int
+    recursion_rank: list[int]
     # --- ONO-OPT-STOREFWD: store-to-load forwarding across straight-line code ---
     # fw_vreg: the virtual register whose value the immediately preceding
     # instruction just stored to its spill slot (-1 = none live). fw_reg: the
@@ -144,6 +149,11 @@ class XeState:
         self.pm_sv = []
         self.pm_done = []
         self.frame = 0
+        self.frame_pointer = True
+        self.entry_continuation = -1
+        self.self_label = -1
+        self.private_entry = -1
+        self.recursion_rank = []
         self.fw_vreg = -1
         self.fw_reg = -1
         self.fw_armed = 0
@@ -192,11 +202,11 @@ def xe_imul_rmi(a: X64Asm, dst: int, base: int, disp: int, v: int) -> None:
     a.mem(dst, base, disp)
     a.imm32(v)
 
-def xe_store_immx(a: X64Asm, base: int, index: int, v: int) -> None:
-    """mov qword [base + index * 8], imm32."""
+def xe_store_immx(a: X64Asm, base: int, index: int, disp: int, v: int) -> None:
+    """mov qword [base + index * 8 + disp], imm32."""
     a.rex(1, 0, index, base)
     a.b(0xC7)
-    a.memx(0, base, index, 3, 0)
+    a.memx(0, base, index, 3, disp)
     a.imm32(v)
 
 # ------------------------------------------------------------------ operands
@@ -442,7 +452,37 @@ def xe_entry(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
         k += 2
     xe_pm_run(a, st)
 
-def xe_call(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn, i: int) -> None:
+def xe_ord_index_call(a: X64Asm, e: TargetEnv, target: int) -> None:
+    """Read an ASCII code point directly, falling back with both inputs intact."""
+    slow: int = a.new_label()
+    done: int = a.new_label()
+    win_str_test_ascii(a, X64_RCX, X64_RAX, slow)
+    if target == e.rf.l_str_ord_index_checked:
+        # The unsigned comparison also selects the fallback for negative
+        # indices, which the checked entry handles relative to the end.
+        a.op_rm(X64_CMP_RM, X64_RDX, X64_RCX, 8)
+        a.jcc(X64_CC_AE, slow)
+    a.load_bytex(X64_RAX, X64_RCX, X64_RDX, 16)
+    a.jmp(done)
+    a.bind(slow)
+    a.call(target)
+    a.bind(done)
+
+def xe_private_recursion_call(a: X64Asm, st: XeState) -> None:
+    """Return the proven base value inline, otherwise enter the private body."""
+    rank: list[int] = st.recursion_rank
+    arg: int = xm_arg_reg(rank[0])
+    if rank[2] >= 0:
+        a.mov_rr(X64_RAX, xm_arg_reg(rank[2]))
+    else:
+        xe_mov_ri(a, X64_RAX, rank[3])
+    done: int = a.new_label()
+    a.alu_ri(X64_I_CMP, arg, rank[1])
+    a.jcc(X64_CC_L, done)
+    a.call(st.private_entry)
+    a.bind(done)
+
+def xe_call(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn, i: int, hot: bool) -> None:
     """XM_CALL / XM_CALLI. (ONO-0481: an XM_CALL of `alloc` with aux = kind + 1 stores the
     --mem-stats kind just before the call, as win_mem_kind does in the stack back end.)"""
     at: int = m.arg_at[i]
@@ -474,7 +514,13 @@ def xe_call(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn, i: int) -> None:
         xe_pm_run(a, st)
         if m.aux[i] > 0:
             win_mem_kind(a, e.ms, m.aux[i] - 1)  # ONO-0481
-        a.call(m.imm[i])
+        target: int = m.imm[i]
+        if st.private_entry >= 0 and target == st.self_label:
+            xe_private_recursion_call(a, st)
+        elif hot and e.rf.l_str_ord_index_valid != 0 and (target == e.rf.l_str_ord_index_valid or target == e.rf.l_str_ord_index_checked):
+            xe_ord_index_call(a, e, target)
+        else:
+            a.call(target)
     if m.d[i] >= 0:
         xe_mov_to(a, m, st, m.d[i], X64_RAX)
 
@@ -802,7 +848,7 @@ def xe_list_set(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
     if yk == XE_REG:
         a.storex(X64_R11, t, 3, 0, xe_val(m, y))
     elif yk == XE_IMM:
-        xe_store_immx(a, X64_R11, t, xe_val(m, y))
+        xe_store_immx(a, X64_R11, t, 0, xe_val(m, y))
     else:
         a.leax(X64_R11, X64_R11, t, 3, 0)
         a.load(t, X64_RBP, xe_val(m, y))
@@ -822,12 +868,29 @@ def xe_branch(a: X64Asm, st: XeState, m: XmFn, bi: int, cc: int) -> None:
     no: int = st.final[m.b_s1[bi]]
     nxt: int = st.after[bi]
     if no == nxt:
-        a.jcc(cc, st.labels[yes])
+        a.jcc_close(cc, st.labels[yes])
     elif yes == nxt:
-        a.jcc(xe_cc_not(cc), st.labels[no])
+        a.jcc_close(xe_cc_not(cc), st.labels[no])
     else:
-        a.jcc(cc, st.labels[yes])
+        a.jcc_close(cc, st.labels[yes])
         a.jmp(st.labels[no])
+
+def xe_result_condition(m: XmFn, i: int, block: int) -> int:
+    """Use sign or zero flags already set by the immediately preceding add/sub."""
+    prev: int = i - 1
+    if prev < m.b_first[block] or (m.op[prev] != XM_ADD and m.op[prev] != XM_SUB):
+        return -1
+    right: int = m.b[i]
+    if m.d[prev] != m.a[i] or xe_kind(m, right) != XE_IMM or xm_const_value(m, right) != 0:
+        return -1
+    cc: int = m.imm[i]
+    if cc == X64_CC_L:
+        return X64_CC_S
+    if cc == X64_CC_GE:
+        return X64_CC_NS
+    if cc == X64_CC_E or cc == X64_CC_NE:
+        return cc
+    return -1
 
 # --- ONO-0441: coverage ---
 # Floats use an XMM register or a frame slot. The emitter reserves xmm5,
@@ -1109,15 +1172,112 @@ def xe_cover(a: X64Asm, e: TargetEnv, ssa: SsaBackend, st: XeState, m: XmFn, i: 
         a.call_rip(e.fl.rvas[m.imm[i]])
         xe_x_dfin(a, m, d, 0)
 
+def xe_depth_check(a: X64Asm, e: TargetEnv) -> None:
+    """Check whether another logical frame fits without changing the counter."""
+    a.cmp_rip_imm(e.rf.g_depth, WIN_MAX_DEPTH - 1)
+    a.jcc(X64_CC_GE, e.rf.l_depth_trap)
+
+def xe_entry_arg(m: XmFn, entry: int, value: int) -> int:
+    """Return the ABI argument register of an entry value, or -1."""
+    at: int = m.arg_at[entry]
+    i: int = 0
+    while i < m.arg_n[entry]:
+        param: int = m.pool[at + i + 1]
+        if m.pool[at + i] == value and param < 4:
+            return xm_arg_reg(param)
+        i += 2
+    return -1
+
+def xe_early_return(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn) -> int:
+    """Emit a frameless return for a direct entry branch on an argument.
+
+    The short arm must return a constant or an incoming register argument.
+    The other arm enters the normal frame with the branch already resolved.
+    """
+    if m.is_top != 0 or m.has_call == 0 or e.rf.l_depth_trap == 0:
+        return -1
+    entry: int = m.b_first[0]
+    branch: int = m.b_last[0]
+    if branch != entry + 1 or m.op[entry] != XM_ENTRY or m.op[branch] != XM_CMPBR:
+        return -1
+    for b in range(len(m.b_first)):
+        if m.b_s0[b] == 0 or m.b_s1[b] == 0:
+            return -1
+    lhs: int = xe_entry_arg(m, entry, m.a[branch])
+    rhs: int = m.b[branch]
+    if lhs < 0 or rhs >= XM_UNDEF:
+        return -1
+    literal: int = xm_const_value(m, rhs)
+    if literal < -2147483648 or literal > 2147483647:
+        return -1
+    yes: int = st.final[m.b_s0[0]]
+    no: int = st.final[m.b_s1[0]]
+    if yes == no:
+        return -1
+    for side in range(2):
+        short: int = yes
+        normal: int = no
+        cc: int = xe_cc_not(m.imm[branch])
+        if side == 1:
+            short = no
+            normal = yes
+            cc = m.imm[branch]
+        tail: int = m.b_last[short]
+        if m.b_first[short] != tail or m.op[tail] != XM_RET:
+            continue
+        value: int = m.a[tail]
+        result: int = xe_entry_arg(m, entry, value)
+        if result < 0 and value >= XM_UNDEF:
+            continue
+        if st.private_entry < 0:
+            xe_depth_check(a, e)
+        a.alu_ri(X64_I_CMP, lhs, literal)
+        framed: int = a.new_label()
+        a.jcc(cc, framed)
+        if result >= 0:
+            a.mov_rr(X64_RAX, result)
+        else:
+            xe_mov_ri(a, X64_RAX, xm_const_value(m, value))
+        a.ret()
+        a.bind(framed)
+        return normal
+    return -1
+
+def xe_private_recursion_arm(st: XeState, m: XmFn) -> int:
+    """Skip an entry test already established by every private caller."""
+    entry: int = m.b_first[0]
+    branch: int = m.b_last[0]
+    if branch != entry + 1 or m.op[entry] != XM_ENTRY or m.op[branch] != XM_CMPBR:
+        return -1
+    rank: list[int] = st.recursion_rank
+    rhs: int = m.b[branch]
+    if m.imm[branch] != X64_CC_L or rhs >= XM_UNDEF or xm_const_value(m, rhs) != rank[1]:
+        return -1
+    if xe_entry_arg(m, entry, m.a[branch]) != xm_arg_reg(rank[0]):
+        return -1
+    for b in range(len(m.b_first)):
+        if m.b_s0[b] == 0 or m.b_s1[b] == 0:
+            return -1
+    return st.final[m.b_s1[0]]
+
 def xe_prologue(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn) -> None:
     """The entry of every function this back end compiles: the frame and the
     callee-saved registers it uses. (The one place for a stack probe.)"""
+    if not st.frame_pointer:
+        for reg in m.saved:
+            a.push(reg)
+        win_rt_stack_sub(a, st.frame, X64_RAX, X64_R11)
+        return
     a.push(X64_RBP)
     a.mov_rr(X64_RBP, X64_RSP)
     # ONO-0439: count the nested call (WIN_MAX_DEPTH); a frame of a page or more probes
     # each page (both keep rcx, rdx, r8, r9). ONO-0466: not for the module-level code,
     # as in win_cg_body.
-    if m.is_top == 0:
+    if st.private_entry >= 0:
+        pass
+    elif st.entry_continuation >= 0:
+        a.alu_rip_imm(X64_I_ADD, e.rf.g_depth, 1)
+    elif m.is_top == 0:
         win_rt_depth_enter(a, e, X64_RAX)
     win_rt_stack_sub(a, st.frame, X64_RAX, X64_R11)
     k: int = 0
@@ -1126,15 +1286,23 @@ def xe_prologue(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn) -> None:
         k += 1
 # --- end ONO-0441 ---
 
-def xe_return(a: X64Asm, e: TargetEnv, m: XmFn) -> None:
+def xe_return(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn) -> None:
     """Restore the frame and return with the result already in RAX."""
-    k: int = 0
-    while k < len(m.saved):
-        a.load(m.saved[k], X64_RBP, 0 - 8 * (k + 1))
-        k += 1
-    if m.is_top == 0:  # ONO-0466: the module-level code does not count (win_cg_body)
-        win_rt_depth_leave(a, e, X64_RCX)  # ONO-0439
-    a.leave()
+    if st.frame_pointer:
+        for k in range(len(m.saved)):
+            a.load(m.saved[k], X64_RBP, 0 - 8 * (k + 1))
+        if st.private_entry < 0:
+            if st.entry_continuation >= 0:
+                a.alu_rip_imm(X64_I_SUB, e.rf.g_depth, 1)
+            elif m.is_top == 0:  # ONO-0466: the module-level code does not count (win_cg_body)
+                win_rt_depth_leave(a, e, X64_RCX)  # ONO-0439
+        a.leave()
+    else:
+        a.alu_ri(X64_I_ADD, X64_RSP, st.frame)
+        k2: int = len(m.saved)
+        while k2 > 0:
+            k2 -= 1
+            a.pop(m.saved[k2])
     a.ret()
 
 def xe_ins(a: X64Asm, e: TargetEnv, ssa: SsaBackend, st: XeState, m: XmFn, i: int, bi: int) -> None:
@@ -1146,7 +1314,9 @@ def xe_ins(a: X64Asm, e: TargetEnv, ssa: SsaBackend, st: XeState, m: XmFn, i: in
         a.load(dr, xe_in_reg(a, m, st, m.a[i]), m.imm[i])
         xe_dfin(a, m, st, d, dr)
     elif op == XM_CALL or op == XM_CALLI:
-        xe_call(a, e, st, m, i)
+        xe_call(a, e, st, m, i, bi < len(m.b_hot) and m.b_hot[bi] > 0)
+    elif op == XM_DEPTH_CHECK:
+        xe_depth_check(a, e)
     elif op == XM_NULLCHK:
         if m.a[i] >= 0:
             xe_test(a, m, st, m.a[i])
@@ -1160,11 +1330,14 @@ def xe_ins(a: X64Asm, e: TargetEnv, ssa: SsaBackend, st: XeState, m: XmFn, i: in
         if target != st.after[bi]:
             a.jmp(st.labels[target])
     elif op == XM_CMPBR:
-        xe_cmp(a, m, st, m.a[i], m.b[i])
+        cc: int = xe_result_condition(m, i, bi)
+        if cc < 0:
+            xe_cmp(a, m, st, m.a[i], m.b[i])
+            cc = m.imm[i]
         if st.select_join[bi] >= 0:
-            xe_select(a, st, m, bi, m.imm[i])
+            xe_select(a, st, m, bi, cc)
         else:
-            xe_branch(a, st, m, bi, m.imm[i])
+            xe_branch(a, st, m, bi, cc)
     elif op == XM_TESTBR:
         xe_test(a, m, st, m.a[i])
         if st.select_join[bi] >= 0:
@@ -1177,7 +1350,7 @@ def xe_ins(a: X64Asm, e: TargetEnv, ssa: SsaBackend, st: XeState, m: XmFn, i: in
         xe_dfin(a, m, st, d, dr2)
     elif op == XM_RET:
         xe_mov_r(a, m, st, X64_RAX, m.a[i])
-        xe_return(a, e, m)
+        xe_return(a, e, st, m)
     elif op == XM_STORE:
         xe_store(a, m, st, i)
     elif op == XM_ADD or op == XM_SUB or op == XM_IMUL or op == XM_AND or op == XM_OR or op == XM_XOR:
@@ -1277,15 +1450,16 @@ def xe_opt_ins(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
         xe_cmp(a, m, st, m.a[i], m.b[i])
         a.jcc(X64_CC_AE, xe_trap(a, st, XE_T_INDEX))
     elif op == XM_LOADX:
+        disp: int = m.imm[i]
         xk: int = xe_kind(m, m.a[i])
         yk: int = xe_kind(m, m.b[i])
         if yk == XE_IMM:
-            xe_read_slot(a, m, st, d, xe_in_reg(a, m, st, m.a[i]), -1, 8 * xe_val(m, m.b[i]))
+            xe_read_slot(a, m, st, d, xe_in_reg(a, m, st, m.a[i]), -1, disp + 8 * xe_val(m, m.b[i]))
         elif xk == XE_REG or (xk == XE_MEM and yk == XE_REG):
             # Only one address component can need the scratch register.
             base: int = xe_in_reg(a, m, st, m.a[i])
             ix: int = xe_in_reg(a, m, st, m.b[i])
-            xe_read_slot(a, m, st, d, base, ix, 0)
+            xe_read_slot(a, m, st, d, base, ix, disp)
         else:
             xe_mov_r(a, m, st, X64_R11, m.b[i])
             a.shift_ri(X64_S_SHL, X64_R11, 3)
@@ -1295,8 +1469,9 @@ def xe_opt_ins(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
                 a.alu_ri(X64_I_ADD, X64_R11, xe_val(m, m.a[i]))
             else:
                 a.op_rm(X64_ADD_RM, X64_R11, X64_RBP, xe_val(m, m.a[i]))
-            xe_read_slot(a, m, st, d, X64_R11, -1, 0)
+            xe_read_slot(a, m, st, d, X64_R11, -1, disp)
     elif op == XM_STOREX:
+        disp2: int = m.imm[i]
         t: int = m.v_reg[m.t[i]]
         bk: int = xe_kind(m, m.a[i])
         ik: int = xe_kind(m, m.b[i])
@@ -1313,9 +1488,9 @@ def xe_opt_ins(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
                 xe_mov_r(a, m, st, t, m.b[i])
                 ix2 = t
             if vk == XE_IMM:
-                xe_store_immx(a, base2, ix2, xe_val(m, m.c[i]))
+                xe_store_immx(a, base2, ix2, disp2, xe_val(m, m.c[i]))
             else:
-                a.storex(base2, ix2, 3, 0, xe_in_reg(a, m, st, m.c[i]))
+                a.storex(base2, ix2, 3, disp2, xe_in_reg(a, m, st, m.c[i]))
         else:
             # The address in the temporary, the value through r11.
             if ik == XE_IMM:
@@ -1326,12 +1501,12 @@ def xe_opt_ins(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
                 xe_mov_r(a, m, st, t, m.a[i])
                 a.leax(t, t, X64_R11, 3, 0)
             if vk == XE_REG:
-                a.store(t, 0, xe_val(m, m.c[i]))
+                a.store(t, disp2, xe_val(m, m.c[i]))
             elif vk == XE_IMM:
-                a.store_imm(t, 0, xe_val(m, m.c[i]))
+                a.store_imm(t, disp2, xe_val(m, m.c[i]))
             else:
                 a.load(X64_R11, X64_RBP, xe_val(m, m.c[i]))
-                a.store(t, 0, X64_R11)
+                a.store(t, disp2, X64_R11)
     elif op == XM_IDXFIX:
         keep: int = a.new_label()
         yk2: int = xe_kind(m, m.b[i])
@@ -1558,10 +1733,12 @@ def xe_trap_is_exception(kind: int) -> bool:
     # ONO-0481: a float division by zero is an uncaught ZeroDivisionError since ONO-0465.
     return kind == XE_T_DIV or kind == XE_T_MOD or kind == XE_T_SHIFT or kind == XE_T_FDIV
 
-def xe_emit(a: X64Asm, e: TargetEnv, ssa: SsaBackend, m: XmFn, packed_list_arity: int, list_dot: bool) -> None:
-    """Appends the code of the allocated function `m` to `a`. The caller
-    has bound the function's label at the current position."""
+def xe_emit_body(a: X64Asm, e: TargetEnv, ssa: SsaBackend, m: XmFn, packed_list_arity: int, list_dot: bool, self_label: int, private_entry: int, rank: list[int]) -> None:
+    """Emit one body, redirecting self calls if its depth was proven at entry."""
     st: XeState = XeState()
+    st.self_label = self_label
+    st.private_entry = private_entry
+    st.recursion_rank = rank
     k: int = 0
     while k < XE_T_COUNT:
         st.traps.append(-1)
@@ -1572,19 +1749,31 @@ def xe_emit(a: X64Asm, e: TargetEnv, ssa: SsaBackend, m: XmFn, packed_list_arity
         out_area = 32
         if m.max_args > 4:
             out_area = 8 * m.max_args
-    st.frame = 8 * (len(m.saved) + m.slots) + out_area
-    if st.frame % 16 != 0:
-        st.frame += 8
+    if private_entry >= 0 and m.slots == 0 and m.arity <= 4 and m.max_args <= 4:
+        st.frame_pointer = False
+        # The private body uses no frame slots. Push the saved registers
+        # and align RSP for calls, leaving the usual argument home area.
+        st.frame = out_area
+        if len(m.saved) % 2 == 0:
+            st.frame += 8
+    else:
+        st.frame = 8 * (len(m.saved) + m.slots) + out_area
+        if st.frame % 16 != 0:
+            st.frame += 8
+    if private_entry >= 0:
+        st.entry_continuation = xe_private_recursion_arm(st, m)
+    else:
+        st.entry_continuation = xe_early_return(a, e, st, m)
     xe_prologue(a, e, st, m)  # ONO-0441: one function, for the stack probe of ONO-0439
     if list_dot:
         fallback_dot: int = a.new_label()
         x64_emit_list_dot(a, fallback_dot)
-        xe_return(a, e, m)
+        xe_return(a, e, st, m)
         a.bind(fallback_dot)
     if packed_list_arity != 0:
         fallback: int = a.new_label()
         x64_emit_list_add(a, fallback, packed_list_arity == 7)
-        xe_return(a, e, m)
+        xe_return(a, e, st, m)
         a.bind(fallback)
     nb: int = len(m.b_first)
     bi: int = 0
@@ -1592,6 +1781,11 @@ def xe_emit(a: X64Asm, e: TargetEnv, ssa: SsaBackend, m: XmFn, packed_list_arity
         if st.skip[bi] == 0:
             a.bind(st.labels[bi])
             i: int = m.b_first[bi]
+            if bi == 0 and st.entry_continuation >= 0:
+                xe_entry(a, st, m, i)
+                if st.entry_continuation != st.after[bi]:
+                    a.jmp(st.labels[st.entry_continuation])
+                i = m.b_last[bi] + 1
             while i <= m.b_last[bi]:
                 # ONO-OPT-STOREFWD: the forwarding cache (st.fw_vreg / st.fw_reg) is
                 # valid only for the one instruction right after the one that set
@@ -1625,3 +1819,30 @@ def xe_emit(a: X64Asm, e: TargetEnv, ssa: SsaBackend, m: XmFn, packed_list_arity
         a.bind(st.mem_trap_labels[k])
         win_rt_fail_with(a, e, st.mem_trap_rvas[k])
         k += 1
+
+def xe_emit(a: X64Asm, e: TargetEnv, ssa: SsaBackend, m: XmFn, packed_list_arity: int, list_dot: bool, self_label: int, rank: list[int]) -> None:
+    """Emit the ordinary entry and, when proven, a private recursive body."""
+    private_entry: int = -1
+    if len(rank) == 4:
+        arg: int = xm_arg_reg(rank[0])
+        cutoff: int = rank[1]
+        normal: int = a.new_label()
+        private_entry = a.new_label()
+        # Below the cutoff the ordinary entry already returns without a
+        # frame. Otherwise n - cutoff + 2 bounds the number of frames.
+        a.alu_ri(X64_I_CMP, arg, cutoff)
+        a.jcc(X64_CC_L, normal)
+        a.mov_ri(X64_R11, WIN_MAX_DEPTH - 3)
+        a.load_rip(X64_RAX, e.rf.g_depth)
+        a.alu_rr(X64_SUB, X64_R11, X64_RAX)
+        a.jcc(X64_CC_S, normal)
+        a.mov_rr(X64_RAX, arg)
+        a.alu_ri(X64_I_SUB, X64_RAX, cutoff)
+        # Treat the distance as unsigned: it can exceed INT64_MAX.
+        a.alu_rr(X64_CMP, X64_RAX, X64_R11)
+        a.jcc(X64_CC_BE, private_entry)
+        a.bind(normal)
+    xe_emit_body(a, e, ssa, m, packed_list_arity, list_dot, -1, -1, [])
+    if private_entry >= 0:
+        a.bind(private_entry)
+        xe_emit_body(a, e, ssa, m, packed_list_arity, list_dot, self_label, private_entry, rank)
