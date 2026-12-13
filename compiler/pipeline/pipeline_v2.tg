@@ -7324,6 +7324,10 @@ class TypeInfo:
     # ONO-0417: `global NAME` in function glob_fn[i] (one entry per name).
     glob_fn: list[int]
     glob_name: list[str]
+    # Every `return value` the checker saw: function ret_fn[i] returns node ret_val[i]
+    # (MirLowerer.fresh_tuple_parts; a node may be listed more than once).
+    ret_fn: list[int]
+    ret_val: list[int]
     # ONO-0472: the variables (indexes into var_*) that hold an array and have an element stored.
     arr_written: list[int]
     # --- ONO-0420: classes ---
@@ -7507,6 +7511,8 @@ ode, or -1."""
         self.ffi = FfiInfo()
         self.glob_fn = []
         self.glob_name = []
+        self.ret_fn = []
+        self.ret_val = []
         self.arr_written = []  # ONO-0472
         self.fn_parent = []
         self.fn_selfname = []
@@ -14598,6 +14604,8 @@ class TypeChecker:
         """`return value` (or the body of a lambda) in the current function."""
         rt: int = self.expr(ast, value)
         self.ret_values += 1
+        self.info.ret_fn.append(self.cur_fn)
+        self.info.ret_val.append(value)
         if self.cur_fn != 0:
             rt = self.float_coerce(ast, value, rt, self.float_decl(self.decl_rets, self.cur_fn), True)
             old: int = self.info.fn_ret[self.cur_fn]
@@ -21512,6 +21520,105 @@ class MirLowerer:
             self.lower_unpack(ast, info, ast.kid1(target, k), out, imports)
             k += 1
 
+    # --- freeing a tuple that only its unpacking sees ---
+    def fresh_tuple_parts(self, ast: Ast, info: TypeInfo, call: int, count: int) -> list[bool]:
+        """Empty unless `call` certainly returns a tuple of `count` that nobody else
+        holds: every function the call may reach is a plain `def` whose every
+        `return value` is a tuple display without `*`. Element k is True when each of
+        those displays holds a count for component k (m8_keep in lower_expr_ext: a
+        counted type is retained or owned); False leaks that component at worst."""
+        none: list[bool] = []
+        if ast.nodes[call].kind != N_CALL:
+            return none
+        func: int = ast.nodes[call].a
+        name: str = ast.nodes[func].text
+        method: bool = ast.nodes[func].kind == N_ATTR
+        if method:
+            ot: int = info.node_type[ast.nodes[func].a]
+            if ot < T_FIRST_COMPOUND or info.kind(ot) != TK_CLASS or str_list_contains(info.fld_name, name):
+                return none
+        elif ast.nodes[func].kind != N_NAME or info.resolve_name(self.cur_fi, name) != -1 or info.find_class(name) >= 0:
+            return none
+        rel: list[bool] = []
+        k: int = 0
+        while k < count:
+            rel.append(True)
+            k += 1
+        found: int = 0
+        fi: int = 1
+        while fi < len(info.fn_name):
+            # A method call may reach any method of that name (overrides).
+            own: str = info.fn_name[fi]
+            hit: bool = own == name and info.fn_class[fi] < 0
+            if method:
+                hit = info.fn_class[fi] >= 0 and len(own) > len(name) and own[len(own) - len(name) - 1:len(own)] == "." + name
+            if hit:
+                node: int = info.fn_node[fi]
+                if info.fn_closure[fi] == 1 or not self.m8_user_fn(info, fi) or self.drops.rt_fn(fi) or ffi_is_extern(info, fi) or ast.nodes[node].kind != N_FUNCDEF or decorator_of(ast, node) != "":
+                    return none
+                returns: int = 0
+                i: int = 0
+                while i < len(info.ret_fn):
+                    if info.ret_fn[i] == fi:
+                        v: int = info.ret_val[i]
+                        if ast.nodes[v].kind != N_TUPLE or ast.nodes[v].n1 != count or star_count(ast, v) > 0:
+                            return none
+                        k = 0
+                        while k < count:
+                            if not self.m8_counted(info, info.node_type[ast.kid1(v, k)]):
+                                rel[k] = False
+                            k += 1
+                        returns += 1
+                    i += 1
+                if returns == 0:
+                    return none
+                found += 1
+            fi += 1
+        if found == 0:
+            return none
+        return rel
+
+    def lower_fresh_unpack(self, ast: Ast, info: TypeInfo, target: int, value: int, out: list[str], imports: list[str]) -> bool:
+        """`a, b = f(..)` where the tuple is fresh (fresh_tuple_parts): after the targets
+        are stored, the tuple gives up its components' counts and is destroyed. False:
+        nothing was emitted."""
+        if not self.drops.m8_on or self.drops.rt_fn(self.cur_fi) or ast.nodes[target].kind != N_TUPLE or star_count(ast, target) > 0:
+            return False
+        vt: int = self.typed(ast, info, value)
+        count: int = ast.nodes[target].n1
+        if info.kind(vt) != TK_TUPLE or info.tuple_len(vt) != count or trk_is(info, vt):
+            return False
+        rel: list[bool] = self.fresh_tuple_parts(ast, info, value, count)
+        if len(rel) == 0:
+            return False
+        self.lower_expr(ast, info, value, out, imports)
+        tmp: str = self.fresh_temp("__tup")
+        out.append("store " + tmp)
+        k: int = 0
+        while k < count:
+            item: int = ast.kid1(target, k)
+            out.append("load " + tmp)
+            out.append("tuple_get " + int_to_str(k))
+            self.lower_unpack(ast, info, item, out, imports)
+            if rel[k]:
+                # Give up the tuple's count only when the target took its own: a
+                # counted variable, whose store m8_rewrite retains.
+                rel[k] = ast.nodes[item].kind == N_NAME and self.m8_counted_name(ast, info, item)
+                if rel[k]:
+                    op: str = mir_op_of(out[len(out) - 1])
+                    rel[k] = op == "store" or op == "store_global"
+            k += 1
+        k = 0
+        while k < count:
+            if rel[k]:
+                out.append("load " + tmp)
+                out.append("tuple_get " + int_to_str(k))
+                out.append("release")
+            k += 1
+        out.append("load " + tmp)
+        out.append("destroy")
+        return True
+
     # --- ONO-0484: unpacking a list, starred targets ---
     def lower_unpack_ext(self, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> None:
         """The value on the stack (a list, an array or a tuple: TypeInfo.unpack_src) into
@@ -21873,6 +21980,8 @@ class MirLowerer:
                 ak += 1
             return
         # --- end ONO-0472 ---
+        if extra == 0 and self.lower_fresh_unpack(ast, info, target, value, out, imports):
+            return
         self.lower_array_value(ast, info, value, False, out, imports)  # ONO-0472
         if extra == 0:
             self.lower_store(ast, info, target, out, imports)
