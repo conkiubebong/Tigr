@@ -7,7 +7,7 @@ Pushing a tag `vX.Y.Z` that matches `DAOMAI_VERSION` runs the [release workflow]
 To build the same assets locally on Windows:
 
 ```sh
-daomai build compiler/packaging/build_release.tg --path compiler/packaging --path compiler/rt --path vendor/tigr-bytesutil --path vendor/tigr-checksums --path vendor/tigr-sha256 -o build_release.exe
+daomai build compiler/packaging/build_release.tg --path compiler/packaging --path compiler/rt --path vendor/tigr_bytesutil --path vendor/tigr_checksums --path vendor/tigr_sha256 -o build_release.exe
 build_release.exe --seed daomai.exe --output <empty-dir> --makensis makensis.exe
 ```
 

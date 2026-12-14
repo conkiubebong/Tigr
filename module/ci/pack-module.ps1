@@ -93,7 +93,7 @@ if (@($update.imports).Count -eq 0) { Fail 'update.json has no imports' }
 # Standard layout: one main folder named after the module (tigr- dropped, - becomes _; tigr_<name> where the
 # bare name is taken by the standard library) holding __init__.tg, LICENSE*, MODULE_MAP.md and docs/.
 # Warnings only, so modules released before this rule can still be packed.
-$short = ($name -replace '^tigr-', '') -replace '-', '_'
+$short = ($name -replace '^tigr[-_]', '') -replace '-', '_'
 $main = @($short, "tigr_$short") | Where-Object { @($update.imports) -contains $_ -and $files -contains "$_/__init__.tg" } | Select-Object -First 1
 if (-not $main) {
     Write-Host "warning: no main folder: expected $short/__init__.tg with '$short' in imports (or tigr_$short)"

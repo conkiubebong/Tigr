@@ -1,7 +1,7 @@
 # Exception-pad release fix (variant 16) — confirmed structure and proposed mechanism
 
 Status: the CL_SHARED/counted (MEM-M8) half is implemented, verified, and committed
-(below). The CL_UNIQUE half (`probe2.tg`/`probe3.tg`'s original case) is still open —
+(below). The CL_UNIQUE half (`compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg`'s original case) is still open —
 see "What remains: CL_UNIQUE locals" at the end. Branch `fix/exception-pad-release`
 (from `main` @ `2e36ef5`).
 
@@ -10,9 +10,9 @@ see "What remains: CL_UNIQUE locals" at the end. Branch `fix/exception-pad-relea
 One exception-pad label is shared by ALL raising call sites within a function.
 Verified two ways:
 
-1. `probe2.tg` (two calls, same live set both times): both `call maybe_raise`
+1. `compiler/tests/probes/probe2.tg` (two calls, same live set both times): both `call maybe_raise`
    sites emit `exc_check exc_unwind_4`, same label.
-2. `probe3.tg` (two calls, DIFFERENT live sets — `other` not yet created at
+2. `compiler/tests/probes/probe3.tg` (two calls, DIFFERENT live sets — `other` not yet created at
    call 1; `data` already `del`eted via explicit `destroy` before call 2):
    same result — both sites emit `exc_check exc_unwind_4`. MIR for `leaky3`:
 
@@ -89,8 +89,8 @@ compiler's own source. It requires: implementing the per-site label
 allocation, wiring the existing owned-set snapshot into the exception exit
 (not just the normal exit), a new shared re-raise tail block, and then the
 full mandatory verification (3-generation self-hosting with byte-identical
-gen2/gen3, nested try/except double-free probes using `probe2.tg`/
-`probe3.tg` as permanent regression cases, full existing regression suite,
+gen2/gen3, nested try/except double-free probes using `compiler/tests/probes/probe2.tg`/
+`compiler/tests/probes/probe3.tg` as permanent regression cases, full existing regression suite,
 `--selftest` x5, real RAM measurement). That is substantially more surface
 area than a single one-shot pass can safely verify, so per "better left
 undone than fixed wrong," this pass stops at a confirmed structure and a
@@ -111,7 +111,7 @@ live set this fix needs**, under the drop kind `DK_UNWIND`:
 - Emitted at ownership.tg:1908 (`add_drop(DK_UNWIND, stmt, u, ...)`, a bare
   raise/try-using statement), and ownership.tg:2214/2231 (inside an
   `except` handler's own unwind bookkeeping). `u`/`u2` are the exact names
-  live-and-owned at that statement — this is precisely probe3.tg's "live =
+  live-and-owned at that statement — this is precisely compiler/tests/probes/probe3.tg's "live =
   {data}" at site A vs "live = {other}" at site B, already computed
   per-statement by the checker's existing flow analysis.
 - It is thrown away immediately after: `own_build_drops` (ownership.tg,
@@ -180,7 +180,7 @@ logic — recorded here so the next pass does not lose time rediscovering it:
 - The same path convention makes `Get-ModulePaths`'s `NewRepos` resolve to
   `E:\.scratch\new-repos`, which does not exist. Fix: `New-Item -ItemType
   Junction -Path E:\.scratch\new-repos -Target E:\github\Tigr\vendor` (the
-  worktree's own `vendor/tigr-pe` etc. are git-tracked and up to date; the
+  worktree's own `vendor/tigr_pe` etc. are git-tracked and up to date; the
   old `E:\github\Tigr\.scratch\new-repos` cache is stale — it is missing
   `PE_SUBSYSTEM_EFI_APPLICATION`, which `compiler/native/uefi_x64.tg` now
   references, causing a `module has no top-level name` error). This junction
@@ -228,7 +228,7 @@ Reading `exc_finish`/`exc_rewrite` and `m8_rewrite` together (both in
 first pass of this design doc did not distinguish from the CL_UNIQUE
 direct-`destroy` case above: Tigr tracks two disjoint kinds of locals.
 
-- **CL_UNIQUE** locals (e.g. `probe2.tg`/`probe3.tg`'s plain `list[int]`
+- **CL_UNIQUE** locals (e.g. `compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg`'s plain `list[int]`
   locals, never aliased): no refcount, dropped by an explicit `destroy`
   emitted into the MIR at specific lexical points during lowering
   (`trk_live`/`trk_drop_*`). This is the case the rest of this document is
@@ -257,25 +257,25 @@ already uses for the normal-return case.
 Verified before commit:
 - 3-generation self-hosting from the `main`-merged seed compiler
   (`daomai-main-merged`): gen2 and gen3 SHA-256 identical.
-- `probe4.tg` (new: one raising call, two aliases of the same `dict` live
+- `compiler/tests/probes/probe4.tg` (new: one raising call, two aliases of the same `dict` live
   at the raise point, no inner `try`): old compiler leaks 180 objects over
   20000 iterations (`alloc=180020 free=179840 live=180`); fixed compiler:
   `free=180020 live=0`.
-- `probe6.tg` (new: the raise is two call-frames deep — `middle` calls
+- `compiler/tests/probes/probe6.tg` (new: the raise is two call-frames deep — `middle` calls
   `inner`, which raises; both frames hold an aliased `dict`): old compiler
   leaks 360; fixed compiler: `live=0`. Confirms each frame's own
   `exc_unwind` pad releases only its own locals, independently, as control
   unwinds through nested frames.
-- `probe5.tg` (new: the raise is caught by a `try` *inside* the same
+- `compiler/tests/probes/probe5.tg` (new: the raise is caught by a `try` *inside* the same
   function that holds the `dict`, execution continues normally afterward):
   `live=0` on both old and new — this path was already safe (it exits via
   the ordinary `return`, never through `exc_unwind`), confirming the fix
   changes behavior only on the previously-broken path.
-- `probe2.tg`/`probe3.tg` (original CL_UNIQUE cases): unchanged on both old
+- `compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg` (original CL_UNIQUE cases): unchanged on both old
   and new compiler (`live=2` either way) — expected and correct, since
   these use CL_UNIQUE locals, a different mechanism (see below); the fix
   does not touch that path, so no regression there either.
-- 5 consecutive rebuild-and-run cycles of `probe6.tg`: identical
+- 5 consecutive rebuild-and-run cycles of `compiler/tests/probes/probe6.tg`: identical
   `alloc`/`free`/`live` every time.
 - A plain non-exception program (`tests/self_host_hello.tg`) still builds
   and runs unchanged (the new code only runs inside the pre-existing
@@ -284,7 +284,7 @@ Verified before commit:
 This is committed to `fix/exception-pad-release` (not `main`, not pushed),
 per the project's standing release gate.
 
-## What remains: CL_UNIQUE locals (`probe2.tg`/`probe3.tg`'s original case)
+## What remains: CL_UNIQUE locals (`compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg`'s original case)
 
 The MEM-M8 fix above does not help CL_UNIQUE locals, because the safety
 argument that made a blanket release correct for MEM-M8 does NOT hold for
@@ -318,7 +318,7 @@ post-pass, run after `exc_finish` produces its output, that:
    splitting this document always called for), emits exactly the
    `destroy`s the dataflow says are needed there, then jumps to a shared
    re-raise tail that keeps today's unwind mechanics.
-4. Verifies with `probe2.tg`/`probe3.tg` (already written, still the right
+4. Verifies with `compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg` (already written, still the right
    regression cases — disjoint live sets at two sites, provably no single
    static list can be correct for both) plus the full protocol used above
    for the MEM-M8 half.
@@ -330,7 +330,7 @@ fixed wrong" — the MEM-M8 half above was finished and verified in full
 instead, since it was independently safe to ship on its own.
 
 ## Correction 2026-12-14 (later the same day): the "DK_UNWIND is already
-## computed, just wire it" update above is wrong for `probe2.tg`/`probe3.tg`
+## computed, just wire it" update above is wrong for `compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg`
 ## - do not repeat that attempt; use the CFG/dataflow path instead
 
 The update two sections up ("the per-site live set already exists") reasoned
@@ -340,8 +340,8 @@ checking the gate around it. That emission only runs `if self.unwind_on`, and
 to `True` only when `self.exc_first(ast, info, node) >= 0` - i.e. only when
 *that function's own body* contains a literal `raise` or `try` statement
 (searched into `if`/`match` arms, `while` bodies, and `for ... in range(...)`
-- ownership.tg:2262-2289, `exc_first`). `leaky2`/`leaky3` in `probe2.tg`/
-`probe3.tg` contain neither: they only *call* `maybe_raise`, which is the one
+- ownership.tg:2262-2289, `exc_first`). `leaky2`/`leaky3` in `compiler/tests/probes/probe2.tg`/
+`compiler/tests/probes/probe3.tg` contain neither: they only *call* `maybe_raise`, which is the one
 that raises. `unwind_on` is therefore `False` for both, `check_block` never
 reaches the `DK_UNWIND`-emitting branch for either function's statements, and
 `own_build_drops`'s new `DK_UNWIND` case (wired in this pass, see below) never
@@ -379,7 +379,7 @@ C:\tmp\tigr\dict-int-2026-12-13\scoped\daomai.exe -Tigr <dummy>` from this
 worktree (`E:\github\Tigr-excpad-fix2`) - `B == C`, sha256
 `fdb06cef23747a27639ef71621baf3df330e1fafbabfbdec6fa30e4431ce4870` (differs
 from the unmodified branch tip's `611144...`, as expected for a real codegen
-change). But `probe2.tg`/`probe3.tg` against the fixed compiler: **unchanged**,
+change). But `compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg` against the fixed compiler: **unchanged**,
 `mem: alloc=41 free=37 live=4` and `alloc=39 free=37 live=2` respectively -
 
 ## Pass 3 (2026-12-14, same day): why the CFG/dataflow route this doc
@@ -483,7 +483,7 @@ under "Verification environment fixed in this pass" above.)
 **Reverted**: the four changes above added real codegen-path risk (every
 `call`/`call_virtual`/`fn_call` in the compiler now goes through one extra
 string compare and conditional marker-insert, even though it is a no-op for
-every program that reaches `probe2.tg`'s shape) for zero measured benefit, so
+every program that reaches `compiler/tests/probes/probe2.tg`'s shape) for zero measured benefit, so
 per "better left undone than fixed wrong" they were dropped rather than
 committed: `git stash drop` on this worktree, nothing landed on
 `fix/exception-pad-release`. The worktree is back at `8c06598`.
@@ -506,5 +506,5 @@ pass of output (or integrate it as a step inside `exc_rewrite` itself), and
 for each CL_UNIQUE local use its CFG-block-entry liveness state at the block
 containing each `exc_check` to decide what a per-site pad there should
 destroy - this works for any function with a raising call, with or without
-its own `raise`/`try`, which is what `probe2.tg`/`probe3.tg` and the real
+its own `raise`/`try`, which is what `compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg` and the real
 DaoMaiViewPhone-Tigr pattern both need.
