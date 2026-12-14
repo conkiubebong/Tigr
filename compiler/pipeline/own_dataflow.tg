@@ -1,0 +1,149 @@
+"""ONO-0461 follow-up (ownership-postmir-dataflow-redesign-2026-12-14.md): the first
+concrete piece of the post-MIR dataflow redesign, step 3a only — building a basic-block
+control-flow graph out of Tigr's flat MIR instruction stream (`compiler/MIR.md`: `label L` /
+`jump L` / `branch_true L` / `branch_false L` / `return`; no block-graph structure exists
+natively, unlike rustc's MIR).
+
+This module is standalone and not yet wired into the lowerer (`pipeline_v2.tg`) or into any
+build flag: it changes no codegen and ships no behavior change. It exists so step 3 (the
+dataflow pass itself) and the `--own-diff` observer mode (design doc section 3d) can be built
+on top of a tested CFG builder instead of re-deriving block boundaries ad hoc.
+
+Not yet implemented here (left for the next round, per the design doc's own sizing):
+- the `needs_drop`/tracked-locals set (design doc step 1: already exists as
+  `MirLowerer.m8_counted`, just needs calling from a pass outside the lowerer itself — the
+  lowerer's `self.drops`/`self.cur_fi` context would need exposing or replicating there).
+- the worklist dataflow pass itself (step 3's `transfer`/`meet`/fixed-point).
+- the `--own-diff` build flag and disagreement log (step 3d).
+- exception-pad edges (`exc_label`/`exc_throw`/`exc_check`, `MIR.md:725-810`): NOT implemented
+  in `build_cfg` below. A block ending in a `call` that MIR.md says can trap into an
+  `exc_label` pad does not get an edge to that pad here — only straight-line fall-through,
+  `jump`, and `branch_true`/`branch_false` edges are built. Any function with exception
+  handling will get an INCOMPLETE graph from this version; confirm MIR.md's exception-flow
+  section in full before using this for anything exception-aware.
+"""
+
+
+class CfgBlock:
+    """One basic block: `instrs[start:end]` of the function's flat instruction list (`end`
+    exclusive), and the block ids control can fall to after it."""
+    id: int
+    start: int
+    end: int
+    succs: list[int]
+
+    def __init__(self, id: int, start: int) -> None:
+        self.id = id
+        self.start = start
+        self.end = start
+        self.succs = []
+
+
+def int_list_contains(items: list[int], value: int) -> bool:
+    """`value in items`, spelled out: `in` on `list[int]` is not relied on here."""
+    i: int = 0
+    while i < len(items):
+        if items[i] == value:
+            return True
+        i += 1
+    return False
+
+
+def mir_label_target(instr: str, prefix: str) -> str:
+    """The label name after `prefix` (e.g. "label ", "jump ") if `instr` starts with it
+    followed by at least one character, else ""."""
+    n: int = len(prefix)
+    if len(instr) <= n or instr[0:n] != prefix:
+        return ""
+    return instr[n:]
+
+
+def build_cfg(instrs: list[str], start: int, end: int) -> list[CfgBlock]:
+    """The basic-block graph of one function's instructions `instrs[start:end]` (`end`
+    exclusive, a half-open range the caller already knows — this function does not find
+    function boundaries itself). A new block starts at `start`, at every `label L`, and
+    immediately after every `jump`/`branch_true`/`branch_false`/`return` (the instruction
+    right after one of those starts a fresh block whether or not a `label` also marks it,
+    per MIR.md: control only reaches that point via an explicit jump/branch, never by
+    falling into it, EXCEPT the instruction right after `branch_true`/`branch_false L`,
+    which IS a fall-through successor — the "else" arm)."""
+    if start >= end:
+        return []
+
+    # Pass 1: find every label's name -> block-start index, and every index where a new
+    # block begins (label positions, and the position right after each terminator).
+    label_at: list[str] = []
+    label_index: list[int] = []
+    block_starts: list[int] = [start]
+    i: int = start
+    while i < end:
+        instr: str = instrs[i]
+        lbl: str = mir_label_target(instr, "label ")
+        if lbl != "":
+            label_at.append(lbl)
+            label_index.append(i)
+            if not int_list_contains(block_starts, i):
+                block_starts.append(i)
+        is_term: bool = (instr == "return" or mir_label_target(instr, "jump ") != ""
+                          or mir_label_target(instr, "branch_true ") != ""
+                          or mir_label_target(instr, "branch_false ") != "")
+        if is_term and i + 1 < end and not int_list_contains(block_starts, i + 1):
+            block_starts.append(i + 1)
+        i += 1
+    block_starts.sort()
+
+    # Pass 2: build one CfgBlock per start, with `end` = next start (or function `end`).
+    blocks: list[CfgBlock] = []
+    start_to_id: dict[int, int] = {}
+    bi: int = 0
+    while bi < len(block_starts):
+        b: CfgBlock = CfgBlock(bi, block_starts[bi])
+        b.end = block_starts[bi + 1] if bi + 1 < len(block_starts) else end
+        blocks.append(b)
+        start_to_id[b.start] = bi
+        bi += 1
+
+    def block_id_at_label(name: str) -> int:
+        li: int = 0
+        while li < len(label_at):
+            if label_at[li] == name:
+                return start_to_id[label_index[li]]
+            li += 1
+        return -1
+
+    # Pass 3: successor edges from each block's last instruction.
+    for b in blocks:
+        if b.end <= b.start:
+            continue
+        last: str = instrs[b.end - 1]
+        if last == "return":
+            continue
+        j_target: str = mir_label_target(last, "jump ")
+        if j_target != "":
+            tid: int = block_id_at_label(j_target)
+            if tid >= 0:
+                b.succs.append(tid)
+            continue
+        bt_target: str = mir_label_target(last, "branch_true ")
+        bf_target: str = mir_label_target(last, "branch_false ")
+        branch_target: str = bt_target if bt_target != "" else bf_target
+        if branch_target != "":
+            tid2: int = block_id_at_label(branch_target)
+            if tid2 >= 0:
+                b.succs.append(tid2)
+            if b.end < end and b.end in start_to_id:
+                b.succs.append(start_to_id[b.end])
+            continue
+        # Fall-through: ordinary instruction, next block in stream order.
+        if b.end < end and b.end in start_to_id:
+            b.succs.append(start_to_id[b.end])
+
+    return blocks
+
+
+def cfg_find_block(blocks: list[CfgBlock], index: int) -> int:
+    """The id of the block containing instruction `index`, or -1."""
+    for b in blocks:
+        if b.start <= index and index < b.end:
+            return b.id
+    return -1
