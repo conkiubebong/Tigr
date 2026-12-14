@@ -1,6 +1,9 @@
 # Exception-pad release fix (variant 16) — confirmed structure and proposed mechanism
 
-Status: design only, not implemented. Branch `fix/exception-pad-release` (from `main` @ `2e36ef5`).
+Status: the CL_SHARED/counted (MEM-M8) half is implemented, verified, and committed
+(below). The CL_UNIQUE half (`probe2.tg`/`probe3.tg`'s original case) is still open —
+see "What remains: CL_UNIQUE locals" at the end. Branch `fix/exception-pad-release`
+(from `main` @ `2e36ef5`).
 
 ## Confirmed MIR structure
 
@@ -94,19 +97,111 @@ undone than fixed wrong," this pass stops at a confirmed structure and a
 concrete mechanism rather than risking an unverified codegen change to the
 exception path.
 
-## Concrete next steps for whoever picks this up
+## Update 2026-12-14: the CL_SHARED/counted half turned out not to need
+## per-site splitting at all, and is now fixed
 
-1. Find the call-lowering site in `pipeline_v2.tg` that currently emits
-   `exc_check exc_unwind_N` (search for where `exc_unwind` labels are
-   allocated/emitted) and the code that currently emits the normal-return
-   drop sequence from the same owned-set tracking.
-2. Change label allocation to be per-call-site instead of per-function.
-3. Emit the per-point owned-set's drops into each new pad, then a `jump` to
-   one shared tail that performs today's `exc_unwind_N` behavior (today:
-   `none; return`, i.e. propagate).
-4. Regression files to add permanently (already written, reusable as-is):
-   `probe2.tg` (same live set at two sites — must still get exactly one
-   drop of each local, no double-free), `probe3.tg` (disjoint live sets at
-   two sites — must drop exactly the right one per site, never both, never
-   neither).
-5. Full verification protocol before any commit, per project standard.
+Reading `exc_finish`/`exc_rewrite` and `m8_rewrite` together (both in
+`pipeline_v2.tg`) found a second, independent ownership mechanism that the
+first pass of this design doc did not distinguish from the CL_UNIQUE
+direct-`destroy` case above: Tigr tracks two disjoint kinds of locals.
+
+- **CL_UNIQUE** locals (e.g. `probe2.tg`/`probe3.tg`'s plain `list[int]`
+  locals, never aliased): no refcount, dropped by an explicit `destroy`
+  emitted into the MIR at specific lexical points during lowering
+  (`trk_live`/`trk_drop_*`). This is the case the rest of this document is
+  about, and it is still unsolved — see below.
+- **CL_SHARED/counted** locals (MEM-M8: a value that can be aliased —
+  `dict`, `set`, a class instance held by more than one binding, etc.):
+  reference-counted. `m8_rewrite` (run *before* `exc_finish`, so it never
+  sees the exception pads at all) wraps every `store` of such a local with
+  `retain`/`release` of the OLD value first, and every local starts life
+  as `None` at `func_begin`. This gives an invariant that holds at *every*
+  point in the function, not just at `return`: each MEM-M8-tracked local is
+  always either `None` or a currently-owned value — never garbage, never
+  already-released. Releasing **all** of them is therefore always safe, at
+  any program point, exception pad included — no per-site live-set is
+  needed for this category, because the mechanism was already
+  live-set-agnostic (it releases unconditionally at `return` too).
+
+Fix (implemented, `compiler/pipeline/pipeline_v2.tg`, `exc_rewrite`'s
+`func_end` handling): when a function's unwind pad is needed, release every
+MEM-M8-tracked local and parameter of that function right after
+`exc_label exc_unwind_N`, before the existing `none; return`. The function
+name is captured at `func_begin` and looked up via `info.find_fn` to get
+`self.drops.counted_names(fi, ...)` — the exact same lists `m8_rewrite`
+already uses for the normal-return case.
+
+Verified before commit:
+- 3-generation self-hosting from the `main`-merged seed compiler
+  (`daomai-main-merged`): gen2 and gen3 SHA-256 identical.
+- `probe4.tg` (new: one raising call, two aliases of the same `dict` live
+  at the raise point, no inner `try`): old compiler leaks 180 objects over
+  20000 iterations (`alloc=180020 free=179840 live=180`); fixed compiler:
+  `free=180020 live=0`.
+- `probe6.tg` (new: the raise is two call-frames deep — `middle` calls
+  `inner`, which raises; both frames hold an aliased `dict`): old compiler
+  leaks 360; fixed compiler: `live=0`. Confirms each frame's own
+  `exc_unwind` pad releases only its own locals, independently, as control
+  unwinds through nested frames.
+- `probe5.tg` (new: the raise is caught by a `try` *inside* the same
+  function that holds the `dict`, execution continues normally afterward):
+  `live=0` on both old and new — this path was already safe (it exits via
+  the ordinary `return`, never through `exc_unwind`), confirming the fix
+  changes behavior only on the previously-broken path.
+- `probe2.tg`/`probe3.tg` (original CL_UNIQUE cases): unchanged on both old
+  and new compiler (`live=2` either way) — expected and correct, since
+  these use CL_UNIQUE locals, a different mechanism (see below); the fix
+  does not touch that path, so no regression there either.
+- 5 consecutive rebuild-and-run cycles of `probe6.tg`: identical
+  `alloc`/`free`/`live` every time.
+- A plain non-exception program (`tests/self_host_hello.tg`) still builds
+  and runs unchanged (the new code only runs inside the pre-existing
+  `need_unwind` branch, which is untaken when a function cannot raise).
+
+This is committed to `fix/exception-pad-release` (not `main`, not pushed),
+per the project's standing release gate.
+
+## What remains: CL_UNIQUE locals (`probe2.tg`/`probe3.tg`'s original case)
+
+The MEM-M8 fix above does not help CL_UNIQUE locals, because the safety
+argument that made a blanket release correct for MEM-M8 does NOT hold for
+them: a CL_UNIQUE local has no "always None or owned" invariant forced onto
+it by every `store` (there is no M8-style wrapping for CL_UNIQUE at all),
+so indiscriminately `destroy`-ing every CL_UNIQUE local of a function at
+every possible exception pad would hit uninitialized/already-moved locals
+and corrupt memory. This is the real reason the original analysis in this
+document (per-call-site pad splitting, reusing `trk_live`) is still needed
+for CL_UNIQUE — that part of the original design is unchanged and still
+correct; see "Proposed mechanism" and "Why a flat-MIR-text patch... cannot
+work" above.
+
+One update to that plan: `own_dataflow.tg` (branch
+`feat/ownership-redesign-proposal`, now at commit `9ab3745`, i.e. further
+along than when this document first referenced it) already has a working
+`build_cfg`/`run_dataflow`/`candidate_locals` CFG-and-liveness pass over
+the *final* flat MIR (after `exc_finish`, exception edges included) — this
+means the CL_UNIQUE per-site drop sets do not strictly have to come from
+threading `trk_live` through every call-lowering site in `pipeline_v2.tg`
+(invasive, many call sites). An alternative, likely lower-risk path: merge
+or port `own_dataflow.tg` onto this branch, then add one self-contained
+post-pass, run after `exc_finish` produces its output, that:
+
+1. Builds the CFG of the already-finished MIR (reusing `build_cfg`, which
+   already understands `exc_label`/`exc_check`/`exc_throw` edges).
+2. Runs the dataflow to get, for each CL_UNIQUE local, whether it is
+   live-and-owned at the block containing each `exc_check`/`exc_unwind_N`
+   pad.
+3. Rewrites each such call site to its own fresh pad label (the per-site
+   splitting this document always called for), emits exactly the
+   `destroy`s the dataflow says are needed there, then jumps to a shared
+   re-raise tail that keeps today's unwind mechanics.
+4. Verifies with `probe2.tg`/`probe3.tg` (already written, still the right
+   regression cases — disjoint live sets at two sites, provably no single
+   static list can be correct for both) plus the full protocol used above
+   for the MEM-M8 half.
+
+This is a separate, larger change (it affects codegen reachable from every
+CL_UNIQUE local in the language, same risk class the original document
+flagged) and was not attempted in this pass, per "better left undone than
+fixed wrong" — the MEM-M8 half above was finished and verified in full
+instead, since it was independently safe to ship on its own.
