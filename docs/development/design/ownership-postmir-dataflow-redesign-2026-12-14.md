@@ -145,6 +145,149 @@ patching alongside them - keeping both systems running in parallel only makes se
 transitional cross-check (build both, assert they agree, until confidence is high enough to
 delete the old one), not as a permanent dual path.
 
+## 3b. A structural fact that changes step 3's shape: Tigr's MIR is a flat instruction stream, not a block graph
+
+Checked against `compiler/MIR.md` (not assumed): Tigr's MIR as emitted today is a **flat linear
+instruction stream** with `label L` / `jump L` / `branch_true L` / `branch_false L` /
+`exc_label L` — the stack-machine style shown throughout `MIR.md` (e.g. the `if`/`while`/`for`
+lowerings at `MIR.md:231-237`, exception pads at `:779-810`). There is **no existing data
+structure of basic blocks with explicit successor edges** the way rustc's MIR has one natively.
+Section 3's step 3 ("a forward fixed-point analysis over the already-built MIR CFG") therefore
+needs a **step 3a that does not yet exist**: build the block graph from the flat stream before any
+dataflow can run.
+
+**Step 3a - CFG construction from the flat stream (needed, not yet designed in section 3):**
+1. Scan the instruction stream once; start a new block at the function entry, at every `label L`,
+   and immediately after every `jump`/`branch_true`/`branch_false`/`return`/an `exc_throw`/
+   `exc_check` that can transfer control (the instruction after a `jump` is unreachable by
+   fall-through and starts fresh only if some other `label` also points there).
+2. Each block's successors: a `jump L` block has one successor (the block starting at `L`); a
+   `branch_true`/`branch_false L` block has two (the block at `L`, and the block that follows it
+   in stream order, i.e. the "else" fall-through); a block ending in `return` has none; a block
+   whose last instruction is a `call`/arithmetic op that can trap into an `exc_label` pad (per
+   `MIR.md`'s exception section, `:725-810`) also has an edge to that pad - confirm with
+   `MIR.md`'s own exception-flow description before implementing, this note does not re-derive it
+   in full.
+3. "Locals" for the dataflow are every storage slot the lowerer already names with `store`/`load`
+   - both source-level variables and the compiler's own synthetic ones (`__sc_N` for short-circuit
+   results, `__ai_N` for index-bounds checks, `__for_idx_I`/`__for_iter_J` for `for` loops, per
+   `MIR.md`'s own naming). A synthetic local only needs tracking if its static type has drop glue
+   (step 1's query) - most do not (ints, bools), so the tracked set in practice should be much
+   smaller than "every local in the function".
+
+This is the main reason section 4's step 1 of 4 ("expose the type query, no behavior change") is
+correctly sequenced first and step 3 ("implement the dataflow pass") is the largest of the four:
+step 3 now implicitly includes building the CFG, which step 1's existing text did not call out as
+separate work. Re-estimate step 3's size upward accordingly when scoping actual effort.
+
+## 3c. Dataflow pseudocode, in terms of the structure above
+
+```
+# Step 1 (exists): needs_drop(static_type) -> bool
+#   true iff static_type's class is CL_UNIQUE or CL_SHARED (or, once landed, the M9/M10
+#   counted-str/dict/set/tuple/closure equivalents).
+
+# Step 3a: build_cfg(instrs) -> list[Block]
+#   Block = { id, instrs: list[Instr], succs: list[BlockId] }
+#   (construction as in 3b above)
+
+# Step 3: per function, after build_cfg:
+tracked = { local | needs_drop(static_type(local)) }   # usually small
+block_in  = { b.id: empty_set  for b in blocks }        # "maybe initialized" entering b
+block_out = { b.id: empty_set  for b in blocks }        # "maybe initialized" leaving b
+
+def transfer(block, in_set):
+    state = copy(in_set)
+    for instr in block.instrs:
+        if instr is Assign(local, _) and local in tracked:
+            state.add(local)                      # a fresh owned value now lives here
+        elif instr is Move-out(local) and local in tracked:
+            # local's value is consumed as an owned argument, a return value, or
+            # explicitly dropped already — it no longer needs a drop on this path
+            state.remove(local)
+        elif instr is ExplicitRelease(local):       # if one already exists on this path
+            state.remove(local)
+    return state
+
+# meet at a join point = intersection: a local is "maybe initialized" at the join only if
+# initialized on EVERY incoming edge — this is the safe direction (MaybeInitializedPlaces-style,
+# matching MEMORY.md 3.1's rule that a value needs exactly one release on every exit path: if any
+# predecessor had already dropped it, treating it as still-live at the join would double-drop).
+
+worklist = all block ids
+while worklist not empty:
+    b = worklist.pop()
+    new_in = intersect(block_out[p] for p in predecessors(b))   # entry block: empty set
+    if new_in != block_in[b]:
+        block_in[b] = new_in
+        block_out[b] = transfer(blocks[b], new_in)
+        worklist.add_all(successors(b))   # may need to revisit, including loop back-edges
+
+# Step 4: for each block b, for each local still in block_in[b] or made live inside b that is
+# NOT in block_out[b] by the block's end (fell out of scope, consumed, or the block has no
+# successors — i.e. it returns) — emit release(local) [CL_SHARED] or destroy(local) [CL_UNIQUE]
+# at that point, using the existing classifier to choose which. A local live in block_out[b] but
+# with no successor block at all (end of function, natural fall-off) is dropped at that point too
+# — this is function-exit "locals in order of first binding", already specified in MEMORY.md 3.1.
+```
+
+Special cases to re-check against the 15 shapes already found in this investigation (see
+`DaoMaiViewPhone-Tigr/docs/porting/PERFORMANCE_REPORT.md` for the full list) before trusting this
+covers them:
+- **Function parameters**: never start "initialized" for drop purposes in `block_in` of the entry
+  block (MEMORY.md 3.1's D1: "a parameter is not an owner") — they are borrowed inputs, not
+  tracked locals, *unless* the function itself reassigns the parameter name to a fresh owned
+  value, at which point from that `Assign` onward it is tracked exactly like any other local.
+- **Loop-rebound locals** (biến thể gây lỗi `bc49eb4`, "retain thừa khi gán lại biến vòng lặp từ
+  `.replace()`"): handled for free by the dataflow once the loop body's `Assign` to the loop
+  variable is just another `Assign` in the transfer function — the old shape-specific gate that
+  got this wrong does not exist in this design.
+- **Return value / value moved into another call as an owned argument**: both are "Move-out" in
+  the transfer function above — the per-shape `temp_str`/`temp_list`/`lower_args_held` recognizers
+  this redesign retires are exactly what currently decides this ad hoc; the dataflow instead sees
+  "this local flows into something that consumes it" uniformly, regardless of whether that
+  consumer is a `return`, a call argument, or a field store.
+- **Field stores (`o.f = v`, the `CL_SHARED` gap, `ownership.tg:~5595-5609`)**: becomes a plain
+  "Move-out of `v`'s local (if `v` was itself a tracked local) plus a release of the old field
+  value" - the exact gap found is retired as a special case entirely, because the dataflow does
+  not distinguish "stored into a field" from "stored into a local" as different kinds of move; it
+  only asks "is this local still maybe-initialized after this instruction".
+- **Exceptions / early return mid-function**: the `exc_label` pad and every `return` are just
+  additional blocks/edges in the CFG (3b point 2) - the dataflow's join-point handling already
+  covers "this local was dropped on the exception path but not the normal path" by including the
+  pad as a predecessor of whatever block follows it, same as any other branch.
+- **Closures/captures**: `MIR.md`'s closure representation was not re-read in this pass - flag as
+  **unverified**, confirm against `MIR.md`'s closure section before relying on this design
+  covering them; a closure's captured locals may need their own tracked-set entries distinct from
+  the enclosing function's.
+
+## 3d. Safe transition plan (sharper than section 4's "keep both, cross-check")
+
+Add a build flag (not on the release path, no cost to `--mem-stats` runs already paying counting
+overhead) that runs **both** mechanisms on the same compiled unit and does not change codegen
+based on the new one at all in its first landed form:
+1. The existing `m8_*`/`*_safe` family runs exactly as today and emits exactly as today -
+   zero behavior change.
+2. The new dataflow pass (steps 1-3, no step 4 yet) runs *after* lowering, purely as an
+   **observer**: for every point the old mechanism emitted a `release`/`destroy`, and for every
+   local the new pass's dataflow result says should have been dropped there, record both. Print
+   a diagnostic line for every **disagreement** (old emitted but new says no drop needed here, or
+   new says drop needed but old emitted nothing) with enough detail to find the source line
+   (function, local, instruction offset).
+3. Run this flag across the compiler's own self-compile and all of `compiler/tests/corpus/`,
+   collect every disagreement into a list. Each disagreement is either: the 15th+ shape the old
+   mechanism still gets wrong (expected — this is the whole point), or a bug in the new dataflow
+   pass itself (also expected while step 3 is new code) - triage each one before trusting either
+   side.
+4. Only after the disagreement list is empty (or every remaining disagreement is understood and
+   confirmed to be the old mechanism's bug, not the new pass's) does step 4 - switching codegen to
+   the new path - become safe to attempt, and even then behind its own flag for one more round of
+   the full self-hosting + probe-suite gate before touching `main`'s default path.
+
+This turns "how many more shapes are there" from an open question answered one afternoon at a
+time (as this investigation did, 15 times) into a single automated run that finds all of them
+against the compiler's own corpus before any of them reach a downstream user.
+
 ## 4. Scope, acceptance, and how big this really is
 
 This is not a one-sitting patch; it is roughly the size of one of the ADR-0023 M-steps already
