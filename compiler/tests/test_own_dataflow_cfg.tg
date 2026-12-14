@@ -1,0 +1,226 @@
+"""Standalone test for `compiler/pipeline/own_dataflow.tg`'s `build_cfg` (step 3a of
+ownership-postmir-dataflow-redesign-2026-12-14.md). Hand-written instruction lists in the
+exact text form `compiler/MIR.md` documents (`label L` / `jump L` / `branch_true L` /
+`branch_false L` / `return`), standing in for what `MirLowerer` would actually emit, since
+this module does not depend on the lowerer itself."""
+
+from own_dataflow import build_cfg, CfgBlock, candidate_locals, find_leak_candidates, LeakCandidate
+
+
+def find_succ_count(blocks: list[CfgBlock], block_id: int) -> int:
+    for b in blocks:
+        if b.id == block_id:
+            return len(b.succs)
+    return -1
+
+
+def test_straight_line() -> None:
+    """No label/jump/branch/return at all: exactly one block, no successors."""
+    instrs: list[str] = ["const 1", "const 2", "iadd", "store x"]
+    blocks: list[CfgBlock] = build_cfg(instrs, 0, len(instrs))
+    assert len(blocks) == 1
+    assert len(blocks[0].succs) == 0
+    assert blocks[0].start == 0
+    assert blocks[0].end == 4
+    print("PASS straight_line")
+
+
+def test_return_ends_block() -> None:
+    instrs: list[str] = ["const 1", "return", "const 2", "return"]
+    blocks: list[CfgBlock] = build_cfg(instrs, 0, len(instrs))
+    # One block starts at 0 (ends with `return` at index 1), a second starts at 2.
+    assert len(blocks) == 2
+    assert blocks[0].start == 0
+    assert blocks[0].end == 2
+    assert len(blocks[0].succs) == 0
+    assert blocks[1].start == 2
+    assert blocks[1].end == 4
+    assert len(blocks[1].succs) == 0
+    print("PASS return_ends_block")
+
+
+def test_jump_to_label() -> None:
+    """`if False: ...` lowered as an unconditional skip: jump straight to the label."""
+    instrs: list[str] = ["jump L1", "const 99", "label L1", "return"]
+    blocks: list[CfgBlock] = build_cfg(instrs, 0, len(instrs))
+    assert len(blocks) == 3
+    # Block 0: [jump L1] -> successor is the block starting at the "label L1" instruction.
+    assert blocks[0].start == 0
+    assert blocks[0].end == 1
+    assert len(blocks[0].succs) == 1
+    target_start: int = blocks[blocks[0].succs[0]].start
+    assert instrs[target_start] == "label L1"
+    print("PASS jump_to_label")
+
+
+def test_branch_both_arms() -> None:
+    """`if cond: a() else: b()` shape: branch_false has two successors (the label, and
+    the fall-through "then" arm right after it)."""
+    instrs: list[str] = [
+        "load cond",       # 0
+        "branch_false L1",  # 1
+        "call a",          # 2  (the "then" arm, fall-through)
+        "jump L2",         # 3
+        "label L1",        # 4  (the "else" arm)
+        "call b",          # 5
+        "label L2",        # 6  (join point)
+        "return",          # 7
+    ]
+    blocks: list[CfgBlock] = build_cfg(instrs, 0, len(instrs))
+    # Expect block boundaries at 0, 2, 4, 6 (labels and the position after each terminator).
+    starts: list[int] = []
+    for b in blocks:
+        starts.append(b.start)
+    assert 0 in starts
+    assert 2 in starts
+    assert 4 in starts
+    assert 6 in starts
+    b0: CfgBlock = blocks[0]
+    assert b0.start == 0
+    assert b0.end == 2
+    assert len(b0.succs) == 2  # branch_false: label target + fall-through
+    # The join block (starting at 6, "label L2") must be reachable from BOTH arms.
+    join_id: int = -1
+    for b in blocks:
+        if b.start == 6:
+            join_id = b.id
+    assert join_id >= 0
+    reaches_join: int = 0
+    for b in blocks:
+        for s in b.succs:
+            if s == join_id:
+                reaches_join += 1
+    assert reaches_join == 2
+    print("PASS branch_both_arms")
+
+
+def test_loop_back_edge() -> None:
+    """`while cond: body` shape: the loop header is reachable from both the function
+    entry and the end of the body (a back-edge), per MIR.md's while-lowering."""
+    instrs: list[str] = [
+        "label L_head",     # 0
+        "load cond",        # 1
+        "branch_false L_done",  # 2
+        "call body",        # 3
+        "jump L_head",       # 4  (back-edge)
+        "label L_done",     # 5
+        "return",           # 6
+    ]
+    blocks: list[CfgBlock] = build_cfg(instrs, 0, len(instrs))
+    head_id: int = -1
+    for b in blocks:
+        if b.start == 0:
+            head_id = b.id
+    assert head_id >= 0
+    predecessors: int = 0
+    for b in blocks:
+        for s in b.succs:
+            if s == head_id:
+                predecessors += 1
+    # The head is reached once from falling into it at function entry (no separate
+    # predecessor block exists for "function entry" itself - the head IS block 0) and
+    # once from the back-edge `jump L_head` at the end of the loop body. Only the
+    # back-edge is a real predecessor here since block 0 IS the head.
+    assert predecessors == 1
+    print("PASS loop_back_edge (back-edge found)")
+
+
+def test_exc_throw_one_target() -> None:
+    """`exc_throw L`: a one-target terminator straight to the pad, no fall-through
+    (MIR.md:777)."""
+    instrs: list[str] = [
+        "load exc",        # 0
+        "exc_throw L_pad",  # 1
+        "const 0",         # 2  (unreachable, but still a distinct block by construction)
+        "exc_label L_pad",  # 3
+        "exc_take",        # 4
+        "return",          # 5
+    ]
+    blocks: list[CfgBlock] = build_cfg(instrs, 0, len(instrs))
+    b0: CfgBlock = blocks[0]
+    assert b0.start == 0
+    assert b0.end == 2
+    assert len(b0.succs) == 1
+    pad_start: int = blocks[b0.succs[0]].start
+    assert instrs[pad_start] == "exc_label L_pad"
+    print("PASS exc_throw_one_target")
+
+
+def test_exc_check_two_targets() -> None:
+    """`exc_check L`: emitted after a `call` whose callee can raise — goes to the pad if
+    the pending slot is set, else falls through to the very next instruction
+    (MIR.md:746-748, :778)."""
+    instrs: list[str] = [
+        "call risky",       # 0
+        "exc_check L_pad",   # 1
+        "load result",      # 2  (no-exception fall-through arm)
+        "return",           # 3
+        "exc_label L_pad",   # 4
+        "exc_take",         # 5
+        "return",           # 6
+    ]
+    blocks: list[CfgBlock] = build_cfg(instrs, 0, len(instrs))
+    b0: CfgBlock = blocks[0]
+    assert b0.start == 0
+    assert b0.end == 2
+    assert len(b0.succs) == 2
+    targets: list[int] = []
+    for s in b0.succs:
+        targets.append(blocks[s].start)
+    assert 2 in targets  # fall-through, no exception
+    assert 4 in targets  # the pad
+    print("PASS exc_check_two_targets")
+
+
+def test_step3_clean_no_candidates() -> None:
+    """A local stored then consumed by `load x; destroy` on its only path: no leak
+    candidate reported."""
+    instrs: list[str] = ["store x", "load x", "destroy", "return"]
+    out: list[LeakCandidate] = find_leak_candidates(instrs, 0, len(instrs))
+    assert len(out) == 0
+    print("PASS step3_clean_no_candidates")
+
+
+def test_step3_finds_the_known_shape() -> None:
+    """The exact shape of all 15 bugs found hunting the real leak: a local is stored and
+    consumed by `load x; destroy` on one path (which makes it a candidate for the whole
+    function), but on a SIBLING path it is stored and the function returns without ever
+    consuming it. The dataflow pass must flag the second path and not the first."""
+    instrs: list[str] = [
+        "load cond",        # 0
+        "branch_false L1",  # 1
+        "store x",          # 2   then-arm: stores x, never consumes it - the bug
+        "return",           # 3
+        "label L1",         # 4   else-arm
+        "store x",          # 5   stores x
+        "load x",           # 6
+        "destroy",          # 7   ...and properly consumes it
+        "return",           # 8
+    ]
+    names: list[str] = candidate_locals(instrs, 0, len(instrs))
+    assert len(names) == 1
+    assert names[0] == "x"
+    out: list[LeakCandidate] = find_leak_candidates(instrs, 0, len(instrs))
+    assert len(out) == 1
+    assert out[0].name == "x"
+    # The flagged block must be the then-arm (contains index 2, "store x"), not the
+    # else-arm (which properly destroys x).
+    buggy_block_start: int = -1
+    blocks: list[CfgBlock] = build_cfg(instrs, 0, len(instrs))
+    for b in blocks:
+        if b.id == out[0].block_id:
+            buggy_block_start = b.start
+    assert buggy_block_start == 2
+    print("PASS step3_finds_the_known_shape")
+
+
+test_straight_line()
+test_return_ends_block()
+test_jump_to_label()
+test_branch_both_arms()
+test_loop_back_edge()
+test_exc_throw_one_target()
+test_exc_check_two_targets()
+test_step3_clean_no_candidates()
+test_step3_finds_the_known_shape()
+print("ALL PASS")
