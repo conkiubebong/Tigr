@@ -381,6 +381,93 @@ worktree (`E:\github\Tigr-excpad-fix2`) - `B == C`, sha256
 from the unmodified branch tip's `611144...`, as expected for a real codegen
 change). But `probe2.tg`/`probe3.tg` against the fixed compiler: **unchanged**,
 `mem: alloc=41 free=37 live=4` and `alloc=39 free=37 live=2` respectively -
+
+## Pass 3 (2026-12-14, same day): why the CFG/dataflow route this doc
+## recommended above is not being attempted now - root cause is a known,
+## intentionally-deferred gap, not a wiring bug, and the available CFG tool
+## carries a real double-free risk for this specific use
+
+The correction above concluded the fix needs "the CFG/dataflow path instead"
+(`compiler/pipeline/own_dataflow.tg`, built on `feat/ownership-redesign-proposal`,
+commits `402a2a7`/`97f4b80`/`f0c7d9d`/`9ab3745`). Before implementing that,
+I read `compiler/pipeline/pipeline_v2.tg:16068-16079` (the `DropInfo` class
+header, ONO-0504/M5) and confirmed something more specific than "not wired":
+
+> `DK_JUMP` (break/continue), `DK_ELSE` (the implicit else of an `if` with no
+> else arm) and **the exception-only kinds (`DK_UNWIND`, `DK_RAISE`) are not
+> wired yet**: a unique, non-observable value dropped only on one of those
+> paths still leaks, as it did before M5 (safe: nothing reads freed memory;
+> the kind is simply not fully freed yet).
+
+This is a pre-existing, explicitly-documented, *intentional* scope limit of
+the M5 CL_UNIQUE drop mechanism (`OwnershipChecker.drop_*` in `ownership.tg`,
+filtered to CL_UNIQUE by `own_compile`) - not a bug introduced by variant 16's
+exception-pad work, and not something `own_dataflow.tg` was built to close
+either (that module's own header says it changes no codegen and is only an
+observer for the *existing* AST-shape mechanism's blind spots, section
+"step 3" note). There is currently no authoritative, type-checker-derived
+list of "CL_UNIQUE locals live at this exact program point" anywhere in the
+compiler for the exception-unwind path - `counted_names()` (used by the
+CL_SHARED half, `f41817e`) only covers MEM-M8/CL_SHARED.
+
+The CFG/dataflow module's `candidate_locals()` bootstraps its working set by
+pattern-matching `load NAME` immediately followed by `destroy`/`release` in
+the flat MIR text - and that shape does match how DK_RET/DK_END already emit
+CL_UNIQUE cleanup at return/fall-through points, so in principle the names
+and a per-block live/init set for them *are* recoverable this way, with no
+new wiring in `OwnershipChecker` at all: run `build_cfg` + `run_dataflow`
+per function, read the `exit` state of whichever block ends in `exc_check`/
+`exc_throw` for the live set to release right before jumping to a new
+per-site pad.
+
+I am not implementing that for this pass. Reason: the module's own header
+states the pattern-match is deliberately narrow and is "CONSERVATIVE in the
+wrong direction for a real leak-finder" - it only recognizes one destroy
+shape (`load NAME` directly followed by `destroy`/`release`) and silently
+misses any other shape that also frees a CL_UNIQUE name along some paths:
+`swap_attr`/`list_swap`'s displaced-value destroy (`DropInfo.swap_node`,
+M6, pipeline_v2.tg:16096-16103), a list's cascading element destroy via
+`mark_refs` (`markrefs_node`, M6, same block), or a destroy reached through
+a deeper expression than a bare `load`. For *leak-finding* (the module's
+built purpose) under-recognizing cleanups only produces a false-positive
+"possible leak" a human re-checks - harmless. For *this* use (deciding what
+to destroy at a new exception pad) the same under-recognition means the
+dataflow would report a name as still "live" (not yet cleaned up) at a raise
+point even when it secretly WAS already destroyed via one of those
+unrecognized shapes earlier in the same function - and destroying it a
+second time at the new pad is a double-free. On this compiler's Windows GC
+that is exactly the `STATUS_HEAP_CORRUPTION` class of failure the project
+already had one near-miss with this session (variant 11, caught only by the
+mandatory 3-generation self-hosting check, not by probes) - and `swap_attr`/
+`mark_refs` cleanup shapes are used throughout `pipeline_v2.tg`, not in one
+isolated spot, so a probe suite I could write in one pass is unlikely to be
+exhaustive against every combination.
+
+**Recommendation for the next decision point, not an implementation**: the
+architecturally sound fix is to wire `DK_UNWIND`/`DK_RAISE` as first-class
+drop kinds inside `OwnershipChecker` itself (`ownership.tg`'s own
+`drop_*`/`check_block` machinery, the same mechanism that already computes
+`DK_RET`/`DK_END` correctly and does not share the text-pattern-matching
+caveat above, since it works from the checker's own move/consume tracking,
+not from re-reading already-lowered MIR text) - extended to fire at every
+call site whose callee `can` raise, not only inside a literal `raise`/`try`
+(the gate bug the pass-2 correction above found). That is a multi-step
+feature in its own right (new drop kind end-to-end through `DropInfo`,
+`own_build_drops`, and a genuinely per-call-site pad in `exc_rewrite`, likely
+days not one pass) and deserves its own dedicated attempt with a probe suite
+built around every CL_UNIQUE cleanup shape in the file (plain local, swapped
+attribute/element, list cascade), not a continuation of this one.
+
+Until then: CL_UNIQUE values are not released on the exception-unwind path.
+This is the exact, already-documented M5 scope limit above, now additionally
+confirmed to affect `DK_RAISE` too - a pure leak (no correctness/safety bug;
+nothing reads freed memory). The CL_SHARED half (`f41817e`) is unaffected by
+any of this and remains safe to merge on its own, independent of when/whether
+CL_UNIQUE gets its own pass.
+
+No code was changed in this pass (the `own_dataflow.tg` infra was briefly
+cherry-picked into this worktree to read it, then `git reset --hard` back to
+`9a3ead9` once the double-free risk was identified - branch tip unchanged).
 identical to the unmodified branch tip (confirmed by stashing the change and
 rebuilding: same two numbers). `--emit-mir` on `leaky2`/`leaky3` with the
 "fixed" compiler shows the pad bodies are still the original, empty
