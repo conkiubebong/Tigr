@@ -328,3 +328,96 @@ CL_UNIQUE local in the language, same risk class the original document
 flagged) and was not attempted in this pass, per "better left undone than
 fixed wrong" — the MEM-M8 half above was finished and verified in full
 instead, since it was independently safe to ship on its own.
+
+## Correction 2026-12-14 (later the same day): the "DK_UNWIND is already
+## computed, just wire it" update above is wrong for `probe2.tg`/`probe3.tg`
+## - do not repeat that attempt; use the CFG/dataflow path instead
+
+The update two sections up ("the per-site live set already exists") reasoned
+from `check_block`'s `DK_UNWIND` emission (ownership.tg:1895-1908) without
+checking the gate around it. That emission only runs `if self.unwind_on`, and
+`self.unwind_on` (ownership.tg:825) is set **per function being checked**,
+to `True` only when `self.exc_first(ast, info, node) >= 0` - i.e. only when
+*that function's own body* contains a literal `raise` or `try` statement
+(searched into `if`/`match` arms, `while` bodies, and `for ... in range(...)`
+- ownership.tg:2262-2289, `exc_first`). `leaky2`/`leaky3` in `probe2.tg`/
+`probe3.tg` contain neither: they only *call* `maybe_raise`, which is the one
+that raises. `unwind_on` is therefore `False` for both, `check_block` never
+reaches the `DK_UNWIND`-emitting branch for either function's statements, and
+`own_build_drops`'s new `DK_UNWIND` case (wired in this pass, see below) never
+fires for them. **The data this update claimed was "computed, just discarded"
+does not exist at all for the exact case these two probes test** - the case
+that matches the real DaoMaiViewPhone-Tigr shape (a function calling a
+possibly-raising callee, not itself using `raise`/`try`).
+
+Implemented and empirically verified in this pass (then reverted, see below):
+
+1. `DropInfo.add_unwind`/`unwind_at` (parallel to `add_old`/`old_at` etc.),
+   wired into `own_clone`.
+2. `own_build_drops`'s `DK_UNWIND` case now calls `drops.add_unwind(node, name)`
+   instead of falling through to the "not wired yet" comment.
+3. `MirLowerer.lower_stmt_tracked` (replaces the two bare `self.lower_stmt(...)`
+   call sites in `lower`/`lower_body`): when `drops.unwind_at(stmt)` is
+   non-empty, lowers the statement, then scans the instructions it just
+   emitted for any `call`/`call_virtual`/`fn_call` not already followed by an
+   `@exc_drop_at` marker (one a more deeply nested statement's own wrapped
+   lowering already placed) and inserts one - this is a workable, non-invasive
+   way to get a per-statement name list adjacent to a call instruction without
+   threading it through the ~100+ individual call-emission sites in
+   `pipeline_v2.tg`, *if* the name list were ever non-empty for the sites that
+   matter.
+4. `exc_rewrite`'s call-handling branch: reads an `@exc_drop_at` marker right
+   after a `call`/`call_virtual`/`fn_call`, and when the call is raising and
+   the marker names a non-empty list (and `cur != 0`, i.e. not module level),
+   mints a fresh per-site label instead of reusing the shared `target`, queues
+   `exc_label <site>; <destroy each name>; jump <target>` to flush at that
+   function's own `func_end` (so it lands inside the right frame), otherwise
+   falls back to the old shared-`target` `exc_check` exactly as before.
+
+Verification: 3-generation self-hosting via `bootstrap_from_seed.ps1 -Seed
+C:\tmp\tigr\dict-int-2026-12-13\scoped\daomai.exe -Tigr <dummy>` from this
+worktree (`E:\github\Tigr-excpad-fix2`) - `B == C`, sha256
+`fdb06cef23747a27639ef71621baf3df330e1fafbabfbdec6fa30e4431ce4870` (differs
+from the unmodified branch tip's `611144...`, as expected for a real codegen
+change). But `probe2.tg`/`probe3.tg` against the fixed compiler: **unchanged**,
+`mem: alloc=41 free=37 live=4` and `alloc=39 free=37 live=2` respectively -
+identical to the unmodified branch tip (confirmed by stashing the change and
+rebuilding: same two numbers). `--emit-mir` on `leaky2`/`leaky3` with the
+"fixed" compiler shows the pad bodies are still the original, empty
+`exc_label exc_unwind_N; none; return` - no per-site label was ever minted,
+because `drop_names` was always empty, because `drops.unwind_at(stmt)` was
+always empty, exactly as the root-cause analysis above predicts. (An earlier,
+confusing `unsupported MIR instruction: @raise fresh` error while testing
+this was a stale `__tgcache__/*.mir` entry from a previous agent's run, not a
+real bug - clearing `__tgcache__` before each build made it go away; this is
+now a known gotcha for this worktree, next to the three already recorded
+under "Verification environment fixed in this pass" above.)
+
+**Reverted**: the four changes above added real codegen-path risk (every
+`call`/`call_virtual`/`fn_call` in the compiler now goes through one extra
+string compare and conditional marker-insert, even though it is a no-op for
+every program that reaches `probe2.tg`'s shape) for zero measured benefit, so
+per "better left undone than fixed wrong" they were dropped rather than
+committed: `git stash drop` on this worktree, nothing landed on
+`fix/exception-pad-release`. The worktree is back at `8c06598`.
+
+**What the next pass should do instead**: go back to the *original* mechanism
+this document described before the "already computed" update ("Proposed
+mechanism: per-call-site pad splitting at lowering time", and the CFG-based
+alternative in "One update to that plan" just above this correction) - a real
+liveness pass over the function's own locals that does not depend on
+`unwind_on`/`exc_first` at all, because the leak this document is about does
+not require the *raising* function to contain `raise`/`try` syntactically,
+only to call something that `can` (an whole-program, MIR-level property
+`exc_finish` already computes correctly for every function, independent of
+`unwind_on` - confirmed by `leaky2`/`leaky3` correctly getting `exc_check
+exc_unwind_N` today). Concretely: port/merge `own_dataflow.tg`
+(`feat/ownership-redesign-proposal`, `build_cfg`/`run_dataflow`/
+`candidate_locals`, already understands `exc_label`/`exc_check`/`exc_throw`
+edges) onto this branch, run it after `exc_finish` has produced its first
+pass of output (or integrate it as a step inside `exc_rewrite` itself), and
+for each CL_UNIQUE local use its CFG-block-entry liveness state at the block
+containing each `exc_check` to decide what a per-site pad there should
+destroy - this works for any function with a raising call, with or without
+its own `raise`/`try`, which is what `probe2.tg`/`probe3.tg` and the real
+DaoMaiViewPhone-Tigr pattern both need.
