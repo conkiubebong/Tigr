@@ -16645,7 +16645,7 @@ class MirLowerer:
         if self.m8_argv_expr(ast, info, e):
             return True
         k: int = ast.nodes[e].kind
-        if k == N_LIST or k == N_DICT or k == N_DICTCOMP:
+        if k == N_LIST or k == N_DICT or k == N_DICTCOMP or k == N_SET:
             return True
         if mir_managed_dict(info, info.node_type[e]):
             if k == N_CALL:
@@ -16653,7 +16653,11 @@ class MirLowerer:
                 if ast.nodes[fn].kind == N_ATTR and ast.nodes[fn].text == "copy" and mir_managed_dict(info, info.node_type[ast.nodes[fn].a]):
                     return True
         if k == N_LISTCOMP:
-            return ast.nodes[e].text != "set"
+            # ONO-0531: a set comprehension (an N_LISTCOMP node marked text=="set") is
+            # just as fresh as a list or dict comprehension - it lowers to `new_dict 0`
+            # the same as N_DICTCOMP (see lower_comp). It used to be excluded here,
+            # which made every set-comprehension result look borrowed.
+            return True
         if self.m8_user_call(ast, info, e):
             return True
         t: int = info.node_type[e]
@@ -16850,6 +16854,22 @@ class MirLowerer:
             return False
         return self.m8_user_call(ast, info, e)
 
+    def temp_dict(self, ast: Ast, info: TypeInfo, e: int) -> bool:
+        """ONO-0531: `e` is a dict/set display or comprehension (all share the RtCollDict
+        runtime layout - see lower_comp/lower_set_display) whose value nothing else
+        holds yet. m8_owned_expr already classifies N_DICT/N_DICTCOMP/N_SET and a set
+        comprehension (an N_LISTCOMP node marked text=="set") as owned, but
+        lower_args_held only ever asked temp_str/temp_list/temp_obj - none of those
+        matches a dict-typed result, so a dict or set display/comprehension used
+        directly as a call argument (e.g. f({k: v for k in ks}), f({1, 2, 3})) was
+        never saved/released: retained nowhere, released nowhere, leaked every call."""
+        if e < 0:
+            return False
+        k: int = ast.nodes[e].kind
+        if k == N_DICT or k == N_DICTCOMP or k == N_SET:
+            return True
+        return k == N_LISTCOMP and ast.nodes[e].text == "set"
+
     def temp_list(self, ast: Ast, info: TypeInfo, e: int) -> bool:
         """`e` is a list display, comprehension or slice of numbers or bools: a new list
         that only its consumer sees, with no references among its elements."""
@@ -16859,6 +16879,19 @@ class MirLowerer:
         if k == N_LIST:
             if star_count(ast, e) > 0:
                 return False
+            if ast.nodes[e].n1 == 0:
+                # An empty `[]` literal has no elements to inspect, so the type checker
+                # never had an element type to unify against the slot it fills unless it
+                # is an assignment target (MEMORY.md ONO-0504's known gap, worked around
+                # for `mark_refs` via `is_markrefs` at this literal's own lowering site).
+                # Here the gap instead made `info.elem(t)` resolve to an unknown type a
+                # few lines below, so `m8_ptr` answered "not a reference" and this whole
+                # temporary was treated as borrowed - leaking the list header `list_new`
+                # always allocates (MEMORY.md 1.1: "list[T] ... 2 blocks") every call like
+                # `f([])`. An empty display owns zero elements regardless of their
+                # never-resolved type, so the element-kind checks below do not apply:
+                # the list itself is still a fresh, counted value that needs releasing.
+                return True
         elif k == N_CALL:
             # ONO-0511: a user function/method call returning a list of unboxed
             # elements is owned the same way a fresh display/comprehension is.
@@ -16939,6 +16972,31 @@ class MirLowerer:
     # (m8_keep, the binding protocol), or a pass to another such parameter. Anything this
     # walk does not know (nested def, lambda, comprehension, match, function value,
     # external code, ...) is unsafe, and the temporary leaks as before.
+    def held_arg_type(self, ast: Ast, info: TypeInfo, e: int, targets: list[int], j: int) -> int:
+        """`info.node_type[e]`, corrected for an empty `[]` literal argument: its own
+        type is never unified against a call parameter (only an assignment target,
+        ONO-0504), so it stays some unresolved-element list type that never equals the
+        declared `list[T]` parameter it is being passed to. The program already
+        type-checked, so when both are TK_LIST of the same array-ness, the mismatch can
+        only be this known gap - not a real type error - and the parameter's own
+        declared type is what both `temp_list`'s/`param_safe`'s/the release-vs-destroy
+        choice below need, since that is the type of the value this temporary will be
+        released as (the empty list display itself, not whatever placeholder the
+        checker left on the expression node)."""
+        t: int = info.node_type[e]
+        if ast.nodes[e].kind != N_LIST or ast.nodes[e].n1 != 0 or len(targets) == 0:
+            return t
+        fi0: int = targets[0]
+        if fi0 < 0 or not self.m8_user_fn(info, fi0):
+            return t
+        node0: int = info.fn_node[fi0]
+        if ast.nodes[node0].kind != N_FUNCDEF or j >= info.fn_param_count[fi0]:
+            return t
+        pt: int = info.var_type[info.fn_var_start[fi0] + j]
+        if info.kind(pt) == TK_LIST and info.kind(t) == TK_LIST and info.is_array(pt) == info.is_array(t):
+            return pt
+        return t
+
     def lower_args_held(self, ast: Ast, info: TypeInfo, call: int, targets: list[int], given: int, holds: list[str], ops: list[str], out: list[str], imports: list[str]) -> None:
         """lower_args for a call of the functions `targets` (more than one: dynamic
         dispatch), whose first `given` parameters are not among the arguments."""
@@ -16947,19 +17005,23 @@ class MirLowerer:
             e: int = ast.kid1(call, k)
             self.lower_expr(ast, info, e, out, imports)
             k += 1
+            j: int = k - 1 + given
+            et: int = self.held_arg_type(ast, info, e, targets, j)
             op: str = ""
             if self.temp_str(ast, info, e):
                 op = "release"
             elif self.temp_list(ast, info, e):
-                op = "release" if self.drops.counted_type(info.node_type[e]) else "destroy"
+                op = "release" if self.drops.counted_type(et) else "destroy"
             elif self.temp_obj(ast, info, e):
                 op = "release" if self.drops.counted_type(info.node_type[e]) else "destroy"
+            elif self.temp_dict(ast, info, e):
+                op = "release" if self.drops.counted_type(et) else "destroy"
             if op == "" or len(targets) == 0:
                 continue
             seen: list[str] = []
             safe: bool = True
             for fi in targets:
-                safe = safe and self.param_safe(ast, info, fi, k - 1 + given, info.node_type[e], seen)
+                safe = safe and self.param_safe(ast, info, fi, j, et, seen)
             if safe:
                 holds.append(self.temp_save(out))
                 ops.append(op)
@@ -21341,6 +21403,7 @@ class MirLowerer:
         held: list[str] = []
         held_counts: list[int] = []
         cur: int = 0
+        cur_name: str = ""
         need_unwind: bool = False
         need_top: bool = False
         need_report: bool = False
@@ -21359,13 +21422,38 @@ class MirLowerer:
             outside: bool = False
             if op == "func_begin":
                 cur = fn_index[mir_op_of(mir_arg_of(line))]
+                cur_name = mir_op_of(mir_arg_of(line))
                 need_unwind = False
                 out.append(line)
             elif op == "func_end":
                 if need_unwind:
-                    # (The ownership work, ONO-0415, will drop the function's live
-                    # values here before it returns.)
                     out.append("exc_label exc_unwind_" + int_to_str(cur))
+                    # ONO-0415/variant-16: release every counted LOCAL of the function
+                    # here, the same unconditional release m8_rewrite already puts before
+                    # a normal `return` (m8_rewrite runs before exc_finish, so it never
+                    # sees this pad). Safe without knowing which call site raised or which
+                    # locals are live there: every `store` of a counted binding already
+                    # releases the old value first (m8_rewrite), and every local starts as
+                    # None at func_begin, so at any point in the function each one is
+                    # always either None or a currently owned value — releasing all of them
+                    # can never double-release or miss one.
+                    #
+                    # Parameters are deliberately excluded: m8_rewrite's own `return` path
+                    # never releases a counted parameter either — a parameter is borrowed
+                    # (MEMORY.md D1: it never releases), so releasing it here would drop a
+                    # reference this function never owned, corrupting the caller's object
+                    # (confirmed: this caused STATUS_HEAP_CORRUPTION in DaoMaiViewPhone-
+                    # Tigr's app_main.exe, reproducible even without M10's unrelated TK_SET
+                    # change — see probe7_param_raise.tg).
+                    if self.drops.m8_on:
+                        own_fi: int = info.find_fn(cur_name)
+                        if own_fi >= 0:
+                            own_locals: list[str] = self.drops.counted_names(own_fi, False)
+                            oi: int = 0
+                            while oi < len(own_locals):
+                                out.append("load " + own_locals[oi])
+                                out.append("release")
+                                oi += 1
                     out.append("none")
                     out.append("return")
                 cur = 0
@@ -26713,8 +26801,21 @@ def class_def_kept(line: str, fn_index: dict[str, int], reach: list[int], used_c
     return 0
 
 def mir_managed_dict(info: TypeInfo, t: int) -> bool:
-    """Whether the runtime dictionary and its scalar-valued entries support ownership."""
-    if t < T_FIRST_COMPOUND or info.kind(t) != TK_DICT or info.value(t) != T_INT:
+    """Whether the runtime dictionary or set and its scalar-valued entries support
+    ownership. ONO-0541: a set has no value column to check (it shares the RtCollDict
+    layout with `vals` unused - compiler/rt/collections.tg), so TK_SET only needs the
+    key-type check a dict also needs; without this, every m8_ptr/m8_keep/mark_refs path
+    that goes through here treated a set as not a reference at all, leaking the set
+    itself (and the str keys it owns) whenever it was an element, a call argument built
+    inline, or a class field - the same shape ONO-0511/ONO-0531 already fixed for class
+    instances and dict/set displays used directly as an argument."""
+    if t < T_FIRST_COMPOUND:
+        return False
+    k: int = info.kind(t)
+    if k == TK_SET:
+        key: int = info.elem(t)
+        return key == T_STR or key == T_INT or key == T_BOOL
+    if k != TK_DICT or info.value(t) != T_INT:
         return False
     key: int = info.elem(t)
     return key == T_STR or key == T_INT or key == T_BOOL
