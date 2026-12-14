@@ -97,6 +97,129 @@ undone than fixed wrong," this pass stops at a confirmed structure and a
 concrete mechanism rather than risking an unverified codegen change to the
 exception path.
 
+## Update (next pass, after `f41817e`): the per-site live set already exists — it is discarded, not missing
+
+Re-reading `OwnershipChecker` (`compiler/pipeline/ownership.tg`) before starting
+the CL_UNIQUE implementation found that step 4 above ("reuse the owned-locals
+set the lowerer already tracks") does not need `own_dataflow.tg` or any new
+analysis at all: the checker **already computes exactly the per-statement
+live set this fix needs**, under the drop kind `DK_UNWIND`:
+
+- `DK_UNWIND: int = 9` (ownership.tg:113). Comment at ownership.tg:96-98:
+  "anchor = any statement of a function that uses `raise` / `try` (not only
+  ones inside a try)".
+- Emitted at ownership.tg:1908 (`add_drop(DK_UNWIND, stmt, u, ...)`, a bare
+  raise/try-using statement), and ownership.tg:2214/2231 (inside an
+  `except` handler's own unwind bookkeeping). `u`/`u2` are the exact names
+  live-and-owned at that statement — this is precisely probe3.tg's "live =
+  {data}" at site A vs "live = {other}" at site B, already computed
+  per-statement by the checker's existing flow analysis.
+- It is thrown away immediately after: `own_build_drops` (ownership.tg,
+  function around line 5510-5532) explicitly skips it —
+  `# else: DK_JUMP, DK_ELSE, DK_UNWIND, DK_RAISE - not wired yet` (line 5531)
+  — so it never reaches `DropInfo`, and the lowerer has no method to query it
+  even if it did.
+
+So the real remaining work is **wiring, not analysis**:
+
+1. Add `DropInfo.add_unwind(node, name)` / `DropInfo.unwind_at(node) -> list[str]`
+   (parallel to the existing `add_old`/`old_at`, `add_ret`/`ret_at`,
+   `add_end`/`end_at`, `add_del`/`del_at` pairs at pipeline_v2.tg:16194-16203
+   and wherever `DropInfo` itself is defined).
+2. In `own_build_drops`, route `kind == DK_UNWIND` to `drops.add_unwind(node, name)`
+   instead of silently dropping it.
+3. The hard part is getting the per-statement name list from step 2 to the
+   exact `exc_check` instruction `exc_rewrite` emits for that statement's call
+   site. `exc_rewrite` (pipeline_v2.tg:21484-21497) runs on the already-
+   flattened MIR text and has **no statement identity** at that point — only
+   `fn_index`/`groups`/`under`/`can`, all keyed by function, confirming the
+   design doc's original "cannot patch flat MIR text" conclusion still holds
+   for a *post-hoc* patch. But the ORIGINAL per-statement lowering (where the
+   `call`/`call_virtual`/`fn_call` + the raising-group bookkeeping that
+   `exc_group()` later reads is first emitted — near pipeline_v2.tg:21251,
+   "a call of a function that `can` is followed by an `exc_check`") **does**
+   have the AST `stmt` node in scope at the moment it emits that call. The
+   proposed concrete wiring: at that point, if `drops.unwind_at(stmt)` is
+   non-empty, emit a new pseudo-instruction immediately after the `call` line,
+   e.g. `@exc_drop_at name1 name2 ...` (same marker-instruction style already
+   used for `@try`/`@cut`/`@uncut`/`@exc_take`/`@exc_escape`). `exc_rewrite`
+   already special-cases marker ops by name (the `elif op == "@..."` chain at
+   21438-21475) — add one more case there: on seeing `@exc_drop_at` right
+   after a `call` it is about to turn into `exc_check <target>`, mint a fresh
+   per-site label (same temp-label allocation style used elsewhere in the
+   lowerer), emit `exc_check <fresh-label>` instead of `<target>`, and queue
+   `exc_label <fresh-label>; load name; destroy; ...; jump <target>` to be
+   appended once the function's shared tail is reached (the existing
+   `pads`/`need_unwind` bookkeeping already defers the shared tail to
+   `func_end`, so a per-site pad list can be collected the same way and
+   flushed just before it).
+4. Verification stays exactly as scoped before (3-gen self-hosting,
+   probe2/probe3 → `live=0`, new nested-try/multi-layer/multi-site-different-
+   live-set probes with `--mem-debug`, full regression suite, no change to
+   the CL_SHARED half's behavior). `own_dataflow.tg`'s `--own-diff` remains
+   valuable as an independent cross-check (it should agree with
+   `unwind_at()` by construction) but is no longer on the critical path to
+   *get* the live set — only to double-check it.
+
+### Verification environment fixed in this pass (no compiler-logic change)
+
+Self-hosting in a `git worktree` off `E:\github\Tigr` was blocked purely by
+path-convention mismatches in the test scripts, unrelated to any ownership
+logic — recorded here so the next pass does not lose time rediscovering it:
+
+- `compiler/tests/check_common.ps1`'s `Get-RepoPaths`/`Find-Oracle` assume a
+  nested `<control>\repos\tigr\...` layout. A worktree directly under
+  `E:\github\` (e.g. `E:\github\Tigr-excpad-fix2`) resolves `Control` to
+  `E:\`, which breaks `Find-Oracle`/`Find-OwnOracle` outright (`Split-Path
+  "E:\" -Parent` is `""`, and `Split-Path "" -Leaf` throws
+  `ParameterBindingValidationException` before the script's actual logic
+  runs) whenever `-Tigr` is left to default. **Workaround: always pass an
+  explicit `-Tigr <any path>` (it only needs to exist if the script actually
+  reaches the reference-convergence step) to `bootstrap_from_seed.ps1`/
+  `check_selfhost_fixedpoint.ps1` from a worktree.**
+- The same path convention makes `Get-ModulePaths`'s `NewRepos` resolve to
+  `E:\.scratch\new-repos`, which does not exist. Fix: `New-Item -ItemType
+  Junction -Path E:\.scratch\new-repos -Target E:\github\Tigr\vendor` (the
+  worktree's own `vendor/tigr-pe` etc. are git-tracked and up to date; the
+  old `E:\github\Tigr\.scratch\new-repos` cache is stale — it is missing
+  `PE_SUBSYSTEM_EFI_APPLICATION`, which `compiler/native/uefi_x64.tg` now
+  references, causing a `module has no top-level name` error). This junction
+  is shared infrastructure at a path outside any repo; safe to leave for
+  other agents hitting the same issue.
+- `check_selfhost_fixedpoint.ps1`'s hardcoded module-path list (used for
+  `tigr run tigrc.tg --`, the Rust-hosted-oracle interpreter path) is missing
+  `compiler/wasm` (needed for `wasm_codegen.tg`, pulled in via
+  `native/compile_driver.tg`) — `check_common.ps1`'s `Get-ModulePaths`
+  (used by `bootstrap_from_seed.ps1`) already includes it; prefer the latter.
+- No working `<control>\.scratch\bin-sh2\tigr.exe` (the "Rust-hosted oracle"
+  interpreter) was found anywhere on this machine. Every `daomai.exe`/
+  `tigr.exe` found instead is itself a **native** Tigr-compiled binary; its
+  bundled `rt/*.tg` can be overlaid with the current worktree's
+  `compiler/rt/*.tg` (copy, do not touch the shared toolchain at
+  `DaoMaiViewPhone-Tigr\work\toolchains\daomai-current` in place — overlay a
+  private copy instead), but it still cannot run `tigr run <file> --`
+  (interpreted mode) on current `tigrc.tg`: it traps with `unsupported
+  instruction call __rt_host_cwd 0`, a host intrinsic the interpreter path
+  needs that a plain native build does not implement. **Use
+  `bootstrap_from_seed.ps1 -Seed <any recent native daomai.exe/tigr.exe>
+  -Tigr <dummy path>` instead** — it only ever runs the seed *natively*
+  (`daomai.exe build ...`, not `run`), so it does not hit this gap, and its
+  `A -> B -> C` with `B == C` is the same fixed-point guarantee
+  `check_selfhost_fixedpoint.ps1`'s `stage1 == stage2 == stage3` gives, just
+  without stage 1 being the Rust-hosted interpreter specifically. Confirmed
+  working end to end against the unmodified branch tip (`f41817e`) with seed
+  `C:\tmp\tigr\dict-int-2026-12-13\scoped\daomai.exe`: `BOOTSTRAP` reached
+  `B == C: fixed point reached from the seed, sha256
+  611144529772650079909c1732c8607be1f25205bbbe85719ea1314e7b164365` (A
+  differs from B, as expected — the seed's own codegen predates this
+  branch's fixes). The final "convergence with the Rust-seeded reference"
+  step still fails for lack of that reference binary; that check is optional
+  cross-validation, not required for the 3-generation self-hosting gate
+  itself.
+
+No `.tg` source was changed in this pass — only this document and
+`docs/porting/PERFORMANCE_REPORT.md`.
+
 ## Update 2026-12-14: the CL_SHARED/counted half turned out not to need
 ## per-site splitting at all, and is now fixed
 
