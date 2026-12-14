@@ -564,9 +564,9 @@ class Decoder:
     cls_mtext: list[str]
     vkey: dict[str, int]
     # --- ONO-0495: decode-time kind tracking (MEMORY.md step M3; see mi_kind_* below) ---
-    ks: list[int]           # sparse decode-time kind stack
-    kv_loc: dict[str, int]  # current kind of each local by name, reset per function
-    kv_glob: dict[str, int] # current kind of each global by name, persists
+    ks: list[int]           # kinds of the values on top of the operand stack (see mi_ks_plain)
+    kv_loc: dict[str, int]  # kind of each local, keyed "function:name"
+    kv_glob: dict[str, int] # kind of each global by name
     # --- end ONO-0495 ---
 
     def __init__(self) -> None:
@@ -860,22 +860,60 @@ def mi_set_c(m: Machine, v: int) -> None:
     m.c_c[len(m.c_c) - 1] = v
 
 # ---------------------------------------------------------------- ONO-0495: decode-time
-# kind tracking (MEMORY.md step M3). `d.ks` is deliberately not a byte-accurate mirror of
-# the real operand stack: it is pushed to only by the instructions below that produce a
-# value of a known counted kind (1 str, 2 list, 3 tuple, 4 object, 5 closure; plain
-# int / bool / None values are never pushed at all, kind 0), and popped only at the sites
-# that need to know an operand's kind (`retain` / `release` / `destroy`, and the
-# descriptor built for `tuple_new` / `fn_make`). Every pop is defensive (pads with 0
-# rather than failing) when `d.ks` runs dry, which can only happen for an instruction
-# sequence this step does not model precisely; nothing in the 331 pre-existing interpreter
-# programs reaches a pop at all, since none of them contain `retain` / `release` /
-# `destroy` / `mark_refs` / `swap_attr` / `list_swap`, or a masked `tuple_new` / `fn_make`
-# (nothing lowers to any of these before M5), so this is safe regardless of how
-# incomplete the model is elsewhere.
+# kind tracking (MEMORY.md step M3). `d.ks` holds the kinds (1 str, 2 list, 3 tuple,
+# 4 object, 5 closure, 0 unknown or uncounted) of the values on TOP of the operand stack,
+# for `retain` / `release` / `destroy` and the descriptors of `tuple_new` / `fn_make`.
+# A kind picks the arena a value indexes, so a wrong one is an out-of-range trap (or
+# corrupts the counts of an unrelated value) while 0 is harmless. Hence the invariant:
+# `d.ks` mirrors a suffix of the real stack. Every instruction either has its stack
+# effect modelled exactly or empties `d.ks`; so do labels and jumps, where the textual
+# order is not the order of execution. A pop of the empty stack gives 0.
 def mi_kv_get(kv: dict[str, int], name: str) -> int:
-    if name in kv:
+    if name in kv and kv[name] > 0:
         return kv[name]
     return 0
+
+def mi_kv_note(kv: dict[str, int], name: str, kind: int) -> None:
+    """Records one store. Unknown kinds (None, a merge) do not hide a known one; two
+    different known kinds under one name make it unknown (-1) for good."""
+    if name not in kv or kv[name] == 0:
+        kv[name] = kind
+    elif kind != 0 and kv[name] != kind:
+        kv[name] = -1
+
+def mi_is_temp(name: str) -> bool:
+    """`__tstr_N` holds one unnamed temporary after another, of different kinds; each is
+    stored immediately before its uses, so the textually last store gives the kind."""
+    return len(name) > 7 and name[0:7] == "__tstr_"
+
+def mi_ks_effect(ks: list[int], pops: int, kind: int) -> None:
+    mi_ks_popn_raw(ks, pops)
+    ks.append(kind)
+
+def mi_ks_plain(ks: list[int], op: str) -> None:
+    """The effect on the kind stack of an instruction without a case of its own."""
+    if op == "class_def" or op == "class_refs" or op == "extern_c" or op == "callback_c":
+        return  # declarations
+    if op == "pop":
+        mi_ks_popn_raw(ks, 1)
+    elif op == "str_concat":
+        mi_ks_effect(ks, 2, 1)
+    elif op == "str_index":
+        mi_ks_effect(ks, 2, 1)
+    elif op == "str_slice":
+        mi_ks_effect(ks, 3, 1)
+    elif op == "str_slice_from" or op == "str_repeat":
+        mi_ks_effect(ks, 2, 1)
+    elif op == "str_chr":
+        mi_ks_effect(ks, 1, 1)
+    elif op == "str_len" or op == "str_ord" or op == "list_len" or op == "print_str" or op == "print_bool" or op == "tuple_get":
+        mi_ks_effect(ks, 1, 0)
+    elif op == "list_index" or op == "list_append" or op == "str_eq" or op == "str_contains" or op == "cmp_eq" or op == "cmp_ne" or op == "cmp_lt" or op == "cmp_le" or op == "cmp_gt" or op == "cmp_ge" or op == "iadd" or op == "isub" or op == "imul":
+        mi_ks_effect(ks, 2, 0)
+    elif op == "callback_addr":
+        ks.append(0)
+    else:
+        ks.clear()
 
 def mi_ks_push(d: Decoder, kind: int) -> None:
     d.ks.append(kind)
@@ -1185,6 +1223,8 @@ def mi_prepass_kinds(d: Decoder, instrs: list[str]) -> None:
     from the same way."""
     local_ks: list[int] = []
     in_fn: bool = False
+    pfn: str = ""           # the function being scanned, the prefix of its locals' keys
+    params: list[str] = []
     i: int = 0
     n: int = len(instrs)
     while i < n:
@@ -1194,21 +1234,31 @@ def mi_prepass_kinds(d: Decoder, instrs: list[str]) -> None:
         arg: str = mi_arg(s)
         if op == "func_begin":
             in_fn = True
+            params = mi_words(arg, 32)
+            pfn = params[0]
+            local_ks.clear()
         elif op == "func_end":
             in_fn = False
+            local_ks.clear()
         elif op == "load":
             k: int = 0
-            if in_fn and arg in d.kv_loc:
-                k = d.kv_loc[arg]
-            elif arg in d.kv_glob:
-                k = d.kv_glob[arg]
+            key: str = pfn + ":" + arg
+            if in_fn and key in d.kv_loc:
+                k = mi_kv_get(d.kv_loc, key)
+            elif not (in_fn and arg in params):
+                k = mi_kv_get(d.kv_glob, arg)
             local_ks.append(k)
         elif op == "store" or op == "store_global":
             k2: int = mi_ks_pop1_raw(local_ks)
             if op == "store" and in_fn:
-                mi_put(d.kv_loc, arg, k2)
-            else:
+                if mi_is_temp(arg):
+                    mi_put(d.kv_loc, pfn + ":" + arg, k2)
+                else:
+                    mi_kv_note(d.kv_loc, pfn + ":" + arg, k2)
+            elif mi_is_temp(arg):
                 mi_put(d.kv_glob, arg, k2)
+            else:
+                mi_kv_note(d.kv_glob, arg, k2)
         elif op == "iconst" or op == "bconst" or op == "none" or op == "fconst":
             local_ks.append(0)
         elif op == "sconst":
@@ -1223,9 +1273,7 @@ def mi_prepass_kinds(d: Decoder, instrs: list[str]) -> None:
             if fname4 in d.cidx:
                 local_ks.append(4)
             else:
-                k4: int = mi_kind_call_push(d, fname4)
-                if k4 != 0:
-                    local_ks.append(k4)
+                local_ks.append(mi_kind_call_push(d, fname4))
         elif op == "list_new":
             mi_ks_popn_raw(local_ks, mi_int(arg))
             local_ks.append(2)
@@ -1243,11 +1291,17 @@ def mi_prepass_kinds(d: Decoder, instrs: list[str]) -> None:
                 mi_ks_popn_raw(local_ks, mi_int(fm5[1]))
             local_ks.append(5)
         elif op == "get_attr":
-            mi_ks_popn_raw(local_ks, 1)
-        elif op == "set_attr" or op == "swap_attr":
+            mi_ks_effect(local_ks, 1, 0)
+        elif op == "set_attr":
             mi_ks_popn_raw(local_ks, 2)
+        elif op == "swap_attr":
+            mi_ks_effect(local_ks, 2, 0)
         elif op == "list_swap":
-            mi_ks_popn_raw(local_ks, 3)
+            mi_ks_effect(local_ks, 3, 0)
+        elif op == "fn_env":
+            mi_ks_effect(local_ks, 1, 0)
+        elif op == "fn_call":
+            mi_ks_effect(local_ks, mi_int(arg) + 1, 0)
         elif op == "retain" or op == "mark_refs":
             skip_ono0495: int = 0  # v -> v: no change
         elif op == "release" or op == "destroy":
@@ -1269,6 +1323,22 @@ def mi_prepass_kinds(d: Decoder, instrs: list[str]) -> None:
                     cc_n += 1
                 mi_ks_popn_raw(local_ks, cc_n)
             local_ks.append(0)
+        elif op == "list_pop":
+            local_ks.clear()  # the `list_pop string` case is above
+        else:
+            mi_ks_plain(local_ks, op)
+
+def mi_ks_has_case(op: str, arg: str) -> bool:
+    """Whether mi_decode updates the kind stack for this instruction itself."""
+    if op == "load" or op == "store" or op == "store_global" or op == "iconst" or op == "fconst" or op == "bconst" or op == "none" or op == "sconst":
+        return True
+    if op == "get_attr" or op == "set_attr" or op == "swap_attr" or op == "list_swap" or op == "list_new" or op == "tuple_new" or op == "tuple_get" or op == "mark_refs":
+        return True
+    if op == "retain" or op == "release" or op == "destroy" or op == "c_str_args" or op == "c_list_addr" or op == "callback_addr":
+        return True
+    if op == "fn_make" or op == "fn_env" or op == "fn_call" or op == "call":
+        return True
+    return op == "list_pop" and arg == "string"
 
 def mi_is_int_ono0495(s: str) -> bool:
     if len(s) == 0:
@@ -1333,6 +1403,8 @@ def mi_decode(m: Machine, d: Decoder, instrs: list[str], reg: dict[str, int]) ->
         i += 1
         op: str = mi_op(s)
         arg: str = mi_arg(s)
+        if not mi_ks_has_case(op, arg):
+            mi_ks_plain(d.ks, op)
         # --- ONO-0433: in-memory run --- tigrc itself now calls C (native/win_memrun.tg):
         # declarations are skipped, a C call stops the run when reached (status 70).
         # --- ONO-0510 (interp-ffi item 1): `extern_c` is now resolved for real (a real
@@ -1475,16 +1547,20 @@ def mi_decode(m: Machine, d: Decoder, instrs: list[str], reg: dict[str, int]) ->
                 slot = mi_global(d, arg)
             if op == "load" and local:
                 mi_emit(m, reg["load_local"], slot, 0)
-                mi_ks_push(d, mi_kv_get(d.kv_loc, arg))  # ONO-0495: the pre-pass's fixed point
+                mi_ks_push(d, mi_kv_get(d.kv_loc, fkey + ":" + arg))  # ONO-0495: the pre-pass's fixed point
             elif op == "load":
                 mi_emit(m, reg["load_global"], slot, 0)
                 mi_ks_push(d, mi_kv_get(d.kv_glob, arg))
             elif local:
                 mi_emit(m, reg["store_local"], slot, 0)
-                mi_ks_pop1(d)  # ONO-0495: the kind is already fixed by the pre-pass
+                stored: int = mi_ks_pop1(d)  # ONO-0495: the kind is already fixed by the pre-pass
+                if mi_is_temp(arg):
+                    mi_put(d.kv_loc, fkey + ":" + arg, stored)
             else:
                 mi_emit(m, reg["store_global"], slot, 0)
-                mi_ks_pop1(d)
+                stored_g: int = mi_ks_pop1(d)
+                if mi_is_temp(arg):
+                    mi_put(d.kv_glob, arg, stored_g)
         elif op == "iconst" or op == "fconst":
             # ONO-0416: `fconst BITS` pushes the bits of a float, which are its value here.
             mi_emit(m, reg["iconst"], mi_int(arg), 0)
@@ -1509,11 +1585,11 @@ def mi_decode(m: Machine, d: Decoder, instrs: list[str], reg: dict[str, int]) ->
             mi_ks_push(d, 0)
         elif op == "set_attr":
             sa_kinds: list[int] = mi_ks_popn(d, 2)  # ONO-0495: [value, receiver]
-            mi_put(m.fkind_by_field, str(d.fnid[arg]), sa_kinds[0])
+            mi_kv_note(m.fkind_by_field, str(d.fnid[arg]), sa_kinds[0])
             mi_emit(m, reg[op], d.fnid[arg], 0)
         elif op == "swap_attr":  # ONO-0495 (step M3): `v obj -> old`
             swa_kinds: list[int] = mi_ks_popn(d, 2)
-            mi_put(m.fkind_by_field, str(d.fnid[arg]), swa_kinds[0])
+            mi_kv_note(m.fkind_by_field, str(d.fnid[arg]), swa_kinds[0])
             mi_emit(m, reg[op], d.fnid[arg], 0)
             mi_ks_push(d, 0)
         elif op == "list_swap":  # ONO-0495 (step M3): `v list int -> old`
@@ -3747,8 +3823,7 @@ def mi_gc_destroy_value(m: Machine, kind0: int, p0: int) -> None:
             if pos4 < nf4:
                 child_idx = m.objs[idx][pos4 + 1]
                 fid4: str = str(names4[pos4])
-                if fid4 in m.fkind_by_field:
-                    child_kind = m.fkind_by_field[fid4]
+                child_kind = mi_kv_get(m.fkind_by_field, fid4)
                 have = child_idx != 0
                 next_cur = pos4 + 1
             else:
@@ -3778,9 +3853,14 @@ def mi_gc_destroy_value(m: Machine, kind0: int, p0: int) -> None:
             wk_idx.pop()
             wk_cur.pop()
 
+def mi_gc_on(m: Machine) -> bool:
+    """The interpreter never reclaims a value, so the counts show only in --mem-stats and
+    --mem-debug. A plain run does not touch them (nor depend on the decoded kinds)."""
+    return m.mem_stats or m.mem_debug
+
 def op_retain(m: Machine, x: int, y: int) -> None:
     p: int = m.st[len(m.st) - 1]
-    if p == 0:
+    if p == 0 or not mi_gc_on(m):
         return
     cnt: int = mi_gc_cnt_get(m, x, p)
     if cnt == MI_GC_IMMORTAL:
@@ -3792,7 +3872,7 @@ def op_retain(m: Machine, x: int, y: int) -> None:
 
 def op_release(m: Machine, x: int, y: int) -> None:
     p: int = m.st.pop()
-    if p == 0:
+    if p == 0 or not mi_gc_on(m):
         return
     m.mem_release += 1
     cnt: int = mi_gc_cnt_get(m, x, p)
@@ -3808,7 +3888,7 @@ def op_release(m: Machine, x: int, y: int) -> None:
 
 def op_destroy(m: Machine, x: int, y: int) -> None:
     p: int = m.st.pop()
-    if p == 0:
+    if p == 0 or not mi_gc_on(m):
         return
     cnt: int = mi_gc_cnt_get(m, x, p)
     if cnt == MI_GC_IMMORTAL:
