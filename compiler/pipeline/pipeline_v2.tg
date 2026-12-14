@@ -16689,8 +16689,25 @@ class MirLowerer:
             func: int = ast.nodes[e].a
             if ast.nodes[func].kind == N_NAME:
                 name: str = ast.nodes[func].text
-                if name == "chr" or (name == "str" and ast.nodes[e].n1 == 1 and info.node_type[ast.kid1(e, 0)] == T_INT):
-                    return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
+                if name == "chr" or name == "str":
+                    if name == "str" and ast.nodes[e].n1 == 1 and info.node_type[ast.kid1(e, 0)] == T_INT:
+                        return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
+                    if name == "chr":
+                        return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
+                    # `str(x)` of a non-int: temp_str's own chr/str branch would call
+                    # back here and recurse forever - this name is fully handled
+                    # above, so stop instead of falling through to the delegation.
+                    return False
+            # ONO-0511 follow-up: temp_str already proves fresh for a user method/
+            # function call and for the str builtin methods that return a new string
+            # (`.upper()`, `.lower()`, `.replace()`, `.strip()`-family, `.join()`,
+            # `.format()`) or hand the receiver back unchanged (handled the same way
+            # there, via temp_str's own recursion) - m8_owned_expr must agree with it,
+            # or a `return`/binding keep of the same expression inserts an extra
+            # `retain` that is never matched by a `release` (the leak this fixes).
+            # (Any N_NAME callee reaches here only via a user function/class path,
+            # never "chr"/"str", so temp_str cannot loop back into this branch.)
+            return self.temp_str(ast, info, e)
         return k == N_STR or k == N_BINOP or k == N_SLICE
 
     def m8_keep(self, ast: Ast, info: TypeInfo, e: int, dest_t: int, out: list[str]) -> None:
@@ -16779,12 +16796,19 @@ class MirLowerer:
             if ast.nodes[func].kind == N_ATTR:
                 obj: int = ast.nodes[func].a
                 if info.node_type[obj] != T_STR:
-                    return False
+                    # ONO-0511: a method of a user class (not a str builtin) that
+                    # returns str/bytes is owned the same way a direct function call
+                    # is (m8_user_call: every user function's return is owned).
+                    return self.m8_user_call(ast, info, e)
                 mname: str = ast.nodes[func].text
                 if mname == "strip" or mname == "lstrip" or mname == "rstrip" or mname == "join" or mname == "format":
                     return True  # a new slice / concatenation, or a literal
-                # These may give the receiver back (lower_str_method then keeps it).
-                return (mname == "upper" or mname == "lower" or mname == "replace") and self.temp_str(ast, info, obj)
+                # rt_str_case_map / rt_str_m_replace may give the receiver back
+                # unchanged (no case change / no match), but each now retains it on
+                # that path too (compiler/rt/str_case.tg, compiler/rt/str.tg) - every
+                # exit hands back one extra owner, so this is always a temp, even
+                # when `obj` itself is a plain binding, not already a temp.
+                return mname == "upper" or mname == "lower" or mname == "replace"
             if ast.nodes[func].kind == N_NAME:
                 name: str = ast.nodes[func].text
                 if name == "__ptext" and ast.nodes[e].n1 == 1:
@@ -16810,6 +16834,22 @@ class MirLowerer:
             return True  # new, or a literal
         return vt == T_STR and self.temp_str(ast, info, value)
 
+    def temp_obj(self, ast: Ast, info: TypeInfo, e: int) -> bool:
+        """ONO-0512: `e` is a call (a constructor, or a user function/method) whose
+        result is a class instance nothing else holds. m8_user_call already
+        classifies such a call as owned (m8_owned_expr relies on it elsewhere),
+        but lower_args_held only ever asked temp_str/temp_list - neither matches
+        a class-typed result, so a constructor call used directly as a call
+        argument (e.g. draw(w, h, Geometry(cfg))) was never saved/released:
+        retained nowhere, released nowhere, leaked every call."""
+        if e < 0:
+            return False
+        if ast.nodes[e].kind != N_CALL:
+            return False
+        if info.kind(info.node_type[e]) != TK_CLASS:
+            return False
+        return self.m8_user_call(ast, info, e)
+
     def temp_list(self, ast: Ast, info: TypeInfo, e: int) -> bool:
         """`e` is a list display, comprehension or slice of numbers or bools: a new list
         that only its consumer sees, with no references among its elements."""
@@ -16819,13 +16859,31 @@ class MirLowerer:
         if k == N_LIST:
             if star_count(ast, e) > 0:
                 return False
+        elif k == N_CALL:
+            # ONO-0511: a user function/method call returning a list of unboxed
+            # elements is owned the same way a fresh display/comprehension is.
+            if not self.m8_user_call(ast, info, e):
+                return False
         elif k != N_SLICE and (k != N_LISTCOMP or ast.nodes[e].text == "set"):
             return False
         t: int = info.node_type[e]
         if t < T_FIRST_COMPOUND or info.kind(t) != TK_LIST or info.is_array(t):
             return False
         et: int = info.elem(t)
-        return et == T_INT or et == T_BOOL or et == info.t_float
+        if et == T_INT or et == T_BOOL or et == info.t_float:
+            return True
+        # ONO-0511 follow-up: a list of reference elements (str, object, another list, a
+        # managed dict) is marked REFS at the literal-display construction site via
+        # `mir_type_is_ref` (this file ~18271/26653), so `destroy`ing this temporary
+        # already cascades into releasing (or destroying) its elements per their own
+        # run-time count word - regardless of whether the element type itself is unique
+        # or shared (`m8_counted` answers that narrower question and is the wrong check
+        # here: a CL_UNIQUE class element is never "counted" but is still a child the
+        # destroy walk must visit). The display/comprehension/user-call shapes above
+        # already proved `e` fresh; only the scalar-only restriction here was stopping
+        # the release from firing for a ref-element list used as an unnamed temporary
+        # (e.g. a call argument built inline: `f([a(), b()])`).
+        return self.m8_ptr(info, et)
 
     def temp_save(self, out: list[str]) -> str:
         """Keeps the value on top of the stack reachable while a consumer borrows it."""
@@ -16893,6 +16951,8 @@ class MirLowerer:
             if self.temp_str(ast, info, e):
                 op = "release"
             elif self.temp_list(ast, info, e):
+                op = "release" if self.drops.counted_type(info.node_type[e]) else "destroy"
+            elif self.temp_obj(ast, info, e):
                 op = "release" if self.drops.counted_type(info.node_type[e]) else "destroy"
             if op == "" or len(targets) == 0:
                 continue
@@ -17083,6 +17143,13 @@ class MirLowerer:
                 return self.use_safe(ast, info, fi, a, p, 2, counted, seen)
             return self.use_safe(ast, info, fi, a, p, mode, counted, seen)
         if k == N_ATTR:
+            # Reading a scalar field straight off the parameter itself (`p.field`, not a
+            # chained/nested attribute) never lets any part of `p` outlive this statement:
+            # the field value is copied out, not aliased. Narrowed to the direct-name case
+            # only (base is literally `p`) so a nested chain (`p.child.field`) still falls
+            # back to the stricter `kept` mode for the inner attribute access on `p.child`.
+            if self.scalar_type(info, info.node_type[e]) and ast.nodes[a].kind == N_NAME and ast.nodes[a].text == p:
+                return True
             return self.use_safe(ast, info, fi, a, p, kept, counted, seen)
         if k == N_LIST or k == N_TUPLE or k == N_SET or k == N_DICT:
             i: int = 0
@@ -19812,6 +19879,17 @@ class MirLowerer:
         out.append("load " + iter_var)
         out.append("load " + idx_var)
         out.append(index_op)
+        if it == T_STR:
+            # MEM-M9: str_index of a non-ASCII code point always allocates a fresh
+            # one-character str (native/win_runtime.tg win_rt_emit_str_index, the
+            # `multi`/`high` branches) -- it is owned, not borrowed from `s` the way a
+            # list element is borrowed from its list. Without this marker the default
+            # m8_rewrite_function treatment (borrowed: retain on store, release at
+            # scope end) over-retains a count-0 fresh object to count 1, and the
+            # matching release only brings it back to count 0 -- never destroyed.
+            # ASCII code points are immortal statics (retain/release are no-ops on
+            # them), so marking every str iteration owned costs nothing there.
+            out.append("m8_owned")
         out.append("store " + var)
         # `continue` lands on loop.step, so the index always advances.
         loop.step_instrs.append("load " + idx_var)
@@ -23367,7 +23445,16 @@ class MirLowerer:
         self.temp_free_all(held, out)
         # A method not listed here keeps its receiver (it leaks rather than dangles).
         if mname == "upper" or mname == "lower" or mname == "replace":
-            self.temp_free_unless_result(receiver, out)
+            # rt_str_case_map / rt_str_m_replace now retain the receiver on EVERY exit,
+            # including the aliased one (compiler/rt/str_case.tg, compiler/rt/str.tg,
+            # bc49eb4) - so releasing the receiver here is always correct, not just
+            # when the result differs from it. temp_free_unless_result's runtime
+            # equality check (needed for rt_str_fmt_str's `padded`, which is NOT
+            # retained on its alias path) would skip this release when the receiver
+            # happens to be a genuine prior temporary that aliases the result (e.g. a
+            # chained builtin call like `s.strip().lower()`), leaking the one extra
+            # owner rt_str_case_map added specifically to survive this release.
+            self.temp_free(receiver, "release", out)
         elif str_method_copies(mname):
             self.temp_free(receiver, "release", out)
         elif receiver != "":
