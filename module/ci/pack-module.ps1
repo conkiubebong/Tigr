@@ -90,6 +90,19 @@ foreach ($import in @($update.imports)) {
     }
 }
 if (@($update.imports).Count -eq 0) { Fail 'update.json has no imports' }
+# Standard layout: one main folder named after the module (tigr- dropped, - becomes _; tigr_<name> where the
+# bare name is taken by the standard library) holding __init__.tg, LICENSE*, MODULE_MAP.md and docs/.
+# Warnings only, so modules released before this rule can still be packed.
+$short = ($name -replace '^tigr-', '') -replace '-', '_'
+$main = @($short, "tigr_$short") | Where-Object { @($update.imports) -contains $_ -and $files -contains "$_/__init__.tg" } | Select-Object -First 1
+if (-not $main) {
+    Write-Host "warning: no main folder: expected $short/__init__.tg with '$short' in imports (or tigr_$short)"
+} else {
+    if (-not ($tracked | Where-Object { $_ -like "$main/LICENSE*" })) { Write-Host "warning: $main/ has no LICENSE" }
+    if ($tracked -notcontains "$main/MODULE_MAP.md") { Write-Host "warning: $main/ has no MODULE_MAP.md" }
+    if ($tracked -notcontains "$main/docs/README.md") { Write-Host "warning: $main/docs/README.md is missing" }
+}
+if ($files | Where-Object { $_ -like 'benchmarks/*' }) { Write-Host 'warning: benchmarks/ goes into the ZIP; move it under tests/' }
 foreach ($file in $tracked) {
     if ($file -match '(?i)\.(jks|pass|key|pem|pfx|keystore|p12)$|(^|/)\.env') { Fail "$file looks like a secret" }
 }
