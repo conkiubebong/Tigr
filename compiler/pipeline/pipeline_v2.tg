@@ -16389,6 +16389,15 @@ class MirLowerer:
     exc_grp_start: list[int]
     exc_grp_count: list[int]
     exc_grp_fn: list[int]
+    # variant-16 CL_UNIQUE (lot 5): latches True the first time lower_stmt emits an
+    # @exc_unwind_stmt marker for a non-empty drops.unwind_at(stmt) - from then on (for
+    # the rest of the program) exc_finish is guaranteed to run (the non-empty row itself
+    # is proof the program has a real raise/try), so later statements may safely emit a
+    # marker too even when their own unwind_at is empty, to reset exc_rewrite's cur_unwind
+    # back to empty for them. Never emitting before the first non-empty row keeps exactly
+    # the same "never leak a marker exc_finish will not run to strip" guarantee exc_used
+    # itself relies on.
+    exc_any_unwind: bool
     # --- ONO-0440: dicts are hash tables of rt/collections.tg (set by compile_program;
     # the WebAssembly driver leaves it off). A display with entries is then built with
     # `new_dict 0` and one `dict_set` per entry, and hd_rewrite turns every dict
@@ -16419,6 +16428,7 @@ class MirLowerer:
         self.trk_live = []  # ONO-0490
         self.drops = DropInfo()  # ONO-0504
         self.exc_used = False
+        self.exc_any_unwind = False
         self.exc_open = 0
         self.exc_cur = []
         self.exc_discards = False
@@ -17794,6 +17804,23 @@ class MirLowerer:
     def lower_stmt(self, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
         if stmt < 0:
             return
+        # variant-16 CL_UNIQUE (lot 5): one marker per statement that owns CL_UNIQUE
+        # values on entry, naming the AST node so exc_rewrite can look up
+        # drops.unwind_at(stmt) - the already-correct, flow-sensitive set OwnershipChecker
+        # computed for it. Gated on unwind_at(stmt) being non-empty (not on self.exc_used,
+        # which is only final once lowering finishes): a non-empty row here can only exist
+        # because OwnershipChecker's own any_raise_anywhere saw a real raise/try somewhere
+        # in the program, so exc_finish (gated on self.exc_used) is guaranteed to run later
+        # and strip this marker - same guarantee emit_destroy_ret already relies on for
+        # DK_RET. Emitting it unconditionally would leak an unstripped marker into mir.instrs
+        # whenever self.exc_used stays False (no exceptions anywhere), exactly the kind of
+        # gap that let `m8_owned` reach the interpreter unstripped (ONO-0541).
+        exc_unwind_row: list[str] = self.drops.unwind_at(stmt)
+        if len(exc_unwind_row) > 0:
+            self.exc_any_unwind = True
+            out.append("@exc_unwind_stmt " + int_to_str(stmt))
+        elif self.exc_any_unwind:
+            out.append("@exc_unwind_stmt " + int_to_str(stmt))
         kind: int = ast.nodes[stmt].kind
         # ONO-0419: try / raise / assert, and what leaves a `try` that has a `finally`.
         if exc_is_stmt(kind) or len(self.exc_fin_node) > self.exc_fin_base:
@@ -21419,6 +21446,46 @@ class MirLowerer:
             out.append("store_global __exc_pending#fresh")
         out.append("exc_throw " + target)
 
+    def exc_flush_site_pads(self, out: list[str], site_pads: list[str]) -> None:
+        """variant-16 CL_UNIQUE (lot 5): appends every pad `exc_unwind_redirect` queued for
+        the context (function, or module level between two functions) that is ending right
+        now, past the point that context's own code has already returned/jumped away by
+        every other path - never inside a DIFFERENT function's span, so a `load` of a
+        module-level name in a module-level pad is never mistaken for one of that other
+        function's locals."""
+        spi: int = 0
+        while spi < len(site_pads):
+            out.append(site_pads[spi])
+            spi += 1
+
+    def exc_unwind_redirect(self, cur_unwind: list[str], target: str, site_pads: list[str], pads: list[str]) -> str:
+        """variant-16 CL_UNIQUE (lot 5): `target` unchanged - no redirect - unless the
+        exception is actually LEAVING this function (`pads` empty: no enclosing `try` of
+        this same function will catch it here, so `target` is the function's own
+        `exc_unwind_cur` pad, or `exc_top`). When an enclosing `try` of this SAME function
+        catches it instead (`pads` non-empty, `target` is that handler's own entry label),
+        destroying anything here would be wrong: the handler is ordinary code of this same
+        function and may go on to use those very locals - nothing has actually been
+        orphaned. Only past the last handler, once the value truly has no function left
+        above it to reclaim it, does `cur_unwind` apply - mirroring `outside = len(pads) ==
+        0` right below every call site, which decides this exact same thing for need_unwind.
+        Otherwise (leaving, but the statement owns no CL_UNIQUE value - the common case):
+        `target` unchanged. Otherwise a fresh label that `site_pads` (flushed once, at
+        func_end - the func's own code has already returned by every other path there, so
+        nothing falls into it) destroys exactly `cur_unwind` - this one statement's own live
+        set, already correct per OwnershipChecker - then jumps on to the original `target`."""
+        if len(pads) > 0 or len(cur_unwind) == 0:
+            return target
+        site: str = self.fresh_label("exc_unwind_site")
+        site_pads.append("exc_label " + site)
+        j: int = 0
+        while j < len(cur_unwind):
+            site_pads.append("load " + cur_unwind[j])
+            site_pads.append("destroy")
+            j += 1
+        site_pads.append("jump " + target)
+        return site
+
     def exc_rewrite(self, info: TypeInfo, instrs: list[str], fn_index: dict[str, int], groups: dict[str, int], under: list[bool], can: list[bool]) -> list[str]:
         """The instruction list without markers (see exc_finish)."""
         out: list[str] = []
@@ -21432,6 +21499,11 @@ class MirLowerer:
         held_counts: list[int] = []
         cur: int = 0
         cur_name: str = ""
+        # variant-16 CL_UNIQUE (lot 5): the live set of the statement `out` is currently
+        # inside (from the last @exc_unwind_stmt marker), and the per-call-site unwind pads
+        # exc_unwind_redirect queues, flushed once at this function's func_end.
+        cur_unwind: list[str] = []
+        site_pads: list[str] = []
         need_unwind: bool = False
         need_top: bool = False
         need_report: bool = False
@@ -21449,10 +21521,17 @@ class MirLowerer:
             pending: bool = len(pads) > 0 or under[cur]
             outside: bool = False
             if op == "func_begin":
+                # variant-16 CL_UNIQUE (lot 5): flush any pads the module-level code just
+                # before this function queued - here, not inside this function's own span.
+                self.exc_flush_site_pads(out, site_pads)
                 cur = fn_index[mir_op_of(mir_arg_of(line))]
                 cur_name = mir_op_of(mir_arg_of(line))
                 need_unwind = False
+                cur_unwind = []
+                site_pads = []
                 out.append(line)
+            elif op == "@exc_unwind_stmt":  # variant-16 CL_UNIQUE (lot 5)
+                cur_unwind = self.drops.unwind_at(exc_int(mir_arg_of(line)))
             elif op == "func_end":
                 if need_unwind:
                     out.append("exc_label exc_unwind_" + int_to_str(cur))
@@ -21484,6 +21563,13 @@ class MirLowerer:
                                 oi += 1
                     out.append("none")
                     out.append("return")
+                # variant-16 CL_UNIQUE (lot 5): this function's own site pads, flushed now -
+                # past every one of its own `return`s (including the one just above), so
+                # nothing falls into these labels except an explicit `jump` from the call
+                # site that owns it.
+                self.exc_flush_site_pads(out, site_pads)
+                site_pads = []
+                cur_unwind = []
                 cur = 0
                 out.append(line)
             elif op == "@try":
@@ -21526,7 +21612,7 @@ class MirLowerer:
                 pass
             elif op == "@raise" or op == "@reraise":
                 if pending:
-                    self.exc_emit_throw(mir_arg_of(line), target, out)
+                    self.exc_emit_throw(mir_arg_of(line), self.exc_unwind_redirect(cur_unwind, target, site_pads, pads), out)
                     outside = len(pads) == 0
                 else:
                     out.append("call __exc_report 1")
@@ -21544,13 +21630,13 @@ class MirLowerer:
                             raising = True
                         x += 1
                     if raising:
-                        out.append("exc_check " + target)
+                        out.append("exc_check " + self.exc_unwind_redirect(cur_unwind, target, site_pads, pads))
                         outside = len(pads) == 0
             elif pending and exc_mir_raises(op):
-                self.exc_expand(op, line, target, out)
+                self.exc_expand(op, line, self.exc_unwind_redirect(cur_unwind, target, site_pads, pads), out)
                 outside = len(pads) == 0
             elif pending and self.library and exc_mir_faults(op):
-                self.exc_fault_expand(op, line, target, out)
+                self.exc_fault_expand(op, line, self.exc_unwind_redirect(cur_unwind, target, site_pads, pads), out)
                 outside = len(pads) == 0
             else:
                 out.append(line)
@@ -21560,6 +21646,10 @@ class MirLowerer:
                 else:
                     need_unwind = True
             i += 1
+        # variant-16 CL_UNIQUE (lot 5): any site pads the trailing module-level code (after
+        # the last function in the stream) queued and no later func_begin flushed yet.
+        self.exc_flush_site_pads(out, site_pads)
+        site_pads = []
         if need_top:
             # An exception that reaches the module level was not caught.
             out.append("jump exc_finished")
