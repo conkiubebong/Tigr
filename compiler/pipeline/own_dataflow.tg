@@ -174,3 +174,205 @@ def cfg_find_block(blocks: list[CfgBlock], index: int) -> int:
         if b.start <= index and index < b.end:
             return b.id
     return -1
+
+
+# --- step 3: the dataflow pass itself -------------------------------------------------
+#
+# KNOWN SIMPLIFICATION, read before trusting this against real MIR: `retain`/`release`/
+# `destroy` are stack instructions (`v ->` / `v -> v`, MEMORY.md 5.1) — the plain-text
+# stream this module reads does not say which *named* local the value on top of the
+# stack came from in general (an arbitrary expression can be on the stack). What this
+# pass actually tracks is the common, narrow shape every one of the 15 bugs found so far
+# had: a value reaches a `destroy`/`release` through a `load NAME` with nothing else
+# pushed in between (`load x` immediately followed by `destroy`/`release`, the exact
+# shape `emit_destroy_names`/the lowerer's own cleanup code emits throughout
+# `pipeline_v2.tg`). A `destroy`/`release` reached any other way (through a deeper
+# expression, a field read, a call result never stored) is invisible to this pass and
+# will not be counted as a cleanup point for any name. That under-counts cleanups, which
+# makes this pass CONSERVATIVE in the wrong direction for a real leak-finder (it can
+# report "disagreement" / possible-leak at a point that is actually already handled by a
+# cleanup shape it does not recognize) - every candidate this reports still needs a
+# human to read the real source before concluding it is bug #16. It cannot miss a real
+# leak of the already-known shape (local stored, then dropped on some paths but not
+# others) because that shape is exactly what it tracks.
+#
+# A second simplification: this pass does not know which locals are of a counted type
+# (that information lives in the type checker, not the plain MIR text). It bootstraps
+# "candidate" locals from the OLD mechanism's own output instead: any name that is ever
+# the target of the load-then-destroy/release shape ANYWHERE in the function is treated
+# as counted for the whole function. A name that is only ever released through a shape
+# this pass does not recognize will never become a candidate, so this pass will report
+# ZERO disagreements for it even where there are true ones - it can only widen the net
+# for names it already knows the old mechanism sometimes cleans up this way, not invent
+# new leak candidates from nothing.
+
+
+def str_list_contains(items: list[str], value: str) -> bool:
+    i: int = 0
+    while i < len(items):
+        if items[i] == value:
+            return True
+        i += 1
+    return False
+
+
+def candidate_locals(instrs: list[str], start: int, end: int) -> list[str]:
+    """Names that appear in a `load NAME` immediately followed by `destroy` or
+    `release`, somewhere in `instrs[start:end]` - see the module-level note above for
+    why this is the bootstrapping set, not a type-based `needs_drop` set."""
+    names: list[str] = []
+    i: int = start
+    while i + 1 < end:
+        nm: str = mir_label_target(instrs[i], "load ")
+        if nm != "" and (instrs[i + 1] == "destroy" or instrs[i + 1] == "release"):
+            if not str_list_contains(names, nm):
+                names.append(nm)
+        i += 1
+    return names
+
+
+class BlockInitState:
+    """For one block: which of the function's candidate locals (by index into the
+    caller's `names` list) are known INIT (store seen, not yet consumed by a
+    recognized load-then-destroy/release) at the block's entry and exit."""
+    entry: list[bool]
+    exit: list[bool]
+
+    def __init__(self, n: int) -> None:
+        self.entry = []
+        self.exit = []
+        i: int = 0
+        while i < n:
+            self.entry.append(False)
+            self.exit.append(False)
+            i += 1
+
+
+def name_index(names: list[str], nm: str) -> int:
+    i: int = 0
+    while i < len(names):
+        if names[i] == nm:
+            return i
+        i += 1
+    return -1
+
+
+def block_transfer(instrs: list[str], b: CfgBlock, names: list[str], entry: list[bool]) -> list[bool]:
+    """The exit init-state of block `b`, given its entry init-state, per the recognized
+    shapes only (see the module note): `store NAME` sets NAME init; a `load NAME`
+    immediately followed by `destroy`/`release` clears it."""
+    state: list[bool] = []
+    for v in entry:
+        state.append(v)
+    i: int = b.start
+    while i < b.end:
+        instr: str = instrs[i]
+        st_name: str = mir_label_target(instr, "store ")
+        if st_name != "":
+            idx: int = name_index(names, st_name)
+            if idx >= 0:
+                state[idx] = True
+            i += 1
+            continue
+        ld_name: str = mir_label_target(instr, "load ")
+        if ld_name != "" and i + 1 < b.end and (instrs[i + 1] == "destroy" or instrs[i + 1] == "release"):
+            idx2: int = name_index(names, ld_name)
+            if idx2 >= 0:
+                state[idx2] = False
+            i += 2
+            continue
+        i += 1
+    return state
+
+
+def meet_and(a: list[bool], b: list[bool]) -> list[bool]:
+    """Intersection: a name is init only if init on every predecessor path (the safe
+    direction - see the design doc section on why intersection, not union, is correct
+    for this question)."""
+    out: list[bool] = []
+    i: int = 0
+    while i < len(a):
+        out.append(a[i] and b[i])
+        i += 1
+    return out
+
+
+def run_dataflow(instrs: list[str], blocks: list[CfgBlock], names: list[str]) -> list[BlockInitState]:
+    """Forward worklist fixed-point over `blocks` (already built by `build_cfg` on the
+    same `instrs`). Block 0 (the function's first instruction) starts with every
+    candidate NOT init - nothing has been stored yet at function entry for a purely
+    local-reassignment shape (parameters are deliberately out of scope here, see the
+    module note: they are borrowed, not locally re-stored, in every one of the 15 known
+    shapes). Simple repeated full passes until no block's exit state changes, not a
+    smart worklist order - correctness over speed, exactly as the design doc asks for
+    this observation-only stage."""
+    n: int = len(names)
+    preds: list[list[int]] = []
+    for b in blocks:
+        preds.append([])
+    for b in blocks:
+        for s in b.succs:
+            preds[s].append(b.id)
+
+    states: list[BlockInitState] = []
+    for b in blocks:
+        states.append(BlockInitState(n))
+
+    changed: bool = True
+    passes: int = 0
+    while changed and passes < len(blocks) + 2:
+        changed = False
+        passes += 1
+        for b in blocks:
+            new_entry: list[bool] = states[b.id].entry
+            if len(preds[b.id]) > 0:
+                first: bool = True
+                for p in preds[b.id]:
+                    if first:
+                        new_entry = states[p].exit
+                        first = False
+                    else:
+                        new_entry = meet_and(new_entry, states[p].exit)
+            new_exit: list[bool] = block_transfer(instrs, b, names, new_entry)
+            if new_entry != states[b.id].entry or new_exit != states[b.id].exit:
+                changed = True
+            states[b.id].entry = new_entry
+            states[b.id].exit = new_exit
+    return states
+
+
+class LeakCandidate:
+    """One point where a candidate local is still INIT (per this pass) at a block with
+    no successor (a `return`/unreachable-tail block) - the shape of a value that reaches
+    the end of a control-flow path without ever being consumed by the load-then-
+    destroy/release shape this pass recognizes on THAT path, even though the old
+    mechanism does clean it up on some OTHER path (or it would not be a candidate at
+    all, see `candidate_locals`)."""
+    block_id: int
+    name: str
+
+    def __init__(self, block_id: int, name: str) -> None:
+        self.block_id = block_id
+        self.name = name
+
+
+def find_leak_candidates(instrs: list[str], start: int, end: int) -> list[LeakCandidate]:
+    """Run the whole pass (candidate locals, CFG, dataflow) over one function's
+    instructions and report every exit-block / still-init-candidate pair. Caller already
+    knows `start`/`end` (this module does not find function boundaries)."""
+    names: list[str] = candidate_locals(instrs, start, end)
+    if len(names) == 0:
+        return []
+    blocks: list[CfgBlock] = build_cfg(instrs, start, end)
+    if len(blocks) == 0:
+        return []
+    states: list[BlockInitState] = run_dataflow(instrs, blocks, names)
+    out: list[LeakCandidate] = []
+    for b in blocks:
+        if len(b.succs) == 0:
+            ni: int = 0
+            while ni < len(names):
+                if states[b.id].exit[ni]:
+                    out.append(LeakCandidate(b.id, names[ni]))
+                ni += 1
+    return out
