@@ -2,6 +2,7 @@
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 
@@ -30,8 +31,10 @@ def main() -> None:
         )
         assert invalid.returncode == 2
         installed = run(project, compiler, "install", "tigr-base64")
-        assert installed.startswith("Installed tigr-base64 "), installed
-        assert (project / "modules/tigr-base64/base64.tg").is_file()
+        action, package, version = installed.split()
+        assert action == "Installed" and package in {"tigr_base64", "tigr-base64"}, installed
+        module = project / "modules" / package
+        assert (module / "base64.tg").is_file() or (module / "base64/__init__.tg").is_file()
         assert (project / "tigr.modules.lock").is_file()
         entry = project / "app.tg"
         entry.write_text(
@@ -43,9 +46,29 @@ def main() -> None:
         run(project, compiler, "build", entry, "-o", output)
         assert run(project, output) == "VGlncg=="
         assert run(project, compiler, "install", "tigr-base64").endswith("already installed")
+        lock = project / "tigr.modules.lock"
+        original_lock = lock.read_bytes()
+        assert version.startswith("v")
+        pinned = f"{package}-{version[1:]}"
+        # An independently changed lock must not make the extracted package look current.
+        changed_lock, changed = re.subn(rb'sha256 = "[0-9a-f]{64}"', b'sha256 = "' + b"0" * 64 + b'"', original_lock)
+        assert changed == 1 and changed_lock != original_lock
+        lock.write_bytes(changed_lock)
+        mismatch = subprocess.run(
+            [compiler, "install", pinned], cwd=project, text=True, capture_output=True, check=False,
+        )
+        assert mismatch.returncode == 1, mismatch.stdout + mismatch.stderr
+        assert "cannot be confirmed" in mismatch.stderr
+        assert run(project, compiler, "install", "-n", pinned).startswith("Kept the existing ")
+        assert lock.read_bytes() == changed_lock
+        repaired = run(project, compiler, "install", "-y", pinned)
+        assert f"Installed {package} {version}" in repaired, repaired
+        assert lock.read_bytes().strip() == original_lock.strip()
+        assert len(list((project / "modules-replaced").glob(f"{package}-*"))) == 1
+        assert run(project, compiler, "install", "-y", pinned).endswith("already installed")
         assert not (project / "tigr.toml").exists()
         assert not list((project / "modules").glob(".*"))
-    print("PASS GitHub ZIP installation, repeat install, VM import and native build")
+    print("PASS GitHub ZIP installation, lock mismatch repair, repeat install, VM import and native build")
 
 
 if __name__ == "__main__":
