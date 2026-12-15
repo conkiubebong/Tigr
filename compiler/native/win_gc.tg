@@ -66,6 +66,7 @@ from win_x64 import X64_S_SHL, X64_S_SHR
 from win_x64 import X64_CC_E, X64_CC_NE, X64_CC_S, X64_CC_NS, X64_CC_G, X64_CC_GE, X64_CC_LE, X64_CC_AE
 from win_memstats import WinMemStats, win_mem_free_fixed, win_mem_kind, WIN_MK_UNKNOWN
 from win_memstats import WIN_MK_LIST, WIN_MK_LIST_SLOTS, WIN_MK_DICT, WIN_MK_DICT_ENTRIES
+from win_memstats import WIN_MK_MEM_ALLOC
 # --- Phase 1 ownership tracer: --trace-ownership (ONO-TRACE-1) ---
 from win_trace import WinTrace, win_trace_hook, WIN_TRACE_EVENT_RETAIN, WIN_TRACE_EVENT_RELEASE, WIN_TRACE_EVENT_FREE
 # --- end ONO-TRACE-1 ---
@@ -84,6 +85,10 @@ WIN_GC_STR_ASCII: int = 256
 WIN_GC_FLAG_REFS: int = 1024
 WIN_GC_FLAG_FINALIZED: int = 4096  # bit 12 (ONO-0504, M6; MEMORY.md section 2)
 
+# Extended Windows list payload when a program packs lists for FFI (rt/ffipack.tg).
+WIN_GC_LIST_PACKED_PTR: int = 32
+WIN_GC_LIST_PACKED_PAYLOAD: int = 48
+
 # A value that a legitimate count word never has: bit 63 set (so an unguarded reader
 # treats it as "immortal" and does nothing, rather than corrupting a live object), and
 # never produced by any real sequence of retain/release (so it cannot be confused with a
@@ -98,6 +103,7 @@ class WinGc:
     """Options, table sizes and runtime addresses (ONO-0495)."""
 
     mem_debug: bool
+    ffi_list_storage: bool
     n_classes: int
     slot_counts: list[int]  # by class id
     masks: list[int]        # by class id
@@ -115,6 +121,7 @@ class WinGc:
 
     def __init__(self) -> None:
         self.mem_debug = False
+        self.ffi_list_storage = False
         self.n_classes = 0
         self.slot_counts = []
         self.masks = []
@@ -276,6 +283,7 @@ def win_gc_emit(a: X64Asm, gc: WinGc, g_cache: int, l_free: int, l_free_slots: i
     if tr.on:
         # --- ONO-TRACE-1: rax (the return value, = p) is never touched by this
         # hook; before = after - 1 (the increment this routine just did).
+        a.lea(X64_RDX, X64_RDX, 1)  # count word excludes the first owner
         win_trace_hook(a, tr, WIN_TRACE_EVENT_RETAIN, X64_RCX, X64_RDX, -1, False)
     a.bind(r_done)
     a.ret()
@@ -297,17 +305,14 @@ def win_gc_emit(a: X64Asm, gc: WinGc, g_cache: int, l_free: int, l_free_slots: i
     a.jcc(X64_CC_S, s_done)  # immortal: nothing
     a.jcc(X64_CC_NE, s_more)
     if tr.on:
-        # --- ONO-TRACE-1: about to tail-call destroy (the last owner); rdx is
-        # already 0 here (that is this branch's own condition), shown as both
-        # before and after (before_delta=0) -- the FREE event right after
-        # this (win_gc.tg's d_k_pop_str) records the actual end of life.
-        win_trace_hook(a, tr, WIN_TRACE_EVENT_RELEASE, X64_RCX, X64_RDX, 0, False)
+        # Dropping the last owner changes the logical count from 1 to 0.
+        win_trace_hook(a, tr, WIN_TRACE_EVENT_RELEASE, X64_RCX, X64_RDX, 1, False)
     a.jmp(gc.l_destroy)  # count word 0: the last owner (tail call, rcx = p still)
     a.bind(s_more)
     a.alu_ri(X64_I_SUB, X64_RDX, 1)
     a.store(X64_RCX, -8, X64_RDX)
     if tr.on:
-        # before = after + 1 (the decrement this routine just did).
+        a.lea(X64_RDX, X64_RDX, 1)  # logical owners after decrement
         win_trace_hook(a, tr, WIN_TRACE_EVENT_RELEASE, X64_RCX, X64_RDX, 1, False)
     a.bind(s_done)
     a.ret()
@@ -499,6 +504,9 @@ def win_gc_emit(a: X64Asm, gc: WinGc, g_cache: int, l_free: int, l_free_slots: i
     # R12 (chain head) are callee-saved already.
     a.mov_rr(X64_R14, X64_R9)
     a.mov_rr(X64_RCX, X64_R9)
+    if tr.on:
+        a.mov_ri(X64_RDX, 0)
+        win_trace_hook(a, tr, WIN_TRACE_EVENT_RELEASE, X64_RCX, X64_RDX, 1, True)
     a.call(gc.l_finalize)
     a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
     a.jcc(X64_CC_E, d_loop)  # resurrected: leave it alone, continue with its siblings
@@ -508,6 +516,10 @@ def win_gc_emit(a: X64Asm, gc: WinGc, g_cache: int, l_free: int, l_free_slots: i
     a.bind(d_decrement)
     a.alu_ri(X64_I_SUB, X64_R10, 1)
     a.store(X64_R9, -8, X64_R10)
+    if tr.on:
+        a.mov_rr(X64_RCX, X64_R9)
+        a.lea(X64_RDX, X64_R10, 1)
+        win_trace_hook(a, tr, WIN_TRACE_EVENT_RELEASE, X64_RCX, X64_RDX, 1, True)
     a.jmp(d_loop)
 
     a.bind(d_k_pop)
@@ -522,15 +534,6 @@ def win_gc_emit(a: X64Asm, gc: WinGc, g_cache: int, l_free: int, l_free_slots: i
     a.jmp(d_k_pop_plain)
 
     a.bind(d_k_pop_str)
-    if tr.on:
-        # --- ONO-TRACE-1: rbx = the node about to be freed; rax still holds
-        # the kind word read at d_loop's top (needed right below), so rdx
-        # (not yet set at this point) carries "after" = -1 (n/a). This is a
-        # framed routine (destroy), so caller_rva comes from [rbp+8] (the
-        # top-level destroy(p) call that started this cascade -- see
-        # win_trace.tg's module docstring for the limitation this implies).
-        a.mov_ri(X64_RDX, -1)
-        win_trace_hook(a, tr, WIN_TRACE_EVENT_FREE, X64_RBX, X64_RDX, 0, True)
     a.mov_rr(X64_RDX, X64_RAX)
     a.alu_ri(X64_I_AND, X64_RDX, WIN_GC_STR_ASCII)
     a.jcc(X64_CC_NE, d_k_pop_plain)  # ASCII strings are never cached
@@ -538,6 +541,23 @@ def win_gc_emit(a: X64Asm, gc: WinGc, g_cache: int, l_free: int, l_free_slots: i
     a.jmp(d_k_pop_plain)
 
     a.bind(d_k_pop_list)
+    if gc.ffi_list_storage:
+        no_packed: int = a.new_label()
+        a.load(X64_RDX, X64_RBX, 0)
+        a.alu_ri(X64_I_AND, X64_RDX, 0xFF)
+        a.alu_ri(X64_I_CMP, X64_RDX, WIN_GC_TAG_LIST)
+        a.jcc(X64_CC_NE, no_packed)  # dict payloads have no packed block
+        a.load(X64_RCX, X64_RBX, WIN_GC_LIST_PACKED_PTR)
+        a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+        a.jcc(X64_CC_E, no_packed)
+        if gc.mem_debug:
+            a.mov_rr(X64_R13, X64_RBX)
+            win_mem_free_fixed(a, ms, WIN_MK_MEM_ALLOC)
+            a.mov_rr(X64_RBX, X64_R13)
+        else:
+            win_mem_kind(a, ms, WIN_MK_MEM_ALLOC)
+            a.call(l_free)
+        a.bind(no_packed)
     a.load(X64_RCX, X64_RBX, 24)  # the slot / entry block (not an object: plain free)
     if gc.mem_debug:
         # Counted (so --mem-stats totals stay right), but never actually freed: this
@@ -558,6 +578,11 @@ def win_gc_emit(a: X64Asm, gc: WinGc, g_cache: int, l_free: int, l_free_slots: i
     a.jmp(d_k_pop_plain)
 
     a.bind(d_k_pop_plain)
+    if tr.on:
+        # RBX is the counted node. The separate backing allocation has no id.
+        # The recorded caller started this destroy cascade.
+        a.mov_ri(X64_RDX, -1)
+        win_trace_hook(a, tr, WIN_TRACE_EVENT_FREE, X64_RBX, X64_RDX, 0, True)
     a.load(X64_R14, X64_RBX, -8)  # the saved "next" link
     if gc.mem_debug:
         # Count the free (the program did destroy this value), then keep the block,

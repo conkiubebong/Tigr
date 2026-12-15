@@ -3030,8 +3030,9 @@ each (`# ONO-0467`) in `win_runtime.tg`, `win_codegen.tg`, `win_sized.tg`, `win_
   the image's `.bss`; the compiler's own allocations are not counted). `tigrc run --mem-stats`
   without `--native` is refused with status 2: counters in the interpreter are step M3.
 - Kinds: `str` (every str built by a run-time routine; `bytes` values made by those routines are
-  counted as `str`, so `bytes` stays 0 today), `list` (header, 32 bytes), `list.slots` (first slot
-  block), `list.slots.grow` (the block of a growing list: allocated and, for the old block, freed
+  counted as `str`, so `bytes` stays 0 today), `list` (32-byte header payload, or 48 bytes in
+  Windows images that pack lists for FFI), `list.slots` (first slot block), `list.slots.grow`
+  (the block of a growing list: allocated and, for the old block, freed
   under this kind, also when the old block was a `list.slots`; `resize` of `win_sized.tg` too),
   `dict.rt` / `dict.rt.entries` / `dict.rt.entries.grow` (the dicts of `win_runtime.tg`, tag 3; the
   `dict` and `set` of programs are `RtCollDict` objects with four `list[int]` columns, so they
@@ -3059,6 +3060,25 @@ each (`# ONO-0467`) in `win_runtime.tg`, `win_codegen.tg`, `win_sized.tg`, `win_
   trap), the same counters on both runs; for `win_test_memstats_*` also `run --native --mem-stats`
   and the `MemPoint` line of the table. Since ONO-0480 it is gate layer `L4m memstats` of
   `check_all.ps1` (gates round and full).
+
+## Windows ownership trace
+
+`daomai build ... --trace-ownership` enables allocation counters and writes counted
+object lifetimes to stderr on exit. The default kind is `str`. Use
+`--trace-ownership-kind=list` to follow list headers and their retain, release and
+free events. The separate list slot allocations are visible in the aggregate counters.
+
+`--trace-ownership-site=FUNCTION` selects a MIR function on the allocation stack.
+For strings, `--trace-ownership-site=FUNCTION@FIELD` also records the old and new
+values at stores to that field. `--trace-ownership-sample=N` records about one eligible
+allocation in every N, where N is a power of two from 1 through 65,536. Each selected
+allocation keeps its ID across the subsequent lifetime events.
+
+The report includes trace capacity, dropped events, hash collisions and image base.
+Subtract the image base from the recorded caller addresses and resolve the resulting
+RVAs against the same executable. Missing FREE events are inconclusive when the
+corresponding table entry was evicted or the trace buffer ran out of space.
+
 ## ONO-0472: `Array[T, N]`
 
 `Array[T, N]` is accepted in annotations (variables, parameters, results, class fields):

@@ -4512,6 +4512,9 @@ def pipeline_set_runtime_target(target: str) -> None:
     """Select the host runtime family used by subsequent compilations."""
     PIPELINE_RUNTIME_CONFIG.target = target
 
+def ffi_windows_list_storage() -> bool:
+    return PIPELINE_RUNTIME_CONFIG.target == "windows"
+
 # The contract between MirLowerer and the run-time files of rt/ (who retains what).
 # rt/str.tg of the matching folder carries this line.
 RT_CONTRACT: str = "# rt-contract: 1"
@@ -16099,10 +16102,8 @@ def missing_kwonly_text(ast: Ast, info: TypeInfo, fi: int, first: int) -> str:
 # ownership.tg) filters OwnershipChecker's drop table to CL_UNIQUE, non-observable entries
 # and builds one of these; every other caller of MirLowerer (compile_program, the wasm
 # driver, the hand-written-MIR test drivers) never builds one, so `drops` stays empty and
-# nothing they emit changes. DK_JUMP (break/continue), DK_ELSE (the implicit else of an
-# `if` with no else arm) and the exception-only kinds (DK_UNWIND, DK_RAISE) are not wired
-# yet: a unique, non-observable value dropped only on one of those paths still leaks, as it
-# did before M5 (safe: nothing reads freed memory; the kind is simply not fully freed yet).
+# nothing they emit changes. DK_JUMP handles direct loop jumps. A jump through finally
+# needs the ownership state after the finalizer. DK_ELSE and DK_RAISE remain unwired.
 class DropInfo:
     """One list per DK_* kind the lowerer acts on; the kind's own int is never exposed to
     pipeline_v2.tg (see note above). Each list pairs the anchor AST node with the name of
@@ -16116,6 +16117,8 @@ class DropInfo:
     ret_name: list[str]
     end_node: list[int]   # DK_END: a function / module / loop body / if-arm falling through
     end_name: list[str]
+    jump_node: list[int]  # DK_JUMP: break or continue leaving an iteration
+    jump_name: list[str]
     del_node: list[int]   # DK_DEL: `del x`
     del_name: list[str]
     value_node: list[int]  # DK_VALUE: an expression statement's unused fresh value (no name)
@@ -16167,6 +16170,8 @@ class DropInfo:
         self.ret_name = []
         self.end_node = []
         self.end_name = []
+        self.jump_node = []
+        self.jump_name = []
         self.del_node = []
         self.del_name = []
         self.value_node = []
@@ -16186,6 +16191,10 @@ class DropInfo:
     def add_end(self, node: int, name: str) -> None:
         self.end_node.append(node)
         self.end_name.append(name)
+
+    def add_jump(self, node: int, name: str) -> None:
+        self.jump_node.append(node)
+        self.jump_name.append(name)
 
     def add_del(self, node: int, name: str) -> None:
         self.del_node.append(node)
@@ -16241,6 +16250,9 @@ class DropInfo:
     def end_at(self, anchor: int) -> list[str]:
         return self.names_at(self.end_node, self.end_name, anchor)
 
+    def jump_at(self, anchor: int) -> list[str]:
+        return self.names_at(self.jump_node, self.jump_name, anchor)
+
     def del_at(self, anchor: int) -> list[str]:
         return self.names_at(self.del_node, self.del_name, anchor)
 
@@ -16273,6 +16285,10 @@ class DropInfo:
         i = 0
         while i < len(self.end_node):
             out.add_end(self.end_node[i], self.end_name[i])
+            i += 1
+        i = 0
+        while i < len(self.jump_node):
+            out.add_jump(self.jump_node[i], self.jump_name[i])
             i += 1
         i = 0
         while i < len(self.del_node):
@@ -16381,6 +16397,10 @@ class MirLowerer:
     # of list, len, sum, min, max, sorted, reversed, any, all, or a loop iterable); -1 = none.
     range_arg: int
     break_labels: list[str]
+    # Owned list iterator slots of active `for` statements, innermost last.
+    # A closure's return ignores slots below its function's base.
+    m8_iterators: list[str]
+    m8_iter_base: int
     # ONO-0420: the function being lowered (index into TypeInfo.fn_*, 0 = module level)
     # and the name of its receiver parameter ("" when it has none).
     cur_fn: int
@@ -16477,6 +16497,8 @@ class MirLowerer:
         self.continue_labels = []
         self.range_arg = -1
         self.break_labels = []
+        self.m8_iterators = []
+        self.m8_iter_base = 0
         self.cur_fn = 0
         self.cur_recv = ""
         self.pending = []
@@ -16703,10 +16725,14 @@ class MirLowerer:
         if self.m8_argv_expr(ast, info, e):
             return True
         k: int = ast.nodes[e].kind
+        if k == N_IFEXP or k == N_ATTR:
+            return self.temp_str(ast, info, e)
         if k == N_LIST or k == N_DICT or k == N_DICTCOMP or k == N_SET:
             return True
         if k == N_CALL:
             fn0: int = ast.nodes[e].a
+            if ffi_windows_list_storage() and self.ffi_fresh_buffer(ast, info, fn0):
+                return True
             # ONO-0541 follow-up: `set()` (the zero-argument builtin constructor call,
             # distinct from a `{...}` display - N_SET/N_DICT above only cover the display
             # form) always lowers to a fresh `new_dict 0` (lower_set_builtin), just as owned
@@ -16752,6 +16778,12 @@ class MirLowerer:
             return self.m8_fresh_builtin(ast, info, e)
         return False
 
+    def ffi_fresh_buffer(self, ast: Ast, info: TypeInfo, func: int) -> bool:
+        if ast.nodes[func].kind == N_ATTR and info.node_type[ast.nodes[func].a] == T_STR:
+            method: str = ast.nodes[func].text
+            return method == "encode_utf8z" or method == "encode_utf16z"
+        return ast.nodes[func].kind == N_NAME and ast.nodes[func].text == "bytearray" and info.resolve_name(self.cur_fi, "bytearray") == -1 and info.find_fn("bytearray") < 0 and info.find_class("bytearray") < 0
+
     def m9_str_fresh(self, ast: Ast, info: TypeInfo, e: int) -> bool:
         """MEM-M9: `e`, already known to have type `str` / `bytes`, is certainly a fresh
         allocation (count word 0, nobody else holds it yet) and needs no `retain` where
@@ -16774,8 +16806,10 @@ class MirLowerer:
             if ast.nodes[func].kind == N_NAME:
                 name: str = ast.nodes[func].text
                 if name == "chr" or name == "str":
-                    if name == "str" and ast.nodes[e].n1 == 1 and info.node_type[ast.kid1(e, 0)] == T_INT:
-                        return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
+                    if name == "str" and ast.nodes[e].n1 == 1:
+                        arg_type: int = info.node_type[ast.kid1(e, 0)]
+                        if arg_type == T_INT or arg_type == info.t_float:
+                            return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
                     if name == "chr":
                         return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
                     # `str(x)` of a non-int: temp_str's own chr/str branch would call
@@ -16860,6 +16894,14 @@ class MirLowerer:
         k: int = ast.nodes[e].kind
         if k == N_STR:
             return False  # a literal is immortal
+        if k == N_ATTR:
+            return self.m8_temp_field(ast, info, e) >= 0
+        if k == N_IFEXP:
+            # The merge transfers one owner if either arm produces one.
+            # Literals never need a release for themselves.
+            yes: int = ast.nodes[e].a
+            no: int = ast.nodes[e].c
+            return (ast.nodes[yes].kind != N_STR and self.m8_owned_expr(ast, info, yes)) or (ast.nodes[no].kind != N_STR and self.m8_owned_expr(ast, info, no))
         if k == N_FORMAT:
             text: str = ast.nodes[e].text
             value: int = ast.nodes[e].a
@@ -16879,12 +16921,14 @@ class MirLowerer:
             func: int = ast.nodes[e].a
             if ast.nodes[func].kind == N_ATTR:
                 obj: int = ast.nodes[func].a
+                mname: str = ast.nodes[func].text
+                if info.kind(info.node_type[obj]) == TK_LIST and (mname == "decode_utf8" or mname == "decode_utf16"):
+                    return True  # decoding produces an owned string or an immortal literal
                 if info.node_type[obj] != T_STR:
                     # ONO-0511: a method of a user class (not a str builtin) that
                     # returns str/bytes is owned the same way a direct function call
                     # is (m8_user_call: every user function's return is owned).
                     return self.m8_user_call(ast, info, e)
-                mname: str = ast.nodes[func].text
                 if mname == "strip" or mname == "lstrip" or mname == "rstrip" or mname == "join" or mname == "format":
                     return True  # a new slice / concatenation, or a literal
                 # rt_str_case_map / rt_str_m_replace may give the receiver back
@@ -16933,6 +16977,20 @@ class MirLowerer:
         if info.kind(info.node_type[e]) != TK_CLASS:
             return False
         return self.m8_user_call(ast, info, e)
+
+    def m8_temp_field(self, ast: Ast, info: TypeInfo, e: int) -> int:
+        """A scalar or text field read from a counted temporary receiver."""
+        obj: int = ast.nodes[e].a
+        receiver_t: int = self.typed(ast, info, obj)
+        if not self.m8_counted(info, receiver_t) or not self.temp_obj(ast, info, obj):
+            return -1
+        field: int = info.find_field(info.elem(receiver_t), ast.nodes[e].text)
+        if field < 0:
+            return -1
+        t: int = info.fld_type[field]
+        if self.scalar_type(info, t) or ((t == T_STR or t == T_BYTES) and self.m8_counted(info, t)):
+            return field
+        return -1
 
     def temp_dict(self, ast: Ast, info: TypeInfo, e: int) -> bool:
         """ONO-0531: `e` is a dict/set display or comprehension (all share the RtCollDict
@@ -17359,7 +17417,7 @@ class MirLowerer:
             if name == "str" or name == "min" or name == "max":
                 return self.args_safe(ast, info, fi, e, p, mode, counted, seen)
             # ... and these only read theirs.
-            if name == "len" or name == "print" or name == "__print" or name == "__ptext" or name == "ord" or name == "int" or name == "float" or name == "bool" or name == "repr" or name == "sorted" or name == "list" or name == "sum" or name == "isinstance" or name == "hash" or name == "abs" or name == "any" or name == "all":
+            if name == "len" or name == "range" or name == "print" or name == "__print" or name == "__ptext" or name == "ord" or name == "int" or name == "float" or name == "bool" or name == "repr" or name == "sorted" or name == "list" or name == "sum" or name == "isinstance" or name == "hash" or name == "abs" or name == "any" or name == "all":
                 return self.args_safe(ast, info, fi, e, p, 1, counted, seen)
             return self.args_safe(ast, info, fi, e, p, 2, counted, seen)
         if ast.nodes[func].kind != N_ATTR:
@@ -17588,20 +17646,23 @@ class MirLowerer:
             return
         tk: int = ast.nodes[target].kind
         dest_t: int = info.node_type[target]
+        field: int = -1
         if tk == N_NAME:
             r: int = info.resolve_name(self.cur_fi, ast.nodes[target].text)
             if r >= 0:
                 dest_t = info.var_type[r]
+        elif tk == N_ATTR:
+            ot: int = self.typed(ast, info, ast.nodes[target].a)
+            if ot >= T_FIRST_COMPOUND and info.kind(ot) == TK_CLASS:
+                field = info.find_field(info.elem(ot), ast.nodes[target].text)
+                if field >= 0:
+                    dest_t = info.fld_type[field]
         self.m8_mark_empty(ast, info, value, dest_t, out)
         if tk == N_NAME:
             if self.m8_owned_expr(ast, info, value):
                 out.append("m8_owned")
-        elif tk == N_ATTR:
-            ot: int = info.node_type[ast.nodes[target].a]
-            if ot >= T_FIRST_COMPOUND and info.kind(ot) == TK_CLASS:
-                field: int = info.find_field(info.elem(ot), ast.nodes[target].text)
-                if field >= 0:
-                    self.m8_keep(ast, info, value, info.fld_type[field], out)
+        elif field >= 0:
+            self.m8_keep(ast, info, value, dest_t, out)
         elif tk == N_SUBSCRIPT:
             ct: int = info.node_type[ast.nodes[target].a]
             if ct >= T_FIRST_COMPOUND and info.kind(ct) == TK_LIST:
@@ -17718,11 +17779,13 @@ class MirLowerer:
         outer_open: int = self.exc_open
         outer_fin_base: int = self.exc_fin_base
         outer_cur_base: int = self.exc_cur_base
+        outer_iter_base: int = self.m8_iter_base
         outer_trk: list[str] = self.trk_snapshot()  # ONO-0490: a closure has its own scope
         self.trk_live = []
         self.exc_open = 0
         self.exc_fin_base = len(self.exc_fin_node)
         self.exc_cur_base = len(self.exc_cur)
+        self.m8_iter_base = len(self.m8_iterators)
         self.cur_fi = info.find_fn_node(node)
         if self.cur_fi < 0:
             self.cur_fi = info.find_fn(name)
@@ -17792,6 +17855,7 @@ class MirLowerer:
         self.exc_open = outer_open
         self.exc_fin_base = outer_fin_base
         self.exc_cur_base = outer_cur_base
+        self.m8_iter_base = outer_iter_base
 
     def lower_store(self, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> None:
         """Stores the value on top of the stack into the assignment target `target`."""
@@ -17835,7 +17899,12 @@ class MirLowerer:
             elif ck == TK_LIST:
                 self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
                 self.lower_array_index(ast, info, store_ct, ast.nodes[target].b, out, imports)  # ONO-0463, ONO-0472
-                if self.drops.is_swap(target):
+                if self.m8_refs_list(info, store_ct):
+                    # m8_before_store gave the incoming value its slot owner.
+                    # Publish it before releasing the displaced slot owner.
+                    out.append("list_swap")
+                    out.append("release")
+                elif self.drops.is_swap(target):
                     # ONO-0504 (M6, MEMORY.md 5.1): the element's static type is
                     # CL_UNIQUE - `list_swap` instead of `list_set`, then `destroy`.
                     out.append("list_swap")
@@ -17950,6 +18019,7 @@ class MirLowerer:
                 rv: int = ast.nodes[stmt].a
                 if ast.nodes[rv].kind == N_NAME and str_list_contains(self.trk_live, ast.nodes[rv].text):
                     moved = ast.nodes[rv].text  # ONO-0490: the caller takes it, not dropped
+            self.m8_release_loop_iterators(out)
             self.trk_drop_listed(info, self.trk_live, moved, out)  # ONO-0490: DK_RET
             self.emit_destroy_ret(stmt, out)  # ONO-0504 (M5): DK_RET (own_compile already
             # excludes the returned variable itself from this table when it is moved out)
@@ -18036,10 +18106,14 @@ class MirLowerer:
             loop: CollLoop = self.lower_loop_open(ast, info, ast.nodes[stmt].a, ast.nodes[stmt].text, out, imports)
             self.continue_labels.append(loop.step)
             self.break_labels.append(loop.end)
+            if loop.m8_iter != "":
+                self.m8_iterators.append(loop.m8_iter)
             trk_snap_f: list[str] = self.trk_snapshot()  # ONO-0490
             self.lower_body(ast, info, stmt, out, imports)
             self.trk_check_no_growth(ast, stmt, trk_snap_f)
             self.emit_destroy_end(stmt, out)  # ONO-0504 (M5): DK_END, end of every iteration
+            if loop.m8_iter != "":
+                self.m8_iterators.pop()
             self.continue_labels.pop()
             self.break_labels.pop()
             self.lower_loop_close(loop, out)
@@ -18049,6 +18123,7 @@ class MirLowerer:
             if depth_b == 0 or self.break_labels[depth_b - 1] == "":
                 self.fail(ast, stmt, "`break` outside a loop")
             else:
+                self.emit_destroy_names(self.drops.jump_at(stmt), out)
                 out.append("jump " + self.break_labels[depth_b - 1])
 
         elif kind == N_CONTINUE:
@@ -18056,6 +18131,7 @@ class MirLowerer:
             if depth_c == 0 or self.continue_labels[depth_c - 1] == "":
                 self.fail(ast, stmt, "`continue` outside a loop")
             else:
+                self.emit_destroy_names(self.drops.jump_at(stmt), out)
                 out.append("jump " + self.continue_labels[depth_c - 1])
 
         # N_IMPORT, N_FROM_IMPORT, N_PASS: no code.
@@ -19400,7 +19476,10 @@ class MirLowerer:
         if name == "float":
             self.lower_expr(ast, info, first, out, imports)
             if at == T_STR:
-                out.append("call rt_float_from_str 1")
+                if self.temp_str(ast, info, first):
+                    out.append("call rt_float_from_owned_str 1")
+                else:
+                    out.append("call rt_float_from_str 1")
             elif at != tf:
                 out.append("itof")
             return True
@@ -20137,6 +20216,14 @@ class MirLowerer:
         out.append("label " + loop.end)
         if loop.m8_iter != "":
             out.append("load " + loop.m8_iter)  # MEM-M8: the loop's count of its list
+            out.append("release")
+
+    def m8_release_loop_iterators(self, out: list[str]) -> None:
+        """A return skips the loop end labels that normally release these slots."""
+        i: int = len(self.m8_iterators)
+        while i > self.m8_iter_base:
+            i -= 1
+            out.append("load " + self.m8_iterators[i])
             out.append("release")
 
     def lower_comp(self, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
@@ -21060,6 +21147,7 @@ class MirLowerer:
             out.append("store " + saved)
             self.exc_run_finally(ast, info, self.exc_fin_base, out, imports)
             out.append("load " + saved)
+            self.m8_release_loop_iterators(out)
             out.append("return")
             return True
         if kind == N_BREAK or kind == N_CONTINUE:
@@ -22963,12 +23051,20 @@ class MirLowerer:
             tmp: str = self.fresh_temp("__sc")
             no_label: str = self.fresh_label("ifexpelse")
             done_label: str = self.fresh_label("ifexpend")
+            yes: int = ast.nodes[expr].a
+            no: int = ast.nodes[expr].c
+            owned: bool = self.temp_str(ast, info, expr)
+            t: int = info.node_type[expr]
             self.lower_branch(ast, info, ast.nodes[expr].b, no_label, False, out, imports)
-            self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+            self.lower_expr(ast, info, yes, out, imports)
+            if owned:
+                self.m8_keep(ast, info, yes, t, out)
             out.append("store " + tmp)
             out.append("jump " + done_label)
             out.append("label " + no_label)
-            self.lower_expr(ast, info, ast.nodes[expr].c, out, imports)
+            self.lower_expr(ast, info, no, out, imports)
+            if owned:
+                self.m8_keep(ast, info, no, t, out)
             out.append("store " + tmp)
             out.append("label " + done_label)
             out.append("load " + tmp)
@@ -24049,7 +24145,15 @@ class MirLowerer:
         fx: int = info.find_field(ci, fname)
         self.lower_expr(ast, info, obj, out, imports)
         if fx >= 0:
+            owner: str = ""
+            if self.m8_temp_field(ast, info, expr) >= 0:
+                owner = self.temp_save(out)
             out.append("get_attr " + info.cls_name[info.fld_class[fx]] + "." + fname)
+            if owner != "":
+                # Protect a borrowed string before dropping the last receiver owner.
+                if self.m8_counted(info, info.fld_type[fx]):
+                    out.append("retain")
+                self.temp_free(owner, "release", out)
         else:
             self.call_special(info, ci, fname, 1, out)
 
@@ -24990,6 +25094,7 @@ def ffi_lower_call(lw: MirLowerer, ast: Ast, info: TypeInfo, expr: int, out: lis
         return False
     words: int = 0
     packed: list[str] = []  # ONO-0491: the temporaries of each packed list argument
+    windows_storage: bool = ffi_windows_list_storage()
     k: int = 0
     while k < ast.nodes[expr].n1:
         arg: int = ast.kid1(expr, k)
@@ -25000,7 +25105,10 @@ def ffi_lower_call(lw: MirLowerer, ast: Ast, info: TypeInfo, expr: int, out: lis
             words += 2
         elif info.kind(at) == TK_LIST:
             if ffi_pack_width(info.elem(at)) > 0:
-                ffi_lower_pack(lw, info.elem(at), out, packed)  # ONO-0491
+                hold: bool = windows_storage and lw.drops.m8_on and not lw.drops.rt_fn(lw.cur_fi) and not info.is_array(at)
+                if hold and not lw.m8_owned_expr(ast, info, arg):
+                    out.append("retain")
+                ffi_lower_pack(lw, info.elem(at), windows_storage, hold, out, packed)
             else:
                 out.append("c_list_addr")
             words += 1
@@ -25013,14 +25121,14 @@ def ffi_lower_call(lw: MirLowerer, ast: Ast, info: TypeInfo, expr: int, out: lis
         out.append("call_c_indirect " + name + " " + int_to_str(words - 1) + " " + ret)
     else:
         out.append("call_c " + name + " " + int_to_str(words) + " " + ret)
-    ffi_lower_unpack(packed, out)  # ONO-0491
+    ffi_lower_unpack(packed, windows_storage, out)
     return True
 
 # --- ONO-0491: a list of narrow integers passed to C (rt/ffipack.tg) ---
 
-def ffi_lower_pack(lw: MirLowerer, et: int, out: list[str], packed: list[str]) -> None:
+def ffi_lower_pack(lw: MirLowerer, et: int, windows_storage: bool, hold: bool, out: list[str], packed: list[str]) -> None:
     """The list on the stack becomes the address of a packed copy of its elements; the
-    temporaries that ffi_lower_unpack needs are appended to `packed` (5 per argument)."""
+    temporaries that ffi_lower_unpack needs are appended to `packed` (7 per argument)."""
     lst: str = lw.fresh_temp("__ffl")
     blk: str = lw.fresh_temp("__ffb")
     cnt: str = lw.fresh_temp("__ffn")
@@ -25031,8 +25139,17 @@ def ffi_lower_pack(lw: MirLowerer, et: int, out: list[str], packed: list[str]) -
     out.append("store " + cnt)
     out.append("load " + lst)
     out.append("iconst " + width)
-    out.append("call rt_ffipack_pack 2")
+    if windows_storage:
+        out.append("call rt_ffipack_win_pack 2")
+    else:
+        out.append("call rt_ffipack_pack 2")
     out.append("store " + blk)
+    capacity: str = ""
+    if windows_storage:
+        capacity = lw.fresh_temp("__ffcap")
+        out.append("load " + lst)
+        out.append("call rt_ffipack_win_capacity 1")
+        out.append("store " + capacity)
     out.append("load " + blk)
     signed: str = "0"
     if fx_signed(et):
@@ -25042,20 +25159,30 @@ def ffi_lower_pack(lw: MirLowerer, et: int, out: list[str], packed: list[str]) -
     packed.append(cnt)
     packed.append(width)
     packed.append(signed)
+    packed.append("1" if hold else "0")
+    packed.append(capacity)
 
-def ffi_lower_unpack(packed: list[str], out: list[str]) -> None:
+def ffi_lower_unpack(packed: list[str], windows_storage: bool, out: list[str]) -> None:
     """After the call (its result on the stack): what C wrote is copied back into each
-    packed list, and the blocks are freed."""
+    packed list before releasing the argument owner."""
+    unpack: str = "call rt_ffipack_unpack 5"
+    if windows_storage:
+        unpack = "call rt_ffipack_win_unpack 6"
     k: int = 0
-    while k + 4 < len(packed):
+    while k + 6 < len(packed):
         out.append("load " + packed[k])
         out.append("load " + packed[k + 1])
         out.append("load " + packed[k + 2])
         out.append("iconst " + packed[k + 3])
         out.append("iconst " + packed[k + 4])
-        out.append("call rt_ffipack_unpack 5")
+        if windows_storage:
+            out.append("load " + packed[k + 6])
+        out.append(unpack)
         out.append("pop")
-        k += 5
+        if packed[k + 5] == "1":
+            out.append("load " + packed[k])
+            out.append("release")
+        k += 7
 
 def utf_check_encode(tc: TypeChecker, ast: Ast, node: int, mname: str, argc: int) -> int:
     """`s.encode_utf8z()` is a list[u8], `s.encode_utf16z()` a list[u16] (rt/utf.tg)."""
