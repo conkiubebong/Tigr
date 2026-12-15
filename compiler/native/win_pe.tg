@@ -32,10 +32,14 @@ from win_library import WinExports
 from ssa_ir import SsaBackend  # ONO-0431
 # --- ONO-0467: --mem-stats ---
 from win_memstats import WinMemStats, win_mem_bss_size, win_mem_declare, win_mem_emit_report
+from win_memstats import WIN_MK_STR
 # --- end ONO-0467 ---
 # --- ONO-0495: retain / release / destroy, step M2 of MEMORY.md ---
 from win_gc import WinGc, win_gc_bss_size, win_gc_del_offset  # win_gc_del_offset: ONO-0504 (M6)
 # --- end ONO-0495 ---
+# --- Phase 1 ownership tracer: --trace-ownership (ONO-TRACE-1) ---
+from win_trace import WinTrace, win_trace_bss_size, win_trace_declare, win_trace_emit
+# --- end ONO-TRACE-1 ---
 
 class WinBuild:
     """Outcome of win_build_image: `error` is "" on success."""
@@ -48,6 +52,10 @@ class WinBuild:
     mem_stats: bool  # ONO-0467: --mem-stats
     mem_table: bool  # ONO-0467: --mem-stats-table
     mem_debug: bool  # ONO-0495: --mem-debug
+    trace_ownership_site: str
+    trace_ownership_sample: int
+    trace_ownership_kind: int
+    trace_ownership: bool  # ONO-TRACE-1: --trace-ownership
     library: bool
 
     def __init__(self) -> None:
@@ -55,6 +63,10 @@ class WinBuild:
         self.mem_stats = False  # ONO-0467
         self.mem_table = False  # ONO-0467
         self.mem_debug = False  # ONO-0495
+        self.trace_ownership_site = ""
+        self.trace_ownership_sample = 1
+        self.trace_ownership_kind = WIN_MK_STR
+        self.trace_ownership = False  # ONO-TRACE-1
         self.library = False
         self.error = ""
         self.code_size = 0
@@ -196,6 +208,41 @@ def win_mem_prepare(pe: PeImage, p: WinProgram, result: WinBuild, ms: WinMemStat
         t += 1
     return offs
 # --- end ONO-0467 ---
+
+# --- Phase 1 ownership tracer: --trace-ownership (ONO-TRACE-1) ---
+def win_trace_prepare(pe: PeImage, result: WinBuild, tr: WinTrace, ms: WinMemStats) -> list[int]:
+    """With --trace-ownership: the texts of the trace report in .rdata (mirrors
+    win_mem_prepare's own scratch "collecting" pass, reusing the SAME `ms` so its
+    own l_put / l_put_int / l_flush label ids are declared fresh for this pass
+    too -- win_mem_prepare has already finished and discarded its own scratch
+    assembler by the time this runs, so those ids need redeclaring here, exactly
+    as win_rt_declare redeclares them yet again for the real build later)."""
+    offs: list[int] = []
+    if not result.trace_ownership:
+        return offs
+    tr.on = True
+    tr.sample = result.trace_ownership_sample
+    tr.kind_filter = result.trace_ownership_kind
+    spec: str = result.trace_ownership_site
+    separator: int = spec.find("@")
+    if separator >= 0:
+        tr.site = spec[:separator]
+        tr.field = spec[separator + 1:]
+    else:
+        tr.site = spec
+    before: int = len(ms.texts)
+    scratch: X64Asm = X64Asm(0)
+    ms.collecting = True
+    win_mem_declare(scratch, ms)
+    win_trace_declare(scratch, tr)
+    win_trace_emit(scratch, tr, ms)
+    ms.collecting = False
+    t: int = before
+    while t < len(ms.texts):
+        offs.append(win_add_str(pe, ms.texts[t]))
+        t += 1
+    return offs
+# --- end ONO-TRACE-1 ---
 
 # --- ONO-0495: retain / release / destroy, step M2 of MEMORY.md ---
 def win_gc_prepare(p: WinProgram, result: WinBuild, gc: WinGc) -> None:
@@ -355,6 +402,14 @@ def win_build_image(input_lines: list[str], result: WinBuild) -> list[int]:
     pe.stack_reserve = WIN_STACK_RESERVE
     # --- end ONO-0439 ---
     win_ffi_add_imports(pe, p.ffi)  # ONO-0422: the program's `extern_c` imports
+    # --- ONO-TRACE-1: --trace-ownership piggybacks entirely on --mem-stats'
+    # machinery (WIN_MEM_NEXT_KIND, the report's l_put/l_put_int/l_flush), so it
+    # forces mem_stats on internally -- the user still gets the normal "mem:
+    # alloc=... live=..." summary line too, as a harmless side effect, not a
+    # second, separate opt-in.
+    if result.trace_ownership:
+        result.mem_stats = True
+    # --- end ONO-TRACE-1 ---
     # --- ONO-0467: --mem-stats: HeapSize, the report's texts ---
     ms: WinMemStats = WinMemStats()
     i_heapsize: int = -1
@@ -362,9 +417,14 @@ def win_build_image(input_lines: list[str], result: WinBuild) -> list[int]:
         i_heapsize = pe_add_import(pe, "KERNEL32.dll", "HeapSize")
     ms_offs: list[int] = win_mem_prepare(pe, p, result, ms)
     # --- end ONO-0467 ---
+    # --- ONO-TRACE-1 ---
+    tr: WinTrace = WinTrace()
+    tr_offs: list[int] = win_trace_prepare(pe, result, tr, ms)
+    # --- end ONO-TRACE-1 ---
 
     # --- ONO-0495: the class table (MEMORY.md 5.2) ---
     gc: WinGc = WinGc()
+    gc.ffi_list_storage = "call rt_ffipack_win_pack 2" in lines
     win_gc_prepare(p, result, gc)
     # --- end ONO-0495 ---
     m_index: int = win_add_str(pe, "trap: index out of range\n")
@@ -445,6 +505,11 @@ def win_build_image(input_lines: list[str], result: WinBuild) -> list[int]:
     if ms.on:
         mem_bss = pe_add_bss(pe, win_mem_bss_size(ms), 16)
     # --- end ONO-0467 ---
+    # --- ONO-TRACE-1: the id counter, cursor, drop count and the ring buffer ---
+    tr_bss: int = -1
+    if tr.on:
+        tr_bss = pe_add_bss(pe, win_trace_bss_size(tr), 8)
+    # --- end ONO-TRACE-1 ---
     # --- ONO-0495: the destruction stack head and the class table ---
     gc_bss: int = pe_add_bss(pe, win_gc_bss_size(gc), 8)
     # --- end ONO-0495 ---
@@ -536,6 +601,7 @@ def win_build_image(input_lines: list[str], result: WinBuild) -> list[int]:
     # --- ONO-0467 ---
     if ms.on:
         ms.base = pe_bss_rva(pe, mem_bss)
+        print("mem.base=" + str(ms.base))  # DMV_MEM_PROBE: counters RVA for external ReadProcessMemory sampling
         ms.g_heap = e.g_heap
         ms.iat_getstd = e.iat_getstd
         ms.iat_write = e.iat_write
@@ -546,6 +612,16 @@ def win_build_image(input_lines: list[str], result: WinBuild) -> list[int]:
             mo += 1
     e.ms = ms
     # --- end ONO-0467 ---
+    # --- ONO-TRACE-1 ---
+    if tr.on:
+        tr.base = pe_bss_rva(pe, tr_bss)
+        print("trace.base=" + str(tr.base))
+        mo2: int = 0
+        while mo2 < len(tr_offs):
+            ms.text_rvas.append(pe_rdata_rva(pe, tr_offs[mo2]))
+            mo2 += 1
+    e.tr = tr
+    # --- end ONO-TRACE-1 ---
     # --- ONO-0495 ---
     gc.g_head = pe_bss_rva(pe, gc_bss)
     gc.g_class_tab = pe_bss_rva(pe, gc_bss + 8)
@@ -588,6 +664,9 @@ def win_build_image(input_lines: list[str], result: WinBuild) -> list[int]:
     problem: str = win_cg_program(a, e, p, lines, result.ssa)  # ONO-0431: + result.ssa
     if problem != "":
         result.error = problem
+        return image
+    if tr.field != "" and tr.watch_sites == 0:
+        result.error = "no SSA swap_attr for ownership trace field " + tr.field + " in " + tr.site
         return image
     if len(a.code) > capacity:
         result.error = "generated code exceeds the reserved .text size"
