@@ -16424,7 +16424,8 @@ class MirLowerer:
     exc_used: bool
     exc_open: int
     exc_cur: list[str]
-    exc_discards: bool  # a handler can discard a freshly constructed built-in
+    exc_discards: bool  # exception handlers or the terminal reporter can discard a fresh built-in
+    runtime_exit_lists: list[str]
     exc_fin_node: list[int]  # -1 means release the borrowed exception of this handler.
     exc_fin_loops: list[int]
     exc_fin_open: list[int]
@@ -16478,6 +16479,7 @@ class MirLowerer:
         self.exc_open = 0
         self.exc_cur = []
         self.exc_discards = False
+        self.runtime_exit_lists = []
         self.exc_fin_node = []
         self.exc_fin_loops = []
         self.exc_fin_open = []
@@ -16541,29 +16543,26 @@ class MirLowerer:
         """ONO-0504 (M5): DK_DEL, at a plain `del x` statement."""
         self.emit_destroy_names(self.drops.del_at(anchor), out)
 
-    def emit_exit_walk_function(self, root: int, instrs: list[str]) -> None:
-        """ONO-0506 (M7): defines `__exit_walk`, the one routine every way the program
-        can end calls before it actually ends (falling off the end of the module
-        normally, an explicit `sys.exit`, or an exception nobody catches, by way of
-        `exc_die`): destroys the module-level globals `self.drops.end_at(root)` says
-        are still owned at the (normal, straight-line) end of the module -- the same
-        list the fall-through path already used before M7 (MEMORY.md 8, M7;
-        OWNERSHIP.md 4.7). Reusing that one flow-sensitive list for every exit path is
-        deliberately conservative: `destroy` is a no-op on a global that was never
-        bound yet on this path (MEMORY.md 5.1), so an early `sys.exit`/uncaught
-        exception before a later unconditional assignment is harmless; a global only
-        reassigned or `del`eted *after* the point of an earlier `sys.exit`/uncaught
-        exception stays in the list and is freed correctly (the slot is read, not
-        recomputed, so it is always the value currently live there); the only
-        residual gap is a global reassigned/deleted unconditionally only on a program
-        path *after* an earlier exit point, which this walk then does not reach and
-        which leaks (never a double free or a use-after-free) -- SPEC-QUESTION
-        (ONO-0506): closing that gap needs a new ownership.tg anchor per exit point,
-        which is outside M7's file list (lowerer, native/win_runtime.tg,
-        interp/mir_interp.tg only); left for a later step if a scoreboard program
-        needs it."""
+    def emit_release_global(self, name: str, instrs: list[str]) -> None:
+        """Release the count held by a global and clear its owning slot first."""
+        instrs.append("load " + name)
+        instrs.append("none")
+        instrs.append("store_global " + name)
+        instrs.append("release")
+
+    def emit_exit_walk_function(self, root: int, counted: list[str], instrs: list[str]) -> None:
+        """Release counted module bindings, run static module drops, then free the
+        runtime tables those drops may still use (ONO-0506, MEMORY.md M7).
+        The static list describes module fall-through, so an early exit can miss
+        a unique global that would be deleted later. Unbound slots are zero."""
         instrs.append("func_begin __exit_walk")
-        self.emit_destroy_end(root, instrs)
+        for name in counted:
+            self.emit_release_global(name, instrs)
+        drops: list[str] = self.drops.end_at(root)
+        self.emit_destroy_names(drops, instrs)
+        for name in self.runtime_exit_lists:
+            if not str_list_contains(drops, name) and not str_list_contains(counted, name):
+                self.emit_release_global(name, instrs)
         instrs.append("none")
         instrs.append("return")
         instrs.append("func_end __exit_walk")
@@ -16794,7 +16793,7 @@ class MirLowerer:
         one of them calls `alloc_obj`, never returns an operand unchanged -
         `native/win_runtime.tg:745-764`, `:918-934`), or a slice (`str_slice`: "-> new
         str"), or indexing a string or calling built-in chr() (a fresh character or an
-        immortal cached character), or converting an integer with built-in str().
+        immortal cached character), or converting an integer or float with built-in str().
         Conservatively NOT covered here (treated as borrowed: an extra `retain`
         that only leaks, never corrupts, MEMORY.md section 4): a plain call to a string /
         bytes built-in method (`.upper()`, `str(x)`, f-string pieces via `__rt_concat`,
@@ -16814,7 +16813,7 @@ class MirLowerer:
                             return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
                     if name == "chr":
                         return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
-                    # `str(x)` of a non-int: temp_str's own chr/str branch would call
+                    # `str(x)` of another type: temp_str's own chr/str branch would call
                     # back here and recurse forever - this name is fully handled
                     # above, so stop instead of falling through to the delegation.
                     return False
@@ -17199,6 +17198,9 @@ class MirLowerer:
         """Parameter `j` of function `fi`, given a value of type `t`, never outlives the
         call without a count of its own. A pair already in `seen` is taken as safe: any
         unsafe use anywhere fails the whole query."""
+        if fi >= 0 and j == 1 and t == T_STR and info.fn_name[fi] == "BaseException.__init__" and self.drops.rt_fn(fi):
+            # The runtime initializer explicitly retains the message in its field.
+            return True
         if fi < 0 or not self.m8_user_fn(info, fi) or self.drops.rt_fn(fi) or ffi_is_extern(info, fi):
             return False
         node: int = info.fn_node[fi]
@@ -17591,28 +17593,28 @@ class MirLowerer:
             i += 1
         return out
 
-    def m8_release_globals(self, out: list[str]) -> None:
-        """The end of the module-level code: each counted module variable gives up its
-        count (in binding order)."""
+    def m8_exit_globals(self, instrs: list[str]) -> list[str]:
+        """Collect the counted variables bound by module code, in binding order."""
         names: list[str] = self.drops.counted_names(0, False)
+        if len(names) == 0:
+            return names
         top: list[str] = []
         depth: int = 0
         i: int = 0
-        while i < len(out):
-            op: str = mir_op_of(out[i])
+        while i < len(instrs):
+            op: str = mir_op_of(instrs[i])
             if op == "func_begin":
                 depth += 1
             elif op == "func_end":
                 depth -= 1
             elif depth == 0 and op == "store":
-                top.append(mir_arg_of(out[i]))
+                top.append(mir_arg_of(instrs[i]))
             i += 1
-        k: int = 0
-        while k < len(names):
-            if str_list_contains(top, names[k]):  # a module variable the module code binds
-                out.append("load " + names[k])
-                out.append("release")
-            k += 1
+        counted: list[str] = []
+        for name in names:
+            if str_list_contains(top, name):
+                counted.append(name)
+        return counted
 
     def m8_class_refs(self, info: TypeInfo, ci: int) -> int:
         """The `class_refs` mask of class `ci`: bit i = slot i (base class slots first, the
@@ -17733,18 +17735,13 @@ class MirLowerer:
             self.trk_drop_remaining_module(info, cleanup)
         else:
             self.trk_drop_remaining_module(info, instrs)  # ONO-0490: DK_END at N_MODULE (program exit)
+        counted: list[str] = []
         if self.drops.m8_on:
-            # MEM-M8/M9: the binding protocol on the module-level code (the function
-            # bodies in between were rewritten when each was lowered), then the module
-            # variables give up their counts at the end of the program. Must run before
-            # the exit-walk call/function are appended below, since those close over
-            # `instrs` only up to this point and `m8_rewrite` returns a NEW instruction
-            # list (it rewrites in place logically, but is implemented as a fresh list).
+            # Only module-level stores go through the binding protocol here.
+            # Build the exit walk afterwards so its slot clears are raw stores.
+            if not self.library:
+                counted = self.m8_exit_globals(instrs)
             instrs = self.m8_rewrite(instrs, 0, True)
-            if self.library:
-                self.m8_release_globals(cleanup)
-            else:
-                self.m8_release_globals(instrs)
         if self.library:
             instrs.append("func_begin __library_detach")
             for instruction in cleanup:
@@ -17755,7 +17752,7 @@ class MirLowerer:
             instrs.append("func_end __library_detach")
         else:
             self.emit_exit_walk_call(instrs)  # ONO-0506 (M7): same walk as sys.exit / an uncaught exception
-        self.emit_exit_walk_function(root, instrs)  # ONO-0506 (M7): defines __exit_walk
+        self.emit_exit_walk_function(root, counted, instrs)
         self.lower_function_values(info, instrs, imports)
         if len(self.dflt_globals) > 0:
             instrs = self.dflt_prelude(instrs)  # ONO-0470
@@ -19518,7 +19515,11 @@ class MirLowerer:
         if name == "print":
             self.lower_expr(ast, info, first, out, imports)
             out.append("call rt_float_str 1")
+            temp: str = ""
+            if self.drops.m8_on:
+                temp = self.temp_save(out)
             out.append("print_str")
+            self.temp_free(temp, "release", out)
             return True
         if name == "str":
             self.lower_expr(ast, info, first, out, imports)
@@ -21146,6 +21147,7 @@ class MirLowerer:
             else:
                 self.lower_expr(ast, info, value, out, imports)
             if self.drops.m8_on and self.exc_literal_raise(ast, info, stmt, value):
+                self.exc_discards = True
                 out.append("@raise fresh")
             else:
                 out.append("@raise")
@@ -21217,7 +21219,7 @@ class MirLowerer:
         ci: int = info.find_class(name)
         return info.exc_is_class(ci) and exc_builtin_index(name) >= 0
 
-    def exc_die(self, status: int, out: list[str]) -> None:
+    def exc_die(self, status: int, out: list[str], owned: bool = False) -> None:
         """(str ->) Writes the line on the stack to standard error and ends the program
         with exit status `status`. ONO-0506 (M7): runs the module-exit walk first (a
         trap/assert at 70, or `__exc_report`'s uncaught-exception path at 1, both end
@@ -21225,8 +21227,12 @@ class MirLowerer:
         the module-level globals exactly as a `sys.exit` or the normal fall-through
         path does."""
         self.emit_exit_walk_call(out)
+        saved: str = ""
+        if owned:
+            saved = self.temp_save(out)
         out.append("eprint_str")
         out.append("pop")
+        self.temp_free(saved, "release", out)
         out.append("iconst " + int_to_str(status))
         out.append("call sys.exit 1")
         out.append("pop")
@@ -21677,13 +21683,17 @@ class MirLowerer:
                 j += 1
         return self.exc_rewrite(info, instrs, fn_index, groups, under, can)
 
+    def exc_push_fresh(self, owner: str, out: list[str]) -> None:
+        """Push the discard eligibility of a raised exception."""
+        if owner == "" or owner == "fresh":
+            out.append("iconst 1" if owner == "fresh" else "iconst 0")
+        else:
+            out.append("load " + owner + "#fresh")
+
     def exc_emit_throw(self, owner: str, target: str, out: list[str]) -> None:
         """Move the exception already on the stack, with its discard eligibility, to the pending slot."""
         if self.exc_discards:
-            if owner == "" or owner == "fresh":
-                out.append("iconst 1" if owner == "fresh" else "iconst 0")
-            else:
-                out.append("load " + owner + "#fresh")
+            self.exc_push_fresh(owner, out)
             out.append("store_global __exc_pending#fresh")
         out.append("exc_throw " + target)
 
@@ -21855,7 +21865,11 @@ class MirLowerer:
                     self.exc_emit_throw(mir_arg_of(line), self.exc_unwind_redirect(cur_unwind, target, site_pads, pads), out)
                     outside = len(pads) == 0
                 else:
-                    out.append("call __exc_report 1")
+                    if self.exc_discards:
+                        self.exc_push_fresh(mir_arg_of(line), out)
+                    else:
+                        out.append("iconst 0")
+                    out.append("call __exc_report 2")
                     out.append("pop")
                     need_report = True
             elif op == "call" or op == "call_virtual" or op == "fn_call":
@@ -21895,7 +21909,11 @@ class MirLowerer:
             out.append("jump exc_finished")
             out.append("exc_label exc_top")
             out.append("exc_take")
-            out.append("call __exc_report 1")
+            if self.exc_discards:
+                out.append("load __exc_pending#fresh")
+            else:
+                out.append("iconst 0")
+            out.append("call __exc_report 2")
             out.append("pop")
             out.append("label exc_finished")
             need_report = True
@@ -22116,11 +22134,11 @@ class MirLowerer:
             out.append("load __exc_b")
         out.append(line)
     def exc_report_function(self, info: TypeInfo, out: list[str]) -> None:
-        """`__exc_report(exc)`: what happens to an exception nobody catches. Writes
+        """`__exc_report(exc, fresh)`: what happens to an exception nobody catches. Writes
         `<Class>: <message>` (just `<Class>` for an empty message) to standard error
         and ends the program with exit status 1, as the Rust-hosted compiler does.
         The message is the `__str__` of the exception."""
-        out.append("func_begin __exc_report exc")
+        out.append("func_begin __exc_report exc fresh")
         out.append("sconst BaseException")
         out.append("store name")
         named: str = self.fresh_label("exc_named")
@@ -22150,12 +22168,24 @@ class MirLowerer:
         out.append("load name")
         out.append("sconst : ")
         out.append("str_concat")
+        out.append("store prefix")
+        out.append("load prefix")
         out.append("load text")
         out.append("str_concat")
         out.append("store name")
+        if self.drops.m8_on:
+            out.append("load prefix")
+            out.append("release")
         out.append("label " + bare)
+        if self.exc_discards:
+            borrowed: str = self.fresh_label("exc_borrowed")
+            out.append("load fresh")
+            out.append("branch_false " + borrowed)
+            out.append("load exc")
+            out.append("destroy")
+            out.append("label " + borrowed)
         out.append("load name")
-        self.exc_die(1, out)
+        self.exc_die(1, out, self.drops.m8_on)
         out.append("none")
         out.append("return")
         out.append("func_end __exc_report")
@@ -23983,6 +24013,9 @@ class MirLowerer:
             return
         base_slots: int = self.lower_class_base_slots(info, cls_name)
         mask: int = 0
+        if self.drops.m8_on and base_slots > 0 and info.exc_is_class(ci):
+            # The inherited BaseException message occupies the first slot.
+            mask = 1
         f: int = info.cls_field_start[ci]
         f_end: int = f + info.cls_field_count[ci]
         bit: int = base_slots
@@ -26118,6 +26151,47 @@ def mir_reuse_scalar_loops(lines: list[str], info: TypeInfo, rewritten: list[str
     return True
 
 
+def compile_runtime_exit_lists(out: Compilation) -> list[str]:
+    """Find the owned float scratch lists and Unicode tables in the selected runtime."""
+    names: list[str] = []
+    if not out.drops.m8_on:
+        return names
+    float_module: int = out.loader.find_module("__rt_float")
+    case_module: int = out.loader.find_module("__rt_str_case")
+    if float_module < 0 and case_module < 0:
+        return names
+    big: str = ""
+    formatter: str = ""
+    if float_module >= 0:
+        folder: str = path_dir(out.loader.mod_files[float_module])
+        big = path_join(folder, "float_big.tg")
+        formatter = path_join(folder, "float_text.tg")
+    cases: str = out.loader.mod_files[case_module] if case_module >= 0 else ""
+    ast: Ast = out.loader.parser.ast
+    info: TypeInfo = out.checker.info
+    for index in range(ast.nodes[out.root].n2):
+        stmt: int = ast.kid2(out.root, index)
+        if ast.nodes[stmt].kind != N_ANNASSIGN:
+            continue
+        target: int = ast.nodes[stmt].a
+        if ast.nodes[target].kind != N_NAME:
+            continue
+        name: str = ast.nodes[target].text
+        if name[0:9] != "RT_FLOAT_" and name[0:12] != "RT_STR_CASE_":
+            continue
+        slot: int = info.resolve_name(0, name)
+        if slot < 0 or info.kind(info.var_type[slot]) != TK_LIST:
+            continue
+        if name[0:9] == "RT_FLOAT_":
+            file: str = out.loader.sources.name_of(stmt, out.path)
+            if float_module >= 0 and (mod_same_file(file, big) or mod_same_file(file, formatter)):
+                names.append(name)
+        else:
+            if case_module >= 0 and mod_same_file(out.loader.sources.name_of(stmt, out.path), cases):
+                names.append(name)
+    return names
+
+
 def compile_lower(out: Compilation) -> None:
     """ONO-0442: lowers the program `compile_front` type-checked to MIR (into `out.mir`, or
     an error into `out.errors`)."""
@@ -26126,6 +26200,7 @@ def compile_lower(out: Compilation) -> None:
     lowerer.hd_on = True  # ONO-0440
     lowerer.library = out.library
     lowerer.drops = out.drops.own_clone()  # ONO-0504 (M5): a copy, not the same object (E0407)
+    lowerer.runtime_exit_lists = compile_runtime_exit_lists(out)
     str_module: int = out.loader.find_module("__rt_str")
     str_count: int = out.checker.info.find_fn("rt_str_m_count")
     if str_module >= 0 and str_count >= 0:

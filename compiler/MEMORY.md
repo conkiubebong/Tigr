@@ -1,11 +1,23 @@
 # Memory management of the self-hosted compiler: design (ONO-0461)
 
-Design only; no compiler file was changed. It makes ADR-0023 concrete: one object layout with a
+The original design makes ADR-0023 concrete: one object layout with a
 count word, static drops for unique values, counts for shared values, drops where Python drops.
 Paths are relative to `repos/tigr/compiler/`. A fact about today's code has `file:line`
 (main 6f69de0); "measured" means measured for this document on 2026-12-03 with `tigrc2.exe` of that
 commit and CPython 3.11.0 (`python -I -X utf8`); "not verified" means exactly that. The experiment
 programs were kept out of Git (`.scratch/memdesign/`); section 7 turns their shapes into tests.
+
+## M7 exit cleanup
+
+On normal return, `sys.exit`, and an uncaught exception, the shared exit walk
+releases counted module bindings in binding order, runs static module drops,
+then releases the binary64 scratch lists and Unicode case tables. The exception
+reporter formats the diagnostic while the exception is still available.
+
+`compiler/tests/check_exit_cleanup.ps1` checks 30 rounds with float formatting,
+Unicode case conversion and a globally owned exception with a generated message.
+It checks the return code and equal allocation and free counts on Windows SSA
+and stack, including propagation of both global and newly constructed exceptions.
 
 ## 1. Facts
 

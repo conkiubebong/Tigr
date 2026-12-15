@@ -72,6 +72,8 @@ $layers += @{ Id = "L4m"; Name = "memstats"; Script = "check_memstats.ps1"; Need
 # ONO-0495 (MEMORY.md step M2): retain / release / destroy, hand-written MIR programs.
 $layers += @{ Id = "L4g"; Name = "mem"; Script = "check_mem.ps1"; Needs = @(); Gates = "round full"
               Args = @("-Tigr", $Tigr) }
+$layers += @{ Id = "L4f"; Name = "exit-cleanup"; Script = "check_exit_cleanup.ps1"; Needs = @("L0"); Gates = "round full"
+              Args = @("-Compiler", $compiler) }
 $layers += @{ Id = "L5"; Name = "corpus"; Script = "check_corpus.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
 $layers += @{ Id = "L9"; Name = "determinism"; Script = "check_determinism.ps1"; Needs = @("L0"); Gates = "round full"
               Args = @("-Compiler", $compiler) }
