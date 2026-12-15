@@ -16404,8 +16404,8 @@ class MirLowerer:
     exc_used: bool
     exc_open: int
     exc_cur: list[str]
-    exc_discards: bool  # an anonymous handler can discard a freshly constructed built-in
-    exc_fin_node: list[int]
+    exc_discards: bool  # a handler can discard a freshly constructed built-in
+    exc_fin_node: list[int]  # -1 means release the borrowed exception of this handler.
     exc_fin_loops: list[int]
     exc_fin_open: list[int]
     exc_fin_cur: list[int]
@@ -21144,7 +21144,10 @@ class MirLowerer:
                 held.append(self.exc_cur.pop())
             out.append("@cut " + int_to_str(fopen))
             self.exc_open = fopen
-            self.lower_body(ast, info, fnode, out, imports)
+            if fnode < 0:
+                out.append("@exc_drop " + self.exc_cur[fcur - 1])
+            else:
+                self.lower_body(ast, info, fnode, out, imports)
             out.append("@uncut")
         self.exc_open = open_now
         while len(held) > 0:
@@ -21188,6 +21191,65 @@ class MirLowerer:
                 family = family + info.cls_name[c]
             c += 1
         return family
+
+    def exc_uses_as_borrow(self, ast: Ast, info: TypeInfo, node: int, name: str, immediate: bool) -> bool:
+        """Accept unused names and direct built-in string conversion or printing."""
+        if node < 0:
+            return True
+        kind: int = ast.nodes[node].kind
+        if kind == N_NAME and ast.nodes[node].text == name:
+            return False
+        if kind == N_RAISE and ast.nodes[node].a < 0:
+            return False
+        if kind == N_FUNCDEF or kind == N_LAMBDA or kind == N_CLASSDEF:
+            immediate = False
+        if immediate and kind == N_CALL and ast.nodes[node].n1 == 1:
+            arg: int = ast.kid1(node, 0)
+            callee: int = ast.nodes[node].a
+            if ast.nodes[arg].kind == N_NAME and ast.nodes[arg].text == name and ast.nodes[callee].kind == N_NAME:
+                function: str = ast.nodes[callee].text
+                if (function == "str" or function == "print") and info.resolve_name(self.cur_fi, function) == -1 and info.find_fn(function) < 0 and info.find_class(function) < 0:
+                    return True
+        if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].a, name, immediate):
+            return False
+        if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].b, name, immediate):
+            return False
+        if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].c, name, immediate):
+            return False
+        for i in range(ast.nodes[node].n1):
+            if not self.exc_uses_as_borrow(ast, info, ast.kid1(node, i), name, immediate):
+                return False
+        for i in range(ast.nodes[node].n2):
+            if not self.exc_uses_as_borrow(ast, info, ast.kid2(node, i), name, immediate):
+                return False
+        return True
+
+    def exc_lower_borrowing_handler(self, ast: Ast, info: TypeInfo, handler: int, current: str, done: str,
+                                    out: list[str], imports: list[str]) -> None:
+        """Release an unescaped fresh exception on every exit from the handler."""
+        cleanup: str = self.fresh_label("exc_release")
+        self.exc_discards = True
+        self.exc_fin_node.append(-1)
+        self.exc_fin_loops.append(len(self.break_labels))
+        self.exc_fin_open.append(self.exc_open)
+        self.exc_fin_cur.append(len(self.exc_cur))
+        out.append("@try " + cleanup)
+        self.exc_open += 1
+        self.lower_body(ast, info, handler, out, imports)
+        self.exc_open -= 1
+        out.append("@endtry")
+        self.exc_fin_node.pop()
+        self.exc_fin_loops.pop()
+        self.exc_fin_open.pop()
+        self.exc_fin_cur.pop()
+        out.append("@exc_drop " + current)
+        out.append("jump " + done)
+        out.append("exc_label " + cleanup)
+        pending: str = "__" + cleanup
+        out.append("@exc_take " + pending)
+        out.append("@exc_drop " + current)
+        out.append("load " + pending)
+        out.append("@raise " + pending)
 
     def exc_lower_try(self, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
         """
@@ -21255,14 +21317,22 @@ class MirLowerer:
                     out.append("exc_match " + family)
                     out.append("branch_false " + skip)
                 entry: int = -1
-                if ast.nodes[handler].text != "":
-                    out.append("@exc_escape " + cur)
+                bound: str = ast.nodes[handler].text
+                borrowing: bool = False
+                if bound != "":
+                    store: str = self.store_instr(info, bound)
+                    borrowing = self.drops.m8_on and store.startswith("store ") and self.exc_uses_as_borrow(ast, info, handler, bound, True)
+                    if not borrowing:
+                        out.append("@exc_escape " + cur)
                     out.append("load " + cur)
-                    out.append(self.store_instr(info, ast.nodes[handler].text))
+                    out.append(store)
                 elif self.drops.m8_on:
                     entry = len(out)
                     out.append("@exc_drop " + cur)
-                self.lower_body(ast, info, handler, out, imports)
+                if borrowing:
+                    self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
+                else:
+                    self.lower_body(ast, info, handler, out, imports)
                 if entry >= 0:
                     # The unnamed handler can observe its current exception only through a bare raise.
                     # Its body (including return, break and continue) can run after an early drop.
@@ -21274,7 +21344,8 @@ class MirLowerer:
                         self.exc_discards = True
                     else:
                         out[entry] = "@exc_keep"
-                out.append("jump " + done)
+                if not borrowing:
+                    out.append("jump " + done)
                 if family != "":
                     out.append("label " + skip)
                 h += 1
