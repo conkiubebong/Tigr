@@ -336,6 +336,7 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.copy(dst, src, n)` | | copies `n` bytes; the ranges may overlap (`memmove`) |
 | `mem.diff_row_u8(left, right, n, tolerance, bounds)` | `int` | counts unsigned-byte differences greater than `tolerance`. A positive count writes two i64 bounds at `bounds` |
 | `mem.add_f64_span(dst, src, n)` | `int` | adds `n` binary64 values into the destination in place and returns a status |
+| `mem.sum_f64_span(src, n)` | `float` | sums `n` binary64 values in a fixed four-lane order |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
 | `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
@@ -375,6 +376,16 @@ Native x64 uses SSE2 and native ARM64 uses Advanced SIMD. ARMv7 uses scalar
 VFP and a byte-access path for unaligned buffers. ARM64 compares the address
 portion of tagged pointers and preserves their tags on memory accesses. The
 MIR interpreter uses the scalar operation.
+
+`mem.sum_f64_span` reads a possibly unaligned span without allocating.
+Each full group of four contributes one value to each of four accumulators
+initialized to positive zero. It combines the lanes as `(a + b) + (c + d)`
+and then adds the trailing zero to three values in input order. This fixes
+the rounding order across SSE2, Advanced SIMD, VFP and the MIR interpreter.
+A zero count returns positive zero without reading the address. A negative
+count, a null address for a nonempty span or an overflowing address range
+returns quiet NaN before access. The caller supplies readable storage of
+at least `8 * n` bytes and synchronizes concurrent access.
 
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,
