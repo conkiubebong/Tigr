@@ -52,13 +52,16 @@ $repo = Split-Path $selfHosting -Parent
 $control = Split-Path (Split-Path $repo -Parent) -Parent
 if ($Tigr -eq "") { $Tigr = Join-Path $control ".scratch\bin-pe\tigr.exe" }
 if (-not (Test-Path $Tigr)) { Write-Host "check_mem: tigr.exe not found: $Tigr"; exit 99 }
-$newRepos = Join-Path $control ".scratch\new-repos"
 $scratch = Join-Path $repo ".scratch\mem-check"
 New-Item -ItemType Directory -Force $scratch | Out-Null
-$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"))
-$env:TIGR_PATH = $modulePaths -join ";"
 
 function Quote-Arg([string]$s) { return '"' + $s + '"' }
+$modulePaths = @('compiler', 'compiler/pipeline', 'compiler/native', 'compiler/interp',
+    'compiler/rt', 'compiler/wasm', 'vendor/tigr_pe', 'vendor/tigr_bytesutil',
+    'vendor/tigr_sha256', 'vendor/tigr_checksums') | ForEach-Object {
+        '--path'
+        Quote-Arg (Join-Path $repo $_)
+    }
 
 $names = @(Get-ChildItem $testsDir -Filter "win_mem_test_*.mir" | Sort-Object Name | ForEach-Object { $_.BaseName })
 if ($Only.Count -gt 0) { $names = @($names | Where-Object { $Only -contains $_ }) }
@@ -84,7 +87,8 @@ foreach ($n in $names) {
     $jobLines += ("$src|$out|mem_stats,mem_debug")
 }
 [IO.File]::WriteAllLines((Join-Path $scratch "win_mir.job"), $jobLines)
-$driver = Invoke-Captured $Tigr @("run", (Quote-Arg (Join-Path $testsDir "win_mir_driver.tg"))) (Join-Path $scratch "driver") $scratch (8 * $RunTimeoutSeconds + 120)
+$driverArgs = @('run') + $modulePaths
+$driver = Invoke-Captured $Tigr ($driverArgs + (Quote-Arg (Join-Path $testsDir "win_mir_driver.tg"))) (Join-Path $scratch "driver") $scratch (8 * $RunTimeoutSeconds + 120)
 if ($driver.Code -ne 0 -or $driver.Text -notmatch "win-mir: DONE ") {
     Write-Host "check_mem: the driver itself failed: exit=$($driver.Code)"
     Write-Host (Short $driver.Text)
@@ -133,26 +137,41 @@ foreach ($n in $names) {
 # MEM-M9: win_mem9_*.tg (str / bytes counted, the naive protocol) likewise.
 $names5 = @(@(Get-ChildItem $testsDir -Filter "win_mem5_*.tg") + @(Get-ChildItem $testsDir -Filter "win_mem8_*.tg") + @(Get-ChildItem $testsDir -Filter "win_mem9_*.tg") | Where-Object { $_.BaseName -ne "win_mem5_driver" } | Sort-Object Name | ForEach-Object { $_.BaseName })
 if ($Only.Count -gt 0) { $names5 = @($names5 | Where-Object { $Only -contains $_ }) }
+$jobs5 = @(foreach ($n in $names5) {
+    @{ Name = $n; Source = "$n.tg"; Release = $false }
+    if ($n -eq 'win_mem9_list_binary_ownership') {
+        # The diagnostic allocator quarantines objects. Also run the release CLI build with heap reuse.
+        @{ Name = "$n-heap-reuse"; Source = "$n.tg"; Release = $true }
+    }
+})
 if ($names5.Count -gt 0) {
     $jobLines5 = @()
-    foreach ($n in $names5) {
-        $src = Join-Path $testsDir "$n.tg"
-        $out = Join-Path $scratch "$n.exe"
+    foreach ($job in $jobs5) {
+        $src = Join-Path $testsDir $job.Source
+        $out = Join-Path $scratch ($job.Name + '.exe')
         Remove-Stale $out
-        $jobLines5 += ("$src|$out|mem_stats,mem_debug")
+        if ($job.Release) {
+            $build = @('build', (Quote-Arg $src), '--release', '--mem-stats', '--no-cache', '-o', (Quote-Arg $out)) + $modulePaths
+            $job.Build = Invoke-Captured $Tigr $build (Join-Path $scratch ($job.Name + '.build')) $scratch $RunTimeoutSeconds
+        } else {
+            $jobLines5 += ("$src|$out|mem_stats,mem_debug")
+        }
     }
     [IO.File]::WriteAllLines((Join-Path $scratch "win_mem5.job"), $jobLines5)
-    $driver5 = Invoke-Captured $Tigr @("run", (Quote-Arg (Join-Path $testsDir "win_mem5_driver.tg"))) (Join-Path $scratch "driver5") $scratch (8 * $RunTimeoutSeconds + 120)
+    $driver5 = Invoke-Captured $Tigr ($driverArgs + (Quote-Arg (Join-Path $testsDir "win_mem5_driver.tg"))) (Join-Path $scratch "driver5") $scratch (8 * $RunTimeoutSeconds + 120)
     if ($driver5.Code -ne 0 -or $driver5.Text -notmatch "win-mem5: DONE ") {
         Write-Host "check_mem: the M5 driver itself failed: exit=$($driver5.Code)"
         Write-Host (Short $driver5.Text)
         Write-Host (Short $driver5.Err)
         exit 99
     }
-    foreach ($n in $names5) {
+    foreach ($job in $jobs5) {
+        $n = $job.Name
         $exe = Join-Path $scratch "$n.exe"
         $problems = @()
-        if (-not (Test-Path $exe)) {
+        if ($job.Release -and $job.Build.Code -ne 0) {
+            $problems += "release build failed: $(Short $job.Build.Err)"
+        } elseif (-not (Test-Path $exe)) {
             $buildLine = @($driver5.Text -split "`r?`n" | Where-Object { $_ -match [regex]::Escape("$n.exe") }) | Select-Object -Last 1
             $problems += "not built: $(Short $buildLine)"
         } else {
@@ -182,7 +201,7 @@ if ($names5.Count -gt 0) {
         }
     }
 }
-$totalPrograms = $names.Count + $names5.Count
+$totalPrograms = $names.Count + $jobs5.Count
 # --- end ONO-0504 ---
 
 $results | ForEach-Object { Write-Host $_ }

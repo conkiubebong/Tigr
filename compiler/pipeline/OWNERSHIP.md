@@ -756,13 +756,15 @@ the statement being checked when it is found (none for a finding at a scope exit
    the temporaries of the statement are shared (node level); the named slots by rule 1.
 6. **Closure over types.** A shared type makes every type reachable from it shared: list
    elements, fields, dict values, tuple components; a shared class shares its whole inheritance
-   family (a value of one class may be held as another).
+   family (a value of one class may be held as another). Built-in list concatenation and
+   repetition share the element type. Both the operand and the resulting list can hold the
+   same element, so the result retains each copied reference before releasing a temporary operand.
 7. A binding is shared when rules 1-3 made it so or when its type is shared; a temporary when
    rule 5 made it so or its type is shared. Everything else is unique.
 
 Shared is always safe; unique is a promise. The promise rests on one assumption: every way the
-analysis lets a value get a second owner, or be read after its owner gave it up, is a finding
-(sections 4 and 9; the "not checked" constructs are notes, and notes count). Then a unique binding
+analysis lets a value get a second owner, or be read after its owner gave it up, is covered by
+these rules. Findings include the "not checked" notes in sections 4 and 9. Then a unique binding
 holds the only reference to its value at every point where the analysis says it owns it, and a
 value reachable from it is unique unless its type is shared.
 
