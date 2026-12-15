@@ -335,6 +335,7 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.write_f32(addr, v)`, `mem.write_f64(addr, v)` | | stores the `float` `v` (rounded to a C `float` for `f32`) |
 | `mem.copy(dst, src, n)` | | copies `n` bytes; the ranges may overlap (`memmove`) |
 | `mem.diff_row_u8(left, right, n, tolerance, bounds)` | `int` | counts unsigned-byte differences greater than `tolerance`. A positive count writes two i64 bounds at `bounds` |
+| `mem.add_f64_span(dst, src, n)` | `int` | adds `n` binary64 values into the destination in place and returns a status |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
 | `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
@@ -358,6 +359,22 @@ resizing it while the address is in use. The x64, ARM64 and ARMv7 native
 backends support scalar integer and floating-point reads and writes at byte
 addresses, including unaligned addresses. A null address traps. ARMv7 also
 traps when the address is outside its unsigned 32-bit pointer range.
+
+`mem.add_f64_span` adds each source value to the corresponding destination
+value with an ordinary binary64 addition. The operation allocates no memory.
+Supply readable source storage and readable, writable destination storage
+for `8 * n` bytes. The byte addresses may be unaligned, and the ranges may
+start at the same address. A count of zero returns zero without dereferencing
+the addresses. For a positive count, the operation returns zero on success and
+returns `-1` for a null address, a span that exceeds the target's address
+range, or partial overlap. A negative count also returns `-1`. These checks
+run before any memory access. The caller supplies live storage of sufficient
+size and synchronizes concurrent access.
+
+Native x64 uses SSE2 and native ARM64 uses Advanced SIMD. ARMv7 uses scalar
+VFP and a byte-access path for unaligned buffers. ARM64 compares the address
+portion of tagged pointers and preserves their tags on memory accesses. The
+MIR interpreter uses the scalar operation.
 
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,
