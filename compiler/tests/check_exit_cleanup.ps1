@@ -39,7 +39,7 @@ foreach ($backend in @('ssa', 'stack')) {
         $source = "$base.tg"
         $exe = "$base.exe"
         [IO.File]::WriteAllText($source, "$body`n$($case.tail)`n")
-        & $Compiler $source "--backend=$backend" --mem-stats --mem-debug --path (Join-Path $compilerRoot 'rt') -o $exe
+        & $Compiler $source "--backend=$backend" --mem-stats --mem-debug --no-cache --path (Join-Path $compilerRoot 'rt') -o $exe
         if ($LASTEXITCODE -ne 0) { throw "Could not compile $backend/$($case.name)" }
 
         try {

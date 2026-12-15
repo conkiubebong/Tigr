@@ -337,6 +337,7 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.diff_row_u8(left, right, n, tolerance, bounds)` | `int` | counts unsigned-byte differences greater than `tolerance`. A positive count writes two i64 bounds at `bounds` |
 | `mem.add_f64_span(dst, src, n)` | `int` | adds `n` binary64 values into the destination in place and returns a status |
 | `mem.sum_f64_span(src, n)` | `float` | sums `n` binary64 values in a fixed four-lane order |
+| `mem.threshold_u8_span(dst, src, n, cutoff, mode, maximum)` | `int` | applies a threshold to `n` unsigned bytes and returns a status |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
 | `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
@@ -386,6 +387,26 @@ A zero count returns positive zero without reading the address. A negative
 count, a null address for a nonempty span or an overflowing address range
 returns quiet NaN before access. The caller supplies readable storage of
 at least `8 * n` bytes and synchronizes concurrent access.
+
+`mem.threshold_u8_span` reads and writes byte spans without allocating.
+The cutoff and maximum must be in `0..255`. A sample is above the cutoff
+when `sample > cutoff`.
+
+| Mode | At or below the cutoff | Above the cutoff |
+| --- | --- | --- |
+| `0` binary | `0` | `maximum` |
+| `1` inverse binary | `maximum` | `0` |
+| `2` truncate | sample | cutoff |
+| `3` to zero | `0` | sample |
+| `4` inverse to zero | sample | `0` |
+
+The routine returns `0` on success, including for an empty span. A negative
+count, invalid option, null address in a nonempty span, address overflow, or
+partially overlapping spans returns `-1` before accessing either buffer.
+Equal starting addresses are supported for in-place updates. The caller owns
+readable and writable regions of at least `n` bytes and synchronizes access.
+x64 uses SSE2 and ARM64 uses Advanced SIMD. ARMv7 and the MIR interpreter use
+scalar byte operations. The ARM64 routine preserves pointer tags.
 
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,
