@@ -72,6 +72,9 @@ $name = if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY.Split('/')[1] } els
 $tracked = @((Get-GitText @('ls-tree', '-r', '--name-only', $Rev)) -split "`n" | Where-Object { $_ })
 $files = [string[]]@($tracked | Where-Object { $_ -notmatch $Skip })
 [Array]::Sort($files, [StringComparer]::Ordinal)
+# daomai install refuses an entry whose name starts with a dot ("unsafe ZIP entry name"): keep such files out of the ZIP.
+$dotted = @($files | Where-Object { $_ -match '(^|/)\.' })
+if ($dotted.Count -gt 0) { Fail ("these files would make a ZIP that daomai cannot install, move them under tests/ or rename them: " + ($dotted -join ', ')) }
 
 # Layout checks that hold for every module
 if ($tracked -notcontains 'README.md') { Fail 'README.md is not committed' }
