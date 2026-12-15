@@ -354,8 +354,10 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 
 On the native compiler, `mem.address_of` accepts `list[float]` as an eight-byte
 element buffer. An empty list returns zero. Keep the list alive and avoid
-resizing it while the address is in use. On x64, `mem.read_f64` and
-`mem.write_f64` access these elements at offsets measured in bytes.
+resizing it while the address is in use. The x64, ARM64 and ARMv7 native
+backends support scalar integer and floating-point reads and writes at byte
+addresses, including unaligned addresses. A null address traps. ARMv7 also
+traps when the address is outside its unsigned 32-bit pointer range.
 
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,

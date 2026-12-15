@@ -5,7 +5,7 @@ from armv7_asm import ARM32_VS, ARM32_HI, ARM32_LS, ARM32_GE, ARM32_LT, ARM32_GT
 from armv7_asm import ARM32_AND, ARM32_OR, ARM32_XOR, ARM32_ADD, ARM32_ADC, ARM32_SUB, ARM32_SBC
 from armv7_ffi import Armv7Call, Armv7Ffi, armv7_ffi_wide, armv7_ffi_check_size, armv7_ffi_result
 from armv7_sized import armv7_sized_binary, armv7_sized_conversion
-from win_sized import win_sx_type_index
+from win_sized import win_sx_bits, win_sx_signed, win_sx_type_index
 from ssa_ir import SsaFn, SsaBackend, ssa_arg, ssa_op_name
 from ssa_ir import SSA_NOP, SSA_UNDEF, SSA_ARG, SSA_PARAM, SSA_CONST, SSA_SCONST, SSA_GLOAD, SSA_GSTORE, SSA_RLOAD, SSA_RSTORE
 from ssa_ir import SSA_ADD, SSA_SUB, SSA_MUL, SSA_DIV, SSA_MOD, SSA_NEG, SSA_NOT, SSA_BNOT, SSA_AND, SSA_OR, SSA_XOR
@@ -14,7 +14,7 @@ from ssa_ir import SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE
 from ssa_ir import SSA_JUMP, SSA_BR, SSA_RET, SSA_CALL, SSA_WADD64, SSA_FAIL
 from ssa_ir import SSA_LOAD, SSA_STORE, SSA_NULLCHK, SSA_INSTOF
 from armv7_asm import ARM32_DOUBLE_ADD, ARM32_DOUBLE_SUB, ARM32_DOUBLE_MUL, ARM32_DOUBLE_DIV
-from ssa_ir import SSA_SO_CCALL, SSA_SO_SIZED, SSA_STACKOP, SSA_FBITS, SSA_FWORD, SSA_FCMP
+from ssa_ir import SSA_SO_CCALL, SSA_SO_SIZED, SSA_SO_READ, SSA_SO_WRITE, SSA_STACKOP, SSA_FBITS, SSA_FWORD, SSA_FCMP
 from ssa_ir import SSA_FADD, SSA_FSUB, SSA_FMUL, SSA_FDIV, SSA_ITOF
 from ssa_verify import SsaVerify, ssa_vf_run, ssa_vf_text
 from win_gc import WIN_GC_TAG_TUPLE
@@ -280,6 +280,80 @@ def _call(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
     _save(a, frame, i, 0)
 
 
+def _raw_bytes(a: Armv7Asm, size: int, store: bool) -> None:
+    # The unaligned path touches exactly the requested bytes even at a page end.
+    for offset in range(size):
+        word: int = offset // 4
+        shift: int = (offset % 4) * 8
+        if shift == 0:
+            if store:
+                a.store_byte(word, 2, offset)
+            else:
+                a.load_byte(word, 2, offset)
+        elif store:
+            a.lsr(12, word, shift)
+            a.store_byte(12, 2, offset)
+        else:
+            a.load_byte(12, 2, offset)
+            a.lsl(12, 12, shift)
+            a.alu(ARM32_OR, word, word, 12, False)
+
+
+def _raw_memory(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int, site: int, store: bool) -> None:
+    width: str = frame.ctx.so_arg[site]
+    bits: int = win_sx_bits(width)
+    message: int = frame.ctx.so_n1[site]
+    if f.arg_n[i] != (2 if store else 1) or message == 0 or frame.ffi.raw_range_message == 0:
+        frame.error = "ARMv7 invalid raw memory access " + frame.ctx.so_op[site]
+        return
+    in_range: int = a.new_label()
+    nonzero: int = a.new_label()
+    _read(a, f, frame, ssa_arg(f, i, 0), 2)
+    a.mov_byte(12, 0)
+    a.cmp(3, 12)
+    a.branch(in_range, ARM32_EQ)
+    a.address(0, frame.code, frame.ffi.raw_range_message)
+    a.branch(frame.fail)
+    a.bind(in_range)
+    a.cmp(2, 12)
+    a.branch(nonzero, ARM32_NE)
+    a.address(0, frame.code, message)
+    a.branch(frame.fail)
+    a.bind(nonzero)
+    if store:
+        _read(a, f, frame, ssa_arg(f, i, 1), 0)
+    size: int = bits // 8
+    if size == 1:
+        _raw_bytes(a, size, store)
+    else:
+        unaligned: int = a.new_label()
+        done: int = a.new_label()
+        a.alu_byte(ARM32_AND, 12, 2, min(size, 4) - 1, True)
+        a.branch(unaligned, ARM32_NE)
+        if size == 2:
+            a.mem16(0, 2, store)
+        elif size == 4:
+            a.mem32(0, 2, 0, store)
+        else:
+            a.pair32(0, 2, 0, store)
+        a.branch(done)
+        a.bind(unaligned)
+        _raw_bytes(a, size, store)
+        a.bind(done)
+    if store:
+        a.mov_byte(0, 0)
+        a.mov_byte(1, 0)
+    elif bits < 64:
+        if win_sx_signed(width):
+            if bits < 32:
+                a.lsl(0, 0, 32 - bits)
+                a.asr(0, 0, 32 - bits)
+            a.asr(1, 0, 31)
+        else:
+            a.mov_byte(1, 0)
+    _save(a, frame, i, 0)
+
+
 def _call_c(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
     site: int = f.imm[i]
     ctx: SsaBackend = frame.ctx
@@ -466,7 +540,10 @@ def _emit(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
         _call(a, f, frame, i)
     elif op == SSA_STACKOP:
         site: int = f.imm[i]
-        if frame.ctx.so_kind[site] == SSA_SO_SIZED:
+        kind: int = frame.ctx.so_kind[site]
+        if kind == SSA_SO_READ or kind == SSA_SO_WRITE:
+            _raw_memory(a, f, frame, i, site, kind == SSA_SO_WRITE)
+        elif kind == SSA_SO_SIZED:
             _sized(a, f, frame, i, frame.ctx.so_op[site], frame.ctx.so_arg[site])
         else:
             _call_c(a, f, frame, i)
