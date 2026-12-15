@@ -11,7 +11,9 @@ module identity and archive layout are still verified before publication.
 
 The installer derives an empty `modules/<package>/.tigr-installed-<hash>/`
 directory from the verified release version and ZIP digest. A matching project
-lock and receipt allow a repeat install to reuse those files. When a checkout
-changes the package lock entry or an installation predates receipts, pass `-y`
+lock and receipt allow a repeat install to reuse those files. When restoring a
+missing package, the installer keeps one lock record for a matching version and
+ZIP digest, including when the download uses another official asset URL. If a
+checkout changes the lock entry or an installation predates receipts, pass `-y`
 to repair the copy or `-n` to keep it. A repair preserves the previous copy in
 `modules-replaced/`.

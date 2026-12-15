@@ -8,11 +8,52 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
+PACKAGE_URL = re.compile(rb'(?m)^url = "[^"]+"')
+
+
 def run(directory: Path, *args: str | Path) -> str:
     """Run a CLI command and return its trimmed output on success."""
     result = subprocess.run(args, cwd=directory, text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout.strip()
+
+
+def check_restored_lock(
+    project: Path, compiler: Path, package: str, version: str, original: bytes
+) -> None:
+    """A fresh checkout may have a lock and no extracted copy of its packages."""
+    pinned = f"{package}-{version[1:]}"
+    alternate = (
+        f'url = "https://github.com/conkiubebong/{package}/releases/download/'
+        f'{version}/{package}-{version}.zip?download=1"'
+    ).encode()
+    alternate_lock, changed = PACKAGE_URL.subn(alternate, original)
+    assert changed == 1 and alternate_lock != original
+    stale_lock, changed = re.subn(
+        rb'(?m)^sha256 = "[0-9a-f]{64}"',
+        b'sha256 = "' + b"0" * 64 + b'"',
+        alternate_lock,
+    )
+    assert changed == 1 and stale_lock != alternate_lock
+    for name, source in (
+        ("relocated-asset", alternate_lock),
+        ("duplicate-package", alternate_lock + original),
+        ("changed-digest", stale_lock),
+    ):
+        restored = project / name
+        restored.mkdir()
+        lock = restored / "tigr.modules.lock"
+        lock.write_bytes(source)
+        assert run(restored, compiler, "install", "-y", pinned).startswith("Installed ")
+        saved = lock.read_bytes()
+        assert saved.count(b"[[package]]") == 1, saved
+        if name == "changed-digest":
+            assert PACKAGE_URL.sub(b"", saved).strip() == PACKAGE_URL.sub(b"", original).strip()
+        elif name == "duplicate-package":
+            assert saved.strip() == alternate_lock.strip()
+        else:
+            assert saved == alternate_lock
+        assert not (restored / "modules-replaced").exists()
 
 
 def main() -> None:
@@ -67,12 +108,15 @@ def main() -> None:
         assert lock.read_bytes() == changed_lock
         repaired = run(project, compiler, "install", "-y", pinned)
         assert f"Installed {package} {version}" in repaired, repaired
-        assert lock.read_bytes().strip() == original_lock.strip()
+        assert PACKAGE_URL.sub(b"", lock.read_bytes()).strip() == PACKAGE_URL.sub(
+            b"", original_lock
+        ).strip()
         assert len(list((project / "modules-replaced").glob(f"{package}-*"))) == 1
         assert run(project, compiler, "install", "-y", pinned).endswith("already installed")
+        check_restored_lock(project, compiler, package, version, original_lock)
         assert not (project / "tigr.toml").exists()
         assert not list((project / "modules").glob(".*"))
-    print("PASS GitHub ZIP installation, lock mismatch repair, repeat install, VM import and native build")
+    print("PASS GitHub ZIP installation, lock restoration and repair, repeat install, VM import and native build")
 
 
 if __name__ == "__main__":
