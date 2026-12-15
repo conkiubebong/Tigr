@@ -79,6 +79,13 @@ $Compiler = (Resolve-Path $Compiler).Path
 # program on this search path (pipeline_v2.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
 $modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
+# Prefer the staged test repos, but keep the suite runnable from a clean checkout
+# when the staged copies have not been materialized yet. These are the same
+# locked module sources used by the router native build.
+foreach ($fallback in @('tigr_bytesutil', 'tigr_sha256', 'tigr_checksums')) {
+    $fallbackPath = Join-Path (Split-Path $repo -Parent) $fallback
+    if (Test-Path $fallbackPath) { $modulePaths += $fallbackPath }
+}
 
 $pathArgs = @()
 foreach ($p in $modulePaths) { $pathArgs += @("--path", (Quote-Arg $p)) }
