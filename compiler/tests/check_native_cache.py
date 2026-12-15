@@ -3,8 +3,41 @@ from argparse import ArgumentParser
 import json
 import os
 from pathlib import Path
+from shutil import copy2
 import subprocess
 from tempfile import TemporaryDirectory
+
+
+def check_runtime_bundles(compiler: Path, root: Path) -> None:
+    project = root / "project"
+    project.mkdir()
+    app = project / "upper.tg"
+    app.write_text('print("abc".upper())\n', encoding="utf-8")
+    output = project / ("upper.exe" if os.name == "nt" else "upper")
+
+    for label in ("runtime-a", "runtime-b", "runtime-a"):
+        bundle = root / label
+        entry = bundle / compiler.name
+        if not bundle.exists():
+            runtime = bundle / "rt"
+            runtime.mkdir(parents=True)
+            copy2(compiler, entry)
+            (runtime / "str_case.tg").write_text(
+                f'def rt_str_m_upper(text: str) -> str:\n    return "{label}"\n',
+                encoding="utf-8",
+            )
+        for command in ("run", "build"):
+            args = [entry, command, "--path", compiler.parent, app]
+            if command == "build":
+                args.extend(["--incremental", "-o", output])
+            compiled = subprocess.run(args, cwd=project, capture_output=True, text=True, timeout=45)
+            if compiled.returncode:
+                raise AssertionError(compiled.stdout + compiled.stderr)
+            result = compiled.stdout
+            if command == "build":
+                result = subprocess.check_output([output], cwd=project, text=True, timeout=5)
+            if result.strip() != label:
+                raise AssertionError(f"{command} from {label} used another bundle: {result}")
 
 
 def main() -> None:
@@ -63,7 +96,9 @@ def main() -> None:
         dependency.write_text("def value() -> int:\n    return \"invalid\"\n", encoding="utf-8")
         build("--debug", fail=True)
         assert output.read_bytes() == saved
-    print("Native artifact cache hits, dependency edits, corruption, profiles and errors: OK")
+        if os.name == "nt":
+            check_runtime_bundles(compiler, root)
+    print("Native artifact cache, dependency edits, corruption and profiles: OK")
 
 
 if __name__ == "__main__":

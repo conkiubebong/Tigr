@@ -20,10 +20,11 @@ later compile of the same kind overwrites it.
 
 ## Key and validation
 
-The key covers what is known before the front end runs: a digest of the whole
-compiler executable (as `--incremental` uses), the working directory, the
-source path, the `--path` folders in order, and the mode (`run`, or `build`
-with target, library and strict).
+The cache key includes a digest of the compiler executable, the directory
+from its invocation path, the working directory, the source path, the ordered
+`--path` folders, and the mode (`run`, or `build` with target, library and
+strict). The front end uses the invocation directory as its first runtime
+search base when the host provides it.
 
 The entry records what the front end depended on, as observed by the module
 loader:
