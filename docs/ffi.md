@@ -352,6 +352,11 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.thread_join(handle)` | | waits for a thread of `mem.thread_create` to finish, then closes its handle |
 | `mem.linux_syscall(nr, a1, a2, a3, a4, a5, a6)` | `int` | a raw Linux x64 syscall: `nr` in `rax`, `a1`..`a6` in `rdi`/`rsi`/`rdx`/`r10`/`r8`/`r9`, then the `syscall` instruction; returns whatever ends up in `rax` |
 
+On the native compiler, `mem.address_of` accepts `list[float]` as an eight-byte
+element buffer. An empty list returns zero. Keep the list alive and avoid
+resizing it while the address is in use. On x64, `mem.read_f64` and
+`mem.write_f64` access these elements at offsets measured in bytes.
+
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,
 then handles up to three remaining pixels individually. The source must hold
