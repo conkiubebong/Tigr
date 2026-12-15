@@ -1,6 +1,7 @@
 """Install the actual GitHub Base64 release and exercise both execution paths."""
 
 import argparse
+from hashlib import sha256
 from pathlib import Path
 import re
 import subprocess
@@ -49,6 +50,9 @@ def main() -> None:
         lock = project / "tigr.modules.lock"
         original_lock = lock.read_bytes()
         assert version.startswith("v")
+        digest = re.search(rb'sha256 = "([0-9a-f]{64})"', original_lock)[1]
+        installed_id = sha256(version.encode() + b"\n" + digest).hexdigest()
+        assert (module / f".tigr-installed-{installed_id}").is_dir()
         pinned = f"{package}-{version[1:]}"
         # An independently changed lock must not make the extracted package look current.
         changed_lock, changed = re.subn(rb'sha256 = "[0-9a-f]{64}"', b'sha256 = "' + b"0" * 64 + b'"', original_lock)
