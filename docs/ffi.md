@@ -338,6 +338,7 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.add_f64_span(dst, src, n)` | `int` | adds `n` binary64 values into the destination in place and returns a status |
 | `mem.sum_f64_span(src, n)` | `float` | sums `n` binary64 values in a fixed four-lane order |
 | `mem.threshold_u8_span(dst, src, n, cutoff, mode, maximum)` | `int` | applies a threshold to `n` unsigned bytes and returns a status |
+| `mem.histogram_u8_span(counters, src, n)` | `int` | adds byte frequencies to 256 existing unsigned 64-bit counters |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
 | `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
@@ -407,6 +408,16 @@ Equal starting addresses are supported for in-place updates. The caller owns
 readable and writable regions of at least `n` bytes and synchronizes access.
 x64 uses SSE2 and ARM64 uses Advanced SIMD. ARMv7 and the MIR interpreter use
 scalar byte operations. The ARM64 routine preserves pointer tags.
+
+`mem.histogram_u8_span` increments `counters[src[i]]` for each of the `n`
+bytes. The caller initializes 256 consecutive, 8-byte-aligned `u64` counters.
+Counts add modulo 2⁶⁴. The source and the 2048-byte counter region must be
+disjoint and valid for the duration of the call. A zero count returns `0`
+without accessing either address. A negative length, null address for a
+nonempty span, misaligned counters, address overflow or overlapping regions
+returns `-1` before accessing memory. x64 uses SSE2 and ARM64 uses Advanced SIMD
+to merge bounded groups of eight independent histograms. ARMv7 and MIR
+increment the counters directly. The primitive makes no heap allocations.
 
 `mem.rgba8_luma` is available in Windows, Linux and macOS x64 native builds.
 The routine ignores alpha and processes four pixels at a time with SSE2,
