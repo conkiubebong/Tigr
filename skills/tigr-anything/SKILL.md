@@ -31,14 +31,15 @@ Use the target explicitly during validation:
 
 ```text
 daomai run app.tg                    # native development run
+daomai run app.tg --web               # build web dev package + print serve/open commands
 daomai build app.tg -o app.exe       # native production artifact
 daomai build app.tg --web -o dist/   # WASM + JS + HTML/CSS web package
 node compiler/wasm/host/serve.mjs dist/ 8080  # local browser host
 ```
 
-`daomai run app.tg --web` remains a planned convenience command until the
-driver can launch the browser host portably on every supported host; use the
-explicit build-and-serve flow above for web validation today.
+`run --web` creates `<source-name>.web/` and prints the portable serve/open
+commands. It does not spawn a browser process; use the printed command or the
+explicit build-and-serve flow when validating in a browser.
 
 The web target is a separate backend, not a conversion of a native executable
 into JavaScript. The shared UI tree/layout/style representation should feed a

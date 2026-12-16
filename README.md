@@ -54,6 +54,7 @@ On Windows use `-o hello.exe`, then run `.\hello.exe`.
 | Command | Purpose |
 | --- | --- |
 | `daomai run app.tg` | Run Tigr source in the host VM. |
+| `daomai run app.tg --web` | Build a browser package beside the source and print portable serve/open commands. |
 | `daomai run --strict app.tg` | Check ownership before running. |
 | `daomai build app.tg -o app` | Produce a native executable. Use an `.exe` output on Windows. |
 | `daomai build app.tg --web -o dist/` | Produce a browser package: `app.wasm`, `tigr_web.js`, `index.html` and `daomaiui.css`. |
@@ -148,9 +149,9 @@ node compiler/wasm/host/serve.mjs dist/ 8080
 ```
 
 The web package is compiled to WebAssembly and uses the shared browser host;
-the native build uses the platform backend. `daomai run app.tg --web` is a
-reserved development entry point and is not advertised until the CLI can
-launch the browser host portably on every supported host.
+the native build uses the platform backend. `run --web` currently creates
+`<source-name>.web/` and prints the Node serve/open commands. It does not
+spawn a browser process, so the same workflow remains portable across hosts.
 
 Applications can use `from daomaiui import Ui`; the same facade exposes the debug bridge and
 overlay only under `#if feature("ui-debug")`. See the [DaomaiUI inspector acceptance matrix](compiler/daomaiui/docs/MCP_UI_INSPECTOR_ACCEPTANCE.md),
