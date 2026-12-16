@@ -16940,7 +16940,7 @@ class MirLowerer:
         instrs.append("store_global " + name)
         instrs.append("release")
 
-    def emit_exit_walk_function(self, root: int, counted: list[str], instrs: list[str]) -> None:
+    def emit_exit_walk_function(self, root: int, counted: list[str], module_drops: list[str], instrs: list[str]) -> None:
         """Release counted module bindings, run static module drops, then free the
         runtime tables those drops may still use (ONO-0506, MEMORY.md M7).
         The static list describes module fall-through, so an early exit can miss
@@ -16949,6 +16949,9 @@ class MirLowerer:
         for name in counted:
             self.emit_release_global(name, instrs)
         drops: list[str] = self.drops.end_at(root)
+        for name in module_drops:
+            if not str_list_contains(drops, name):
+                drops.append(name)
         self.emit_destroy_names(drops, instrs)
         for name in self.runtime_exit_lists:
             if not str_list_contains(drops, name) and not str_list_contains(counted, name):
@@ -17057,8 +17060,22 @@ class MirLowerer:
         if k == N_LIST:
             return star_count(ast, e) > 0
         if k == N_CALL:
+            f: int = ast.nodes[e].a
+            if ast.nodes[f].kind == N_NAME and ast.nodes[f].text == "list" and ast.nodes[e].n1 == 1:
+                if self.dict_projection(ast, info, ast.kid1(e, 0)):
+                    return False
             return not self.m8_user_call(ast, info, e)
         return False
+
+    def dict_projection(self, ast: Ast, info: TypeInfo, e: int) -> bool:
+        """A dictionary keys or values call materializes a fresh list."""
+        if ast.nodes[e].kind != N_CALL:
+            return False
+        f: int = ast.nodes[e].a
+        if ast.nodes[f].kind != N_ATTR:
+            return False
+        name: str = ast.nodes[f].text
+        return (name == "keys" or name == "values") and info.kind(info.node_type[ast.nodes[f].a]) == TK_DICT
 
     def m8_split_owns_elements(self, ast: Ast, info: TypeInfo, e: int) -> bool:
         """A successful str.split returns a new list of fresh slices.
@@ -17089,6 +17106,8 @@ class MirLowerer:
             return name == "sorted" or name == "list"
         if self.m8_split_owns_elements(ast, info, e):
             return True
+        if self.dict_projection(ast, info, e):
+            return True
         if ast.nodes[func].kind == N_ATTR and ast.nodes[func].text == "copy":
             return info.kind(info.node_type[ast.nodes[func].a]) == TK_LIST
         return False
@@ -17100,9 +17119,11 @@ class MirLowerer:
         module_type: int = info.node_type[ast.nodes[e].a]
         return info.kind(module_type) == TK_MODULE and info.mod_name[info.elem(module_type)] == "sys"
 
-    def m9_owned_string_pop(self, info: TypeInfo, list_type: int) -> bool:
-        """Check whether an argumentless pop must return an owned string reference."""
-        return self.m8_refs_list(info, list_type) and (info.elem(list_type) == T_STR or info.elem(list_type) == T_BYTES)
+    def m8_owned_pop(self, ast: Ast, info: TypeInfo, e: int) -> bool:
+        if ast.nodes[e].kind != N_CALL or ast.nodes[e].n1 != 0:
+            return False
+        func: int = ast.nodes[e].a
+        return ast.nodes[func].kind == N_ATTR and ast.nodes[func].text == "pop" and self.m8_refs_list(info, info.node_type[ast.nodes[func].a])
 
     def m8_owned_expr(self, ast: Ast, info: TypeInfo, e: int) -> bool:
         """The value of `e` is owned (fresh, nobody else holds it): a call of user code, a
@@ -17125,6 +17146,11 @@ class MirLowerer:
             return True
         if k == N_CALL:
             fn0: int = ast.nodes[e].a
+            if self.dict_projection(ast, info, e):
+                return True
+            if ast.nodes[fn0].kind == N_NAME and ast.nodes[fn0].text == "list" and ast.nodes[e].n1 == 1:
+                if self.dict_projection(ast, info, ast.kid1(e, 0)) and info.resolve_name(self.cur_fi, "list") < 0 and info.find_fn("list") < 0 and info.find_class("list") < 0:
+                    return True
             if ffi_windows_list_storage() and self.ffi_fresh_buffer(ast, info, fn0):
                 return True
             # ONO-0541 follow-up: `set()` (the zero-argument builtin constructor call,
@@ -17160,14 +17186,12 @@ class MirLowerer:
             return True
         if self.m8_user_call(ast, info, e):
             return True
+        if self.m8_owned_pop(ast, info, e):
+            return True
         t: int = info.node_type[e]
         if t == T_STR or t == T_BYTES:
             if self.m9_str_fresh(ast, info, e):
                 return True
-            if k == N_CALL and ast.nodes[e].n1 == 0:
-                func: int = ast.nodes[e].a
-                if ast.nodes[func].kind == N_ATTR and ast.nodes[func].text == "pop":
-                    return self.m9_owned_string_pop(info, info.node_type[ast.nodes[func].a])
         if self.m8_counted(info, t) and self.m8_copy_expr(ast, info, e):
             return self.m8_fresh_builtin(ast, info, e)
         return False
@@ -17317,6 +17341,10 @@ class MirLowerer:
             if ast.nodes[func].kind == N_ATTR:
                 obj: int = ast.nodes[func].a
                 mname: str = ast.nodes[func].text
+                if self.m8_owned_pop(ast, info, e):
+                    return True
+                if mir_string_dict(info, info.node_type[obj]) and (mname == "get" or mname == "pop" or mname == "setdefault"):
+                    return True
                 if info.kind(info.node_type[obj]) == TK_LIST and (mname == "decode_utf8" or mname == "decode_utf16"):
                     return True  # decoding produces an owned string or an immortal literal
                 if info.node_type[obj] != T_STR:
@@ -17371,7 +17399,7 @@ class MirLowerer:
             return False
         if info.kind(info.node_type[e]) != TK_CLASS:
             return False
-        return self.m8_user_call(ast, info, e)
+        return self.m8_user_call(ast, info, e) or self.m8_owned_pop(ast, info, e)
 
     def m8_temp_field(self, ast: Ast, info: TypeInfo, e: int) -> int:
         """A scalar or text field read from a counted temporary receiver."""
@@ -17432,7 +17460,7 @@ class MirLowerer:
         elif k == N_CALL:
             # User calls transfer a returned list. The checked str.split also
             # produces a new list and owns its strings.
-            if not self.m8_user_call(ast, info, e) and not self.m8_split_owns_elements(ast, info, e):
+            if not self.m8_user_call(ast, info, e) and not self.m8_split_owns_elements(ast, info, e) and not self.m8_owned_pop(ast, info, e):
                 return False
         elif k == N_BINOP:
             if not self.is_list_binop(ast, info, e):
@@ -18025,7 +18053,13 @@ class MirLowerer:
                 depth += 1
             elif op == "func_end":
                 depth -= 1
-            elif depth == 0 and op == "store":
+            # Module initialisers are flattened into the entry stream.  Bindings
+            # declared by the entry module use `store`, while bindings declared by
+            # an imported module retain their qualified name and use `store_global`.
+            # The exit walk must see both forms, otherwise an imported counted
+            # singleton (for example tigr_net's Windows state holder) survives
+            # until process teardown and its `__del__` is never reached.
+            elif depth == 0 and (op == "store" or op == "store_global"):
                 top.append(mir_arg_of(instrs[i]))
             i += 1
         counted: list[str] = []
@@ -18033,6 +18067,36 @@ class MirLowerer:
             if str_list_contains(top, name):
                 counted.append(name)
         return counted
+
+    def module_end_globals(self, ast: Ast, instrs: list[str]) -> list[str]:
+        """Return qualified module-level DK_END values from imported modules.
+
+        Imported modules are flattened into one MIR stream, but their module roots
+        are different AST nodes.  ``end_at(root)`` covers the entry module only, so
+        qualified names identify the imported module globals without moving ordinary
+        function-local rows into ``__exit_walk``.
+        """
+        out: list[str] = []
+        i: int = 0
+        while i < len(self.drops.end_name):
+            anchor: int = self.drops.end_node[i]
+            # `module_exit` records the module AST node as its anchor.  Function
+            # and block end rows must never be moved into the process exit walk.
+            name = self.drops.end_name[i]
+            # Imported module globals are qualified in the flattened MIR.  This
+            # fallback also covers loaders that clone module roots into a separate
+            # AST arena, where the anchor kind is not visible from the entry AST.
+            qualified: bool = False
+            j: int = 0
+            while j + 1 < len(name):
+                if name[j] == ':' and name[j + 1] == ':':
+                    qualified = True
+                    break
+                j += 1
+            if qualified and not str_list_contains(out, name):
+                out.append(name)
+            i += 1
+        return out
 
     def m8_class_refs(self, info: TypeInfo, ci: int) -> int:
         """The `class_refs` mask of class `ci`: bit i = slot i (base class slots first, the
@@ -18154,12 +18218,14 @@ class MirLowerer:
         else:
             self.trk_drop_remaining_module(info, instrs)  # ONO-0490: DK_END at N_MODULE (program exit)
         counted: list[str] = []
+        module_drops: list[str] = []
         if self.drops.m8_on:
             # Only module-level stores go through the binding protocol here.
             # Build the exit walk afterwards so its slot clears are raw stores.
             if not self.library:
                 counted = self.m8_exit_globals(instrs)
             instrs = self.m8_rewrite(instrs, 0, True)
+        module_drops = self.module_end_globals(ast, instrs)
         if self.library:
             instrs.append("func_begin __library_detach")
             for instruction in cleanup:
@@ -18170,7 +18236,7 @@ class MirLowerer:
             instrs.append("func_end __library_detach")
         else:
             self.emit_exit_walk_call(instrs)  # ONO-0506 (M7): same walk as sys.exit / an uncaught exception
-        self.emit_exit_walk_function(root, counted, instrs)
+        self.emit_exit_walk_function(root, counted, module_drops, instrs)
         self.lower_function_values(info, instrs, imports)
         if len(self.dflt_globals) > 0:
             instrs = self.dflt_prelude(instrs)  # ONO-0470
@@ -18322,7 +18388,7 @@ class MirLowerer:
                 self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
                 self.lower_array_index(ast, info, store_ct, key_expr, out, imports)
                 key_tmp: str = self.save_dict_key(ast, info, key_expr, out)
-                out.append(self.dict_op("dict_set", info.elem(store_ct)))
+                self.emit_dict_set(info, store_ct, out)
                 self.release_saved_dict_key(key_tmp, out)
             elif ck == TK_LIST:
                 self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
@@ -19377,7 +19443,9 @@ class MirLowerer:
                     self.m8_keep(ast, info, ast.kid1(expr, 0), info.elem(ot), out)  # MEM-M8
                 out.append("list_append")
             elif ok == TK_LIST and mname == "pop":
-                out.append("list_pop string" if argc == 0 and self.m9_owned_string_pop(info, ot) else "list_pop")
+                # The existing "string" variant transfers any counted reference,
+                # retaining it only if the source list has no reference slots.
+                out.append("list_pop string" if self.m8_owned_pop(ast, info, expr) else "list_pop")
             elif ok == TK_LIST and mname == "clear":
                 out.append("list_clear")
             elif ot == T_U32 and mname == "wrapping_shl":
@@ -20460,6 +20528,13 @@ class MirLowerer:
             return base
         return base + "_int"
 
+    def emit_dict_set(self, info: TypeInfo, t: int, out: list[str]) -> None:
+        if self.m8_counted(info, T_STR) and mir_string_dict(info, t):
+            out.append(self.rt_call("rt_coll_hd_set_ss", 3))
+            out.append("pop")
+        else:
+            out.append(self.dict_op("dict_set", info.elem(t)))
+
     def kind_code(self, info: TypeInfo, t: int) -> int:
         """The element kind of type `t` (see KC_*). Objects compare by identity; a class
         with `__eq__` (ONO-0420) would get a kind of its own here."""
@@ -20529,9 +20604,9 @@ class MirLowerer:
         self.label_counter += 1
         iter_var: str = "__for_iter_" + int_to_str(self.label_counter)
         self.label_counter += 1
-        if self.drops.m8_on and info.kind(it) == TK_LIST and self.m8_ptr(info, it):
+        if self.drops.m8_on and (info.kind(it) == TK_LIST or mir_string_dict(info, it)) and self.m8_ptr(info, it):
             if self.m8_counted(info, it) or self.m8_counted_name(ast, info, iter_node):
-                # MEM-M8: the loop owns the iterated list until it ends (MEMORY.md 3.1), so
+                # The loop owns the iterated collection until it ends (MEMORY.md 3.1), so
                 # re-binding its source in the body cannot free it; released after the loop.
                 if not self.m8_owned_expr(ast, info, iter_node):
                     out.append("retain")
@@ -20687,8 +20762,7 @@ class MirLowerer:
                 self.m8_keep(ast, info, ast.nodes[expr].b, -1, out)  # MEM-M8
                 out.append("load " + res)
                 out.append("load " + key_var)
-                key_t: int = self.typed(ast, info, ast.nodes[expr].a)
-                out.append(self.dict_op("dict_set", key_t))
+                self.emit_dict_set(info, self.typed(ast, info, expr), out)
                 self.release_dict_key(ast, info, ast.nodes[expr].a, key_var, out)
             elif ast.nodes[expr].text == "set":
                 # ONO-0440: a set comprehension
@@ -20743,7 +20817,8 @@ class MirLowerer:
     def lower_dict_sets(self, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
         res: str = self.coll_tmp("dict")
         key_var: str = self.coll_tmp("dict_key")
-        key_t: int = info.elem(self.typed(ast, info, expr))
+        dt: int = self.typed(ast, info, expr)
+        key_t: int = info.elem(dt)
         unwind: bool = info.exc_on and ast.nodes[expr].text == "spread"
         out.append("new_dict 0")
         out.append("store " + res)
@@ -20776,7 +20851,7 @@ class MirLowerer:
             self.m8_keep(ast, info, value, -1, out)  # MEM-M8
             out.append("load " + res)
             out.append("load " + key_var)
-            out.append(self.dict_op("dict_set", key_t))
+            self.emit_dict_set(info, dt, out)
             if unwind_key:
                 out.append("@arg_drop")
             self.release_dict_key(ast, info, key, key_var, out)
@@ -20974,7 +21049,7 @@ class MirLowerer:
                 out.append("list_new 0")
                 return True
             self.lower_args(ast, info, expr, out, imports)
-            if coll_range_call(ast, info, ast.kid1(expr, 0)):
+            if coll_range_call(ast, info, ast.kid1(expr, 0)) or self.dict_projection(ast, info, ast.kid1(expr, 0)):
                 return True
             if at == T_STR:
                 out.append(self.rt_call("rt_coll_str_list", 1))
@@ -21171,7 +21246,10 @@ class MirLowerer:
         if key_t == T_STR:
             str_keys = "1"
         if mname == "get" or mname == "pop" or mname == "setdefault":
-            self.lower_dict_lookup(ast, info, expr, mname, key_t, out, imports)
+            if self.m8_counted(info, T_STR) and mir_string_dict(info, ot):
+                self.lower_string_dict_lookup(ast, info, expr, mname, out, imports)
+            else:
+                self.lower_dict_lookup(ast, info, expr, mname, key_t, out, imports)
             return True
         if mname == "items":
             self.lower_dict_items(ast, info, expr, out, imports)
@@ -21185,11 +21263,17 @@ class MirLowerer:
         elif mname == "clear":
             out.append("dict_clear")
         elif mname == "copy":
-            out.append("iconst " + str_keys)
-            out.append(self.rt_call("rt_coll_dict_copy", 2))
+            if self.m8_counted(info, T_STR) and mir_string_dict(info, ot):
+                out.append(self.rt_call("rt_coll_hd_copy_ss", 1))
+            else:
+                out.append("iconst " + str_keys)
+                out.append(self.rt_call("rt_coll_dict_copy", 2))
         elif mname == "update":
-            out.append("iconst " + str_keys)
-            out.append(self.rt_call("rt_coll_dict_update", 3))
+            if self.m8_counted(info, T_STR) and mir_string_dict(info, ot):
+                out.append(self.rt_call("rt_coll_hd_update_ss", 2))
+            else:
+                out.append("iconst " + str_keys)
+                out.append(self.rt_call("rt_coll_dict_update", 3))
         else:
             self.fail(ast, expr, "unsupported dict method `" + mname + "`")
         return True
@@ -21224,6 +21308,8 @@ class MirLowerer:
         out.append("load " + d_var)
         out.append("load " + i_var)
         out.append("dict_value_at")
+        if mir_string_dict(info, info.node_type[ast.nodes[func].a]):
+            out.append("retain")
         out.append("tuple_new 2")
         out.append("list_append")
         out.append("pop")
@@ -21234,6 +21320,34 @@ class MirLowerer:
         out.append("jump " + head)
         out.append("label " + done)
         out.append("load " + res)
+
+    def lower_string_dict_lookup(self, ast: Ast, info: TypeInfo, expr: int, mname: str, out: list[str], imports: list[str]) -> None:
+        obj: int = ast.nodes[ast.nodes[expr].a].a
+        self.lower_expr(ast, info, obj, out, imports)
+        table: str = ""
+        if self.m8_owned_expr(ast, info, obj):
+            table = self.temp_save(out)
+        key: int = ast.kid1(expr, 0)
+        self.lower_expr(ast, info, key, out, imports)
+        key_temp: str = self.save_dict_key(ast, info, key, out)
+        argc: int = ast.nodes[expr].n1
+        value_temp: str = ""
+        if argc == 2:
+            value: int = ast.kid1(expr, 1)
+            self.lower_expr(ast, info, value, out, imports)
+            value_temp = self.save_temp_str(ast, info, value, out)
+        else:
+            out.append("none")
+        mode: int = 0
+        if mname == "pop":
+            mode = 2 if argc == 1 else 1
+        elif mname == "setdefault":
+            mode = 3
+        out.append("iconst " + int_to_str(mode))
+        out.append(self.rt_call("rt_coll_hd_lookup_ss", 4))
+        self.temp_free(value_temp, "release", out)
+        self.release_saved_dict_key(key_temp, out)
+        self.temp_free(table, "release", out)
 
     def lower_dict_lookup(self, ast: Ast, info: TypeInfo, expr: int, mname: str, key_t: int, out: list[str], imports: list[str]) -> None:
         """`d.get(k[, default])`, `d.pop(k[, default])`, `d.setdefault(k, v)`. The dict,
@@ -22653,7 +22767,20 @@ class MirLowerer:
             out.append("load exc")
             out.append("destroy")
             out.append("label " + borrowed)
-        out.append("load name")
+        # `__exc_report` exits through `sys.exit`, so its local string bindings
+        # never reach a normal function return.  Move the final `name` value to
+        # the argument stack while clearing its local ownership first.  The
+        # retain/load/release sequence leaves exactly one owned stack value for
+        # `exc_die` and does not leak the local binding on uncaught exceptions.
+        if self.drops.m8_on:
+            out.append("load name")
+            out.append("retain")
+            out.append("load name")
+            out.append("none")
+            out.append("store name")
+            out.append("release")
+        else:
+            out.append("load name")
         self.exc_die(1, out, self.drops.m8_on)
         out.append("none")
         out.append("return")
@@ -23618,13 +23745,11 @@ class MirLowerer:
         idx_var: str = self.fresh_temp("__aug")
         self.lower_array_index(ast, info, self.typed(ast, info, ast.nodes[target].a), ast.nodes[target].b, out, imports)  # ONO-0463, ONO-0472
         out.append("store " + idx_var)
-        ck: int = info.kind(self.typed(ast, info, ast.nodes[target].a))
+        aug_type: int = self.typed(ast, info, ast.nodes[target].a)
+        ck: int = info.kind(aug_type)
         get_op: str = "list_index"
-        set_op: str = "list_set"
         if ck == TK_DICT:
-            aug_key: int = info.elem(self.typed(ast, info, ast.nodes[target].a))
-            get_op = self.dict_op("dict_get", aug_key)
-            set_op = self.dict_op("dict_set", aug_key)
+            get_op = self.dict_op("dict_get", info.elem(aug_type))
         elif ck != TK_LIST:
             self.fail(ast, target, "cannot assign to an element of this value")
         out.append("load " + obj_var)
@@ -23634,7 +23759,10 @@ class MirLowerer:
         self.aug_op(ast, info, stmt, out)
         out.append("load " + obj_var)
         out.append("load " + idx_var)
-        out.append(set_op)
+        if ck == TK_DICT:
+            self.emit_dict_set(info, aug_type, out)
+        else:
+            out.append("list_set")
 
     def lower_expr_ext(self, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
         """lower_expr for the expression kinds added by ONO-0417."""
@@ -27799,6 +27927,9 @@ def class_def_kept(line: str, fn_index: dict[str, int], reach: list[int], used_c
         return 1
     return 0
 
+def mir_string_dict(info: TypeInfo, t: int) -> bool:
+    return t >= T_FIRST_COMPOUND and info.kind(t) == TK_DICT and info.elem(t) == T_STR and info.value(t) == T_STR
+
 def mir_managed_dict(info: TypeInfo, t: int) -> bool:
     """Whether the runtime dictionary or set and its scalar-valued entries support
     ownership. ONO-0541: a set has no value column to check (it shares the RtCollDict
@@ -27814,6 +27945,8 @@ def mir_managed_dict(info: TypeInfo, t: int) -> bool:
     if k == TK_SET:
         key: int = info.elem(t)
         return key == T_STR or key == T_INT or key == T_BOOL
+    if mir_string_dict(info, t):
+        return True
     if k != TK_DICT or info.value(t) != T_INT:
         return False
     key: int = info.elem(t)
