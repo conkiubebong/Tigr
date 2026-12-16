@@ -60,7 +60,7 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
 # program on this search path (pipeline_v2.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
-$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
+$modulePaths = @((Get-ModulePaths (Get-RepoPaths $testsDir)) + $selfHosting)
 
 function Quote-Arg([string]$s) { return '"' + $s + '"' }
 
