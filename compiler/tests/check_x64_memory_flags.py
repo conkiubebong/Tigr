@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""Check native raw-address traps and scaled arithmetic on x64."""
+"""Check native raw-address traps, scaled arithmetic and leaf inlining on x64."""
 import argparse
 import re
 from pathlib import Path
@@ -23,8 +23,8 @@ CASE_TRAPS = {
 }
 
 
-def build(compiler, path, output, *flags):
-    fixture = Path(__file__).with_name("x64_memory_flags.tg")
+def build(compiler, path, output, *flags, fixture="x64_memory_flags.tg"):
+    fixture = Path(__file__).with_name(fixture)
     result = subprocess.run([compiler, "build", fixture, "--path", path, "--strict", "--release",
                              "--no-cache", *flags, "-o", output], capture_output=True, text=True, timeout=120)
     if result.returncode:
@@ -47,6 +47,35 @@ def verify(binary, control):
     print(f"PASS valid raw addresses, scaled arithmetic and {len(CASE_TRAPS)} traps")
 
 
+def verify_inline(compiler, directory):
+    outputs = {
+        "ok": (0, "PASS inline wrapping arithmetic and scalar memory\n", ""),
+        "null-read": (70, "", "trap: mem.read_i32: null address\n"),
+        "null-write": (70, "", "trap: mem.write_i32: null address\n"),
+        "depth-ok": (0, "99998\n", ""),
+        "depth-trap": (70, "", "trap: stack overflow\n"),
+    }
+    image = directory / ("inline" + compiler.suffix)
+    control = directory / ("inline-off" + compiler.suffix)
+    fixture = "x64_inline_memory.tg"
+    for caller, callees in (
+        ("probe_memory", ("read_mark", "write_mark")),
+        ("probe_arithmetic", ("wrapped_add", "wrapped_scale")),
+        ("probe_depth", ("wrapped_add",)),
+    ):
+        trace = build(compiler, compiler.parent, image, f"--ssa-dump={caller}",
+                      "--ssa-live-check", fixture=fixture)
+        before, marker, optimised = trace.partition(f"ssa {caller} (optimised):")
+        assert marker and "depth_check" in optimised, trace
+        for callee in callees:
+            assert f"call {callee}(" in before and f"call {callee}(" not in optimised, trace
+    build(compiler, compiler.parent, control, "--ssa-no-inlining", fixture=fixture)
+    for mode, want in outputs.items():
+        actual = run(image, mode)
+        assert actual == run(control, mode) == want, (mode, actual, want)
+    print("PASS native leaf inlining, scalar memory, wrapping arithmetic and logical call depth")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -54,7 +83,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     with tempfile.TemporaryDirectory(prefix="tigr-x64-flags-") as folder:
-        candidate = Path(folder, "candidate" + compiler.suffix)
+        directory = Path(folder)
+        candidate = directory / ("candidate" + compiler.suffix)
         trace = build(compiler, compiler.parent, candidate, "--ssa-dump=small_scale")
         scales = re.findall(r"scale_add [^\n]*\[([123])\]", trace)
         assert set(scales) == {"1", "2", "3"}, trace
@@ -63,3 +93,4 @@ if __name__ == "__main__":
         if seed is not None:
             build(seed, seed.parent, control)
         verify(candidate, control)
+        verify_inline(compiler, directory)

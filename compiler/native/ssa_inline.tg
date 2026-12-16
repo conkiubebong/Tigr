@@ -6,15 +6,16 @@
 #   which callee   any function of the program whose label the call names (the
 #                  number of the function is found from the label, never from
 #                  its name), that the builder can translate, that consists
-#                  only of the instructions of ssa_ir.tg up to SSA_INSTOF, and
+#                  of instructions supported by the inliner, and
 #                  whose cost (its instructions, constants and jumps not
 #                  counted) is at most SSA_INL_SMALL, or at most SSA_INL_LOOP
 #                  when the call stands in a loop. Accessors, small leaf
 #                  functions and the small run-time helpers written in Tigr
 #                  fall under this without being named.
 #                  POSIX x64 limits general inlining to straight-line leaves.
-#                  They can contain checked fixed-width casts, which can be
-#                  copied using the same program-wide stack-op descriptor.
+#                  Wrapping arithmetic and checked scalar memory instructions
+#                  can be copied, as can POSIX checked fixed-width casts.
+#                  Memory instructions retain their program-wide descriptors.
 #   what is kept   everything the body does: the `null_chk` of a method's
 #                  receiver, every trap, every store. The copy is the body as
 #                  built and cleaned up, with its parameters replaced by the
@@ -48,7 +49,7 @@ from ssa_ir import SsaBackend, SsaFn, ssa_new_block
 from ssa_ir import ssa_name_id  # ONO-0466
 from ssa_ir import SSA_NOP, SSA_CONST, SSA_SCONST, SSA_ARG, SSA_UNDEF, SSA_PARAM, SSA_CALL
 from ssa_ir import SSA_JUMP, SSA_RET, SSA_INSTOF, SSA_CALLI, SSA_DEPTH_CHECK
-from ssa_ir import SSA_STACKOP, SSA_SO_SIZED
+from ssa_ir import SSA_STACKOP, SSA_SO_SIZED, SSA_SO_READ, SSA_SO_WRITE, SSA_WADD64, SSA_WMUL64
 from ssa_ir import SSA_LOAD, SSA_LISTGET
 from ssa_ir import SSA_T_NONE, SSA_T_ANY, SSA_B_LABEL
 from ssa_cfg import SsaCfg, ssa_cfg_build, ssa_new_ins, ssa_link_after, ssa_clone_blocks
@@ -77,6 +78,17 @@ def ssa_inline_tables(ssa: SsaBackend, first: list[int], last: list[int], params
         ssa.inl_slot.append(-1)
         k += 1
 
+def ssa_inl_native_leaf_op(f: SsaFn, ssa: SsaBackend, ins: int) -> bool:
+    """Recognize native arithmetic and scalar memory ops beyond SSA_INSTOF."""
+    op: int = f.op[ins]
+    if op == SSA_WADD64 or op == SSA_WMUL64:
+        return True
+    if op == SSA_STACKOP:
+        kind: int = ssa.so_kind[f.imm[ins]]
+        return kind == SSA_SO_READ or kind == SSA_SO_WRITE
+    return False
+
+
 def ssa_inl_cost(g: SsaFn, ssa: SsaBackend, leaf_only: bool) -> int:
     """Cost of copying `g`, or -1 when it holds an instruction this pass does
     not know or has no block at all."""
@@ -92,7 +104,7 @@ def ssa_inl_cost(g: SsaFn, ssa: SsaBackend, leaf_only: bool) -> int:
             op: int = g.op[i]
             if leaf_only and (op == SSA_CALL or op == SSA_CALLI):
                 return -1
-            if op < SSA_NOP or op > SSA_INSTOF:
+            if (op < SSA_NOP or op > SSA_INSTOF) and not ssa_inl_native_leaf_op(g, ssa, i):
                 if not leaf_only or op != SSA_STACKOP:
                     return -1
                 descriptor: int = g.imm[i]
@@ -235,23 +247,23 @@ def ssa_inl_file_call(f: SsaFn, ssa: SsaBackend, e: TargetEnv, lines: list[str],
         cost += added
         callees.append(g)
     for k3 in range(len(group.sites)):
-        ssa_inl_splice(f, callees[k3], group.sites[k3], e)
+        ssa_inl_splice(f, callees[k3], group.sites[k3], e, ssa)
     group.count = len(group.sites)
     return cost
 
 
-def ssa_inl_leaf(g: SsaFn) -> bool:
+def ssa_inl_leaf(g: SsaFn, ssa: SsaBackend) -> bool:
     """Prove that a callee cannot make another call while its body executes."""
     for block in g.order:
         i: int = g.b_head[block]
         while i >= 0:
             op: int = g.op[i]
-            if op == SSA_CALL or op == SSA_CALLI or op > SSA_INSTOF:
+            if op == SSA_CALL or op == SSA_CALLI or (op > SSA_INSTOF and not ssa_inl_native_leaf_op(g, ssa, i)):
                 return False
             i = g.nxt[i]
     return True
 
-def ssa_inl_splice(f: SsaFn, g: SsaFn, s: int, e: TargetEnv) -> None:
+def ssa_inl_splice(f: SsaFn, g: SsaFn, s: int, e: TargetEnv, ssa: SsaBackend) -> None:
     """Replaces the call `s` of `f` by a copy of `g` (see the head of this file).
     Preserve the depth trap at the original call. A callee without calls
     cannot observe its own depth, so it only needs to check that one more
@@ -311,7 +323,7 @@ def ssa_inl_splice(f: SsaFn, g: SsaFn, s: int, e: TargetEnv) -> None:
     if f.ty[s] == SSA_T_NONE:
         f.ty[s] = SSA_T_ANY
     # --- ONO-0466: the depth count (see the docstring) ---
-    leaf: bool = e.rf.l_depth_trap != 0 and ssa_inl_leaf(g)
+    leaf: bool = e.rf.l_depth_trap != 0 and ssa_inl_leaf(g, ssa)
     enter: int = -1
     if leaf:
         enter = ssa_new_ins(f, b, SSA_DEPTH_CHECK, SSA_T_NONE, 0, -1, -1)
@@ -432,7 +444,7 @@ def ssa_inline(f: SsaFn, ssa: SsaBackend, e: TargetEnv, lines: list[str], own: i
             if cost >= 0 and (cost <= SSA_INL_SMALL or inloop[k] > 0) and grown + cost <= grow_cap:
                 g: SsaFn = ssa.inl_fns[ssa.inl_slot[fi2]]
                 if g.arity == f.arg_n[s]:
-                    ssa_inl_splice(f, g, s, e)
+                    ssa_inl_splice(f, g, s, e, ssa)
                     grown += cost
                     done += 1
                     changed = True
