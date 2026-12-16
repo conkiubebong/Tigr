@@ -47,6 +47,11 @@ native renderer and a web renderer (WASM runtime plus JS/DOM/CSS glue). When a
 feature is backend-specific, record it as a capability or an explicit port gap
 instead of silently changing the shared API.
 
+The web host's `web_dom_set_style` / `dui_web_apply_style` bridge may be used
+for DOM-backed controls and applies the same CSS declarations as the shared
+style tokens. The current portable draw-list path is canvas-backed; do not
+claim full DOM widget parity until the semantic tree is emitted and tested.
+
 For every major view, run the same scenario on both targets and compare:
 
 - semantic tree shape, stable node IDs, roles, labels, bounds, and states;

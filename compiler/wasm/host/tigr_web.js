@@ -280,6 +280,15 @@
         if (!el) { el = doc.createElement("div"); el.id = id; doc.body.appendChild(el); }
         el.textContent = text(ptr, len);
       },
+      dom_set_style: function (idPtr, idLen, ptr, len) {
+        var doc = env.document;
+        var id = text(idPtr, idLen);
+        var value = text(ptr, len);
+        if (!doc) { if (options.domStyle) options.domStyle(id, value); return; }
+        var el = doc.getElementById(id);
+        if (!el) { el = doc.createElement("div"); el.id = id; doc.body.appendChild(el); }
+        el.style.cssText = value;
+      },
       dom_create: function (tagPtr, tagLen, idPtr, idLen, parentPtr, parentLen) {
         var doc = env.document;
         if (!doc) return;

@@ -52,6 +52,12 @@
 > points and omitted values remain unchanged. Existing `ui.style.<token>`
 > fields remain available for compatibility.
 
+> **DOM/CSS bridge.** The web ABI also exposes `web_dom_set_style` and
+> `dui_web_apply_style`, which apply the same ARGB tokens as CSS declarations
+> to a DOM element. This is the foundation for DOM-backed widgets; the current
+> shared draw-list renderer remains canvas-backed and does not silently replace
+> it with a parallel DOM tree.
+
 > **Web inspector transport.** `dui_web_debug.tg` provides the same
 > `ui.inspect_tree`, `ui.pick`, `ui.inspect_node`, input, highlight and bounded
 > stress JSON-line contract over the existing WASM WebSocket ABI. It is still
