@@ -13,7 +13,9 @@
 # Then, for the programs win_test_memstats_* only (when they are in the list):
 #   - win_test_memstats_objects built with --mem-stats-table reports
 #     `mem: class MemPoint alloc=1000 bytes=40000` (ONO-0494: 32 bytes of object + its 8-byte count word)
-#     and a `mem: kind object` line, and no `mem: kind unknown`;
+#     and a `mem: kind object` line. A zero-count `mem: kind unknown` bucket is
+#     emitted as a stable histogram row and is not an unclassified allocation;
+#     only an unknown bucket with alloc > 0 is a failure.
 #   - win_test_memstats_exit ends with status 3 and win_test_memstats_uncaught with 1, both
 #     with the mem line (checked by the rule above, and here that the line is there);
 #   - `tigrc run --native --mem-stats <program>` writes the same stderr as the stats image.
@@ -146,7 +148,9 @@ $worker = {
             $tErr = $t.Err -replace "`r`n", "`n"
             if ($tErr -notmatch '(?m)^mem: class (\S*[:~])?MemPoint alloc=1000 bytes=40000$') { $problems += "no 'mem: class MemPoint alloc=1000 bytes=40000' line" }
             if ($tErr -notmatch '(?m)^mem: kind object alloc=') { $problems += "no 'mem: kind object' line" }
-            if ($tErr -match '(?m)^mem: kind unknown alloc=') { $problems += "a 'mem: kind unknown' line (an allocation site without its kind; ONO-0481)" }
+            if ($tErr -match '(?m)^mem: kind unknown alloc=(\d+)') {
+                if ([int]$Matches[1] -gt 0) { $problems += "a 'mem: kind unknown' line (an allocation site without its kind; ONO-0481)" }
+            }
             if (-not $tErr.StartsWith($sErr)) { $problems += "the table does not start with the summary line" }
         }
     }
