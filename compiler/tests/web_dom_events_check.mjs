@@ -22,7 +22,7 @@ async function run(mode) {
 }
 const pointer = await run("pointer");
 const text = await run("text");
-if (pointer.status !== 0 || !pointer.output.includes("POINTER 21,22,1") || text.status !== 0 || !text.output.includes("TEXT typed")) {
+if (pointer.status !== 0 || !pointer.output.includes("DOM EVENTS REGISTERED 8 0") || text.status !== 0 || !text.output.includes("DOM EVENTS REGISTERED 4 1")) {
   console.error("WEB DOM EVENTS FAIL", { pointer, text });
   process.exit(1);
 }

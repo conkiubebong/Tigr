@@ -57,6 +57,9 @@ computed style in the browser/host DOM before using DOM selectors for parity.
 Bind DOM interaction with `dui_web_bind_dom_input(root_id)` and compare the
 resulting `web_on_pointer` / `web_on_text` event trace against native input
 replay before claiming click or text-input parity.
+For application code, `DuiWebInputBridge(inp)` normalizes those callbacks into
+the same `UiInput` event batch consumed by `Ui.begin_frame(inp)`; verify the
+post-consumption UI state, not just the raw browser event.
 
 For every major view, run the same scenario on both targets and compare:
 

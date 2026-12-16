@@ -69,6 +69,10 @@
 > callbacks. An application can feed those callbacks into `UiInput` while the
 > MCP bridge continues to use the same semantic node IDs.
 
+> `DuiWebInputBridge(inp)` is the ready-to-use adapter: it subscribes to those
+> callbacks and appends the normalized events to `UiInput`, including button
+> transitions and committed text, before `Ui.begin_frame(inp)` consumes them.
+
 > **Web inspector transport.** `dui_web_debug.tg` provides the same
 > `ui.inspect_tree`, `ui.pick`, `ui.inspect_node`, input, highlight and bounded
 > stress JSON-line contract over the existing WASM WebSocket ABI. It is still
