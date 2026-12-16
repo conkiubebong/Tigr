@@ -57,7 +57,7 @@ function Invoke-Captured([string]$exe, [string[]]$arguments, [string]$stem, [int
     return @{ Code = $p.ExitCode; Bytes = [IO.File]::ReadAllBytes($so); Err = [IO.File]::ReadAllText($se) }
 }
 
-$names = @(Get-ChildItem $testsDir -Filter "*.tg" | Where-Object { $_.Name -like "win_test_*" -or $_.Name -like "test_*" -or $_.Name -like "wasm_test_*" } | Sort-Object Name | ForEach-Object { $_.BaseName })
+$names = @(Get-ChildItem $testsDir -Filter "*.tg" | Where-Object { $_.Name -like "win_test_*" -or $_.Name -like "test_*" -or $_.Name -like "wasm_test_*" -or $_.Name -eq "arm_callable_probe.tg" } | Sort-Object Name | ForEach-Object { $_.BaseName })
 if ($Only.Count -gt 0) { $names = @($names | Where-Object { $Only -contains $_ }) }
 if ($Parts -gt 1) { $names = @(for ($i = 0; $i -lt $names.Count; $i++) { if ($i % $Parts -eq $Part) { $names[$i] } }) }
 

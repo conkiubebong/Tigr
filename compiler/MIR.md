@@ -611,9 +611,10 @@ produces exactly the MIR it produced before.
 
 ### New type
 
-`Callable[[A1, .., An], R]`: a function value. One 64-bit word, in the
-Windows back end a pointer to a closure object
-`[6][code address][capture count K][capture 0] .. [capture K-1]`.
+`Callable[[A1, .., An], R]` is a function value. The native back ends represent it
+as a pointer to a closure object with a kind tag, code address, capture count and
+capture values. A closure with managed captures stores a reference mask in the
+high 32 bits of its kind tag.
 Function types are structural: two functions with the same parameter and
 result types have the same type, whatever they capture.
 
@@ -621,7 +622,7 @@ result types have the same type, whatever they capture.
 
 | Instruction | Stack | Meaning |
 |---|---|---|
-| `fn_make F K` | `c0 .. c(K-1) -> fn` | a new function value whose code is function `F` and whose captures are the K operands (in order). `F` is defined by `func_begin F __env P1 ..`: it receives the function value itself as its first parameter |
+| `fn_make F K [MASK]` | `c0 .. c(K-1) -> fn` | a new function value whose code is `F` and whose captures are the K operands in order. Each set bit of the optional decimal mask transfers one retained reference to the closure. Omitting the mask means zero. `F` receives the function value itself as its first parameter |
 | `fn_env K` | `fn -> v` | capture K of a function value |
 | `fn_call N` | `fn a1 .. aN -> r` | call the function value with N arguments: the code of `fn` is called with (`fn`, a1, .., aN) |
 
@@ -633,17 +634,21 @@ result types have the same type, whatever they capture.
   the captures into locals (`load __env`, `fn_env k`, `store <name>` for each).
   These functions are emitted after the module-level code and the other
   functions. Where the `def` / `lambda` is, the captured values are pushed and
-  `fn_make` makes the value (`store g` follows for a `def`).
+  `fn_make` makes the value (`store g` follows for a `def`). The lowerer retains
+  managed captures before the instruction. The closure releases masked captures
+  when its last owner releases it. Capture indices 32 and above are outside the mask.
 - A nested `def` that calls itself by name: `load __env`, the arguments,
   `call <its function> N+1` (a direct call with the same closure).
 - A top-level function `f` used as a value: `fn_make __fnval.f 0`. A bound
-  method `obj.m`: `<obj> fn_make __bound.C.m 1`. The adapters are emitted after
+  method `obj.m` makes a closure with the receiver in capture slot zero.
+  A managed receiver uses `<obj> retain fn_make __bound.C.m 1 1`. The adapters are emitted after
   the module-level code, once per function or method that is used so:
   `func_begin __fnval.f __env __a0 .. __a(n-1)`, `load __a0` .. `call f n`,
   `return`; for `__bound.C.m` `load __env`, `fn_env 0` comes first (the
   receiver).
-- A call of a variable, field, element or call result that holds a function:
-  `<value> <args> fn_call N`. Calls of a top-level function by name stay
+- A function value can come from a variable, field, element or call result.
+  The lowerer holds the managed callee in a counted slot while it evaluates
+  arguments and calls `fn_call N`. Calls of a top-level function by name stay
   `call f N`.
 - `match S:` stores the subject once in a temporary `__match_N`; each case is
   tested in order: the pattern code jumps to the next case (`case_N`) when it

@@ -17057,7 +17057,7 @@ class MirLowerer:
         k: int = info.kind(t)
         if k == TK_LIST:
             return not info.is_array(t)
-        return k == TK_CLASS or mir_managed_dict(info, t)
+        return k == TK_CLASS or k == TK_FUNC or mir_managed_dict(info, t)
 
     def m8_counted(self, info: TypeInfo, t: int) -> bool:
         """A value of type `t` is counted here: never inside an rt routine, whose types
@@ -17102,7 +17102,18 @@ class MirLowerer:
             if ot >= T_FIRST_COMPOUND and info.kind(ot) == TK_CLASS:
                 ci: int = info.elem(ot)
                 return info.find_method(ci, ast.nodes[func].text) >= 0 or info.find_field(ci, ast.nodes[func].text) >= 0
-        return False
+        return info.is_func(info.node_type[func])
+
+    def m8_indirect_call(self, ast: Ast, info: TypeInfo, func: int) -> bool:
+        """Identify function-value calls even when the binder elides the callee's type."""
+        k: int = ast.nodes[func].kind
+        if k == N_NAME:
+            r: int = info.resolve_name(self.cur_fi, ast.nodes[func].text)
+            return r <= -2 or (r >= 0 and info.is_func(info.var_type[r]))
+        if k == N_ATTR:
+            ot: int = info.node_type[ast.nodes[func].a]
+            return info.kind(ot) == TK_CLASS and self.is_field_call(info, ot, ast.nodes[func].text)
+        return info.is_func(info.node_type[func])
 
     def m8_copy_expr(self, ast: Ast, info: TypeInfo, e: int) -> bool:
         """`e` makes a new list out of the elements of others without counting them (a
@@ -17173,8 +17184,15 @@ class MirLowerer:
         if self.m8_argv_expr(ast, info, e):
             return True
         k: int = ast.nodes[e].kind
+        if k == N_LAMBDA:
+            return True
+        if k == N_NAME:
+            name: str = ast.nodes[e].text
+            return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) >= 0
         if k == N_IFEXP:
-            return self.temp_str(ast, info, e) or self.temp_list(ast, info, e)
+            return self.temp_str(ast, info, e) or self.temp_list(ast, info, e) or self.m8_callable(info, info.node_type[e])
+        if k == N_ATTR and info.is_func(info.node_type[e]) and self.is_bound_method(ast, info, e, info.node_type[ast.nodes[e].a]):
+            return True
         if k == N_ATTR or k == N_FORMAT:
             return self.temp_str(ast, info, e)
         if k == N_LIST or k == N_DICT or k == N_DICTCOMP or k == N_SET:
@@ -17307,6 +17325,24 @@ class MirLowerer:
                 return self.drops.is_counted(self.cur_fi, name)
         return self.drops.is_counted(0, name)
 
+    def m8_callable(self, info: TypeInfo, t: int) -> bool:
+        """True when a function value at this site follows the owner-count protocol."""
+        return info.is_func(info.nonnull(t)) and self.m8_counted(info, t)
+
+    def hold_callable(self, owned: bool, out: list[str]) -> str:
+        """Keep a callee or argument in a counted slot across calls that can unwind."""
+        name: str = self.fresh_temp("__callable_hold")
+        self.drops.add_counted(self.cur_fi, name, False)
+        if owned:
+            out.append("m8_owned")
+        out.append("store " + name)
+        out.append("load " + name)
+        return name
+
+    def clear_callable(self, name: str, out: list[str]) -> None:
+        out.append("none")
+        out.append("store " + name)
+
     def owned_dict_key(self, ast: Ast, info: TypeInfo, expr: int) -> bool:
         """Whether the key expression produced a counted temporary."""
         return info.node_type[expr] == T_STR and self.m8_counted(info, T_STR) and self.m8_owned_expr(ast, info, expr)
@@ -17372,6 +17408,8 @@ class MirLowerer:
             return self.format_text_temp(ast, info, value, conv)
         if k == N_CALL:
             func: int = ast.nodes[e].a
+            if self.m8_indirect_call(ast, info, func):
+                return True
             if ast.nodes[func].kind == N_ATTR:
                 obj: int = ast.nodes[func].a
                 mname: str = ast.nodes[func].text
@@ -17400,7 +17438,7 @@ class MirLowerer:
                 if name == "chr" or name == "str":
                     return self.m9_str_fresh(ast, info, e)
                 # A direct call of a function of the program returns an owned value.
-                # Function values, externs and built-ins are not trusted with that here.
+                # Externs and built-ins follow their own contracts.
                 fi: int = info.find_fn(name)
                 return info.resolve_name(self.cur_fi, name) == -1 and info.find_class(name) < 0 and self.m8_user_fn(info, fi) and not self.drops.rt_fn(fi) and not ffi_is_extern(info, fi)
             return False
@@ -17599,7 +17637,9 @@ class MirLowerer:
         released as (the empty list display itself, not whatever placeholder the
         checker left on the expression node)."""
         t: int = info.node_type[e]
-        if ast.nodes[e].kind != N_LIST or ast.nodes[e].n1 != 0 or len(targets) == 0:
+        empty: bool = ast.nodes[e].kind == N_LIST and ast.nodes[e].n1 == 0
+        named_function: bool = t == T_UNKNOWN and ast.nodes[e].kind == N_NAME and info.find_fn(ast.nodes[e].text) >= 0
+        if (not empty and not named_function) or len(targets) == 0:
             return t
         fi0: int = targets[0]
         if fi0 < 0 or not self.m8_user_fn(info, fi0):
@@ -17608,7 +17648,9 @@ class MirLowerer:
         if ast.nodes[node0].kind != N_FUNCDEF or j >= info.fn_param_count[fi0]:
             return t
         pt: int = info.var_type[info.fn_var_start[fi0] + j]
-        if info.kind(pt) == TK_LIST and info.kind(t) == TK_LIST and info.is_array(pt) == info.is_array(t):
+        if info.is_func(pt):
+            return pt
+        if empty and info.kind(pt) == TK_LIST and info.kind(t) == TK_LIST and info.is_array(pt) == info.is_array(t):
             return pt
         return t
 
@@ -17618,7 +17660,7 @@ class MirLowerer:
             return ""
         t: int = self.held_arg_type(ast, info, e, targets, param)
         op: str = ""
-        if self.temp_str(ast, info, e):
+        if self.temp_str(ast, info, e) or (self.m8_callable(info, t) and self.m8_owned_expr(ast, info, e)):
             op = "release"
         elif self.temp_list(ast, info, e) or self.temp_obj(ast, info, e) or self.temp_dict(ast, info, e):
             op = "release" if self.drops.counted_type(t) else "destroy"
@@ -17639,16 +17681,23 @@ class MirLowerer:
             self.lower_expr(ast, info, e, out, imports)
             op: str = self.held_arg_drop(ast, info, e, targets, k + given)
             if op != "":
-                holds.append(self.temp_save(out))
-                ops.append(op)
+                if self.m8_callable(info, self.held_arg_type(ast, info, e, targets, k + given)):
+                    holds.append(self.hold_callable(True, out))
+                    ops.append("clear")
+                else:
+                    holds.append(self.temp_save(out))
+                    ops.append(op)
             k += 1
 
     def free_held(self, holds: list[str], ops: list[str], out: list[str], unwind: bool = False) -> None:
         k: int = len(holds) - 1
         while k >= 0:
-            if unwind:
-                out.append("@arg_drop")
-            self.temp_free(holds[k], ops[k], out)
+            if ops[k] == "clear":
+                self.clear_callable(holds[k], out)
+            else:
+                if unwind:
+                    out.append("@arg_drop")
+                self.temp_free(holds[k], ops[k], out)
             k -= 1
 
     def method_targets(self, info: TypeInfo, ci: int, mname: str) -> list[int]:
@@ -17679,8 +17728,11 @@ class MirLowerer:
         if ast.nodes[node].c >= 0 and info.fn_kind[fi] != FK_STATIC and info.fn_kind[fi] != FK_CLASSMETHOD:
             return False
         vi: int = info.fn_var_start[fi] + j
-        if info.var_type[vi] != t:
-            return False
+        declared: int = info.var_type[vi]
+        if declared != t:
+            # A typed subclass and its base share the same owner-count convention.
+            if info.kind(t) != TK_CLASS or info.kind(declared) != TK_CLASS or not info.is_subclass(info.elem(t), info.elem(declared)) or not self.drops.counted_type(t) or not self.drops.counted_type(declared):
+                return False
         key: str = info.fn_name[fi] + ":" + int_to_str(j)
         if str_list_contains(seen, key):
             return True
@@ -17712,6 +17764,17 @@ class MirLowerer:
             return self.use_safe(ast, info, fi, a, p, 1, counted, seen) and self.use_safe(ast, info, fi, b, p, 2, counted, seen)
         if k == N_RAISE:
             return self.use_safe(ast, info, fi, a, p, 2, counted, seen) and self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+        if k == N_FUNCDEF:
+            nested: int = info.find_fn_node(s)
+            if nested < 0 or not self.is_closure_node(info, s) or c >= 0:
+                return False
+            if not counted and str_list_contains(info.captures_of(nested), p):
+                return False
+            for i in range(ast.nodes[s].n1):
+                default: int = ast.nodes[ast.kid1(s, i)].b
+                if not self.use_safe(ast, info, fi, default, p, 2, counted, seen):
+                    return False
+            return True
         if k == N_IF or k == N_WHILE or k == N_ELIF or k == N_FOR:
             if k == N_FOR and ast.nodes[s].text == p:
                 return False
@@ -17888,6 +17951,10 @@ class MirLowerer:
 
     def call_safe(self, ast: Ast, info: TypeInfo, fi: int, e: int, p: str, mode: int, counted: bool, seen: list[str]) -> bool:
         func: int = ast.nodes[e].a
+        if ast.nodes[func].kind == N_NAME and ast.nodes[func].text == p:
+            fn_value: int = info.resolve_name(fi, p)
+            if fn_value >= 0 and info.is_func(info.var_type[fn_value]):
+                return counted and self.args_safe(ast, info, fi, e, p, 2, counted, seen)
         if mode == 2:
             # A method call used in a value that must not retain `p` still borrows
             # its receiver.  The old fast path treated the whole attribute
@@ -18534,6 +18601,8 @@ class MirLowerer:
             # ONO-0421: a nested def makes a closure and binds its name.
             self.lower_def_defaults(ast, info, stmt, out, imports)  # ONO-0470
             self.lower_closure(ast, info, stmt, out, imports)
+            if self.drops.m8_on:
+                out.append("m8_owned")
             out.append("store " + ast.nodes[stmt].text)
 
         elif kind == N_MATCH:
@@ -18962,7 +19031,8 @@ class MirLowerer:
                 qualified_m: str = info.cls_name[bci] + "." + ast.nodes[expr].text
                 if not str_list_contains(self.bound_names, qualified_m):
                     self.bound_names.append(qualified_m)
-                out.append("fn_make __bound." + qualified_m + " 1")
+                owns_receiver: bool = self.m8_counted(info, ot) or self.m8_counted_name(ast, info, ast.nodes[expr].a)
+                out.append("fn_make __bound." + qualified_m + (" 1 1" if owns_receiver else " 1"))
             elif info.kind(ot) == TK_CLASS:
                 # ONO-0420: `get_attr Owner.field`, or a property getter.
                 self.lower_load_attr(ast, info, expr, out, imports)
@@ -19548,15 +19618,22 @@ class MirLowerer:
         parameter list binds them (TypeInfo.value_callee), keyword arguments are put
         in parameter order and missing ones get their default values."""
         encoded: int = info.value_callee(expr)
-        if encoded >= 0:
-            pushed: int = self.lower_call_args(ast, info, expr, encoded // 2, encoded % 2, out, imports)
-            out.append("fn_call " + int_to_str(pushed))
-            return
-        if call_has_kwargs(ast, expr):
+        if encoded < 0 and call_has_kwargs(ast, expr):
             self.fail(ast, expr, "keyword arguments in a call through a function value whose parameter names are not known")
             return
-        self.lower_args(ast, info, expr, out, imports)
-        out.append("fn_call " + int_to_str(ast.nodes[expr].n1))
+        func: int = ast.nodes[expr].a
+        held: str = ""
+        if self.m8_callable(info, info.node_type[func]):
+            # Arguments can run user code and replace the field or global that supplied the callee.
+            held = self.hold_callable(self.m8_owned_expr(ast, info, func), out)
+        pushed: int = ast.nodes[expr].n1
+        if encoded >= 0:
+            pushed = self.lower_call_args(ast, info, expr, encoded // 2, encoded % 2, out, imports)
+        else:
+            self.lower_args(ast, info, expr, out, imports)
+        out.append("fn_call " + int_to_str(pushed))
+        if held != "":
+            self.clear_callable(held, out)
 
     def lower_closure(self, ast: Ast, info: TypeInfo, node: int, out: list[str], imports: list[str]) -> None:
         """Pushes a new closure for the nested def or lambda `node`; its body is lowered
@@ -19576,17 +19653,23 @@ class MirLowerer:
             k += 1
         caps: list[str] = info.captures_of(fi)
         c: int = 0
+        mask: int = 0
         while c < len(caps):
             self.lower_name(info, caps[c], out)
-            if self.drops.m8_on:
-                # MEM-M8: a capture is an owner for as long as the closure lives (closures
-                # are not counted yet: it keeps the count, a leak at worst).
+            if self.drops.m8_on and not self.drops.rt_fn(self.cur_fi):
                 cap_r: int = info.resolve_name(self.cur_fi, caps[c])
+                owns: bool = cap_r <= -2
                 if cap_r >= 0 and self.m8_ptr(info, info.var_type[cap_r]):
-                    if self.m8_counted(info, info.var_type[cap_r]) or self.drops.is_counted(self.cur_fi, caps[c]) or self.drops.is_counted(0, caps[c]):
-                        out.append("retain")
+                    owns = self.m8_counted(info, info.var_type[cap_r]) or self.drops.is_counted(info.found_in, caps[c])
+                if owns:
+                    out.append("retain")
+                    if c < 32:
+                        mask |= 1 << c
             c += 1
-        out.append("fn_make " + info.fn_name[fi] + " " + int_to_str(len(caps)))
+        desc: str = "fn_make " + info.fn_name[fi] + " " + int_to_str(len(caps))
+        if mask != 0:
+            desc = desc + " " + int_to_str(mask)
+        out.append(desc)
 
     def lower_closure_prologue(self, info: TypeInfo, out: list[str]) -> None:
         """At the start of a closure: copy the captured values into locals."""
@@ -22289,10 +22372,12 @@ class MirLowerer:
         # exc_unwind_redirect queues, flushed once at this function's func_end.
         cur_unwind: list[str] = []
         site_pads: list[str] = []
+        local_pad: list[str] = []
         arg_drops: list[str] = []
         need_unwind: bool = False
         need_top: bool = False
         need_report: bool = False
+        structured: bool = PIPELINE_RUNTIME_CONFIG.target == "wasm"
         n: int = len(instrs)
         i: int = 0
         while i < n:
@@ -22305,6 +22390,8 @@ class MirLowerer:
             elif cur != 0:
                 target = "exc_unwind_" + int_to_str(cur)
             pending: bool = len(pads) > 0 or under[cur] or len(arg_drops) > 0
+            # A try's cleanup must reach its local handler from the protected site.
+            redirect: list[str] = local_pad if len(pads) > 0 and not structured else site_pads
             outside: bool = False
             if op == "func_begin":
                 # variant-16 CL_UNIQUE (lot 5): flush any pads the module-level code just
@@ -22408,7 +22495,7 @@ class MirLowerer:
                     transferred = owner[5:len(owner)]
                     owner = "fresh"
                 if pending:
-                    self.exc_emit_throw(owner, self.exc_unwind_redirect(cur_unwind, target, site_pads, pads, arg_drops, transferred), out)
+                    self.exc_emit_throw(owner, self.exc_unwind_redirect(cur_unwind, target, redirect, pads, arg_drops, transferred), out)
                     outside = len(pads) == 0
                 else:
                     if self.exc_discards:
@@ -22430,16 +22517,22 @@ class MirLowerer:
                             raising = True
                         x += 1
                     if raising:
-                        out.append("exc_check " + self.exc_unwind_redirect(cur_unwind, target, site_pads, pads, arg_drops))
+                        out.append("exc_check " + self.exc_unwind_redirect(cur_unwind, target, redirect, pads, arg_drops))
                         outside = len(pads) == 0
             elif pending and exc_mir_raises(op):
-                self.exc_expand(op, line, self.exc_unwind_redirect(cur_unwind, target, site_pads, pads, arg_drops), out)
+                self.exc_expand(op, line, self.exc_unwind_redirect(cur_unwind, target, redirect, pads, arg_drops), out)
                 outside = len(pads) == 0
             elif pending and self.library and exc_mir_faults(op):
-                self.exc_fault_expand(op, line, self.exc_unwind_redirect(cur_unwind, target, site_pads, pads, arg_drops), out)
+                self.exc_fault_expand(op, line, self.exc_unwind_redirect(cur_unwind, target, redirect, pads, arg_drops), out)
                 outside = len(pads) == 0
             else:
                 out.append(line)
+            if len(local_pad) > 0:
+                resume: str = self.fresh_label("exc_resume")
+                out.append("jump " + resume)
+                self.exc_flush_site_pads(out, local_pad)
+                local_pad.clear()
+                out.append("label " + resume)
             if outside:
                 if cur == 0:
                     need_top = True
@@ -23731,8 +23824,8 @@ class MirLowerer:
             done_label: str = self.fresh_label("ifexpend")
             yes: int = ast.nodes[expr].a
             no: int = ast.nodes[expr].c
-            owned: bool = self.temp_str(ast, info, expr) or self.temp_list(ast, info, expr)
             t: int = info.node_type[expr]
+            owned: bool = self.temp_str(ast, info, expr) or self.temp_list(ast, info, expr) or self.m8_callable(info, t)
             self.lower_branch(ast, info, ast.nodes[expr].b, no_label, False, out, imports)
             self.lower_expr(ast, info, yes, out, imports)
             if owned:
@@ -24155,12 +24248,17 @@ class MirLowerer:
             op: str = self.held_arg_drop(ast, info, value, targets, skip + param)
             kw_var: str = ""
             if op != "":
-                kw_var = self.temp_save(out)
-                holds.append(kw_var)
-                ops.append(op)
-                if info.exc_on:
-                    self.exc_used = True
-                    out.append("@arg_hold " + kw_var + " " + op)
+                if self.m8_callable(info, self.held_arg_type(ast, info, value, targets, skip + param)):
+                    kw_var = self.hold_callable(True, out)
+                    holds.append(kw_var)
+                    ops.append("clear")
+                else:
+                    kw_var = self.temp_save(out)
+                    holds.append(kw_var)
+                    ops.append(op)
+                    if info.exc_on:
+                        self.exc_used = True
+                        out.append("@arg_hold " + kw_var + " " + op)
             if keyword:
                 if kw_var == "":
                     kw_var = self.fresh_temp("__kw")
@@ -24537,6 +24635,27 @@ class MirLowerer:
                 return self.lower_class_base_slots(info, base) + info.cls_field_count[bci]
         return 0
 
+    def callable_field_mask(self, info: TypeInfo, ci: int) -> int:
+        """Mark inherited and local callable fields with a known single-base layout."""
+        if not self.drops.m8_on:
+            return 0
+        if len(info.class_mi) > 0:
+            family: int = info.family_of(ci)
+            for name in info.class_mi:
+                member: int = info.find_class(name)
+                if member >= 0 and info.family_of(member) == family:
+                    # A connected multiple-base layout can move fields of any class in the family.
+                    return 0
+        mask: int = 0
+        for owner in info.mro_of(ci):
+            slot: int = self.lower_class_base_slots(info, info.cls_name[owner])
+            for offset in range(info.cls_field_count[owner]):
+                field: int = info.cls_field_start[owner] + offset
+                bit: int = slot + offset
+                if bit < 63 and self.m8_callable(info, info.fld_type[field]):
+                    mask |= 1 << bit
+        return mask
+
     def lower_class_refs(self, ast: Ast, info: TypeInfo, cls_name: str, ci: int, out: list[str]) -> None:
         """ONO-0504 (M6, MEMORY.md 5.1): `class_refs C HEX` right after `class_def C`,
         the reference mask the destroy loop (win_gc.tg) reads to walk an object's fields
@@ -24581,10 +24700,10 @@ class MirLowerer:
         if info.cls_field_count[ci] > 8:
             return
         base_slots: int = self.lower_class_base_slots(info, cls_name)
-        mask: int = 0
+        mask: int = self.callable_field_mask(info, ci)
         if self.drops.m8_on and base_slots > 0 and info.exc_is_class(ci):
             # The inherited BaseException message occupies the first slot.
-            mask = 1
+            mask |= 1
         f: int = info.cls_field_start[ci]
         f_end: int = f + info.cls_field_count[ci]
         bit: int = base_slots
