@@ -64,6 +64,11 @@ For MCP automation, install the app frame callback with
 `DuiWebDebugBridge.set_input_handler(frame)` and inspect again after `click` or
 `type_text`. Treat the 10,000-event stress command as a bounded transport burst;
 do not force it through one oversized UI frame.
+For a fully Tigr-controlled Web check, build
+`compiler/daomaiui/examples/web_mcp_project/bridge.tg`. It owns the localhost
+WebSocket port and drives the same MCP JSON contract; the app's WASM WebSocket
+client connects outbound to it. A JavaScript runtime may still host WASM in a
+headless check, but it is not the MCP peer or protocol implementation.
 For native/headless stress, run `compiler/daomaiui/test_dui_native_debug_stress.tg`
 with `--features ui-debug`; it consumes eight 10,000-event bursts through the
 same `Ui.begin_frame` and rasterizer lifecycle, checks the semantic tree after

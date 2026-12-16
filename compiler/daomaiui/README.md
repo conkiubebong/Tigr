@@ -141,6 +141,11 @@
 > eight bounded 10,000-event MCP bursts through the real UI frame and software
 > rasterizer lifecycle, then verifies the tree and input queue remain healthy.
 
+> The standalone [`examples/web_mcp_project`](examples/web_mcp_project) also
+> includes a pure-Tigr WebSocket bridge. It owns the local `IP:port`, performs
+> the browser upgrade/masking protocol and drives MCP commands, so Node is not
+> required as the debug peer. Node is only an optional headless WASM runtime.
+
 > ```powershell
 > $env:TIGR_PATH = "<this directory>"
 > daomai run test_dui_inspect.tg

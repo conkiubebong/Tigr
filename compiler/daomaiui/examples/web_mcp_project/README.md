@@ -15,13 +15,45 @@ daomai build compiler/daomaiui/examples/web_mcp_project/app.tg `
   -o out/web-mcp-project
 ```
 
-For a headless live transport check:
+Build the Tigr bridge in a second terminal:
+
+```powershell
+daomai build compiler/daomaiui/examples/web_mcp_project/bridge.tg `
+  --path compiler --path compiler/daomaiui/examples/web_mcp_project `
+  -o out/web-mcp-bridge.exe
+out/web-mcp-bridge.exe
+```
+
+Then build/serve the Web app. It defaults to the bridge endpoint
+`ws://127.0.0.1:48977/debug`; pass another URL as the first runtime argument
+when using a custom endpoint. The bridge owns the port, performs the
+WebSocket upgrade, decodes browser masks and drives the MCP commands itself:
+
+```powershell
+daomai build compiler/daomaiui/examples/web_mcp_project/app.tg `
+  --web --features ui-debug `
+  --path compiler --path compiler/daomaiui --path compiler/wasm/lib `
+  -o out/web-mcp-project
+node compiler/wasm/host/serve.mjs out/web-mcp-project 8080
+```
+
+For a headless WASM host, Node may still be used only as the JavaScript/WASM
+runtime; it is no longer the MCP/WebSocket peer:
 
 ```powershell
 node compiler/tests/web_debug_bridge_check.mjs `
   compiler/wasm/host/run_node.mjs `
   out/web-mcp-project/app.wasm `
   web-mcp-project-token "Web MCP project" "Inspect secondary"
+```
+
+The Tigr bridge equivalent is the preferred full-control check:
+
+```powershell
+daomai build compiler/daomaiui/examples/web_mcp_project/bridge.tg `
+  --path compiler --path compiler/daomaiui/examples/web_mcp_project `
+  -o out/web-mcp-bridge.exe
+out/web-mcp-bridge.exe
 ```
 
 The project uses token `web-mcp-project-token`. The harness covers handshake,
@@ -34,5 +66,5 @@ daomai run compiler/daomaiui/examples/web_mcp_project/test.tg `
   --features ui-debug --path compiler --path compiler/daomaiui
 ```
 
-The contract test is pure Tigr. The Node harness is only the external
-WebSocket peer needed to test the actual browser/WASM transport boundary.
+The contract test and bridge are pure Tigr. The Node command is only a
+headless WASM host compatibility check; the MCP peer is the Tigr bridge.
