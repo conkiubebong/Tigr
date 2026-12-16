@@ -40,6 +40,12 @@
 > scene to WASM, execute it in Node, and optionally execute it in headless
 > Chrome.
 
+> **Web inspector transport.** `dui_web_debug.tg` provides the same
+> `ui.inspect_tree`, `ui.pick`, `ui.inspect_node`, input, highlight and bounded
+> stress JSON-line contract over the existing WASM WebSocket ABI. It is still
+> feature-gated by `ui-debug` and has no native socket dependency; the host-side
+> MCP WebSocket adapter remains a separate process boundary.
+
 > **Public facade.** Applications can import the core through `daomaiui` and get the debug
 > surface automatically in a debug build:
 >

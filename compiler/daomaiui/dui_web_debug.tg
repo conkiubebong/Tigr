@@ -1,0 +1,261 @@
+# Debug-only WebSocket provider for the shared DaomaiUI inspector contract.
+#
+# This module has no native `net` import. It uses the browser host's WebSocket
+# ABI, but keeps the same JSON-line tool names and result shapes as
+# dui_debug_bridge.tg so the MCP host can select a transport without changing
+# inspect/click semantics.
+
+#if feature("ui-debug")
+from dui_types import UiInput, DUI_BTN_PRIMARY, DUI_BTN_SECONDARY, DUI_BTN_MIDDLE
+from dui_inspect import DuiInspectFrame
+from dui_debug_overlay import DuiDebugOverlay
+from tigr_web import web_ws_open, web_ws_send, web_ws_close
+
+DUI_WEB_DEBUG_MAX_LINE = 65536
+DUI_WEB_DEBUG_MAX_TEXT = 16384
+DUI_WEB_DEBUG_MAX_STRESS = 10000
+DUI_WEB_DEBUG_OK = 0
+DUI_WEB_DEBUG_BAD_REQUEST = 1
+DUI_WEB_DEBUG_TOO_LARGE = 2
+DUI_WEB_DEBUG_UNAUTHORIZED = 3
+DUI_WEB_DEBUG_UNSUPPORTED = 4
+
+
+class DuiWebDebugBridge:
+    """WebSocket transport for the native DaomaiUI debug tool contract."""
+
+    socket: int
+    token: str
+    connected: bool
+    authenticated: bool
+    max_line: int
+    last_status: int
+    inp: UiInput
+    frame: DuiInspectFrame
+    overlay: DuiDebugOverlay
+
+    def __init__(self, token: str = ""):
+        self.socket = -1
+        self.token = token
+        self.connected = False
+        self.authenticated = False
+        self.max_line = DUI_WEB_DEBUG_MAX_LINE
+        self.last_status = DUI_WEB_DEBUG_OK
+        self.inp = UiInput()
+        self.frame = DuiInspectFrame()
+        self.overlay = DuiDebugOverlay()
+
+    def publish_frame(self, inp: UiInput, frame: DuiInspectFrame):
+        """Publish the completed frame that inspect/pick requests observe."""
+        self.inp = inp
+        self.frame = frame
+
+    def connect(self, url: str) -> int:
+        """Open a browser WebSocket and authenticate with the shared token line."""
+        self.socket = web_ws_open(url, self._on_open, self._on_message, self._on_close)
+        return self.socket
+
+    def close(self):
+        if self.socket >= 0:
+            web_ws_close(self.socket)
+        self.socket = -1
+        self.connected = False
+        self.authenticated = False
+
+    def _on_open(self, socket: int):
+        self.connected = True
+        self.authenticated = False
+        web_ws_send(socket, "DAOMAIUI-DEBUG/1 " + self.token + "\n")
+
+    def _on_close(self, socket: int):
+        self.connected = False
+        self.authenticated = False
+
+    def _on_message(self, socket: int, text: str):
+        if not self.authenticated:
+            if text == "OK" or text == "OK\n":
+                self.authenticated = True
+                return
+            self.last_status = DUI_WEB_DEBUG_UNAUTHORIZED
+            self.close()
+            return
+        response = self.handle_line(text, self.inp, self.frame)
+        web_ws_send(socket, response + "\n")
+
+    def _json_string(self, line: str, key: str) -> str:
+        marker = "\"" + key + "\":\""
+        at = line.find(marker)
+        if at < 0:
+            return ""
+        i = at + len(marker)
+        out = ""
+        while i < len(line):
+            ch = line[i:i + 1]
+            if ch == "\"":
+                return out
+            if ch == "\\" and i + 1 < len(line):
+                nxt = line[i + 1:i + 2]
+                if nxt == "n":
+                    out = out + "\n"
+                elif nxt == "r":
+                    out = out + "\r"
+                elif nxt == "t":
+                    out = out + "\t"
+                else:
+                    out = out + nxt
+                i += 2
+            else:
+                out = out + ch
+                i += 1
+            if len(out) > DUI_WEB_DEBUG_MAX_TEXT:
+                return ""
+        return ""
+
+    def _json_int(self, line: str, key: str, default: int = 0) -> int:
+        marker = "\"" + key + "\":"
+        at = line.find(marker)
+        if at < 0:
+            return default
+        i = at + len(marker)
+        sign = 1
+        if i < len(line) and line[i:i + 1] == "-":
+            sign = -1
+            i += 1
+        start = i
+        while i < len(line) and line[i:i + 1] >= "0" and line[i:i + 1] <= "9":
+            i += 1
+        if i == start:
+            return default
+        return sign * int(line[start:i])
+
+    def _text_int(self, value: str, default: int = 0) -> int:
+        sign = 1
+        i = 0
+        if len(value) > 0 and value[0:1] == "-":
+            sign = -1
+            i = 1
+        start = i
+        while i < len(value) and value[i:i + 1] >= "0" and value[i:i + 1] <= "9":
+            i += 1
+        if i == start:
+            return default
+        return sign * int(value[start:i])
+
+    def _quote(self, value: str) -> str:
+        out = "\""
+        i = 0
+        while i < len(value):
+            ch = value[i:i + 1]
+            if ch == "\"":
+                out = out + "\\\""
+            elif ch == "\\":
+                out = out + "\\\\"
+            elif ch == "\n":
+                out = out + "\\n"
+            elif ch == "\r":
+                out = out + "\\r"
+            else:
+                out = out + ch
+            i += 1
+        return out + "\""
+
+    def _response(self, tool: str, result: str) -> str:
+        return "{\"ok\":true,\"tool\":" + self._quote(tool) + ",\"result\":" + result + "}"
+
+    def _error(self, tool: str, code: int, message: str) -> str:
+        return "{\"ok\":false,\"tool\":" + self._quote(tool) + ",\"error\":{\"code\":" + str(code) + ",\"message\":" + self._quote(message) + "}}"
+
+    def _hex_color(self, value: str, default: int) -> int:
+        if len(value) == 0:
+            return default
+        at = 1 if value[0:1] == "#" else 0
+        if len(value) - at != 6 and len(value) - at != 8:
+            return default
+        out = 0
+        i = at
+        while i < len(value):
+            ch = value[i:i + 1].lower()
+            digit = ord(ch) - 48
+            if ch >= "a" and ch <= "f":
+                digit = ord(ch) - 87
+            if digit < 0 or digit > 15:
+                return default
+            out = out * 16 + digit
+            i += 1
+        if len(value) - at == 6:
+            return 0xFF000000 | out
+        return out
+
+    def _button(self, value: int) -> int:
+        if value == DUI_BTN_SECONDARY or value == DUI_BTN_MIDDLE:
+            return value
+        return DUI_BTN_PRIMARY
+
+    def handle_line(self, line: str, inp: UiInput, frame: DuiInspectFrame) -> str:
+        """Handle one canonical bridge request without depending on native net."""
+        if len(line) == 0 or len(line) > self.max_line:
+            self.last_status = DUI_WEB_DEBUG_TOO_LARGE
+            return self._error("", DUI_WEB_DEBUG_TOO_LARGE, "command exceeds 64 KiB")
+        tool = self._json_string(line, "tool")
+        if tool == "":
+            self.last_status = DUI_WEB_DEBUG_BAD_REQUEST
+            return self._error("", DUI_WEB_DEBUG_BAD_REQUEST, "missing tool")
+        if tool == "ui.inspect_tree":
+            return self._response(tool, frame.tree_json())
+        if tool == "ui.pick":
+            return self._response(tool, frame.pick_json(self._json_int(line, "x"), self._json_int(line, "y")))
+        if tool == "ui.inspect_node":
+            raw_id = self._json_string(line, "id")
+            node_id = self._text_int(raw_id, self._json_int(line, "id", -1))
+            at = frame.find_id(node_id)
+            if at < 0:
+                return self._error(tool, DUI_WEB_DEBUG_BAD_REQUEST, "node not found")
+            return self._response(tool, frame.node_json(at))
+        if tool == "ui.highlight":
+            raw_id = self._json_string(line, "id")
+            node_id = self._text_int(raw_id, self._json_int(line, "id", -1))
+            if frame.find_id(node_id) < 0:
+                return self._error(tool, DUI_WEB_DEBUG_BAD_REQUEST, "node not found")
+            self.overlay.highlight(node_id, self._hex_color(self._json_string(line, "border"), 0xFFFFB000),
+                                  self._json_int(line, "border_width", 2), self._json_int(line, "padding", 2),
+                                  self._json_int(line, "radius", -1))
+            return self._response(tool, "{\"applied\":true}")
+        if tool == "ui.clear_highlight":
+            self.overlay.clear()
+            return self._response(tool, "{\"applied\":true}")
+        if tool == "ui.pointer_move":
+            inp.pointer_move(self._json_int(line, "x"), self._json_int(line, "y"))
+            return self._response(tool, "{\"applied\":true}")
+        if tool == "ui.click":
+            inp.pointer_move(self._json_int(line, "x"), self._json_int(line, "y"))
+            inp.pointer_button(DUI_BTN_PRIMARY, True)
+            inp.pointer_button(DUI_BTN_PRIMARY, False)
+            return self._response(tool, "{\"applied\":true}")
+        if tool == "ui.scroll":
+            inp.pointer_move(self._json_int(line, "x"), self._json_int(line, "y"))
+            inp.wheel(self._json_int(line, "dx"), self._json_int(line, "dy"))
+            return self._response(tool, "{\"applied\":true}")
+        if tool == "ui.type_text":
+            text = self._json_string(line, "text")
+            if len(text) > DUI_WEB_DEBUG_MAX_TEXT:
+                return self._error(tool, DUI_WEB_DEBUG_TOO_LARGE, "text exceeds 16 KiB")
+            inp.text(text)
+            return self._response(tool, "{\"applied\":true}")
+        if tool == "ui.stress":
+            repeat = self._json_int(line, "repeat", 1)
+            if repeat < 1:
+                repeat = 1
+            if repeat > DUI_WEB_DEBUG_MAX_STRESS:
+                return self._error(tool, DUI_WEB_DEBUG_TOO_LARGE, "stress repeat exceeds 10000")
+            x = self._json_int(line, "x")
+            y = self._json_int(line, "y")
+            i = 0
+            while i < repeat:
+                inp.pointer_move(x, y)
+                inp.pointer_button(DUI_BTN_PRIMARY, True)
+                inp.pointer_button(DUI_BTN_PRIMARY, False)
+                i += 1
+            return self._response(tool, "{\"applied\":true,\"repeat\":" + str(repeat) + "}")
+        return self._error(tool, DUI_WEB_DEBUG_UNSUPPORTED, "tool is not supported by web app bridge")
+
+#endif
