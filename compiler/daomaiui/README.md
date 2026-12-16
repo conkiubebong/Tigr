@@ -73,6 +73,12 @@
 > callbacks and appends the normalized events to `UiInput`, including button
 > transitions and committed text, before `Ui.begin_frame(inp)` consumes them.
 
+> `DuiWebDebugBridge.set_input_handler(frame)` lets MCP input run the same app
+> frame callback. The live contract test verifies `ui.click` followed by
+> `ui.inspect_tree` reports `clicked:true`; a maximum `ui.stress` burst injects
+> events without forcing one oversized UI frame and is consumed by the next
+> normal frame.
+
 > **Web inspector transport.** `dui_web_debug.tg` provides the same
 > `ui.inspect_tree`, `ui.pick`, `ui.inspect_node`, input, highlight and bounded
 > stress JSON-line contract over the existing WASM WebSocket ABI. It is still

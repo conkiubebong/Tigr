@@ -60,6 +60,10 @@ replay before claiming click or text-input parity.
 For application code, `DuiWebInputBridge(inp)` normalizes those callbacks into
 the same `UiInput` event batch consumed by `Ui.begin_frame(inp)`; verify the
 post-consumption UI state, not just the raw browser event.
+For MCP automation, install the app frame callback with
+`DuiWebDebugBridge.set_input_handler(frame)` and inspect again after `click` or
+`type_text`. Treat the 10,000-event stress command as a bounded transport burst;
+do not force it through one oversized UI frame.
 
 For every major view, run the same scenario on both targets and compare:
 
