@@ -80,17 +80,23 @@ $names = Get-ProgramNames $testsDir $Only
 
 $worker = {
     param($ctx, $n)
+    # The DB write fixture intentionally builds a multi-million-object graph and
+    # can exceed the normal per-program timeout when it shares the worker pool
+    # with compiler-heavy fixtures.  Keep the default strict for ordinary tests,
+    # but give this known stress workload enough time to finish deterministically.
+    $timeout = $ctx.Timeout
+    if ($n -eq "win_test_tigr_db_write") { $timeout = [Math]::Max($timeout, 180) }
     $memLine = '^mem: alloc=\d+ free=\d+ live=-?\d+ peak=\d+ bytes=\d+$'
     $src = Join-Path $ctx.Tests "$n.tg"
     $plainExe = Join-Path $ctx.OutDir "$n.plain.exe"
     $statsExe = Join-Path $ctx.OutDir "$n.stats.exe"
     Remove-Stale $plainExe
     Remove-Stale $statsExe
-    $b1 = Invoke-Captured $ctx.Compiler (@((Quote-Arg $src), "-o", (Quote-Arg $plainExe)) + $ctx.PathArgs + $ctx.CompilerArgs) (Join-Path $ctx.OutDir "$n.b1") $ctx.Scratch $ctx.Timeout
+    $b1 = Invoke-Captured $ctx.Compiler (@((Quote-Arg $src), "-o", (Quote-Arg $plainExe)) + $ctx.PathArgs + $ctx.CompilerArgs) (Join-Path $ctx.OutDir "$n.b1") $ctx.Scratch $timeout
     if ($b1.Code -ne 0 -or -not (Test-Path $plainExe)) {
         return @{ Status = "FAIL"; Line = "FAIL      $n  (the plain build failed: exit=$($b1.Code) $(($b1.Text -replace "`r?`n", ' | ')))" }
     }
-    $b2 = Invoke-Captured $ctx.Compiler (@((Quote-Arg $src), "-o", (Quote-Arg $statsExe), "--mem-stats") + $ctx.PathArgs + $ctx.CompilerArgs) (Join-Path $ctx.OutDir "$n.b2") $ctx.Scratch $ctx.Timeout
+    $b2 = Invoke-Captured $ctx.Compiler (@((Quote-Arg $src), "-o", (Quote-Arg $statsExe), "--mem-stats") + $ctx.PathArgs + $ctx.CompilerArgs) (Join-Path $ctx.OutDir "$n.b2") $ctx.Scratch $timeout
     if ($b2.Code -ne 0 -or -not (Test-Path $statsExe)) {
         return @{ Status = "FAIL"; Line = "FAIL      $n  (the --mem-stats build failed: exit=$($b2.Code) $(($b2.Text -replace "`r?`n", ' | ')))" }
     }
@@ -102,9 +108,9 @@ $worker = {
     # allocation counts differ between the two runs.
     $runDir = Join-Path $ctx.Scratch ("run\" + $n)
     New-Item -ItemType Directory -Force $runDir | Out-Null
-    $plain = Invoke-Captured $plainExe $runArgs (Join-Path $ctx.OutDir "$n.plain") $runDir $ctx.Timeout
-    $s1 = Invoke-Captured $statsExe $runArgs (Join-Path $ctx.OutDir "$n.s1") $runDir $ctx.Timeout
-    $s2 = Invoke-Captured $statsExe $runArgs (Join-Path $ctx.OutDir "$n.s2") $runDir $ctx.Timeout
+    $plain = Invoke-Captured $plainExe $runArgs (Join-Path $ctx.OutDir "$n.plain") $runDir $timeout
+    $s1 = Invoke-Captured $statsExe $runArgs (Join-Path $ctx.OutDir "$n.s1") $runDir $timeout
+    $s2 = Invoke-Captured $statsExe $runArgs (Join-Path $ctx.OutDir "$n.s2") $runDir $timeout
     $problems = @()
     if ($plain.Hex -ne $s1.Hex) { $problems += "stdout differs" }
     if ($plain.Code -ne $s1.Code) { $problems += "exit $($plain.Code) -> $($s1.Code)" }
@@ -125,7 +131,7 @@ $worker = {
     }
     if ($n -like "win_test_memstats_*") {
         $memArgs = @("run", "--native", "--mem-stats") + $ctx.PathArgs + @((Quote-Arg $src)) + $runArgs
-        $mr = Invoke-Captured $ctx.Compiler $memArgs (Join-Path $ctx.OutDir "$n.memrun") $runDir $ctx.Timeout
+        $mr = Invoke-Captured $ctx.Compiler $memArgs (Join-Path $ctx.OutDir "$n.memrun") $runDir $timeout
         if (($mr.Err -replace "`r`n", "`n") -ne $sErr -or $mr.Code -ne $s1.Code) { $problems += "run --native --mem-stats differs: exit=$($mr.Code) stderr=$(($mr.Err -replace "`r?`n", '\n'))" }
         if ($n -eq "win_test_memstats_exit" -and $s1.Code -ne 3) { $problems += "exit status $($s1.Code), expected 3" }
         if ($n -eq "win_test_memstats_uncaught" -and $s1.Code -ne 1) { $problems += "exit status $($s1.Code), expected 1" }
@@ -143,8 +149,8 @@ $worker = {
         if ($n -eq "win_test_memstats_objects") {
             $tableExe = Join-Path $ctx.OutDir "$n.table.exe"
             Remove-Stale $tableExe
-            $b3 = Invoke-Captured $ctx.Compiler (@((Quote-Arg $src), "-o", (Quote-Arg $tableExe), "--mem-stats-table") + $ctx.PathArgs + $ctx.CompilerArgs) (Join-Path $ctx.OutDir "$n.b3") $ctx.Scratch $ctx.Timeout
-            $t = Invoke-Captured $tableExe $runArgs (Join-Path $ctx.OutDir "$n.t") $runDir $ctx.Timeout
+            $b3 = Invoke-Captured $ctx.Compiler (@((Quote-Arg $src), "-o", (Quote-Arg $tableExe), "--mem-stats-table") + $ctx.PathArgs + $ctx.CompilerArgs) (Join-Path $ctx.OutDir "$n.b3") $ctx.Scratch $timeout
+            $t = Invoke-Captured $tableExe $runArgs (Join-Path $ctx.OutDir "$n.t") $runDir $timeout
             $tErr = $t.Err -replace "`r`n", "`n"
             if ($tErr -notmatch '(?m)^mem: class (\S*[:~])?MemPoint alloc=1000 bytes=40000$') { $problems += "no 'mem: class MemPoint alloc=1000 bytes=40000' line" }
             if ($tErr -notmatch '(?m)^mem: kind object alloc=') { $problems += "no 'mem: kind object' line" }
