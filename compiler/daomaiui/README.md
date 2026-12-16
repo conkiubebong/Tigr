@@ -195,6 +195,25 @@
 > Everything below this box predates ADR-0019. The tkinter-modelled API and the Rust rendering core
 > it describes are superseded; `immediate_button.tg` is kept only because
 > `../all_libs_smoke.tg` still imports it.
+## Native and web backends
+
+The UI core emits the same `UiDrawList` for every backend. The native painter
+consumes it as before. `dui_web.tg` is the first browser backend slice: it
+converts the core's 24.8 coordinates and ARGB colors to the WASM host canvas,
+and exposes CSS token helpers for a future DOM renderer.
+
+```powershell
+daomai build app.tg --target wasm32 `
+  --path compiler/wasm/lib --path compiler/daomaiui -o app.wasm
+node compiler/wasm/host/run_node.mjs app.wasm
+```
+
+The web module deliberately imports the `tigr_web` host ABI, so its tests run
+under WASM/Node rather than as native executables. Native and web applications
+should share view construction, semantic IDs, events, and style tokens; only
+the renderer and host input adapter should differ. Exact DOM/CSS emission and
+the `--web` development/build command remain the next implementation stage.
+
 ## Importing and testing (import hygiene pass, 2026-12-02)
 
 This section is current; older notes further down about same-directory helper
