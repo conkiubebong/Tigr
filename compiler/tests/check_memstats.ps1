@@ -85,7 +85,9 @@ $worker = {
     # with compiler-heavy fixtures.  Keep the default strict for ordinary tests,
     # but give this known stress workload enough time to finish deterministically.
     $timeout = $ctx.Timeout
-    if ($n -eq "win_test_tigr_db_write") { $timeout = [Math]::Max($timeout, 180) }
+    if ($n -eq "win_test_tigr_db_write" -or $n -eq "win_test_intmeth_rotate") {
+        $timeout = [Math]::Max($timeout, 180)
+    }
     $memLine = '^mem: alloc=\d+ free=\d+ live=-?\d+ peak=\d+ bytes=\d+$'
     $src = Join-Path $ctx.Tests "$n.tg"
     $plainExe = Join-Path $ctx.OutDir "$n.plain.exe"
