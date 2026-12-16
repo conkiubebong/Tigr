@@ -38,7 +38,11 @@ immediate-mode contract and the headless-first test style described in
 The current executable evidence is `test_dui_inspect.tg`,
 `test_dui_ui_inspect.tg`, `test_dui_debug_bridge.tg`,
 `test_dui_debug_overlay.tg`, the Python MCP transport tests and
-`check_standalone_features.ps1`. The bridge currently supports bounded pointer,
+`check_standalone_features.ps1`. The focused DaomaiUI production gate is
+`compiler/tests/check_daomaiui_production.ps1`; it builds native and web
+production artifacts, runs the facade in both profiles, scans both artifacts
+for documented debug markers, and executes the web artifact through the Node
+host. The bridge currently supports bounded pointer,
 click, scroll, key, text, highlight/clear-highlight and repeated-click stress
 commands. Screenshot capture, scenario recording and the 10,000-iteration
 native stress profiles are intentionally not marked complete by those tests.
@@ -55,6 +59,9 @@ daomai build app.tg --profile production
 The exact CLI spelling is subject to the compiler feature-flag implementation,
 but the acceptance requirement is not: production must not merely set a runtime
 `DEBUG=false`; it must omit the inspector/MCP implementation and its endpoint.
+The production gate is a smoke/artifact check; a live endpoint probe remains
+part of the transport work because the current fixture does not open a native
+listener in production.
 
 The proposed split is:
 
