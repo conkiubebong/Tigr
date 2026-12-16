@@ -32,7 +32,7 @@ function handle(text) {
   let value;
   try { value = JSON.parse(text); } catch (e) { failed = "invalid JSON response: " + text; return; }
   if (phase === 1) {
-    if (value.ok !== true || !JSON.stringify(value).includes("Web live")) failed = "inspect response mismatch";
+    if (value.ok !== true || !JSON.stringify(value).includes("Web live") || !JSON.stringify(value).includes("Web secondary")) failed = "inspect response mismatch";
     else { phase = 2; setTimeout(() => send("{\"tool\":\"ui.click\",\"arguments\":{\"x\":20,\"y\":20}}\n"), 10); }
   } else if (phase === 2) {
     if (value.ok !== true || value.tool !== "ui.click" || value.result?.applied !== true) failed = "click response mismatch";
