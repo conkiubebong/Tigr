@@ -1666,6 +1666,9 @@ N_SET: int = 4401
 # PARAM_POS_ONLY before a `/`. ---
 PARAM_KW_ONLY: int = -2
 PARAM_POS_ONLY: int = -3
+PARAM_VAR_POS: int = -4  # parsed `*args`, currently needs a variadic calling convention
+PARAM_VAR_KW: int = -5   # parsed `**kwargs`
+IMPORT_SUBMODULE: int = -2  # import N_PARAM whose namespace is bound separately
 # --- ONO-0485: the name of an N_TYPE that was a type parameter (`def f[T](x: T)`): the
 # type checker reads it as "no annotation" (Parser.ta_type). ---
 TP_ERASED: str = "<type parameter>"
@@ -1675,6 +1678,8 @@ TP_ERASED: str = "<type parameter>"
 #   N_STARRED   a = the operand (`*x` in a list / tuple / set display, a call or an assignment target)
 N_PAT_SEQ: int = 4841
 N_STARRED: int = 4842
+N_SUSPEND: int = 4843  # a = suspended expression, or b = async statement
+N_GENERATOR: int = 4844  # element and comprehension clauses; lazy execution required
 
 def seqpat_star(ast: Ast, p: int) -> int:
     """The index of the star sub-pattern of the N_PAT_SEQ `p`, or -1."""
@@ -1735,6 +1740,10 @@ def comp_targets(text: str) -> list[str]:
 # --- end ONO-0423 ---
 
 def kind_name(kind: int) -> str:
+    if kind == N_SUSPEND:
+        return "Suspension"
+    if kind == N_GENERATOR:
+        return "Generator"
     """Display name of a node kind (the `kind` strings of the former dict AST)."""
     if kind == N_INT:
         return "Int"
@@ -2233,7 +2242,7 @@ class Parser:
         if self.peek_kind() != "KEYWORD":
             return self.at_match()
         v: str = self.peek_value()
-        return v == "if" or v == "while" or v == "for" or v == "def" or v == "class" or v == "try" or v == "with"
+        return v == "if" or v == "while" or v == "for" or v == "def" or v == "class" or v == "try" or v == "with" or v == "async"
 
     def strict_header_failed(self) -> bool:
         """True when the header whose block comes next has an error on this line: the
@@ -2365,6 +2374,9 @@ class Parser:
                     going = not (paren and self.at("RPAREN"))
         if paren:
             self.need("RPAREN", ")")
+        if module == "__future__" and len(names) == 1 and self.ast.nodes[names[0]].text == "annotations" and self.ast.nodes[names[0]].a < 0:
+            # Annotations in Tigr are already compiler metadata.
+            return self.ast.add(N_PASS, "", -1, -1, -1, line)
         return self.ast.add_lists(N_FROM_IMPORT, module, -1, -1, -1, names, none, line)
 
     def mod_parse_dotted_rest(self, name: str) -> str:
@@ -2519,6 +2531,8 @@ class Parser:
         # function definition
         if self.at_kw("def"):
             return self.parse_funcdef()
+        if self.at_kw("async"):
+            return self.parse_async_stmt()
 
         # while loop
         if self.at_kw("while"):
@@ -2672,12 +2686,38 @@ class Parser:
         line: int = self.cur_line()
         none: list[int] = []
         while not self.at("COLON") and not self.at("NEWLINE") and not self.at("EOF"):
-            self.advance()
+            if self.at("LPAREN") or self.at("LBRACK") or self.at("LBRACE"):
+                self.skip_balanced()
+            else:
+                self.advance()
         self.eat("COLON")
         body: list[int] = self.parse_block()
         return self.ast.add_lists(N_WITH, "", -1, -1, -1, none, body, line)
 
     # --- end ONO-0419 ---
+
+    def require_execution_feature(self, line: int, name: str, hint: str) -> None:
+        """Diagnose a recognized feature without activating syntax error recovery."""
+        self.errors.append(self.file + ":" + int_to_str(line) + ": runtime support for " + name + " is unavailable. " + hint)
+
+    def parse_async_stmt(self) -> int:
+        """Preserve an async header and body in a node that can never lower as synchronous code."""
+        line: int = self.tok_line()
+        self.advance()
+        form: str = self.peek_value()
+        if not self.at_kw("def") and not self.at_kw("for") and not self.at_kw("with"):
+            self.error("expected `def`, `for` or `with` after `async`")
+            self.sync_line()
+            return self.mk(N_ERROR, "async", -1, -1, -1)
+        self.require_execution_feature(line, "`async " + form + "`", "use the Python runtime for coroutine code")
+        body: int = -1
+        if self.at_kw("def"):
+            body = self.parse_funcdef()
+        elif self.at_kw("for"):
+            body = self.parse_for()
+        else:
+            body = self.exc_parse_with()
+        return self.ast.add(N_SUSPEND, "async " + form, -1, body, -1, line)
 
     def parse_import(self) -> int:
         return self.mod_parse_import()  # ONO-0438
@@ -2747,6 +2787,9 @@ class Parser:
         if self.at_kw("def"):
             self.deco = group
             return self.parse_funcdef()
+        if self.at_kw("async") and self.value_at(1) == "def":
+            self.deco = group
+            return self.parse_async_stmt()
         if self.at_kw("class"):
             self.deco = group
             return self.parse_class()
@@ -2800,6 +2843,19 @@ class Parser:
                     pdefault = self.parse_expr()
                 params.append(self.mk(N_PARAM, pname, ptype, pdefault, pmark))
                 self.list_sep("RPAREN", ")")  # ONO-0438
+            elif self.at("DSTAR") or (self.at("STAR") and self.kind_at(1) == "IDENT"):
+                kind: str = self.peek_value()
+                line: int = self.tok_line()
+                self.advance()
+                variadic: str = self.need_name("a variadic parameter name")
+                annotation: int = -1
+                if self.at("COLON"):
+                    self.advance()
+                    annotation = self.parse_type_expr()
+                params.append(self.mk(N_PARAM, variadic, annotation, -1, PARAM_VAR_POS if kind == "*" else PARAM_VAR_KW))
+                self.require_execution_feature(line, "`" + kind + variadic + "` parameters", "declare fixed parameters or pass the values as a list or dict")
+                pmark = PARAM_KW_ONLY
+                self.list_sep("RPAREN", ")")
             elif self.at("COMMA"):
                 self.list_comma()
             else:
@@ -2820,10 +2876,29 @@ class Parser:
         return self.mk_lists(N_FUNCDEF, name, rtype, -1, deco, params, body)
 
     def parse_type_expr(self) -> int:
-        """Parses a type annotation into an N_TYPE node:
-        NAME | None | NAME '[' type {',' type} ']'. Anything else becomes an N_TYPE with
-        an empty name, which the type checker reports."""
+        """Parse type annotations and their union operator, independently of value expressions."""
+        left: int = self.parse_type_atom()
+        while self.at("PIPE"):
+            self.advance()
+            right: int = self.parse_type_atom()
+            if self.ast.nodes[left].text == "None" and self.ast.nodes[left].n1 == 0:
+                left = self.mk_list1(N_TYPE, "|None", -1, [right])
+            elif self.ast.nodes[right].text == "None" and self.ast.nodes[right].n1 == 0:
+                left = self.mk_list1(N_TYPE, "|None", -1, [left])
+            else:
+                left = self.mk_list1(N_TYPE, "|", -1, [left, right])
+        return left
+
+    def parse_type_atom(self) -> int:
+        """Parse a single type name, a specialization, or a parenthesized type."""
         name: str = ""
+        if self.at("STR"):
+            return self.parse_quoted_type()
+        if self.at("LPAREN"):
+            self.advance()
+            grouped: int = self.parse_type_expr()
+            self.need("RPAREN", ")")
+            return grouped
         if self.at("LBRACK"):
             # ONO-0421: the parameter list of `Callable[[A, B], R]`, an N_TYPE named "[]".
             return self.parse_type_list()
@@ -2857,6 +2932,30 @@ class Parser:
                 self.list_sep("RBRACK", "]")  # ONO-0438
             self.need("RBRACK", "]")
         return self.ta_type(self.mk_list1(N_TYPE, name, -1, args))  # ONO-0485: type parameters, aliases
+
+    def parse_quoted_type(self) -> int:
+        """Parse a forward annotation as type syntax, with locations in the original file."""
+        line: int = self.tok_line()
+        text: str = self.advance()
+        for char in text:
+            if not is_alnum(char) and not (char in "_.[], |()"):
+                self.errors.append(self.file + ":" + int_to_str(line) + ": invalid quoted type annotation; use a static type expression")
+                return self.ast.add(N_TYPE, "", -1, -1, -1, line)
+        lexer: Lexer = Lexer()
+        quoted: list[Token] = []
+        for token in lexer.tokenize(text.strip()):
+            quoted.append(Token(token.kind, token.value, line - 1))
+        saved_tokens: list[Token] = self.tokens
+        saved_pos: int = self.pos
+        self.tokens = quoted
+        self.pos = 0
+        result: int = self.parse_type_expr()
+        self.skip_newlines()
+        if not self.at("EOF"):
+            self.error("expected the end of the quoted type annotation")
+        self.tokens = saved_tokens
+        self.pos = saved_pos
+        return result
 
     # --- ONO-0485: type parameter lists (`def f[T]`, `class C[T]`) and the `type` statement ---
     # A type parameter is erased: an annotation that is just its name becomes an N_TYPE
@@ -3263,7 +3362,15 @@ class Parser:
             self.advance()
             plain: int = self.parse_unary_in()
             return self.mk(N_UNARYOP, "+", plain, -1, -1)
-        base: int = self.parse_postfix()
+        base: int = -1
+        if self.at_kw("await"):
+            line: int = self.tok_line()
+            self.advance()
+            waiting: int = self.parse_postfix()
+            self.require_execution_feature(line, "`await`", "use the Python runtime for coroutine code")
+            base = self.ast.add(N_SUSPEND, "await", waiting, -1, -1, line)
+        else:
+            base = self.parse_postfix()
         if self.at("DSTAR"):
             self.advance()
             exponent: int = self.parse_unary_in()
@@ -3278,14 +3385,23 @@ class Parser:
                 # Function/method call
                 self.advance()
                 args: list[int] = []
+                generator_closed: bool = False
                 while not self.at("RPAREN") and not self.at("EOF"):
                     if self.at("COMMA"):
                         self.list_comma()
                         continue
-                    arg: int = self.parse_call_arg()
-                    args.append(arg)
+                    if self.at("DSTAR"):
+                        self.parse_keyword_spread(args)
+                    else:
+                        arg: int = self.parse_call_arg()
+                        if len(args) == 0 and self.at_kw("for") and self.ast.nodes[arg].kind != N_KWARG and self.ast.nodes[arg].kind != N_STARRED:
+                            args.append(self.parse_generator(arg))
+                            generator_closed = True
+                            break
+                        args.append(arg)
                     self.list_sep("RPAREN", ")")  # ONO-0438
-                self.need("RPAREN", ")")
+                if not generator_closed:
+                    self.need("RPAREN", ")")
                 node = self.mk_list1(N_CALL, "", node, args)
                 node = self.print_desugar(node)  # ONO-0456
             elif self.at("DOT"):
@@ -3431,7 +3547,20 @@ class Parser:
         # ONO-0438: reported here; the end of a line is not consumed.
         if t_kind == "STAR":
             return self.parse_starred()  # ONO-0484
-        if t_kind == "KEYWORD" and (t_value == "yield" or t_value == "await" or t_value == "async"):
+        if t_kind == "KEYWORD" and t_value == "yield":
+            line: int = self.tok_line()
+            self.advance()
+            form: str = "yield"
+            operand: int = -1
+            if self.at_kw("from"):
+                self.advance()
+                form = "yield from"
+                operand = self.parse_expr()
+            elif not self.at_tuple_end():
+                operand = self.parse_tuple_expr()
+            self.require_execution_feature(line, "`" + form + "`", "use an explicit collection or run the generator in Python")
+            return self.ast.add(N_SUSPEND, form, operand, -1, -1, line)
+        if t_kind == "KEYWORD" and (t_value == "await" or t_value == "async"):
             self.error("`" + t_value + "` is not supported")
         elif t_kind == "DSTAR":
             self.error("a starred expression or argument is not supported yet")
@@ -3538,6 +3667,8 @@ class Parser:
             empty: list[int] = []
             return self.mk_list1(N_TUPLE, "", -1, empty)
         inner: int = self.parse_expr()
+        if self.at_kw("for"):
+            return self.parse_generator(inner)
         if not self.at("COMMA"):
             self.need("RPAREN", ")")
             return inner
@@ -3645,6 +3776,32 @@ class Parser:
             value: int = self.parse_expr()
             return self.mk(N_KWARG, name, value, -1, -1)
         return self.parse_expr()
+
+    def parse_keyword_spread(self, args: list[int]) -> None:
+        """Lower a literal mapping with known keys to ordinary keyword arguments."""
+        line: int = self.tok_line()
+        self.advance()
+        mapping: int = self.parse_expr()
+        if self.ast.nodes[mapping].kind != N_DICT:
+            self.require_execution_feature(line, "dynamic `**kwargs` calls", "use explicit keywords or a dict with literal keys at this call")
+            return
+        keys: list[str] = []
+        for i in range(self.ast.nodes[mapping].n1):
+            key: int = self.ast.kid1(mapping, i)
+            name: str = self.ast.nodes[key].text
+            if self.ast.nodes[key].kind != N_STR or name == "" or (not is_alpha(name[0]) and name[0] != "_"):
+                self.require_execution_feature(line, "computed keyword names", "use distinct literal parameter names")
+                return
+            for char in name:
+                if not is_alnum(char) and char != "_":
+                    self.require_execution_feature(line, "computed keyword names", "use distinct literal parameter names")
+                    return
+            if str_list_contains(keys, name):
+                self.require_execution_feature(line, "duplicate dictionary keys in a keyword spread", "use distinct literal parameter names")
+                return
+            keys.append(name)
+        for i in range(len(keys)):
+            args.append(self.ast.add(N_KWARG, keys[i], self.ast.kid2(mapping, i), -1, -1, line))
 
     def parse_global_or_del(self) -> int:
         if self.at_kw("global"):
@@ -4054,6 +4211,13 @@ class Parser:
         return self.mk_list1(N_SET, "", -1, elts)
     # --- end ONO-0440 ---
 
+    def parse_generator(self, element: int) -> int:
+        """Consume a generator's clauses without substituting an eager list."""
+        line: int = self.tok_line()
+        result: int = self.parse_comprehension(N_GENERATOR, "", element, -1, "RPAREN")
+        self.require_execution_feature(line, "generator expressions", "use an explicit loop or a list comprehension when eager evaluation is intended")
+        return result
+
     def parse_comprehension(self, kind: int, text: str, a: int, b: int, close: str) -> int:
         """The `for target in iter` / `if cond` clauses after the element of a list or
         dict comprehension, up to the closing bracket `close`. Also the rest of a set
@@ -4152,7 +4316,7 @@ def path_join(folder: str, name: str) -> str:
     return folder + "/" + name
 
 def path_module_name(path: str) -> str:
-    """Module name of a source file: its name without directory and without `.tg`."""
+    """Module name of a source file without its directory or source suffix."""
     n: int = len(path)
     start: int = 0
     i: int = 0
@@ -4160,8 +4324,10 @@ def path_module_name(path: str) -> str:
         if path[i] == "/" or path[i] == "\\":
             start = i + 1
         i += 1
-    if n - start > 3 and path[n - 3:n] == ".tg":
-        return path[start:n - 3]
+    if n - start > 3:
+        suffix: str = path[n - 3:n]
+        if suffix == ".tg" or suffix == ".py":
+            return path[start:n - 3]
     return path[start:n]
 
 class SourceMap:
@@ -4389,17 +4555,26 @@ def mod_rel_file(name: str) -> str:
 
 def mod_file_in(folder: str, name: str, absent: list[str]) -> str:
     """Resolve a flat source file or a directory package under one search root.
+    Prefer Tigr sources, then parse matching Python files as Tigr source.
     Paths looked for and not found are added to `absent`."""
     stem: str = mod_replace_dots(name, "/")
-    flat: str = path_join(folder, stem + ".tg")
-    if fs.exists(flat):
-        return flat
-    absent.append(flat)
-    package: str = path_join(folder, stem + "/__init__.tg")
-    if fs.exists(package):
-        return package
-    absent.append(package)
+    for suffix in [".tg", ".py"]:
+        flat: str = path_join(folder, stem + suffix)
+        if fs.exists(flat):
+            return flat
+        absent.append(flat)
+        package: str = path_join(folder, stem + "/__init__" + suffix)
+        if fs.exists(package):
+            return package
+        absent.append(package)
     return ""
+
+def mod_relative_count(name: str) -> int:
+    """Count leading dots in a relative import."""
+    dots: int = 0
+    while dots < len(name) and name[dots] == ".":
+        dots += 1
+    return dots
 
 def mod_is_builtin(name: str) -> bool:
     """A module the compiler implements itself: `import` of it never reads a file."""
@@ -4457,6 +4632,18 @@ def mod_builtin_provides(module: str, member: str) -> bool:
     return str_list_contains(members, member)
 # --- end ONO-0459 ---
 
+def mod_typing_annotation(name: str) -> str:
+    """Return the Tigr annotation spelling for a supported `typing` import."""
+    if name == "Any":
+        return "<typing.Any>"
+    if name == "Optional":
+        return "|None"
+    if name == "Callable":
+        return name
+    if name == "List" or name == "Dict" or name == "Tuple" or name == "Set":
+        return name.lower()
+    return ""
+
 def mod_same_file(a: str, b: str) -> bool:
     """True when the paths `a` and `b` are the same text but for `/` and `\\`."""
     n: int = len(a)
@@ -4481,7 +4668,25 @@ def mod_is_block_kind(kind: int) -> bool:
     """A statement that holds statements (where a nested `import` can be)."""
     if kind == N_FUNCDEF or kind == N_CLASSDEF or kind == N_IF or kind == N_ELIF or kind == N_ELSE or kind == N_WHILE or kind == N_FOR:
         return True
-    return kind == N_TRY or kind == N_EXCEPT or kind == N_FINALLY or kind == N_WITH or kind == N_MATCH or kind == N_CASE
+    return kind == N_TRY or kind == N_EXCEPT or kind == N_FINALLY or kind == N_WITH or kind == N_MATCH or kind == N_CASE or kind == N_SUSPEND
+
+def mod_package_declares(ast: Ast, root: int, name: str) -> bool:
+    """Prefer explicit package exports, including names a wildcard may supply."""
+    for i in range(ast.nodes[root].n2):
+        stmt: int = ast.kid2(root, i)
+        kind: int = ast.nodes[stmt].kind
+        if top_level_name(ast, stmt) == name:
+            return True
+        if kind == N_FROM_IMPORT or kind == N_IMPORT:
+            for j in range(ast.nodes[stmt].n1):
+                member: int = ast.kid1(stmt, j)
+                declared: str = ast.nodes[member].text
+                alias: int = ast.nodes[member].a
+                if alias >= 0:
+                    declared = ast.nodes[alias].text
+                if declared == name or declared == "*":
+                    return True
+    return False
 
 def mod_is_extern(ast: Ast, node: int) -> bool:
     """True for a `def` decorated with `@extern`: its name is the name of a C function
@@ -4704,8 +4909,9 @@ class ModuleLoader:
         k: int = 0
         while k < self.parser.ast.nodes[stmt].n1:
             wanted: int = self.parser.ast.kid1(stmt, k)
-            if self.parser.ast.nodes[wanted].text != "Callable":
-                self.fail(file, self.parser.ast.nodes[wanted].line, "`" + self.parser.ast.nodes[wanted].text + "` cannot be imported from `typing` (only `Callable` is supported)")
+            name: str = self.parser.ast.nodes[wanted].text
+            if mod_typing_annotation(name) == "":
+                self.fail(file, self.parser.ast.nodes[wanted].line, "`" + name + "` cannot be imported from `typing`; use a supported annotation (Any, Dict, List, Optional, Tuple, Set, Callable)")
             k += 1
     # --- end ONO-0421 ---
 
@@ -4790,15 +4996,10 @@ class ModuleLoader:
         built-in module, -2 after an error (reported)."""
         if name == "":
             return -2
-        dots: int = 0
-        while dots < len(name) and name[dots] == ".":
-            dots += 1
+        dots: int = mod_relative_count(name)
         rest: str = name[dots:len(name)]
         found: str = ""
         if dots > 0:
-            if rest == "":
-                self.fail(file, line, "`from . import <name>` cannot bind a whole submodule as a namespace; use `from .<module> import <name>`")
-                return -2
             base: str = folder
             up: int = 1
             while up < dots:
@@ -4810,7 +5011,7 @@ class ModuleLoader:
             if mod_is_builtin(name):
                 return -1
             found = self.mod_locate(folder, name)
-            if found == "" and mod_is_reserved(name):
+            if found == "" and not ("." in name) and mod_is_reserved(name):
                 if mod_from_ok(name):
                     return -1
                 self.fail(file, line, "importing names from the module `" + name + "` is not supported yet")
@@ -4819,11 +5020,15 @@ class ModuleLoader:
         if found == "":
             self.fail(file, line, "module `" + name + "` not found: no " + mod_rel_file(rest) + " or package initializer in the search paths")
             return -2
+        return self.mod_load_resolved(file, found, rest, line)
+
+    def mod_load_resolved(self, file: str, found: str, name: str, line: int) -> int:
+        """Load a located source through the normal module identity and cycle checks."""
         di: int = self.mod_find_file(found)
         if di < 0:
-            return self.load_module(found, rest)
+            return self.load_module(found, name)
         if self.mod_state[di] == 1:
-            self.fail(file, line, "circular import of module `" + rest + "`: " + self.mod_chain(di))
+            self.fail(file, line, "circular import of module `" + name + "`: " + self.mod_chain(di))
             return -2
         return di
 
@@ -4831,6 +5036,23 @@ class ModuleLoader:
         self.imp_nodes.append(node)
         self.imp_owner.append(owner)
         self.imp_mods.append(di)
+
+    def mod_scan_package_members(self, file: str, stmt: int, owner: int, package: int) -> None:
+        """When an initializer leaves a requested name unbound, locate its child module."""
+        package_file: str = self.mod_files[package]
+        if path_module_name(package_file) != "__init__":
+            return
+        ast: Ast = self.parser.ast
+        for index in range(ast.nodes[stmt].n1):
+            member: int = ast.kid1(stmt, index)
+            name: str = ast.nodes[member].text
+            if name != "*" and not mod_package_declares(ast, self.mod_roots[package], name):
+                found: str = mod_file_in(path_dir(package_file), name, self.absent)
+                if found != "":
+                    child: int = self.mod_load_resolved(file, found, self.mod_names[package] + "." + name, ast.nodes[member].line)
+                    if child >= 0:
+                        ast.set_c(member, IMPORT_SUBMODULE)
+                        self.mod_note(member, owner, child)
 
     def mod_scan(self, file: str, folder: str, node: int, mi: int, depth: int) -> None:
         """Loads what the import statements in the statement `node` of module `mi`
@@ -4843,10 +5065,26 @@ class ModuleLoader:
             mname: str = self.parser.ast.nodes[node].text
             if mname == "typing":
                 self.load_typing(file, node)
+                self.imp_special += 1
+                self.mod_note(node, mi, -3)
+                return
+            if mname != "" and mod_relative_count(mname) == len(mname):
+                self.imp_special += 1
+                for index in range(self.parser.ast.nodes[node].n1):
+                    member: int = self.parser.ast.kid1(node, index)
+                    submodule: str = self.parser.ast.nodes[member].text
+                    if submodule == "*":
+                        self.fail(file, line, "relative wildcard import needs a module name; use `from .module import *`")
+                    else:
+                        child: int = self.mod_resolve(file, folder, mname + submodule, line, True)
+                        if child >= 0:
+                            self.mod_note(member, mi, child)
                 return
             di: int = self.mod_resolve(file, folder, mname, line, False)
             if di == -1:
                 self.imp_special += 1  # ONO-0459: a built-in module's names are bound by ModNames
+            if di >= 0:
+                self.mod_scan_package_members(file, node, mi, di)
             if di >= 0 or di == -1:
                 self.mod_note(node, mi, di)
             return
@@ -5106,6 +5344,7 @@ class ModNames:
     own: dict[str, int]
     # "<module index>:<dotted name or alias>" -> index of the module (`import m [as a]`).
     aliases: dict[str, int]
+    annotation_names: dict[str, str]
     # The names of each module in binding order (for `from m import *`).
     exp_mod: list[int]
     exp_name: list[str]
@@ -5136,6 +5375,7 @@ class ModNames:
         self.syms = {}
         self.own = {}
         self.aliases = {}
+        self.annotation_names = {}
         self.exp_mod = []
         self.exp_name = []
         self.errors = []
@@ -5298,6 +5538,15 @@ class ModNames:
 
     def bind_from(self, ast: Ast, stmt: int, di: int) -> None:
         """`from <module di> import ...` in the current module."""
+        if di == -3:
+            for index in range(ast.nodes[stmt].n1):
+                member: int = ast.kid1(stmt, index)
+                name: str = ast.nodes[member].text
+                bound: str = name
+                if ast.nodes[member].a >= 0:
+                    bound = ast.nodes[ast.nodes[member].a].text
+                dict_put_str(self.annotation_names, self.key + bound, mod_typing_annotation(name))
+            return
         if di < 0:
             self.bind_from_builtin(ast, stmt)  # ONO-0459
             return
@@ -5305,6 +5554,9 @@ class ModNames:
         p: int = 0
         while p < ast.nodes[stmt].n1:
             pnode: int = ast.kid1(stmt, p)
+            if ast.nodes[pnode].c == IMPORT_SUBMODULE:
+                p += 1
+                continue
             name: str = ast.nodes[pnode].text
             if name == "*":
                 # Every name of the module that does not start with `_`.
@@ -5316,12 +5568,15 @@ class ModNames:
                         if len(ename) > 0 and ename[0] != "_":
                             self.bind(ast, pnode, ename, self.syms[dkey + ename], False)
                     e += 1
-            elif (dkey + name) in self.syms:
+            elif (dkey + name) in self.syms or (dkey + name) in self.aliases:
                 bound: str = name
                 alias: int = ast.nodes[pnode].a
                 if alias >= 0:
                     bound = ast.nodes[alias].text
-                self.bind(ast, pnode, bound, self.syms[dkey + name], True)
+                if (dkey + name) in self.syms:
+                    self.bind(ast, pnode, bound, self.syms[dkey + name], True)
+                else:
+                    dict_put_int(self.aliases, self.key + bound, self.aliases[dkey + name])
             else:
                 self.fail(ast, pnode, "module `" + self.names[di] + "` has no top-level name `" + name + "`")
             p += 1
@@ -5639,9 +5894,22 @@ class ModNames:
         path: str = self.dotted_path(ast, node)
         if path == "":
             return -1
+        return self.module_path(path)
+
+    def module_path(self, path: str) -> int:
+        """Resolve a local dotted import and namespaces re-exported by a package."""
         k: str = self.key + path
         if k in self.aliases:
             return self.aliases[k]
+        dot: int = len(path) - 1
+        while dot >= 0 and path[dot] != ".":
+            dot -= 1
+        if dot > 0:
+            parent: int = self.module_path(path[0:dot])
+            if parent >= 0:
+                member: str = int_to_str(parent) + ":" + path[dot + 1:len(path)]
+                if member in self.aliases:
+                    return self.aliases[member]
         return -1
 
     def note_module_store(self, ast: Ast, target: int) -> None:
@@ -5682,13 +5950,16 @@ class ModNames:
         name: str = ast.nodes[node].text
         if name == "" or name == "[]":
             return
+        key: str = self.key + name
+        if ast.nodes[node].kind == N_TYPE and key in self.annotation_names and not (key in self.own):
+            ast.retext(node, self.annotation_names[key])
+            return
         dot: int = len(name) - 1
         while dot >= 0 and name[dot] != ".":
             dot -= 1
         if dot > 0:
-            ak: str = self.key + name[0:dot]
-            if ak in self.aliases:
-                dm: int = self.aliases[ak]
+            dm: int = self.module_path(name[0:dot])
+            if dm >= 0:
                 member: str = name[dot + 1:len(name)]
                 dkey: str = int_to_str(dm) + ":" + member
                 if dkey in self.syms:
@@ -7295,12 +7566,13 @@ TK_PNIL: int = 4213
 # (rt/collections.tg, RtCollDict) without values, so `in`, `len`, `for`, truth values
 # and the iteration order (insertion order, ADR-0021) are the dict's. ---
 TK_SET: int = 4401
+TK_NULLABLE: int = 4402  # Null word or a value of the reference type in t_a.
 
 # --- ONO-0464: inference of unannotated code ---
 def inf_type_depth(info: TypeInfo, kind: int, a: int, b: int) -> int:
     """Nesting depth of the new compound type (kind, a, b): one more than its deepest
     part (element, key, value, next tuple cell or parameter, result)."""
-    if kind != TK_LIST and kind != TK_SET and kind != TK_DICT and kind != TK_TUPLE and kind != TK_FUNC and kind != TK_PCONS:
+    if kind != TK_LIST and kind != TK_SET and kind != TK_DICT and kind != TK_TUPLE and kind != TK_FUNC and kind != TK_PCONS and kind != TK_NULLABLE:
         return 0
     d: int = 0
     if a >= 0 and a < len(info.t_depth):
@@ -7326,6 +7598,7 @@ class TypeInfo:
     t_kind: list[int]
     t_a: list[int]
     t_b: list[int]
+    nullable_bases: list[int]
     node_type: list[int]
     cls_name: list[str]
     cls_field_start: list[int]
@@ -7554,6 +7827,7 @@ ode, or -1."""
         self.vc_callee = []
         # One entry per fixed type id (ONO-0490: T_FIRST_COMPOUND = 19 of them).
         self.t_kind = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        self.nullable_bases = []
         self.t_a = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         self.t_b = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         self.node_type = []
@@ -7678,6 +7952,18 @@ ode, or -1."""
         """Second component of `t`: the value type of a dict."""
         return self.t_b[t]
 
+    def nullable(self, t: int) -> int:
+        """Intern a nullable reference type and record the underlying counted type."""
+        if not int_list_has(self.nullable_bases, t):
+            self.nullable_bases.append(t)
+        return self.intern(TK_NULLABLE, t, 0)
+
+    def nonnull(self, t: int) -> int:
+        """Underlying reference type for representation and ownership decisions."""
+        if t >= T_FIRST_COMPOUND and self.t_kind[t] == TK_NULLABLE:
+            return self.t_a[t]
+        return t
+
     def type_name(self, t: int) -> str:
         """Source spelling of type `t`, for messages."""
         if t < 0:
@@ -7705,6 +7991,8 @@ ode, or -1."""
         if t == T_TRACKED:
             return "tracked"  # ONO-0490
         k: int = self.t_kind[t]
+        if k == TK_NULLABLE:
+            return self.type_name(self.t_a[t]) + " | None"
         if k == TK_LIST:
             if self.t_b[t] > 0:
                 return "Array[" + self.type_name(self.t_a[t]) + ", " + int_to_str(self.t_b[t] - 1) + "]"  # ONO-0472
@@ -7750,6 +8038,15 @@ ode, or -1."""
             return a
         ka: int = self.t_kind[a]
         kb: int = self.t_kind[b]
+        if ka == TK_NULLABLE:
+            if b == T_NONE:
+                return a
+            compatible: int = self.unify(self.t_a[a], self.nonnull(b))
+            if compatible < 0:
+                return -1
+            return self.nullable(compatible)
+        if kb == TK_NULLABLE:
+            return -1  # A possibly null value must be guarded before using a plain reference slot.
         if a == T_NONE and kb == TK_CLASS:
             return b
         if b == T_NONE and ka == TK_CLASS:
@@ -7946,6 +8243,8 @@ ode, or -1."""
         list[Dog] is not a list[Animal], or a Cat could be appended through one of
         them and read as a Dog through the other)."""
         if a != b and a != T_UNKNOWN and b != T_UNKNOWN:
+            if self.t_kind[a] == TK_NULLABLE or self.t_kind[b] == TK_NULLABLE:
+                return -1
             if self.t_kind[a] == TK_CLASS and self.t_kind[b] == TK_CLASS:
                 return -1
         return self.unify(a, b)
@@ -8822,7 +9121,7 @@ class TypeChecker:
         name: str = ast.nodes[tnode].text
         argc: int = ast.nodes[tnode].n1
         if argc == 0:
-            if name == TP_ERASED:  # ONO-0485: a type parameter
+            if name == TP_ERASED or name == "<typing.Any>":  # Use DaoMai's static inference.
                 return T_UNKNOWN
             if name == "int":
                 return T_INT
@@ -8852,6 +9151,18 @@ class TypeChecker:
             ci: int = self.info.find_class(name)
             if ci >= 0:
                 return self.info.class_of(ci)
+        elif name == "|None" and argc == 1:
+            base: int = self.resolve_type(ast, ast.kid1(tnode, 0))
+            k: int = self.info.kind(base)
+            if base == T_NONE or base == T_UNKNOWN or k == TK_CLASS or k == TK_NULLABLE:
+                return base
+            if base == T_STR or (k == TK_LIST and not self.info.is_array(base)):
+                return self.info.nullable(base)
+            self.err(ast, tnode, "nullable annotation " + self.tn(base) + " | None needs a reference representation; use a supported reference type")
+            return T_UNKNOWN
+        elif name == "|":
+            self.err(ast, tnode, "unions between distinct non-None types need a tagged value representation; use one concrete type")
+            return T_UNKNOWN
         elif name == "list" and argc == 1:
             et: int = self.resolve_type(ast, ast.kid1(tnode, 0))
             return self.info.list_of(et)
@@ -11903,7 +12214,7 @@ class TypeChecker:
         if t == T_INT or t == T_BOOL or t == T_STR or t == T_NONE or is_fixed_width(t):
             return True
         k: int = self.info.kind(t)
-        return k == TK_LIST or k == TK_DICT or k == TK_SET  # ONO-0440: TK_SET
+        return k == TK_LIST or k == TK_DICT or k == TK_SET or k == TK_NULLABLE
 
     def check_truth(self, ast: Ast, cond: int) -> None:
         """`cond` is used as a condition: `and` / `or` / `not` are control flow there, so
@@ -13442,12 +13753,15 @@ class TypeChecker:
                 k += 1
             return self.info.tuple_of(parts)
         if kind == N_IFEXP:
-            self.check_cond(ast, ast.nodes[node].b)
-            yes: int = self.expr(ast, ast.nodes[node].a)
-            no: int = self.expr(ast, ast.nodes[node].c)
+            cond: int = ast.nodes[node].b
+            self.check_cond(ast, cond)
+            yes: int = self.conditional_value(ast, ast.nodes[node].a, cond, True)
+            no: int = self.conditional_value(ast, ast.nodes[node].c, cond, False)
             if yes == T_UNKNOWN or no == T_UNKNOWN:
                 return T_UNKNOWN
             both: int = self.info.unify(yes, no)
+            if self.info.kind(no) == TK_NULLABLE:
+                both = self.info.unify(no, yes)
             if both < 0:
                 self.err(ast, node, "the two values of a conditional expression have different types: " + self.tn(yes) + " and " + self.tn(no))
                 return T_UNKNOWN
@@ -13464,11 +13778,31 @@ class TypeChecker:
         self.err(ast, node, "`" + kind_name(kind) + "` cannot be used as a value")
         return T_UNKNOWN
 
+    def conditional_value(self, ast: Ast, value: int, cond: int, when: bool) -> int:
+        """Narrow a direct read when a conditional expression has just tested that name."""
+        t: int = self.expr(ast, value)
+        if self.info.kind(t) != TK_NULLABLE or ast.nodes[value].kind != N_NAME or ast.nodes[cond].kind != N_COMPARE:
+            return t
+        op: str = ast.nodes[cond].text
+        if (when and op != "is not") or (not when and op != "is"):
+            return t
+        left: int = ast.nodes[cond].a
+        right: int = ast.nodes[cond].b
+        if ast.nodes[left].kind == N_NONE:
+            left = ast.nodes[cond].b
+            right = ast.nodes[cond].a
+        if ast.nodes[right].kind == N_NONE and ast.nodes[left].kind == N_NAME and ast.nodes[left].text == ast.nodes[value].text:
+            t = self.info.nonnull(t)
+            self.info.set_node(value, t)
+        return t
+
     def infer_is(self, ast: Ast, node: int) -> int:
         op: str = ast.nodes[node].text
         lt: int = self.expr(ast, ast.nodes[node].a)
         rt: int = self.expr(ast, ast.nodes[node].b)
         if lt == T_UNKNOWN or rt == T_UNKNOWN:
+            return T_BOOL
+        if (lt == T_NONE and self.info.kind(rt) == TK_NULLABLE) or (rt == T_NONE and self.info.kind(lt) == TK_NULLABLE):
             return T_BOOL
         lok: bool = lt == T_NONE or self.info.kind(lt) == TK_CLASS
         rok: bool = rt == T_NONE or self.info.kind(rt) == TK_CLASS
@@ -16601,6 +16935,7 @@ class MirLowerer:
     #     done here after the routine instead of inside it).
     def m8_ptr(self, info: TypeInfo, t: int) -> bool:
         """Whether the type is represented by a reference with a count word."""
+        t = info.nonnull(t)
         if t == T_STR or t == T_BYTES:
             return True
         if t < T_FIRST_COMPOUND:
@@ -16724,7 +17059,9 @@ class MirLowerer:
         if self.m8_argv_expr(ast, info, e):
             return True
         k: int = ast.nodes[e].kind
-        if k == N_IFEXP or k == N_ATTR:
+        if k == N_IFEXP:
+            return self.temp_str(ast, info, e) or self.temp_list(ast, info, e)
+        if k == N_ATTR:
             return self.temp_str(ast, info, e)
         if k == N_LIST or k == N_DICT or k == N_DICTCOMP or k == N_SET:
             return True
@@ -16801,7 +17138,7 @@ class MirLowerer:
         of gap for `xs.pop()`."""
         k: int = ast.nodes[e].kind
         if k == N_SUBSCRIPT:
-            return info.node_type[ast.nodes[e].a] == T_STR
+            return info.node_type[ast.nodes[e].a] == T_STR or self.temp_list_text_element(ast, info, e)
         if k == N_CALL:
             func: int = ast.nodes[e].a
             if ast.nodes[func].kind == N_NAME:
@@ -16890,7 +17227,8 @@ class MirLowerer:
         if e < 0 or info.node_cast[e] == 1:
             return False
         t: int = info.node_type[e]
-        if (t != T_STR and t != T_BYTES) or not self.m8_counted(info, t):
+        base: int = info.nonnull(t)
+        if (base != T_STR and base != T_BYTES) or not self.m8_counted(info, t):
             return False
         k: int = ast.nodes[e].kind
         if k == N_STR:
@@ -17014,6 +17352,11 @@ class MirLowerer:
         if e < 0 or not self.drops.m8_on or self.drops.rt_fn(self.cur_fi) or info.node_cast[e] == 1:
             return False
         k: int = ast.nodes[e].kind
+        declared: int = info.node_type[e]
+        if k == N_IFEXP:
+            if info.kind(info.nonnull(declared)) != TK_LIST or not self.m8_counted(info, declared):
+                return False
+            return self.m8_owned_expr(ast, info, ast.nodes[e].a) or self.m8_owned_expr(ast, info, ast.nodes[e].c)
         if k == N_LIST:
             if star_count(ast, e) > 0:
                 return False
@@ -17040,7 +17383,7 @@ class MirLowerer:
                 return False
         elif k != N_SLICE and (k != N_LISTCOMP or ast.nodes[e].text == "set"):
             return False
-        t: int = info.node_type[e]
+        t: int = info.nonnull(info.node_type[e])
         if t < T_FIRST_COMPOUND or info.kind(t) != TK_LIST or info.is_array(t):
             return False
         et: int = info.elem(t)
@@ -17058,6 +17401,14 @@ class MirLowerer:
         # the release from firing for a ref-element list used as an unnamed temporary
         # (e.g. a call argument built inline: `f([a(), b()])`).
         return self.m8_ptr(info, et)
+
+    def temp_list_text_element(self, ast: Ast, info: TypeInfo, e: int) -> bool:
+        """An indexed counted temporary list can transfer one count to a text element."""
+        source: int = ast.nodes[e].a
+        if info.kind(info.node_type[source]) != TK_LIST or not self.m8_counted(info, info.node_type[source]):
+            return False
+        result: int = info.node_type[e]
+        return (result == T_STR or result == T_BYTES) and self.temp_list(ast, info, source)
 
     def temp_save(self, out: list[str]) -> str:
         """Keeps the value on top of the stack reachable while a consumer borrows it."""
@@ -18488,7 +18839,8 @@ class MirLowerer:
 
         elif kind == N_SUBSCRIPT:
             self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
-            indexed: str = self.save_temp_list(ast, info, ast.nodes[expr].a, out)
+            owned_element: bool = self.temp_list_text_element(ast, info, expr)
+            indexed: str = self.temp_save(out) if owned_element else self.save_temp_list(ast, info, ast.nodes[expr].a, out)
             if indexed == "":
                 indexed = self.save_temp_str(ast, info, ast.nodes[expr].a, out)
             self.lower_array_index(ast, info, self.typed(ast, info, ast.nodes[expr].a), ast.nodes[expr].b, out, imports)  # ONO-0463, ONO-0472
@@ -18506,7 +18858,11 @@ class MirLowerer:
                 self.temp_free(indexed, "release", out)
             elif info.kind(ct) == TK_LIST:
                 out.append("list_index")
-                self.temp_free(indexed, "destroy", out)
+                if owned_element:
+                    out.append("retain")
+                    self.temp_free(indexed, "release", out)
+                else:
+                    self.temp_free(indexed, "destroy", out)
             elif info.kind(ct) == TK_DICT:
                 lookup_key: str = self.save_dict_key(ast, info, ast.nodes[expr].b, out)
                 out.append(self.dict_op("dict_get", info.elem(ct)))
@@ -23192,7 +23548,7 @@ class MirLowerer:
             done_label: str = self.fresh_label("ifexpend")
             yes: int = ast.nodes[expr].a
             no: int = ast.nodes[expr].c
-            owned: bool = self.temp_str(ast, info, expr)
+            owned: bool = self.temp_str(ast, info, expr) or self.temp_list(ast, info, expr)
             t: int = info.node_type[expr]
             self.lower_branch(ast, info, ast.nodes[expr].b, no_label, False, out, imports)
             self.lower_expr(ast, info, yes, out, imports)
@@ -23302,8 +23658,8 @@ class MirLowerer:
             # operands for side effects, then drop them and push the constant.
             olt: int = self.typed(ast, info, ast.nodes[expr].a)
             ort: int = self.typed(ast, info, ast.nodes[expr].b)
-            lok: bool = olt == T_NONE or info.kind(olt) == TK_CLASS
-            rok: bool = ort == T_NONE or info.kind(ort) == TK_CLASS
+            lok: bool = olt == T_NONE or info.kind(olt) == TK_CLASS or info.kind(olt) == TK_NULLABLE
+            rok: bool = ort == T_NONE or info.kind(ort) == TK_CLASS or info.kind(ort) == TK_NULLABLE
             if not lok or not rok:
                 out.append("pop")
                 out.append("pop")
@@ -24391,6 +24747,22 @@ class MirLowerer:
     def lower_truth(self, ast: Ast, info: TypeInfo, t: int, out: list[str]) -> None:
         """Replaces an object on the stack by its truth value: False for None, else its
         __bool__, else `__len__() != 0`, else True. Other values are left alone."""
+        if info.kind(t) == TK_NULLABLE:
+            value: str = self.fresh_temp("__sc")
+            no_value: str = self.fresh_label("nullable_false")
+            done_value: str = self.fresh_label("nullable_truth")
+            out.append("store " + value)
+            out.append("load " + value)
+            out.append("none")
+            out.append("cmp_ne")
+            out.append("branch_false " + no_value)
+            out.append("load " + value)
+            self.coll_truth(info, info.nonnull(t), out)
+            out.append("jump " + done_value)
+            out.append("label " + no_value)
+            out.append("bconst false")
+            out.append("label " + done_value)
+            return
         if t == T_UNKNOWN or info.kind(t) != TK_CLASS:
             self.coll_truth(info, t, out)  # ONO-0423
             return
@@ -27324,6 +27696,7 @@ def mir_type_is_ref(info: TypeInfo, t: int) -> bool:
     own run-time count word, not from the mask."""
     if t < 0:
         return False
+    t = info.nonnull(t)
     k: int = info.kind(t)
     if k == TK_LIST and info.is_array(t):
         return False

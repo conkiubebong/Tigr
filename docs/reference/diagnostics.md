@@ -2,6 +2,12 @@
 
 > Command examples using the `tigr` executable in this reference refer to the Rust bootstrap. For current self-hosted usage, see [`daomai`](../../README.md#install).
 
+## DaoMai JSON Lines
+
+`daomai run --diagnostics json --no-cache --path app app/run.tg` emits a `compiler-message` record per compiler error. Records include `file`, `line`, `level`, `kind`, `detail`, and `suggestion`. The `message` field preserves the text diagnostic. Locations are null when the compiler cannot identify a source location. The failure ends with a `run-finished` record containing the error count. These records cover compilation before the program starts.
+
+`daomai build --diagnostics json` selects the existing JSON build stream. Its compiler error records have the same fields.
+
 Every diagnostic code implemented by the bootstrap compiler, with an example that triggers it.
 Codes are stable and never reused. See the [bootstrap CLI contract](../development/bootstrap/specifications/cli-diagnostics.md) for historical diagnostic formats and exit codes.
 Each code has at least one negative test (unit and integration tests of the owning crate and the
