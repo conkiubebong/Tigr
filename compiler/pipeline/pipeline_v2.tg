@@ -8,6 +8,64 @@ Handles all constructs needed to compile itself (bootstrap).
 import sys
 import fs
 
+# Compile-time feature selection is set by the CLI before the front end runs.
+# Source directives are line-preserving so diagnostics keep original coordinates.
+PIPELINE_FEATURES: list[str] = []
+
+def pipeline_set_features(features: list[str]) -> None:
+    """Set active compile-time feature names for the next front-end run."""
+    PIPELINE_FEATURES.clear()
+    for feature in features:
+        if feature != "" and feature not in PIPELINE_FEATURES:
+            PIPELINE_FEATURES.append(feature)
+
+def pipeline_feature_enabled(name: str) -> bool:
+    """Return whether a compile-time feature is active."""
+    if name in PIPELINE_FEATURES:
+        return True
+    slash: int = name.find("/")
+    return slash >= 0 and name[slash + 1:len(name)] in PIPELINE_FEATURES
+
+def pipeline_features_key() -> str:
+    """Stable cache-key fragment for active compile-time features."""
+    return ",".join(PIPELINE_FEATURES)
+
+def pipeline_conditional_source(text: str) -> str:
+    """Remove inactive feature regions before lexing while preserving line numbers.
+
+    Supported comment-shaped directives are `#if feature("name")`,
+    `#if not feature("name")`, `#else`, and `#endif`.
+    """
+    lines: list[str] = text.split("\n")
+    output: list[str] = []
+    active: bool = True
+    states: list[bool] = []
+    for line in lines:
+        item: str = line.strip()
+        condition: int = -1
+        prefix: str = "#if feature(\""
+        if item.startswith(prefix) and item.endswith("\")"):
+            condition = 1 if pipeline_feature_enabled(item[len(prefix):len(item) - 2]) else 0
+        else:
+            prefix = "#if not feature(\""
+            if item.startswith(prefix) and item.endswith("\")"):
+                condition = 0 if pipeline_feature_enabled(item[len(prefix):len(item) - 2]) else 1
+        if condition >= 0:
+            states.append(active)
+            active = active and condition == 1
+            output.append("")
+        elif item == "#else" and len(states) > 0:
+            active = states[len(states) - 1] and not active
+            output.append("")
+        elif item == "#endif" and len(states) > 0:
+            active = states.pop()
+            output.append("")
+        elif active:
+            output.append(line)
+        else:
+            output.append("")
+    return "\n".join(output)
+
 # ---------------------------------------------------------------------------
 # Character helpers
 # ---------------------------------------------------------------------------
@@ -4650,7 +4708,7 @@ class ModuleLoader:
                 self.fail(path, bad_line, "source is not valid UTF-8")
                 text = ""
         self.mod_texts.append(text)
-        root: int = self.mod_parse_file(path, text)  # ONO-0438: with the lexer's and the parser's errors
+        root: int = self.mod_parse_file(path, pipeline_conditional_source(text))  # ONO-0438: with the lexer's and the parser's errors
         if not self.rt_loading:
             nc_prepare_module(self.parser.ast, root, path, self.errors)  # ONO-0485: nested classes, map / filter
         self.mod_roots[mi] = root
@@ -10823,6 +10881,8 @@ class TypeChecker:
             if mname == "pop" and argc == 0:
                 if et == T_UNKNOWN:
                     self.unknown(ast, node, "an element of " + self.tn(ot))
+                elif et == T_STR or et == T_BYTES or self.info.kind(et) == TK_LIST or self.info.kind(et) == TK_CLASS:
+                    self.require_rt("collections")
                 return et
             if mname == "clear" and argc == 0:
                 return T_NONE
@@ -13748,6 +13808,10 @@ class TypeChecker:
         fallback: str = self.file
         where: str = self.sources.name_of(node, fallback)
         argc: int = len(arg_types)
+        if name == "__rt_release_word" and argc == 1 and (where == self.rt_db_retain_file or str_list_contains(self.rt_files, where)):
+            if arg_types[0] != T_INT:
+                self.err(ast, node, name + "() needs an integer runtime word")
+            return T_NONE
         if (name == "__rt_retain" or name == "__rt_release") and argc == 1 and (where == self.rt_db_retain_file or str_list_contains(self.rt_files, where)):
             t: int = arg_types[0]
             if t != T_UNKNOWN and t != T_NONE and t != T_STR and t != T_BYTES and not mir_type_is_ref(self.info, t) and not mir_managed_dict(self.info, t):
@@ -16405,6 +16469,7 @@ class MirLowerer:
     exc_open: int
     exc_cur: list[str]
     exc_discards: bool  # an anonymous handler can discard a freshly constructed built-in
+    float_exit_lists: list[str]
     exc_fin_node: list[int]
     exc_fin_loops: list[int]
     exc_fin_open: list[int]
@@ -16458,6 +16523,7 @@ class MirLowerer:
         self.exc_open = 0
         self.exc_cur = []
         self.exc_discards = False
+        self.float_exit_lists = []
         self.exc_fin_node = []
         self.exc_fin_loops = []
         self.exc_fin_open = []
@@ -16541,7 +16607,16 @@ class MirLowerer:
         interp/mir_interp.tg only); left for a later step if a scoreboard program
         needs it."""
         instrs.append("func_begin __exit_walk")
-        self.emit_destroy_end(root, instrs)
+        drops: list[str] = self.drops.end_at(root)
+        self.emit_destroy_names(drops, instrs)
+        for name in self.float_exit_lists:
+            if not str_list_contains(drops, name) and not self.drops.is_counted(0, name):
+                # Clear the owning slot before releasing it. A second exit walk
+                # or an exit before module initialization then sees None.
+                instrs.append("load " + name)
+                instrs.append("none")
+                instrs.append("store_global " + name)
+                instrs.append("release")
         instrs.append("none")
         instrs.append("return")
         instrs.append("func_end __exit_walk")
@@ -16760,7 +16835,7 @@ class MirLowerer:
         one of them calls `alloc_obj`, never returns an operand unchanged -
         `native/win_runtime.tg:745-764`, `:918-934`), or a slice (`str_slice`: "-> new
         str"), or indexing a string or calling built-in chr() (a fresh character or an
-        immortal cached character), or converting an integer with built-in str().
+        immortal cached character), or converting an integer or float with built-in str().
         Conservatively NOT covered here (treated as borrowed: an extra `retain`
         that only leaks, never corrupts, MEMORY.md section 4): a plain call to a string /
         bytes built-in method (`.upper()`, `str(x)`, f-string pieces via `__rt_concat`,
@@ -16774,11 +16849,13 @@ class MirLowerer:
             if ast.nodes[func].kind == N_NAME:
                 name: str = ast.nodes[func].text
                 if name == "chr" or name == "str":
-                    if name == "str" and ast.nodes[e].n1 == 1 and info.node_type[ast.kid1(e, 0)] == T_INT:
-                        return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
+                    if name == "str" and ast.nodes[e].n1 == 1:
+                        arg_type: int = info.node_type[ast.kid1(e, 0)]
+                        if arg_type == T_INT or arg_type == info.t_float:
+                            return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
                     if name == "chr":
                         return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
-                    # `str(x)` of a non-int: temp_str's own chr/str branch would call
+                    # `str(x)` of another type: temp_str's own chr/str branch would call
                     # back here and recurse forever - this name is fully handled
                     # above, so stop instead of falling through to the delegation.
                     return False
@@ -17611,6 +17688,19 @@ class MirLowerer:
             r: int = info.resolve_name(self.cur_fi, ast.nodes[target].text)
             if r >= 0:
                 dest_t = info.var_type[r]
+        elif tk == N_ATTR:
+            # The attribute expression itself is not typed as the field's
+            # storage type until the class field is resolved.  Resolve it
+            # before m8_mark_empty so an empty list assigned to a field such
+            # as `self.headers = []` receives the REFS marker when its element
+            # type is counted.  Without this, list_append retains dynamic
+            # strings but the list destructor never walks them, pinning the
+            # containing object on every replacement (ONO-0552).
+            ot0: int = info.node_type[ast.nodes[target].a]
+            if ot0 >= T_FIRST_COMPOUND and info.kind(ot0) == TK_CLASS:
+                field0: int = info.find_field(info.elem(ot0), ast.nodes[target].text)
+                if field0 >= 0:
+                    dest_t = info.fld_type[field0]
         self.m8_mark_empty(ast, info, value, dest_t, out)
         if tk == N_NAME:
             if self.m8_owned_expr(ast, info, value):
@@ -17849,7 +17939,7 @@ class MirLowerer:
                 self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
                 self.lower_array_index(ast, info, store_ct, key_expr, out, imports)
                 key_tmp: str = self.save_dict_key(ast, info, key_expr, out)
-                out.append(self.dict_op("dict_set", info.elem(store_ct)))
+                out.append(self.dict_set_value_op(info.elem(store_ct), info.value(store_ct)))
                 self.release_saved_dict_key(key_tmp, out)
             elif ck == TK_LIST:
                 self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
@@ -18886,7 +18976,14 @@ class MirLowerer:
                     self.m8_keep(ast, info, ast.kid1(expr, 0), info.elem(ot), out)  # MEM-M8
                 out.append("list_append")
             elif ok == TK_LIST and mname == "pop":
-                out.append("list_pop string" if argc == 0 and self.m9_owned_string_pop(info, ot) else "list_pop")
+                if argc == 0 and self.m9_owned_string_pop(info, ot):
+                    out.append("list_pop string")
+                elif argc == 0 and self.m8_refs_list(info, ot):
+                    out.append(self.rt_call("rt_coll_list_pop_last_refs", 1))
+                elif argc == 0 and mir_type_is_ref(info, info.elem(ot)):
+                    out.append(self.rt_call("rt_coll_list_pop_last_destroy", 1))
+                else:
+                    out.append("list_pop")
             elif ok == TK_LIST and mname == "clear":
                 out.append("list_clear")
             elif ot == T_U32 and mname == "wrapping_shl":
@@ -19444,7 +19541,11 @@ class MirLowerer:
         if name == "print":
             self.lower_expr(ast, info, first, out, imports)
             out.append("call rt_float_str 1")
+            temp: str = ""
+            if self.drops.m8_on:
+                temp = self.temp_save(out)
             out.append("print_str")
+            self.temp_free(temp, "release", out)
             return True
         if name == "str":
             self.lower_expr(ast, info, first, out, imports)
@@ -19962,6 +20063,14 @@ class MirLowerer:
             return base
         return base + "_int"
 
+    def dict_set_value_op(self, key_t: int, value_t: int) -> str:
+        """Select a setter that carries erased string-value ownership metadata."""
+        if value_t == T_STR or value_t == T_BYTES:
+            if key_t == T_STR:
+                return "dict_set_sv"
+            return "dict_set_intv"
+        return self.dict_op("dict_set", key_t)
+
     def kind_code(self, info: TypeInfo, t: int) -> int:
         """The element kind of type `t` (see KC_*). Objects compare by identity; a class
         with `__eq__` (ONO-0420) would get a kind of its own here."""
@@ -20182,7 +20291,7 @@ class MirLowerer:
                 out.append("load " + res)
                 out.append("load " + key_var)
                 key_t: int = self.typed(ast, info, ast.nodes[expr].a)
-                out.append(self.dict_op("dict_set", key_t))
+                out.append(self.dict_set_value_op(key_t, info.value(self.typed(ast, info, expr))))
                 self.release_dict_key(ast, info, ast.nodes[expr].a, key_var, out)
             elif ast.nodes[expr].text == "set":
                 # ONO-0440: a set comprehension
@@ -20248,7 +20357,7 @@ class MirLowerer:
             self.m8_keep(ast, info, ast.kid2(expr, j), -1, out)  # MEM-M8
             out.append("load " + res)
             out.append("load " + key_var)
-            out.append(self.dict_op("dict_set", key_t))
+            out.append(self.dict_set_value_op(key_t, info.value(self.typed(ast, info, expr))))
             self.release_dict_key(ast, info, ast.kid1(expr, j), key_var, out)
             j += 1
         out.append("load " + res)
@@ -20608,7 +20717,12 @@ class MirLowerer:
                     out.append("load " + m8_src)
                 out.append(self.rt_call("rt_coll_list_extend", 2))
             elif mname == "pop":
-                out.append(self.rt_call("rt_coll_list_pop_at", 2))
+                pop_name: str = "rt_coll_list_pop_at"
+                if self.m8_refs_list(info, ot):
+                    pop_name = "rt_coll_list_pop_at_refs"
+                elif mir_type_is_ref(info, info.elem(ot)):
+                    pop_name = "rt_coll_list_pop_at_destroy"
+                out.append(self.rt_call(pop_name, 2))
             elif mname == "copy":
                 out.append("iconst 0")
                 out.append("list_slice_from")
@@ -20691,6 +20805,7 @@ class MirLowerer:
         the key and the default are evaluated once, in order (the default always)."""
         func: int = ast.nodes[expr].a
         argc: int = ast.nodes[expr].n1
+        dict_t: int = self.typed(ast, info, ast.nodes[func].a)
         d_var: str = self.coll_tmp("dict_d")
         k_var: str = self.coll_tmp("dict_k")
         v_var: str = self.coll_tmp("dict_v")
@@ -20751,7 +20866,7 @@ class MirLowerer:
         out.append("load " + v_var)
         out.append("load " + d_var)
         out.append("load " + k_var)
-        out.append(self.dict_op("dict_set", key_t))
+        out.append(self.dict_set_value_op(key_t, info.value(dict_t)))
         out.append("label " + done)
         out.append("load " + d_var)
         out.append("load " + k_var)
@@ -21046,6 +21161,7 @@ class MirLowerer:
             else:
                 self.lower_expr(ast, info, value, out, imports)
             if self.drops.m8_on and self.exc_literal_raise(ast, info, stmt, value):
+                self.exc_discards = True
                 out.append("@raise fresh")
             else:
                 out.append("@raise")
@@ -21116,7 +21232,7 @@ class MirLowerer:
         ci: int = info.find_class(name)
         return info.exc_is_class(ci) and exc_builtin_index(name) >= 0
 
-    def exc_die(self, status: int, out: list[str]) -> None:
+    def exc_die(self, status: int, out: list[str], owned: bool = False) -> None:
         """(str ->) Writes the line on the stack to standard error and ends the program
         with exit status `status`. ONO-0506 (M7): runs the module-exit walk first (a
         trap/assert at 70, or `__exc_report`'s uncaught-exception path at 1, both end
@@ -21124,8 +21240,12 @@ class MirLowerer:
         the module-level globals exactly as a `sys.exit` or the normal fall-through
         path does."""
         self.emit_exit_walk_call(out)
+        saved: str = ""
+        if owned:
+            saved = self.temp_save(out)
         out.append("eprint_str")
         out.append("pop")
+        self.temp_free(saved, "release", out)
         out.append("iconst " + int_to_str(status))
         out.append("call sys.exit 1")
         out.append("pop")
@@ -21505,13 +21625,17 @@ class MirLowerer:
                 j += 1
         return self.exc_rewrite(info, instrs, fn_index, groups, under, can)
 
+    def exc_push_fresh(self, owner: str, out: list[str]) -> None:
+        """Push the discard eligibility of a raised exception."""
+        if owner == "" or owner == "fresh":
+            out.append("iconst 1" if owner == "fresh" else "iconst 0")
+        else:
+            out.append("load " + owner + "#fresh")
+
     def exc_emit_throw(self, owner: str, target: str, out: list[str]) -> None:
         """Move the exception already on the stack, with its discard eligibility, to the pending slot."""
         if self.exc_discards:
-            if owner == "" or owner == "fresh":
-                out.append("iconst 1" if owner == "fresh" else "iconst 0")
-            else:
-                out.append("load " + owner + "#fresh")
+            self.exc_push_fresh(owner, out)
             out.append("store_global __exc_pending#fresh")
         out.append("exc_throw " + target)
 
@@ -21684,7 +21808,11 @@ class MirLowerer:
                     self.exc_emit_throw(mir_arg_of(line), self.exc_unwind_redirect(cur_unwind, target, site_pads, pads), out)
                     outside = len(pads) == 0
                 else:
-                    out.append("call __exc_report 1")
+                    if self.exc_discards:
+                        self.exc_push_fresh(mir_arg_of(line), out)
+                    else:
+                        out.append("iconst 0")
+                    out.append("call __exc_report 2")
                     out.append("pop")
                     need_report = True
             elif op == "call" or op == "call_virtual" or op == "fn_call":
@@ -21724,7 +21852,11 @@ class MirLowerer:
             out.append("jump exc_finished")
             out.append("exc_label exc_top")
             out.append("exc_take")
-            out.append("call __exc_report 1")
+            if self.exc_discards:
+                out.append("load __exc_pending#fresh")
+            else:
+                out.append("iconst 0")
+            out.append("call __exc_report 2")
             out.append("pop")
             out.append("label exc_finished")
             need_report = True
@@ -21945,11 +22077,11 @@ class MirLowerer:
             out.append("load __exc_b")
         out.append(line)
     def exc_report_function(self, info: TypeInfo, out: list[str]) -> None:
-        """`__exc_report(exc)`: what happens to an exception nobody catches. Writes
+        """`__exc_report(exc, fresh)`: what happens to an exception nobody catches. Writes
         `<Class>: <message>` (just `<Class>` for an empty message) to standard error
         and ends the program with exit status 1, as the Rust-hosted compiler does.
         The message is the `__str__` of the exception."""
-        out.append("func_begin __exc_report exc")
+        out.append("func_begin __exc_report exc fresh")
         out.append("sconst BaseException")
         out.append("store name")
         named: str = self.fresh_label("exc_named")
@@ -21979,12 +22111,24 @@ class MirLowerer:
         out.append("load name")
         out.append("sconst : ")
         out.append("str_concat")
+        out.append("store prefix")
+        out.append("load prefix")
         out.append("load text")
         out.append("str_concat")
         out.append("store name")
+        if self.drops.m8_on:
+            out.append("load prefix")
+            out.append("release")
         out.append("label " + bare)
+        if self.exc_discards:
+            borrowed: str = self.fresh_label("exc_borrowed")
+            out.append("load fresh")
+            out.append("branch_false " + borrowed)
+            out.append("load exc")
+            out.append("destroy")
+            out.append("label " + borrowed)
         out.append("load name")
-        self.exc_die(1, out)
+        self.exc_die(1, out, self.drops.m8_on)
         out.append("none")
         out.append("return")
         out.append("func_end __exc_report")
@@ -23591,8 +23735,8 @@ class MirLowerer:
             out.append("pop")
             out.append("none")
             return True
-        if name == "__rt_release" or name == "__rt_mark_refs":
-            if name == "__rt_release":
+        if name == "__rt_release_word" or name == "__rt_release" or name == "__rt_mark_refs":
+            if name == "__rt_release_word" or name == "__rt_release":
                 out.append("release")
             else:
                 out.append("mark_refs")
@@ -23801,7 +23945,29 @@ class MirLowerer:
         # for the circular-import reason this function's own docstring area already
         # explains for this file/ownership.tg; keep both literals in sync by hand.
         if info.cls_field_count[ci] > 8:
-            return
+            # A wide class is normally capped because M8 does not yet make
+            # arbitrary shared child objects safe to walk.  Text/bytes-only
+            # wide classes are different: their children are handled by the
+            # counted string path and there is no nested class/list ownership
+            # to invalidate.  Emit their mask so releasing the shared object
+            # can reclaim the fields without globally lifting the safety cap.
+            f_safe: int = info.cls_field_start[ci]
+            f_safe_end: int = f_safe + info.cls_field_count[ci]
+            while f_safe < f_safe_end:
+                safe_type: int = info.fld_type[f_safe]
+                if mir_managed_dict(info, safe_type):
+                    return
+                if mir_type_is_ref(info, safe_type):
+                    safe_kind: int = info.kind(safe_type)
+                    safe_elem: int = info.elem(safe_type)
+                    if safe_kind != TK_LIST or info.is_array(safe_type):
+                        return
+                    if info.kind(safe_elem) != TK_CLASS:
+                        return
+                    safe_ci: int = info.elem(safe_elem)
+                    if safe_ci < 0 or safe_ci >= len(info.cls_field_count) or info.cls_field_count[safe_ci] > 8:
+                        return
+                f_safe += 1
         base_slots: int = self.lower_class_base_slots(info, cls_name)
         mask: int = 0
         f: int = info.cls_field_start[ci]
@@ -25898,6 +26064,54 @@ def mir_reuse_scalar_loops(lines: list[str], info: TypeInfo, rewritten: list[str
     return True
 
 
+def compile_float_exit_lists(out: Compilation) -> list[str]:
+    """Find owning runtime scratch-list bindings that need an exit walk."""
+    names: list[str] = []
+    module: int = out.loader.find_module("__rt_float")
+    if out.drops.m8_on and module >= 0:
+        folder: str = path_dir(out.loader.mod_files[module])
+        big: str = path_join(folder, "float_big.tg")
+        formatter: str = path_join(folder, "float_text.tg")
+        big_names: list[str] = ["RT_FLOAT_N", "RT_FLOAT_D", "RT_FLOAT_P", "RT_FLOAT_M", "RT_FLOAT_T"]
+        ast: Ast = out.loader.parser.ast
+        for index in range(ast.nodes[out.root].n2):
+            stmt: int = ast.kid2(out.root, index)
+            if ast.nodes[stmt].kind != N_ANNASSIGN:
+                continue
+            target: int = ast.nodes[stmt].a
+            if ast.nodes[target].kind != N_NAME:
+                continue
+            name: str = ast.nodes[target].text
+            if name == "RT_FLOAT_OUT" or str_list_contains(big_names, name):
+                file: str = out.loader.sources.name_of(stmt, out.path)
+                expected: str = formatter if name == "RT_FLOAT_OUT" else big
+                if mod_same_file(file, expected):
+                    names.append(name)
+    # The Unicode case tables are also module-level owning lists.  They are
+    # initialized by the merged program's top-level code, but their declarations
+    # belong to the imported runtime module rather than module 0, so the normal
+    # counted-global scan cannot see them.  Keep them in the same exit-walk list
+    # as the float scratch lists; this covers normal return, sys.exit and traps.
+    case_module: int = out.loader.find_module("__rt_str_case")
+    if out.drops.m8_on and case_module >= 0:
+        case_names: list[str] = ["RT_STR_CASE_UP", "RT_STR_CASE_LOW", "RT_STR_CASE_UP_CP", "RT_STR_CASE_UP_AT", "RT_STR_CASE_UP_TO", "RT_STR_CASE_LOW_CP", "RT_STR_CASE_LOW_AT", "RT_STR_CASE_LOW_TO", "RT_STR_CASE_SIG_CP", "RT_STR_CASE_SIG_K"]
+        ast2: Ast = out.loader.parser.ast
+        case_file: str = out.loader.mod_files[case_module]
+        for index2 in range(ast2.nodes[out.root].n2):
+            stmt2: int = ast2.kid2(out.root, index2)
+            if ast2.nodes[stmt2].kind != N_ANNASSIGN:
+                continue
+            target2: int = ast2.nodes[stmt2].a
+            if ast2.nodes[target2].kind != N_NAME:
+                continue
+            name2: str = ast2.nodes[target2].text
+            if str_list_contains(case_names, name2):
+                file2: str = out.loader.sources.name_of(stmt2, out.path)
+                if mod_same_file(file2, case_file):
+                    names.append(name2)
+    return names
+
+
 def compile_lower(out: Compilation) -> None:
     """ONO-0442: lowers the program `compile_front` type-checked to MIR (into `out.mir`, or
     an error into `out.errors`)."""
@@ -25906,6 +26120,7 @@ def compile_lower(out: Compilation) -> None:
     lowerer.hd_on = True  # ONO-0440
     lowerer.library = out.library
     lowerer.drops = out.drops.own_clone()  # ONO-0504 (M5): a copy, not the same object (E0407)
+    lowerer.float_exit_lists = compile_float_exit_lists(out)
     str_module: int = out.loader.find_module("__rt_str")
     str_count: int = out.checker.info.find_fn("rt_str_m_count")
     if str_module >= 0 and str_count >= 0:
@@ -26627,8 +26842,14 @@ def hd_rewrite(instrs: list[str]) -> list[str]:
         elif line == "dict_set":
             hd_call("rt_coll_hd_set_s", 3, out)
             out.append("pop")
+        elif line == "dict_set_sv":
+            hd_call("rt_coll_hd_set_sv", 3, out)
+            out.append("pop")
         elif line == "dict_set_int":
             hd_call("rt_coll_hd_set_w", 3, out)
+            out.append("pop")
+        elif line == "dict_set_intv":
+            hd_call("rt_coll_hd_set_wv", 3, out)
             out.append("pop")
         elif line == "dict_contains":
             read: int = hd_guarded_read(instrs, i, out, False)
@@ -27002,7 +27223,7 @@ def mir_managed_dict(info: TypeInfo, t: int) -> bool:
     if k == TK_SET:
         key: int = info.elem(t)
         return key == T_STR or key == T_INT or key == T_BOOL
-    if k != TK_DICT or info.value(t) != T_INT:
+    if k != TK_DICT or (info.value(t) != T_INT and info.value(t) != T_STR and info.value(t) != T_BYTES):
         return False
     key: int = info.elem(t)
     return key == T_STR or key == T_INT or key == T_BOOL
