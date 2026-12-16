@@ -24,6 +24,39 @@ try:
 except TypeError:
     print("unexpected handler")
 '@ },
+    @{ name = 'caught-nested'; code = 0; tail = @'
+class LoopStorage:
+    values: list[int]
+
+    def __init__(self) -> None:
+        self.values = [101, 103]
+
+
+def fail_nested() -> None:
+    raise ValueError("nested unwind probe")
+
+
+def propagate_nested(call: bool) -> None:
+    local: LoopStorage = LoopStorage()
+    for i in range(2):
+        if i == 1:
+            if call:
+                fail_nested()
+            raise ValueError("direct nested unwind probe")
+    assert local.values[0] == 101
+
+
+def catch_nested(call: bool) -> None:
+    retained: LoopStorage = LoopStorage()
+    try:
+        propagate_nested(call)
+    except ValueError:
+        assert retained.values[1] == 103
+
+
+for n in range(1000):
+    catch_nested(n % 2 == 0)
+'@ },
     @{ name = 'propagated-global'; code = 1; message = 'exit probe 42'; tail = @'
 def fail() -> None:
     raise saved
