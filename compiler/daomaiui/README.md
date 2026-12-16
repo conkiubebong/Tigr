@@ -203,16 +203,18 @@ converts the core's 24.8 coordinates and ARGB colors to the WASM host canvas,
 and exposes CSS token helpers for a future DOM renderer.
 
 ```powershell
-daomai build app.tg --target wasm32 `
-  --path compiler/wasm/lib --path compiler/daomaiui -o app.wasm
-node compiler/wasm/host/run_node.mjs app.wasm
+daomai build app.tg --web -o dist/ `
+  --path compiler/wasm/lib --path compiler/daomaiui
+node compiler/wasm/host/run_node.mjs dist/app.wasm
 ```
 
 The web module deliberately imports the `tigr_web` host ABI, so its tests run
 under WASM/Node rather than as native executables. Native and web applications
 should share view construction, semantic IDs, events, and style tokens; only
 the renderer and host input adapter should differ. Exact DOM/CSS emission and
-the `--web` development/build command remain the next implementation stage.
+The package contains `app.wasm`, `tigr_web.js`, `index.html`, and a minimal
+`daomaiui.css`. Exact DOM/CSS widget emission and the `--web` development
+browser runner remain the next implementation stage.
 
 ## Importing and testing (import hygiene pass, 2026-12-02)
 
