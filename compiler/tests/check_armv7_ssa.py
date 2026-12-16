@@ -339,6 +339,7 @@ def _check_owned_lists(driver: Path, work: Path, elf: Path, android: Path, comma
     for source, args, stdout in (
         (tests / "arm64_list_probe.tg", [], b""),
         (tests / "armv7_class_probe.tg", [], b""),
+        (tests / "arm_dispatch_probe.tg", [], b"PASS native dispatch\n"),
         (tests / "armv7_list_slice_probe.tg", [], b""),
         (tests / "armv7_string_probe.tg", [], b""),
         (tests / "armv7_argv_probe.tg", ["lệnh thử", "", 'quoted "value"'], 'lệnh thử\n\nquoted "value"\n'.encode()),
