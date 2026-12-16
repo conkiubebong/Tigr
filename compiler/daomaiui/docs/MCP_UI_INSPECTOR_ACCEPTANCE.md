@@ -44,8 +44,9 @@ production artifacts, runs the facade in both profiles, scans both artifacts
 for documented debug markers, and executes the web artifact through the Node
 host. The bridge currently supports bounded pointer,
 click, scroll, key, text, highlight/clear-highlight and repeated-click stress
-commands. Screenshot capture, scenario recording and the 10,000-iteration
-native stress profiles are intentionally not marked complete by those tests.
+commands. The bridge fixture now verifies the bounded 10,000-click input burst
+and rejects the 10,001st repeat. Screenshot capture, scenario recording and
+the full 10,000-iteration native render/stability profiles remain open.
 
 ## Scope and build profiles
 
