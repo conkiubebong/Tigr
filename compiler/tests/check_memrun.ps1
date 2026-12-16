@@ -52,7 +52,7 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
 # program on this search path (pipeline_v2.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
-$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
+$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"), (Join-Path $repo "vendor/tigr_pe"), (Join-Path $repo "vendor/tigr_bytesutil"), (Join-Path $repo "vendor/tigr_sha256"), (Join-Path $repo "vendor/tigr_checksums"))
 
 function Quote-Arg([string]$s) { return '"' + $s + '"' }
 
@@ -68,14 +68,18 @@ $pathArgs = @()
 foreach ($p in $modulePaths) { $pathArgs += @("--path", (Quote-Arg $p)) }
 
 # 2. The same program list as check_native_win.ps1; nothing is skipped (no SKIP verdict exists yet).
-$names = Get-ProgramNames $testsDir $Only
+$names = @(Get-ProgramNames $testsDir $Only)
+# Exercise exception cleanup in the in-memory native backend.
+$names += @('win_mem9_dict_spread', 'win_mem9_keyword_spread') | Where-Object {
+    $Only.Count -eq 0 -or $Only -contains $_
+}
 
 $worker = {
     param($ctx, $n)
     $src = Join-Path $ctx.Tests "$n.tg"
     $exe = Join-Path $ctx.OutDir "$n.exe"
     Remove-Stale $exe
-    $build = Invoke-Captured $ctx.Compiler (@((Quote-Arg $src), "-o", (Quote-Arg $exe)) + $ctx.PathArgs) (Join-Path $ctx.OutDir "$n.build") $ctx.Scratch $ctx.Timeout
+    $build = Invoke-Captured $ctx.Compiler (@("build", (Quote-Arg $src), "-o", (Quote-Arg $exe)) + $ctx.PathArgs) (Join-Path $ctx.OutDir "$n.build") $ctx.Scratch $ctx.Timeout
     if ($build.Code -ne 0 -or -not (Test-Path $exe)) {
         return @{ Status = "FAIL"; Line = "FAIL      $n  (the native compiler failed: exit=$($build.Code) $(($build.Text -replace "`r?`n", ' | ')))" }
     }
