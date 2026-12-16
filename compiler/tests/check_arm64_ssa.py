@@ -14,6 +14,7 @@ import tempfile
 
 from check_arm_buffers import check_buffers
 from check_arm_float import check_float
+from check_arm_raw_blocks import check_raw_blocks
 from check_macos_macho import check_signature
 
 
@@ -101,6 +102,25 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     elf.chmod(0o700)
     check_buffers([qemu, elf])
     print("PASS ARM64 scalar buffer resize, copy and bounds")
+
+    raw_blocks = Path(__file__).with_name("arm_raw_blocks_probe.tg")
+    subprocess.run([driver, paths, raw_blocks, elf, "linux"], check=True)
+    subprocess.run([driver, paths, raw_blocks, macho, "macos"], check=True)
+    check_macho(macho)
+    elf.chmod(0o700)
+    check_raw_blocks([qemu, elf], [qemu, "-strace", elf])
+
+    dispatch = Path(__file__).with_name("arm_dispatch_probe.tg")
+    subprocess.run([driver, dispatch, elf, "linux"], check=True)
+    subprocess.run([driver, dispatch, macho, "macos"], check=True)
+    check_macho(macho)
+    elf.chmod(0o700)
+    call = subprocess.run([qemu, "-strace", elf], capture_output=True, check=False)
+    assert call.returncode == 42 and call.stdout == b"PASS native dispatch\n", call
+    mapped = re.findall(rb"mmap\(NULL,(\d+),[^\n]+\) = (0x[\da-f]+)", call.stderr)
+    released = re.findall(rb"munmap\((0x[\da-f]+),(\d+)\) = 0", call.stderr)
+    assert mapped and Counter(mapped) == Counter((length, addr) for addr, length in released), (len(mapped), len(released))
+    print("PASS ARM64 virtual dispatch, all receiver allocations released")
 
     _check_argv(driver, work, qemu, elf, macho)
     _check_files(driver, work, qemu, elf, macho)

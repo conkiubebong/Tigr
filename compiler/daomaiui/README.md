@@ -20,6 +20,43 @@
 > self-drawn, immediate-mode UI toolkit in pure Tigr with three layers: UI core -> draw-command list
 > -> renderer -> thin platform back end. The working code is the `dui_*.tg` modules:
 >
+> **Frame inspection (`dui_inspect.tg`).** With the `ui-debug` feature, `dui_ui.tg` feeds the
+> recorder automatically from its common `Ui.interact` hook while the application submits an
+> immediate-mode frame: stable node id/type/text, pixel bounds, interaction state, style tokens,
+> layer/owner and hit metadata. It records a flat snapshot, not widget objects, so the interaction
+> model remains immediate-mode. CSS and kit buttons/toggles provide precise semantic type and label;
+> custom controls can use the generic hook or explicit metadata.
+
+> **Public facade.** Applications can import the core through `daomaiui` and get the debug
+> surface automatically in a debug build:
+>
+> ```tg
+> from daomaiui import Ui, UiInput
+> #if feature("ui-debug")
+> from daomaiui import DuiDebugBridge, DuiDebugOverlay
+> #endif
+> ```
+>
+> Without `--features ui-debug`, the conditional imports and all debug-only modules are
+> removed before module resolution. The facade stays usable for production UI code.
+
+> The companion `dui_debug_adapter.tg` defines the stable tool and capability
+> schema for inspection, picking, input replay and stress scenarios. Its current
+> app-side bridge is debug-only and transport-boundary compatible; see
+> [`docs/MCP_UI_INSPECTOR_ACCEPTANCE.md`](docs/MCP_UI_INSPECTOR_ACCEPTANCE.md) and
+> the [adapter design](../../docs/development/design/daomaiui-mcp-debug-adapter-2026-12-16.md)
+> for the localhost/token boundary. `dui_debug_overlay.tg` can outline a picked
+> node without changing the application's semantic tree.
+
+> The live host/app check is `python tools/daomaiui_mcp_transport/test_live_adapter.py
+> <path-to-daomai>`, which authenticates the real localhost bridge and exercises
+> `inspect_tree` plus `click`.
+
+> ```powershell
+> $env:TIGR_PATH = "<this directory>"
+> daomai run test_dui_inspect.tg
+> ```
+>
 > ```powershell
 > $env:TIGR_PATH = "<this directory>"
 > tigr run test_dui_core.tg      # 125 checks, ends with ALL CHECKS PASSED

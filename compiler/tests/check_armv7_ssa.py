@@ -13,6 +13,7 @@ import tempfile
 
 from check_arm_buffers import check_buffers
 from check_arm_float import check_float
+from check_arm_raw_blocks import check_raw_blocks
 
 
 def check(driver: Path, work: Path, qemu: str) -> None:
@@ -122,6 +123,11 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     elf.chmod(0o700)
     check_buffers(command)
     print("PASS ARMv7 scalar buffer resize, copy and bounds")
+
+    raw_blocks = Path(__file__).with_name("arm_raw_blocks_probe.tg")
+    subprocess.run([driver, raw_blocks, elf, "linux"], check=True)
+    elf.chmod(0o700)
+    check_raw_blocks(command, [command[0], "-strace", *command[1:]], narrow=True)
 
     subprocess.run([driver, f"--path={root}", root / "tests/arm64_list_text_probe.tg", elf, "linux"], check=True)
     elf.chmod(0o700)
@@ -339,6 +345,7 @@ def _check_owned_lists(driver: Path, work: Path, elf: Path, android: Path, comma
     for source, args, stdout in (
         (tests / "arm64_list_probe.tg", [], b""),
         (tests / "armv7_class_probe.tg", [], b""),
+        (tests / "arm_dispatch_probe.tg", [], b"PASS native dispatch\n"),
         (tests / "armv7_list_slice_probe.tg", [], b""),
         (tests / "armv7_string_probe.tg", [], b""),
         (tests / "armv7_argv_probe.tg", ["lệnh thử", "", 'quoted "value"'], 'lệnh thử\n\nquoted "value"\n'.encode()),

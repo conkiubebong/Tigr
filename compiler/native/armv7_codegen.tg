@@ -1,6 +1,7 @@
 """Internal ARMv7 scalar backend for Android Bionic and Linux test execution."""
 
-from armv7_asm import Armv7Asm, ARM32_AL
+from armv7_asm import Armv7Asm, ARM32_AL, ARM32_EQ, ARM32_NE, ARM32_SUB
+from arm_virtual import ArmVirtualPlan, arm_virtual_plan, arm_virtual_sites
 from armv7_f64_span import armv7_emit_add_f64_span, armv7_emit_sum_f64_span
 from armv7_u8_threshold import armv7_emit_threshold_u8_span
 from armv7_u8_histogram import armv7_emit_histogram_u8_span
@@ -9,6 +10,7 @@ from armv7_int64 import armv7_emit_left_shift, armv7_emit_right_shift
 from armv7_int64 import armv7_emit_wrapping_shift
 from armv7_ssa import armv7_lower_ssa
 from armv7_output import Armv7Output, armv7_emit_output
+from armv7_mem import armv7_mem_alloc, armv7_mem_free, armv7_mem_copy, armv7_mem_span, armv7_mem_fail_number
 from armv7_heap import Armv7Heap, armv7_emit_heap
 from armv7_files import Armv7Files, armv7_emit_files, armv7_emit_path_copy
 from armv7_host import armv7_emit_host_clock, armv7_emit_host_cwd, armv7_emit_host_pid
@@ -33,6 +35,8 @@ from ssa_ir import SsaBackend, SsaFn
 from ssa_opt import ssa_optimise
 from host_platform import HOST_ANDROID_ARMV7, HOST_LINUX_ARMV7
 from win_codegen import WinProgram, win_scan, win_op, win_arg
+from win_ffi import win_ffi_msg_alloc_neg, win_ffi_msg_alloc_oom, win_ffi_msg_copy_neg, win_ffi_msg_null, win_ffi_msg_rva
+from win_ffi import win_ffi_bulk_width, win_ffi_msg_bulk_neg
 from win_sized import win_sx_type_names
 from win_pe import win_append_utf8
 from win_runtime import TargetEnv, WIN_OBJ_HEADER, win_obj_append_immortal, win_str_chars_table, win_str_tag_of
@@ -170,7 +174,10 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
     str_offset: bool = str_character or str_slice
     str_builder: bool = str_index or str_slice or str_chr or int_to_str or host_cwd
     path_runtime: bool = file_runtime or host_replace or worker_spawn
-    heap_runtime: bool = list_runtime or ownership_runtime or str_concat or str_join or str_builder or path_runtime or buffer_resize
+    raw_alloc: bool = "call mem.alloc 1" in lines
+    raw_free: bool = "call mem.free 1" in lines
+    raw_copy: bool = "call mem.copy 3" in lines
+    heap_runtime: bool = list_runtime or ownership_runtime or str_concat or str_join or str_builder or path_runtime or buffer_resize or raw_alloc or raw_free
 
     rodata: list[int] = [10]
     newline: int = ARM32_RODATA
@@ -223,7 +230,7 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
         message_offsets.append(ARM32_RODATA + len(rodata))
         win_append_utf8(rodata, message)
     raw_range_message: int = 0
-    if raw_memory:
+    if raw_memory or raw_free or raw_copy:
         raw_range_message = _add_string(rodata, "trap: raw memory address does not fit the ARMv7 pointer width\n")
     imports: list[str] = ["_exit", "write", "__errno"]
     if android and heap_runtime:
@@ -477,10 +484,48 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
         elf_append(callees, [env.l_alloc_obj, env.gc.l_retain, env.gc.l_release, env.gc.l_destroy])
     ssa_backend_functions(ctx, p.fn_names, p.fn_arity, functions, null_object)
     ssa_backend_data(ctx, p.globals, globals, p.strings, strings)
+    raw_spans: list[str] = []
+    for name in p.ffi.bulk_names:
+        if win_ffi_bulk_width(name) != "":
+            raw_spans.append(name)
+    error_int: int = a.new_label() if raw_alloc or raw_copy or len(raw_spans) > 0 else 0
+    fail_number: int = a.new_label() if error_int != 0 else 0
+    if raw_alloc:
+        ctx.ffi_l_alloc = a.new_label()
+        callees.append(ctx.ffi_l_alloc)
+        armv7_mem_alloc(a, heap, ctx.ffi_l_alloc, fail_number,
+                        win_ffi_msg_rva(p.strings, strings, win_ffi_msg_alloc_neg()),
+                        win_ffi_msg_rva(p.strings, strings, win_ffi_msg_alloc_oom()), fail)
+    if raw_free:
+        ctx.ffi_l_free = a.new_label()
+        callees.append(ctx.ffi_l_free)
+        armv7_mem_free(a, heap, ctx.ffi_l_free, raw_range_message, fail)
+    if raw_copy:
+        ctx.ffi_l_copy = a.new_label()
+        callees.append(ctx.ffi_l_copy)
+        armv7_mem_copy(a, ctx.ffi_l_copy, code, fail, fail_number,
+                       win_ffi_msg_rva(p.strings, strings, win_ffi_msg_null("mem.copy")),
+                       win_ffi_msg_rva(p.strings, strings, win_ffi_msg_copy_neg()), raw_range_message)
+    for name in raw_spans:
+        span_label: int = a.new_label()
+        ctx.ffi_bulk_names.append(name)
+        ctx.ffi_bulk_labels.append(span_label)
+        callees.append(span_label)
+        width: str = win_ffi_bulk_width(name)
+        armv7_mem_span(a, span_label, int(width[1:]) // 8, name.startswith("mem.write_"), code, fail, fail_number,
+                       win_ffi_msg_rva(p.strings, strings, win_ffi_msg_null(name)),
+                       win_ffi_msg_rva(p.strings, strings, win_ffi_msg_bulk_neg(name)), raw_range_message, bounds, null_object)
     ssa_backend_classes(ctx, p.class_names, p.class_pidx, p.class_size, p.class_id, p.class_end,
                         p.field_names, p.field_slots, p.instance_methods)
     if p.has_mi:
         ssa_backend_mro(ctx, p.mro_at, p.mro_n, p.mro_flat, p.rng_at, p.rng_n, p.rng_lo, p.rng_len)
+    arm_virtual_sites(p, lines)
+    for i in range(len(p.virtuals)):
+        label: int = a.new_label()
+        ctx.virtuals.append(p.virtuals[i])
+        ctx.virtual_argc.append(p.virtual_argc[i])
+        ctx.virtual_labels.append(label)
+        callees.append(label)
     top_lines: list[str] = []
     for i in p.top:
         top_lines.append(lines[i])
@@ -502,6 +547,10 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
         if result.error != "":
             return []
 
+    result.error = _virtual_stubs(a, p, ctx)
+    if result.error != "":
+        return []
+
     a.bind(multiply)
     armv7_emit_checked_mul(a, trap, True)
     a.bind(unsigned_multiply)
@@ -515,7 +564,9 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
     if android:
         output.write_slot = image.import_address(1)
         output.errno_slot = image.import_address(2)
-    armv7_emit_output(a, env, output, fail, str_build)
+    armv7_emit_output(a, env, output, fail, str_build, error_int)
+    if fail_number != 0:
+        armv7_mem_fail_number(a, env, fail_number, error_int)
     if str_concat:
         armv7_emit_string_concat(a, env.l_str_concat, heap, null_string, str_copy)
     if str_join:
@@ -636,6 +687,33 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
         out = elf32_arm_static_emit(image, bytes, rodata, globals_size)
     result.error = image.error
     return out
+
+
+def _virtual_stubs(a: Armv7Asm, p: WinProgram, ctx: SsaBackend) -> str:
+    # Save r4 with r5 to preserve stack alignment and leave the argument pairs intact.
+    saved: int = 48
+    for site in range(len(ctx.virtuals)):
+        plan: ArmVirtualPlan = ArmVirtualPlan()
+        error: str = arm_virtual_plan(p, ctx, site, plan)
+        if error != "":
+            return error
+        a.bind(ctx.virtual_labels[site])
+        a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+        a.branch(ctx.l_none, ARM32_EQ)
+        if len(plan.class_ids) > 0:
+            a.stack_words(saved, False)
+            a.mem32(4, 0, 8, False)
+            for i in range(len(plan.class_ids)):
+                next_class: int = a.new_label()
+                a.mov_bits(12, u32(plan.class_ids[i]))
+                a.cmp(4, 12)
+                a.branch(next_class, ARM32_NE)
+                a.stack_words(saved, True)
+                a.branch(plan.overrides[i])
+                a.bind(next_class)
+            a.stack_words(saved, True)
+        a.branch(plan.fallback)
+    return ""
 
 
 def _windows_memrun(result: Armv7Build, name: str) -> bool:

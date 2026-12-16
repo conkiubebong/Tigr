@@ -202,7 +202,8 @@ driver on a supported x64 host with the compiler module paths. Run it with
 Mach-O. Use `SOURCE OUTPUT android` for a Bionic-linked ARM64 PIE or
 `SOURCE OUTPUT android-static` for the syscall-only variant. Both use 16 KiB
 LOAD alignment. The current lowering covers scalar integer and Boolean operations,
-globals, control flow, and direct calls with up to eight integer arguments.
+globals, control flow, direct calls, and virtual
+methods. Arguments beyond the register bank are passed in aligned stack slots.
 Each SSA value has a stack slot. Jump arguments are staged before assigning
 block parameters. `check_arm64_ssa.py DRIVER SCRATCH` verifies ELF execution
 in QEMU, Mach-O signatures and rejection of an unsupported operation. The
