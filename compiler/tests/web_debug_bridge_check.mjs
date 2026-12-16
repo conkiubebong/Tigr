@@ -1,5 +1,6 @@
 // Live transport check for dui_web_debug.tg. No third-party WebSocket package.
-// The server verifies the shared handshake, inspect response and click response.
+// The server verifies the shared handshake, inspect/click responses and the
+// bounded 10,000-event stress contract.
 
 import http from "node:http";
 import crypto from "node:crypto";
@@ -35,7 +36,13 @@ function handle(text) {
     else { phase = 2; setTimeout(() => send("{\"tool\":\"ui.click\",\"arguments\":{\"x\":20,\"y\":20}}\n"), 10); }
   } else if (phase === 2) {
     if (value.ok !== true || value.tool !== "ui.click" || value.result?.applied !== true) failed = "click response mismatch";
-    else { phase = 3; if (client) { client.write(Buffer.from([0x88, 0])); client.end(); } }
+    else { phase = 3; setTimeout(() => send("{\"tool\":\"ui.stress\",\"arguments\":{\"x\":20,\"y\":20,\"repeat\":10000}}\n"), 10); }
+  } else if (phase === 3) {
+    if (value.ok !== true || value.tool !== "ui.stress" || value.result?.applied !== true || value.result?.repeat !== 10000) failed = "stress response mismatch";
+    else { phase = 4; setTimeout(() => send("{\"tool\":\"ui.stress\",\"arguments\":{\"x\":20,\"y\":20,\"repeat\":10001}}\n"), 10); }
+  } else if (phase === 4) {
+    if (value.ok !== false || value.tool !== "ui.stress" || !value.error || value.error.code !== 2) failed = "stress limit response mismatch";
+    else { phase = 5; if (client) { client.write(Buffer.from([0x88, 0])); client.end(); } }
   }
 }
 
@@ -78,7 +85,7 @@ const code = await new Promise((resolve) => {
   child.on("close", (value) => { clearTimeout(timer); resolve(value); });
 });
 server.close();
-if (code !== 0 || failed || phase !== 3) {
+if (code !== 0 || failed || phase !== 5) {
   console.error("WEB DEBUG BRIDGE FAIL", failed || ("phase=" + phase + " exit=" + code), "stdout=" + stdout, "stderr=" + stderr);
   process.exit(1);
 }
