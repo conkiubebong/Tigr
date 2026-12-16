@@ -15,6 +15,12 @@ The skill is organized as a **reusable spine** (applies to every source) plus
 **per-source sections** (egui is filled in; others are stubs to grow). Add a new
 section the first time you port from a new framework.
 
+For runtime evidence during a port, use `tigr-anything`: build the debug
+profile, inspect the rendered tree, pick nodes, capture screenshots, compare
+layout/style fields, replay events, and run bounded stress scenarios. This skill
+translates framework concepts; a static source mapping is not proof of visual
+parity.
+
 ---
 
 ## The reusable spine (applies to every source)
