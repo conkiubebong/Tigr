@@ -953,6 +953,20 @@ class Lexer:
                 by_quote = True
             elif c == "\n" and not triple:
                 closed = True
+            elif fmt and c == "{":
+                if j + 1 < n and source[j + 1] == "{":
+                    j += 2
+                else:
+                    # The surrounding quote is active again after the field's
+                    # closing brace. A string in the field may use the same quote.
+                    field_end: int = self.scan_field(source, j, n, tokens, line, False)
+                    if field_end < 0:
+                        j += 1
+                    else:
+                        while j < field_end:
+                            if source[j] == "\n":
+                                self.newlines += 1
+                            j += 1
             elif c == "\\" and j + 1 < n:
                 if raw or fmt:
                     if source[j + 1] == "\n":
@@ -1006,8 +1020,7 @@ class Lexer:
         FSTR_BEGIN, then for each piece either STR (literal text, escapes and `{{` `}}`
         decoded) or FIELD (text: the conversion letter or "-", then the format spec)
         followed by the tokens of the field's expression and FIELD_END, then FSTR_END.
-        As in the Rust-hosted lexer a raw prefix does not change an f-string, and a
-        field's expression may not contain a backslash, `#` or the f-string's own quote."""
+        A raw prefix does not change how this lexer decodes f-string literals."""
         tokens.append(Token("FSTR_BEGIN", "", line))
         n: int = len(body)
         i: int = 0
@@ -1048,9 +1061,9 @@ class Lexer:
             tokens.append(Token("STR", lit, line))
         tokens.append(Token("FSTR_END", "", line))
 
-    def scan_field(self, body: str, open: int, n: int, tokens: list[Token], line: int) -> int:
+    def scan_field(self, body: str, open: int, n: int, tokens: list[Token], line: int, emit: bool = True) -> int:
         """One replacement field `{expr[!conv][:spec]}` whose `{` is at `open`; returns
-        the index after its `}`."""
+        the index after its `}`. Boundary scans return -1 for an unfinished field."""
         at: int = open + 1
         depth: int = 0
         problem: str = ""
@@ -1066,11 +1079,7 @@ class Lexer:
             elif c == "#" and problem == "":
                 problem = "`#` in a replacement field"
             if c == "'" or c == '"':
-                # A nested string literal: skip it whole.
-                at += 1
-                while at < n and body[at] != c:
-                    at += 1
-                at += 1
+                at = self.field_string_end(body, at, n)
             elif c == "(" or c == "[" or c == "{":
                 depth += 1
                 at += 1
@@ -1101,9 +1110,11 @@ class Lexer:
             else:
                 at += 1
         if not ended:
+            if not emit:
+                return -1
             tokens.append(Token("BADSTR", "malformed formatted string: unterminated replacement field: expected `}`", line))
             return n
-        expr_text: str = body[open + 1:at]
+        expr_end: int = at
         if debug:
             at += 1
             while at < n and (body[at] == " " or body[at] == "\t"):
@@ -1128,10 +1139,14 @@ class Lexer:
                 at += 1
             spec = body[spec_start:at]
         if at >= n:
+            if not emit:
+                return -1
             tokens.append(Token("BADSTR", "malformed formatted string: unterminated replacement field: expected `}`", line))
             return n
         at += 1
-        stripped: str = strip_blanks(expr_text)
+        if not emit:
+            return at
+        stripped: str = strip_blanks(body[open + 1:expr_end])
         if stripped == "" and problem == "":
             problem = "empty expression in a replacement field"
         if debug and problem == "":
@@ -1150,6 +1165,25 @@ class Lexer:
             k += 1
         tokens.append(Token("FIELD_END", "", line))
         return at
+
+    def field_string_end(self, body: str, start: int, n: int) -> int:
+        """Skip a quoted literal in a replacement field, including escaped quotes."""
+        quote: str = body[start]
+        triple: bool = start + 2 < n and body[start + 1] == quote and body[start + 2] == quote
+        i: int = start + (3 if triple else 1)
+        while i < n:
+            ch: str = body[i]
+            if ch == quote:
+                if not triple:
+                    return i + 1
+                if i + 2 < n and body[i + 1] == quote and body[i + 2] == quote:
+                    return i + 3
+            elif ch == "\\":
+                i += 1
+            elif ch == "\n" and not triple:
+                return n
+            i += 1
+        return n
 
     def tokenize(self, source: str) -> list[Token]:
         keywords: list[str] = lexer_keywords()
@@ -1680,6 +1714,7 @@ N_PAT_SEQ: int = 4841
 N_STARRED: int = 4842
 N_SUSPEND: int = 4843  # a = suspended expression, or b = async statement
 N_GENERATOR: int = 4844  # element and comprehension clauses; lazy execution required
+N_DICT_SPREAD: int = 4845  # key placeholder for a **mapping entry of N_DICT
 
 def seqpat_star(ast: Ast, p: int) -> int:
     """The index of the star sub-pattern of the N_PAT_SEQ `p`, or -1."""
@@ -1777,6 +1812,8 @@ def kind_name(kind: int) -> str:
         return "List"
     if kind == N_DICT:
         return "Dict"
+    if kind == N_DICT_SPREAD:
+        return "DictSpread"
     if kind == N_PARAM:
         return "Param"
     if kind == N_TYPE:
@@ -3516,7 +3553,8 @@ class Parser:
             self.advance()
             keys: list[int] = []
             values: list[int] = []
-            if not self.at("RBRACE") and not self.at("EOF") and not self.at("COMMA"):
+            spread: bool = False
+            if not self.at("RBRACE") and not self.at("EOF") and not self.at("COMMA") and not self.at("DSTAR"):
                 first_key: int = self.parse_expr()
                 if not self.at("COLON"):
                     # `{x, ...}` or `{x for ...}`: a set (ONO-0440: N_SET, or a set comprehension).
@@ -3534,14 +3572,18 @@ class Parser:
                 if self.at("COMMA"):
                     self.list_comma()
                     continue
-                k: int = self.parse_expr()
-                keys.append(k)
-                self.need("COLON", ":")
+                if self.at("DSTAR"):
+                    spread = True
+                    keys.append(self.ast.add(N_DICT_SPREAD, "", -1, -1, -1, self.tok_line()))
+                    self.advance()
+                else:
+                    keys.append(self.parse_expr())
+                    self.need("COLON", ":")
                 v: int = self.parse_expr()
                 values.append(v)
                 self.list_sep("RBRACE", "}")  # ONO-0438
             self.need("RBRACE", "}")
-            return self.mk_lists(N_DICT, "", -1, -1, -1, keys, values)
+            return self.mk_lists(N_DICT, "spread" if spread else "", -1, -1, -1, keys, values)
 
         # Unknown: advance and return error node
         # ONO-0438: reported here; the end of a line is not consumed.
@@ -10545,8 +10587,20 @@ class TypeChecker:
             j: int = 0
             while j < ast.nodes[node].n1:
                 key_node: int = ast.kid1(node, j)
-                kt: int = self.expr(ast, key_node)
-                vt: int = self.expr(ast, ast.kid2(node, j))
+                value_node: int = ast.kid2(node, j)
+                kt: int = T_UNKNOWN
+                vt: int = T_UNKNOWN
+                if ast.nodes[key_node].kind == N_DICT_SPREAD:
+                    mt: int = self.expr(ast, value_node)
+                    if self.info.kind(mt) == TK_DICT:
+                        kt = self.info.elem(mt)
+                        vt = self.info.value(mt)
+                    elif mt != T_UNKNOWN:
+                        self.err(ast, value_node, "a dictionary spread needs a dict, found " + self.tn(mt))
+                    self.require_rt("collections")
+                else:
+                    kt = self.expr(ast, key_node)
+                    vt = self.expr(ast, value_node)
                 mk: int = self.info.unify(dk, kt)
                 mv: int = self.info.unify(dv, vt)
                 if mk < 0 or mv < 0:
@@ -10557,6 +10611,8 @@ class TypeChecker:
                 j += 1
             if not coll_key_ok(dk) and dk != T_UNKNOWN:
                 self.err(ast, node, "dict keys must be str, int or bool, found " + self.tn(dk))
+            if ast.nodes[node].text == "spread" and dv != T_INT and dv != T_UNKNOWN:
+                self.err(ast, node, "a dictionary spread currently needs int values so the copied entries have no reference ownership")
             return self.info.dict_of(dk, dv)
         if kind == N_SET:
             return self.set_display(ast, node)  # ONO-0440
@@ -17061,7 +17117,7 @@ class MirLowerer:
         k: int = ast.nodes[e].kind
         if k == N_IFEXP:
             return self.temp_str(ast, info, e) or self.temp_list(ast, info, e)
-        if k == N_ATTR:
+        if k == N_ATTR or k == N_FORMAT:
             return self.temp_str(ast, info, e)
         if k == N_LIST or k == N_DICT or k == N_DICTCOMP or k == N_SET:
             return True
@@ -17247,8 +17303,8 @@ class MirLowerer:
             conv: str = text[0:1]
             vt: int = info.node_type[value]
             if len(text) == 1:
-                # No spec: str(int) and repr(str) are new, a str is itself.
-                if vt == T_INT or (conv == "r" and vt == T_STR):
+                # Without a spec, numeric conversions produce their own text.
+                if vt == T_INT or vt == info.t_float or (conv == "r" and vt == T_STR):
                     return True
                 return conv != "r" and self.temp_str(ast, info, value)
             # With a spec: rt_str_fmt_int makes a new str; rt_str_fmt_str gives a new
@@ -20688,19 +20744,44 @@ class MirLowerer:
         res: str = self.coll_tmp("dict")
         key_var: str = self.coll_tmp("dict_key")
         key_t: int = info.elem(self.typed(ast, info, expr))
+        unwind: bool = info.exc_on and ast.nodes[expr].text == "spread"
         out.append("new_dict 0")
         out.append("store " + res)
+        if unwind:
+            self.exc_used = True
+            out.append("@arg_hold " + res + " destroy")
         j: int = 0
         while j < ast.nodes[expr].n1:
-            self.lower_expr(ast, info, ast.kid1(expr, j), out, imports)
+            key: int = ast.kid1(expr, j)
+            value: int = ast.kid2(expr, j)
+            j += 1
+            if ast.nodes[key].kind == N_DICT_SPREAD:
+                out.append("load " + res)
+                self.lower_expr(ast, info, value, out, imports)
+                source: str = ""
+                if self.m8_owned_expr(ast, info, value):
+                    source = self.temp_save(out)
+                out.append("iconst 1" if key_t == T_STR else "iconst 0")
+                out.append(self.rt_call("rt_coll_dict_update", 3))
+                out.append("pop")
+                drop: str = "release" if self.drops.counted_type(info.node_type[value]) else "destroy"
+                self.temp_free(source, drop, out)
+                continue
+            self.lower_expr(ast, info, key, out, imports)
             out.append("store " + key_var)
-            self.lower_expr(ast, info, ast.kid2(expr, j), out, imports)
-            self.m8_keep(ast, info, ast.kid2(expr, j), -1, out)  # MEM-M8
+            unwind_key: bool = unwind and self.owned_dict_key(ast, info, key)
+            if unwind_key:
+                out.append("@arg_hold " + key_var + " release")
+            self.lower_expr(ast, info, value, out, imports)
+            self.m8_keep(ast, info, value, -1, out)  # MEM-M8
             out.append("load " + res)
             out.append("load " + key_var)
             out.append(self.dict_op("dict_set", key_t))
-            self.release_dict_key(ast, info, ast.kid1(expr, j), key_var, out)
-            j += 1
+            if unwind_key:
+                out.append("@arg_drop")
+            self.release_dict_key(ast, info, key, key_var, out)
+        if unwind:
+            out.append("@arg_drop")
         out.append("load " + res)
 
     def lower_coll_compare(self, info: TypeInfo, op: str, lt: int, rt: int, out: list[str]) -> bool:

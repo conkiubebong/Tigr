@@ -196,6 +196,33 @@ def check_nested(compiler: Path, root: Path) -> None:
     assert bad.returncode != 0 and "module `fastapi.responses` not found" in bad.stdout + bad.stderr
 
 
+def check_dictionary_spread(compiler: Path, root: Path) -> None:
+    """Dictionary spreads apply updates in source order and preserve the sources."""
+    write(
+        root / "merge.tg",
+        "def source() -> dict[str, int]: return {'a': 1, 'b': 2}\n"
+        "base: dict[str, int] = source()\n"
+        "merged: dict[str, int] = {'a': 0, **base, **{'c': 3}, 'a': 42}\n"
+        "assert base['a'] == 1 and merged['b'] == 2 and merged['c'] == 3\n"
+        "print(merged['a'], len(merged))\n",
+    )
+    expect(run(root, compiler, "run", "--no-cache", "merge.tg"), "42 3")
+    write(root / "not_mapping.tg", "bad = {**123}\n")
+    bad = run(root, compiler, "run", "--no-cache", "not_mapping.tg")
+    assert bad.returncode != 0 and "a dictionary spread needs a dict" in bad.stdout + bad.stderr
+
+
+def check_format_field_quotes(compiler: Path, root: Path) -> None:
+    """Quotes in a replacement field belong to its expression."""
+    write(
+        root / "format_quotes.tg",
+        "item: dict[str, str] = {'name': 'DaoMai', \"it's\": 'ready'}\n"
+        "print(f'{item['name']} {{ok}} {item['it\\'s']}')\n"
+        'print(f"{item.get("name", "fallback")}")\n',
+    )
+    expect(run(root, compiler, "run", "--no-cache", "format_quotes.tg"), "DaoMai {ok} ready\nDaoMai")
+
+
 def check_diagnostics(compiler: Path, root: Path) -> None:
     """JSON Lines includes locations, actionable hints and errors from several modules."""
     write(root / "entry.tg", "import first\nimport second\n")
@@ -233,6 +260,8 @@ CHECKS = {
     "async": check_async,
     "generator": check_generator,
     "nested": check_nested,
+    "dictionary-spread": check_dictionary_spread,
+    "format-field-quotes": check_format_field_quotes,
     "diagnostics": check_diagnostics,
 }
 

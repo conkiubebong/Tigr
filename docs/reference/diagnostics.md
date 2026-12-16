@@ -8,6 +8,8 @@
 
 `daomai build --diagnostics json` selects the existing JSON build stream. Its compiler error records have the same fields.
 
+DaoMai accepts a quoted string with the same delimiter as the enclosing f-string inside a replacement field. A dictionary display such as `{**defaults, "limit": 30}` copies entries in source order. The mapping operands must be Tigr dictionaries with compatible key types and `int` values. Reports for other value types identify the dictionary spread at its source location.
+
 Every diagnostic code implemented by the bootstrap compiler, with an example that triggers it.
 Codes are stable and never reused. See the [bootstrap CLI contract](../development/bootstrap/specifications/cli-diagnostics.md) for historical diagnostic formats and exit codes.
 Each code has at least one negative test (unit and integration tests of the owning crate and the
