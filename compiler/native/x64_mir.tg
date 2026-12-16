@@ -115,6 +115,7 @@ XM_LOADX: int = 82      # d = [a + 8 * b + imm]
 XM_STOREX: int = 83     # [a + 8 * b + imm] = c; t = temporary
 XM_IDXFIX: int = 84     # d = a when a >= 0, else a + b
 XM_DEPTH_CHECK: int = 85 # trap if another logical frame would reach the depth limit
+XM_SCALE_ADD: int = 86  # d = a + b * (1 << imm), no overflow check
 # aux = 1 on XM_ADD / XM_SUB / XM_IMUL / XM_NEG / XM_SHL: no overflow test (proven by ssa_range.tg)
 # --- end ONO-0441 (opt) ---
 
@@ -488,6 +489,47 @@ def xm_sel_compare(m: XmFn, s: XmSel, f: SsaFn, i: int, op: int, d: int) -> int:
         cc = xm_cc_swapped(cc)
     return xm_ins(m, op, d, x, y, -1, cc)
 
+def xm_can_scale(f: SsaFn, s: XmSel, v: int, base: int) -> bool:
+    if f.op[v] != SSA_SHL or f.aux[v] != 1 or s.uses[v] != 1:
+        return False
+    if f.op[base] == SSA_CONST or f.op[base] == SSA_UNDEF:
+        return False
+    at: int = f.arg_at[v]
+    source: int = f.pool[at]
+    count: int = f.pool[at + 1]
+    return (f.op[source] != SSA_CONST and f.op[source] != SSA_UNDEF and f.op[count] == SSA_CONST
+            and f.imm[count] >= 1 and f.imm[count] <= 3)
+
+def xm_scaled_operand(f: SsaFn, s: XmSel, add: int) -> int:
+    """Pick one single-use shift from an addition that cannot overflow."""
+    at: int = f.arg_at[add]
+    left: int = f.pool[at]
+    right: int = f.pool[at + 1]
+    if xm_can_scale(f, s, right, left):
+        return right
+    if xm_can_scale(f, s, left, right):
+        return left
+    return -1
+
+def xm_sel_add(m: XmFn, s: XmSel, f: SsaFn, i: int) -> None:
+    at: int = f.arg_at[i]
+    left: int = f.pool[at]
+    right: int = f.pool[at + 1]
+    shift: int = -1
+    base: int = left
+    if s.fused[right] != 0 and f.op[right] == SSA_SHL:
+        shift = right
+    elif s.fused[left] != 0 and f.op[left] == SSA_SHL:
+        shift = left
+        base = right
+    if shift < 0:
+        xm_sel_binary(m, s, f, i, XM_ADD, True)
+        return
+    args: int = f.arg_at[shift]
+    index: int = xm_opnd(m, s, f, f.pool[args])
+    scale: int = f.imm[f.pool[args + 1]]
+    xm_ins(m, XM_SCALE_ADD, xm_vreg(m, s, i), xm_opnd(m, s, f, base), index, -1, scale)
+
 def xm_sel_binary(m: XmFn, s: XmSel, f: SsaFn, i: int, op: int, commutative: bool) -> None:
     x: int = xm_opnd(m, s, f, f.pool[f.arg_at[i]])
     y: int = xm_opnd(m, s, f, f.pool[f.arg_at[i] + 1])
@@ -640,7 +682,7 @@ def xm_sel_ins(m: XmFn, s: XmSel, f: SsaFn, i: int, bi: int, so_kind: list[int])
             xm_sel_compare(m, s, f, i, XM_SETCC, xm_vreg(m, s, i))
     elif op == SSA_ADD or op == SSA_WADD64:
         if s.fused[i] == 0:
-            xm_sel_binary(m, s, f, i, XM_ADD, True)
+            xm_sel_add(m, s, f, i)
     elif op == SSA_SUB:
         if s.fused[i] == 0:
             xm_sel_binary(m, s, f, i, XM_SUB, False)
@@ -666,6 +708,8 @@ def xm_sel_ins(m: XmFn, s: XmSel, f: SsaFn, i: int, bi: int, so_kind: list[int])
         # 2 = both operands range-proven safe for it already, skip that check (ONO-OPT-DIV32, ssa_range.tg)
         xm_hint(m, dx, X64_RAX)
     elif op == SSA_SHL or op == SSA_SHR:
+        if s.fused[i] != 0:
+            return
         hx: int = xm_opnd(m, s, f, f.pool[at])
         hy: int = xm_opnd(m, s, f, f.pool[at + 1])
         hd: int = xm_vreg(m, s, i)
@@ -815,6 +859,10 @@ def xm_select(m: XmFn, f: SsaFn, so_kind: list[int], depth_enter: int, depth_lea
                 index: int = f.pool[f.arg_at[access] + 1]
                 if s.uses[index] == 1 and xm_index_disp(f, index) != 0:
                     s.fused[index] = 1
+            elif f.op[access] == SSA_ADD and f.aux[access] == 1:
+                shift: int = xm_scaled_operand(f, s, access)
+                if shift >= 0:
+                    s.fused[shift] = 1
             access = f.nxt[access]
         bi += 1
 
@@ -932,6 +980,8 @@ def xm_op_name(op: int) -> str:
         return "stackop"
     if op == XM_MEM_ACCESS:
         return "mem_access"
+    if op == XM_SCALE_ADD:
+        return "scale_add"
     if op == XM_DEPTH:
         return "depth_update"
     if op == XM_WSHIFT:
@@ -1055,7 +1105,7 @@ def xm_dump(m: XmFn, allocated: bool) -> None:
                 text = text + ", " + xm_dump_opnd(m, m.c[i], allocated)
             if op == XM_MOVI or op == XM_LEASTR or op == XM_LEAFN or op == XM_GLOAD or op == XM_GSTORE or op == XM_LOAD or op == XM_STORE or op == XM_LOADB or op == XM_CALL or op == XM_INSTOF or (op >= XM_RLOAD and op <= XM_WSHIFT) or op == XM_FCMP or op == XM_FCALL or op == XM_DEPTH:
                 text = text + " [" + str(m.imm[i]) + "]"
-            elif (op == XM_LOADX or op == XM_STOREX) and m.imm[i] != 0:
+            elif (op == XM_LOADX or op == XM_STOREX or op == XM_SCALE_ADD) and m.imm[i] != 0:
                 text = text + " [" + str(m.imm[i]) + "]"
             if m.arg_n[i] > 0:
                 text = text + " ("
