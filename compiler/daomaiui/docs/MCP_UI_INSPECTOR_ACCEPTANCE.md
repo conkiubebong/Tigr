@@ -1,9 +1,9 @@
 # DaomaiUI MCP UI Inspector — test matrix and acceptance
 
 Status: recorder, native/Web app bridges, host MCP transport, DOM tree/style/
-input wiring, compile-time pruning, live click/type-text refresh and bounded
-Web stress are implemented and verified. Native screenshot capture, scenario
-recording and long-running native stress acceptance remain open
+input wiring, compile-time pruning, live click/type-text refresh, a native
+screenshot callback seam and bounded Web stress are implemented and verified.
+Renderer wiring of the callback, scenario recording and long-running native stress remain open
 (2026-12-17).
 
 This note defines the testable boundary for the `DaomaiUI` UI Inspector and
@@ -35,8 +35,10 @@ immediate-mode contract and the headless-first test style described in
 - `dui_inspect.tg`, automatic `Ui.interact` recording, the debug schema,
   compile-time feature pruning, host-side MCP dispatcher, native and Web
   app-side bridges, DOM materialization/input forwarding and configurable
-  selection overlay now exist. Native screenshot capture, scenario recording
-  and long-running native stress/resource acceptance remain open.
+  selection overlay now exist. The native bridge now exposes
+  `set_screenshot_handler`; Win32/other renderers can attach capture without
+  coupling the protocol to a platform. Renderer wiring, scenario recording and
+  long-running native stress/resource acceptance remain open.
 
 The current executable evidence is `test_dui_inspect.tg`,
 `test_dui_ui_inspect.tg`, `test_dui_debug_bridge.tg`,

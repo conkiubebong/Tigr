@@ -113,6 +113,13 @@
 > <web-output>/app.wasm`; it additionally verifies multi-node inspection and
 > `type_text` followed by a refreshed semantic tree.
 
+> Native screenshot capture is a backend callback rather than a Win32 import in
+> the bridge: call `bridge.set_screenshot_handler(handler)` where `handler`
+> returns the bounded JSON result for `ui.screenshot` (for example, a PPM
+> artifact path plus width/height). The bridge returns a typed unsupported
+> error until a renderer/window attaches that callback, so headless apps never
+> pretend that a screenshot exists.
+
 > ```powershell
 > $env:TIGR_PATH = "<this directory>"
 > daomai run test_dui_inspect.tg
