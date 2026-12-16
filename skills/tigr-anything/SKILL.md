@@ -189,3 +189,12 @@ files changed:
 
 Agents may work in parallel only when their views, manifests, and files are independent. Keep one owner for shared UI primitives and merge the manifests before the final production verification.
 
+## Branch and worktree cleanup
+
+After a task is verified and merged, remove the temporary branch and worktree
+created for that task so completed work does not accumulate as repository
+debris. Before deleting anything, verify that the branch is merged into the
+intended base and that its worktree is clean. Preserve any branch or worktree
+with uncommitted changes, unresolved review findings, or a required follow-up;
+report those explicitly instead of forcing deletion.
+
