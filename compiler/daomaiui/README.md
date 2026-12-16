@@ -58,6 +58,12 @@
 > shared draw-list renderer remains canvas-backed and does not silently replace
 > it with a parallel DOM tree.
 
+> `dui_web_render_dom(frame)` is the opt-in semantic-tree bridge. It materializes
+> the current `DuiInspectFrame` into stable `data-tigr-node` elements with
+> parentage, bounds, text, ARIA labels and computed style. It is suitable for
+> accessibility/automation experiments; canvas remains the default visual
+> renderer until widget-by-widget DOM parity is verified.
+
 > **Web inspector transport.** `dui_web_debug.tg` provides the same
 > `ui.inspect_tree`, `ui.pick`, `ui.inspect_node`, input, highlight and bounded
 > stress JSON-line contract over the existing WASM WebSocket ABI. It is still

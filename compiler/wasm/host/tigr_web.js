@@ -292,10 +292,26 @@
       dom_create: function (tagPtr, tagLen, idPtr, idLen, parentPtr, parentLen) {
         var doc = env.document;
         if (!doc) return;
-        var el = doc.createElement(text(tagPtr, tagLen));
-        el.id = text(idPtr, idLen);
+        var id = text(idPtr, idLen);
+        var el = doc.getElementById(id);
+        if (el) return;
+        el = doc.createElement(text(tagPtr, tagLen));
+        el.id = id;
         var parent = parentLen > 0 ? doc.getElementById(text(parentPtr, parentLen)) : doc.body;
         (parent || doc.body).appendChild(el);
+      },
+      dom_clear: function (idPtr, idLen) {
+        var doc = env.document;
+        if (!doc) return;
+        var el = doc.getElementById(text(idPtr, idLen));
+        if (!el) return;
+        while (el.firstChild) el.removeChild(el.firstChild);
+      },
+      dom_set_attr: function (idPtr, idLen, namePtr, nameLen, ptr, len) {
+        var doc = env.document;
+        if (!doc) return;
+        var el = doc.getElementById(text(idPtr, idLen));
+        if (el) el.setAttribute(text(namePtr, nameLen), text(ptr, len));
       },
     };
     // Browser input is wired by the page script through host.input(...).

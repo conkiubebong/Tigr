@@ -51,6 +51,9 @@ The web host's `web_dom_set_style` / `dui_web_apply_style` bridge may be used
 for DOM-backed controls and applies the same CSS declarations as the shared
 style tokens. The current portable draw-list path is canvas-backed; do not
 claim full DOM widget parity until the semantic tree is emitted and tested.
+For an opt-in semantic tree, call `dui_web_render_dom(ui.inspect)` in a
+`ui-debug` build and verify `data-tigr-node`, parentage, ARIA labels, bounds and
+computed style in the browser/host DOM before using DOM selectors for parity.
 
 For every major view, run the same scenario on both targets and compare:
 
