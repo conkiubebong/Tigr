@@ -15,6 +15,7 @@ $cases = @(
     @{ name = 'sys-exit'; code = 7; tail = 'sys.exit(7)' },
     @{ name = 'uncaught-global'; code = 1; message = 'exit probe 42'; tail = 'raise saved' },
     @{ name = 'uncaught-literal'; code = 1; message = 'literal exit probe'; tail = 'raise ValueError("literal exit probe")' },
+    @{ name = 'uncaught-dynamic'; code = 1; message = 'dynamic exit probe 42'; tail = 'raise ValueError("dynamic exit probe " + str(42))' },
     @{ name = 'propagated-literal'; code = 1; message = 'literal exit probe'; tail = @'
 def fail() -> None:
     raise ValueError("literal exit probe")
@@ -23,6 +24,16 @@ try:
     fail()
 except TypeError:
     print("unexpected handler")
+'@ },
+    @{ name = 'propagated-dynamic'; code = 1; message = 'dynamic exit probe 42'; tail = @'
+def fail_dynamic() -> None:
+    message: str = "dynamic exit probe " + str(42)
+    raise ValueError(message)
+
+try:
+    fail_dynamic()
+except ValueError:
+    raise
 '@ },
     @{ name = 'caught-nested'; code = 0; tail = @'
 class LoopStorage:

@@ -1539,21 +1539,24 @@ for `i64` / `isize`, `u64` for `usize`) in `call_c` / `call_c_indirect` RET and 
 and result lists of `callback_c`; the back ends already had them (`win_ffi_extend`).
 
 A `list[u8]` `list[i8]` `list[u16]` `list[i16]` `list[u32]` `list[i32]` argument is not
-`c_list_addr` (its slots are 8 bytes, C wants the elements packed). It is lowered with two calls
-of `rt/ffipack.tg`, which receive the list word where they declare an `int` (the list header):
+`c_list_addr` (its slots are 8 bytes, C wants the elements packed). The packing routines
+receive the list header as an `int`. The address-keyed cache in `rt/ffipack_cache.tg` uses
+the common copy routines in `rt/ffipack.tg`:
 
 ```
-GetEnvironmentVariableW(name, buf, n)
+copy_narrow_buffer(name, buf, n)
     <name> store L1  load L1 list_len store N1  load L1 iconst 2 call rt_ffipack_pack 2  store B1  load B1
     <buf>  store L2  load L2 list_len store N2  load L2 iconst 2 call rt_ffipack_pack 2  store B2  load B2
-    <n>    call_c GetEnvironmentVariableW 3 u32
+    <n>    call_c copy_narrow_buffer 3 u32
     load L1 load B1 load N1 iconst 2 iconst 0 call rt_ffipack_unpack 5 pop
     load L2 load B2 load N2 iconst 2 iconst 0 call rt_ffipack_unpack 5 pop
 ```
 
 The last `iconst` is 1 for a signed element type. `rt_ffipack_pack` gives 0 for an empty list.
-Each list keeps one packed block for the rest of the program (a table keyed by the header
-address), so the address C was given stays valid after the call until the list grows.
+The packed address stays valid until the list grows. Windows uses `rt_ffipack_win_pack` and
+`rt_ffipack_win_unpack` with the packed address and capacity in the list header. It frees the
+block with the list and copies results back only if a nested call has kept the same buffer.
+The other targets keep the address-keyed cache for the duration of the process.
 `s.encode_utf8z()` / `s.encode_utf16z()` are `call rt_utf_encode8z 1` / `call rt_utf_encode16z 1`;
 `buf.decode_utf8([limit])` / `buf.decode_utf16([limit])` are `call rt_utf_decode8 2` /
 `call rt_utf_decode16 2` with `iconst -1` when no limit is given (`rt/utf.tg`).
