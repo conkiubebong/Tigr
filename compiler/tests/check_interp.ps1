@@ -67,17 +67,17 @@ foreach ($p in $modulePaths) { $pathArgs += @("--path", (Quote-Arg $p)) }
 
 # 2. The same program list as check_native_win.ps1.
 $names = Get-ProgramNames $testsDir $Only
-# --- ONO-0422: programs that call C. An interpreter written in Tigr cannot call C until it is
-# itself built with the foreign function interface, so `tigrc run` stops at their first FFI
-# instruction ("unsupported instruction extern_c ..." / "call_c ..." / "call mem.alloc 1") and
-# they are not part of this check.
+# The packed UTF-8 and UTF-16 fixture exercises the VM's Windows FFI adapters.
+# Keep the remaining FFI cases outside this parity gate until verified individually.
 # ONO-0459: the stdmods programs that reach the operating system through rt/time.tg, rt/fs.tg or the clock seed of rt/random.tg.
 $stdmodsC = @("win_test_stdmods_fs", "win_test_stdmods_fs_trap_list", "win_test_stdmods_fs_trap_remove", "win_test_stdmods_import", "win_test_stdmods_time", "win_test_stdmods_random_unseeded", "win_test_stdmods_net")
 $stdmodsC += @("win_test_floatgaps_mem")  # ONO-0489: mem.alloc / mem.read_f32 ...
 $stdmodsC += @("win_test_tigr_db_readonly")  # TDB-2: tigr_db_os.tg's positioned file I/O is @extern (kernel32)
-$ffiOnly = @($names | Where-Object { $_ -like "win_test_ffi_*" -or $stdmodsC -contains $_ })
+$ffiOnly = @($names | Where-Object {
+    ($_ -like "win_test_ffi_*" -and $_ -ne "win_test_ffi_u8u16") -or $stdmodsC -contains $_
+})
 $names = @($names | Where-Object { $ffiOnly -notcontains $_ })
-foreach ($s in $ffiOnly) { Write-Host "SKIP      $s  (calls C: @extern / @callback / mem are not interpreted yet)" }
+foreach ($s in $ffiOnly) { Write-Host "SKIP      $s  (outside the interpreter FFI parity gate)" }
 # --- ONO-0416: floats. A program that calls math.sin / cos / exp / log has the instruction `fcall`
 # (a function of the C run-time library), which the interpreter does not have: `tigrc run` refuses
 # it ("unsupported instruction fcall ..."), and it is not part of this check. (ONO-0429: the rt
