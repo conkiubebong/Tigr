@@ -1,6 +1,7 @@
 # The WebAssembly target of DaoMai (`wasm32`)
 
-`daomai build app.tg --target wasm32 -o app.wasm` turns a Tigr program into a WebAssembly
+`daomai build app.tg --target wasm32 -o app.wasm` (or the shorter
+`daomai build app.tg --web -o app.wasm`) turns a Tigr program into a WebAssembly
 module that runs in a browser page or under Node.js. It is a normal target of the compiler:
 it is listed by `daomai target list`, it uses the same module search (`--path`, the project
 `modules/` folders, installed modules) as the other targets, and `daomai run` is unchanged.
