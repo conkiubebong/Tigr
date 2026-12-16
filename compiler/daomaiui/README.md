@@ -40,6 +40,18 @@
 > scene to WASM, execute it in Node, and optionally execute it in headless
 > Chrome.
 
+> **Portable style tokens.** `UiStyle.apply` is the shared CSS-like style entry
+> point for native and web. For example:
+>
+> ```tg
+> ui.style.apply(color="#fff", background="#123456", radius=8,
+>                border="#0f0", border_width=2)
+> ```
+>
+> Colors accept `#rgb`, `#rgba`, `#rrggbb` and `#rrggbbaa`; dimensions are
+> points and omitted values remain unchanged. Existing `ui.style.<token>`
+> fields remain available for compatibility.
+
 > **Web inspector transport.** `dui_web_debug.tg` provides the same
 > `ui.inspect_tree`, `ui.pick`, `ui.inspect_node`, input, highlight and bounded
 > stress JSON-line contract over the existing WASM WebSocket ABI. It is still

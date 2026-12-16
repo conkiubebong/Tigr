@@ -56,10 +56,11 @@ For every major view, run the same scenario on both targets and compare:
   resize, popup, modal, theme, and DPI changes;
 - native screenshots against browser screenshots at the same logical viewport.
 
-Verify that a style call such as `ui.style(color="#fff", radius=8)` has a
+Verify that a style call such as `ui.style.apply(color="#fff", radius=8)` has a
 defined mapping in every supported backend. Native may apply it to a drawing
 primitive while web emits an equivalent CSS rule; backend differences must be
-documented in the component manifest.
+documented in the component manifest. `ui.style.<token>` remains supported for
+existing ports.
 
 The MCP inspector contract is shared across targets. Native adapters may report
 native handles and web adapters may report DOM selectors/handles, but
