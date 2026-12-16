@@ -6,7 +6,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 
-const [runner, wasm] = process.argv.slice(2);
+const [runner, wasm, token = "web-live-token", firstLabel = "Web live", secondLabel = "Web secondary"] = process.argv.slice(2);
 if (!runner || !wasm) { console.error("usage: web_debug_bridge_check.mjs run_node.mjs app.wasm"); process.exit(2); }
 
 let phase = 0;
@@ -25,14 +25,14 @@ function send(text) { if (client) client.write(frame(text)); }
 function handle(text) {
   console.error("server <-", JSON.stringify(text));
   if (phase === 0) {
-    if (text !== "DAOMAIUI-DEBUG/1 web-live-token\n") failed = "handshake mismatch: " + JSON.stringify(text);
+    if (text !== "DAOMAIUI-DEBUG/1 " + token + "\n") failed = "handshake mismatch: " + JSON.stringify(text);
     else { phase = 1; send("OK"); send("{\"tool\":\"ui.inspect_tree\",\"arguments\":{}}\n"); }
     return;
   }
   let value;
   try { value = JSON.parse(text); } catch (e) { failed = "invalid JSON response: " + text; return; }
   if (phase === 1) {
-    if (value.ok !== true || !JSON.stringify(value).includes("Web live") || !JSON.stringify(value).includes("Web secondary")) failed = "inspect response mismatch";
+    if (value.ok !== true || !JSON.stringify(value).includes(firstLabel) || !JSON.stringify(value).includes(secondLabel)) failed = "inspect response mismatch";
     else { phase = 2; setTimeout(() => send("{\"tool\":\"ui.click\",\"arguments\":{\"x\":20,\"y\":20}}\n"), 10); }
   } else if (phase === 2) {
     if (value.ok !== true || value.tool !== "ui.click" || value.result?.applied !== true) failed = "click response mismatch";

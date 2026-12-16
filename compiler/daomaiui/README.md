@@ -113,6 +113,13 @@
 > <web-output>/app.wasm`; it additionally verifies multi-node inspection and
 > `type_text` followed by a refreshed semantic tree.
 
+> A complete standalone project is in
+> [`examples/web_mcp_project`](examples/web_mcp_project): `app.tg` builds the
+> shared UI plus Web canvas/MCP bridge, `test.tg` checks the pure Tigr contract,
+> and its README gives the build and live transport commands. The live harness
+> accepts optional token and label arguments so the project can use its own
+> identity without duplicating the WebSocket test implementation.
+
 > Native screenshot capture is a backend callback rather than a Win32 import in
 > the bridge: call `bridge.set_screenshot_handler(handler)` where `handler`
 > returns the bounded JSON result for `ui.screenshot` (for example, a PPM
