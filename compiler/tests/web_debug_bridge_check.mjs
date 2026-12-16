@@ -39,13 +39,19 @@ function handle(text) {
     else { phase = 3; setTimeout(() => send("{\"tool\":\"ui.inspect_tree\",\"arguments\":{}}\n"), 10); }
   } else if (phase === 3) {
     if (value.ok !== true || value.tool !== "ui.inspect_tree" || !JSON.stringify(value).includes('"clicked":true')) failed = "post-click frame mismatch";
-    else { phase = 4; setTimeout(() => send("{\"tool\":\"ui.stress\",\"arguments\":{\"x\":20,\"y\":20,\"repeat\":10000}}\n"), 10); }
+    else { phase = 4; setTimeout(() => send("{\"tool\":\"ui.type_text\",\"arguments\":{\"text\":\"Xin chao MCP\"}}\n"), 10); }
   } else if (phase === 4) {
-    if (value.ok !== true || value.tool !== "ui.stress" || value.result?.applied !== true || value.result?.repeat !== 10000) failed = "stress response mismatch";
-    else { phase = 5; setTimeout(() => send("{\"tool\":\"ui.stress\",\"arguments\":{\"x\":20,\"y\":20,\"repeat\":10001}}\n"), 10); }
+    if (value.ok !== true || value.tool !== "ui.type_text" || value.result?.applied !== true) failed = "type_text response mismatch";
+    else { phase = 5; setTimeout(() => send("{\"tool\":\"ui.inspect_tree\",\"arguments\":{}}\n"), 10); }
   } else if (phase === 5) {
+    if (value.ok !== true || value.tool !== "ui.inspect_tree" || !JSON.stringify(value).includes("Xin chao MCP")) failed = "type_text frame mismatch";
+    else { phase = 6; setTimeout(() => send("{\"tool\":\"ui.stress\",\"arguments\":{\"x\":20,\"y\":20,\"repeat\":10000}}\n"), 10); }
+  } else if (phase === 6) {
+    if (value.ok !== true || value.tool !== "ui.stress" || value.result?.applied !== true || value.result?.repeat !== 10000) failed = "stress response mismatch";
+    else { phase = 7; setTimeout(() => send("{\"tool\":\"ui.stress\",\"arguments\":{\"x\":20,\"y\":20,\"repeat\":10001}}\n"), 10); }
+  } else if (phase === 7) {
     if (value.ok !== false || value.tool !== "ui.stress" || !value.error || value.error.code !== 2) failed = "stress limit response mismatch";
-    else { phase = 6; if (client) { client.write(Buffer.from([0x88, 0])); client.end(); } }
+    else { phase = 8; if (client) { client.write(Buffer.from([0x88, 0])); client.end(); } }
   }
 }
 
@@ -88,7 +94,7 @@ const code = await new Promise((resolve) => {
   child.on("close", (value) => { clearTimeout(timer); resolve(value); });
 });
 server.close();
-if (code !== 0 || failed || phase !== 6) {
+if (code !== 0 || failed || phase !== 8) {
   console.error("WEB DEBUG BRIDGE FAIL", failed || ("phase=" + phase + " exit=" + code), "stdout=" + stdout, "stderr=" + stderr);
   process.exit(1);
 }
