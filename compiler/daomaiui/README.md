@@ -120,6 +120,11 @@
 > error until a renderer/window attaches that callback, so headless apps never
 > pretend that a screenshot exists.
 
+> The native Win32 adapter supplies that callback directly:
+> `win.set_screenshot_path("out/ui.ppm")` followed by
+> `bridge.set_screenshot_handler(win.screenshot_result)`. The window owns the
+> `capture()`/PPM readback and returns the artifact path and dimensions to MCP.
+
 > Separate Web MCP pointer commands are also covered by
 > `node compiler/tests/web_pointer_split_check.mjs ...`: the bridge completes
 > `pointer_down` and `pointer_up` on separate host turns so a WASM callback
