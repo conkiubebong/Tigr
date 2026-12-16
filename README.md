@@ -5,7 +5,7 @@
 
 A statically typed language with Python-like syntax, ownership and native machine code. The compiler is written in Tigr. The command is `daomai`.
 
-[Download](https://github.com/conkiubebong/Tigr/releases) · [Quick start](#quick-start) · [Commands](#commands) · [Modules](#modules) · [Source layout](#source-layout) · [Skills](#skills)
+[Download](https://github.com/conkiubebong/Tigr/releases) · [Quick start](#quick-start) · [Commands](#commands) · [Modules](#modules) · [DaomaiUI Inspector](#daomaiui-inspector) · [Skills](#skills)
 </div>
 
 ## Install
@@ -113,6 +113,35 @@ daomai build app.tg -o app
 ```
 
 See the [module guide](docs/modules.md) for manual installation, private releases and library layout.
+
+## DaomaiUI Inspector
+
+DaomaiUI includes a debug-only frame inspection foundation for AI-assisted UI
+porting and stress testing. A debug adapter can record semantic nodes from an
+immediate-mode frame, including stable IDs, parent scopes, bounds, interaction
+state, style tokens, layers and hit-test metadata. The adapter contract covers
+tree inspection, picking, highlighting, screenshots, event replay and bounded
+stress scenarios through the host-side MCP dispatcher.
+
+The inspection code is opt-in at compile time. For a standalone source file,
+pass the feature directly; a manifest is only needed for package selection:
+
+```sh
+daomai build app.tg --features ui-debug --path compiler --path compiler/daomaiui -o app-debug
+daomai build app.tg --path compiler --path compiler/daomaiui -o app
+```
+
+The second command has debug disabled by default. Manifest projects can use the
+equivalent `--manifest-path tigr.toml --features ui-debug` form.
+
+Applications can use `from daomaiui import Ui`; the same facade exposes the debug bridge and
+overlay only under `#if feature("ui-debug")`. See the [DaomaiUI inspector acceptance matrix](compiler/daomaiui/docs/MCP_UI_INSPECTOR_ACCEPTANCE.md),
+the [debug adapter design](docs/development/design/daomaiui-mcp-debug-adapter-2026-12-16.md),
+and the [`tigr-anything` UI porting skill](skills/tigr-anything/SKILL.md) for the
+current workflow. The host-side dispatcher and app-side authenticated bridge
+share a bounded JSON-lines contract; native screenshot capture and long-running
+stress acceptance remain platform-specific follow-up work. The in-tree recorder,
+bridge and overlay are intentionally safe to include only in debug builds.
 
 ## Native targets
 

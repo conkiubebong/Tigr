@@ -1,7 +1,7 @@
 # Command-line driver for the DaoMai toolchain.
 
 import fs
-from pipeline_v2 import Compilation, compile_front, int_to_str
+from pipeline_v2 import Compilation, compile_front, int_to_str, pipeline_set_features
 from installed_modules import installed_module_roots
 from install_module import install_module_main, install_module_usage
 from module_info import module_info_main
@@ -38,7 +38,7 @@ from build_worker import BuildWorker, worker_pack, worker_unpack
 from __rt_host_environment import host_stdout_accepts_ansi
 
 def tigrc_usage() -> None:
-    print("usage: daomai build [entry.tg | --manifest-path FILE] [--package NAME] [--debug|--release|--profile NAME]")
+    print("usage: daomai build [entry.tg | --manifest-path FILE] [--features NAMES] [--package NAME] [--debug|--release|--profile NAME]")
     print("                    [--bin NAME | --example NAME | --test NAME | --bench NAME | --lib[=NAME] | --all-targets]")
     print("                    [--workspace [--exclude NAME]...] [--jobs N] [--keep-going]")
     print("                    [--features NAMES] [--all-features] [--no-default-features]")
@@ -51,7 +51,7 @@ def tigrc_usage() -> None:
     print("       daomai target list")
     print("       daomai build <input.tg> -o <output.exe> [--path <dir>]... [--emit-mir <file>] [--emit-drops <file>] [--own-notes] [--own-diff] [--strict] [--explain-shared] [--rt-report] [--backend=ssa|stack] [--backend-stats] [--target=windows|linux] [--mem-stats] [--mem-stats-table] [--mem-debug] [--no-cache]")
     print("       daomai run [--strict] [--explain-shared] [--native] [--path <dir>]... [--mem-stats] [--mem-stats-table] [--no-cache] <input.tg> [--] [arguments...]")
-    print("       daomai run [--manifest-path FILE] [--package NAME] [--bin NAME | --example NAME] [-- arguments]")
+    print("       daomai run [entry.tg | --manifest-path FILE] [--features NAMES] [--package NAME] [--bin NAME | --example NAME] [-- arguments]")
     print("                    [--features NAMES] [--all-features] [--no-default-features]")
     print("                    [--locked] [--offline] [--frozen]")
     print("                    [--config FILE|KEY=VALUE]...")
@@ -380,6 +380,15 @@ class ProjectOptions:
         """Return whether the command requests a manifest, package or named product."""
         return self.manifest_path != "" or self.package_name != "" or self.product_name != "" or self.product_kind != "bin" or self.workspace or len(self.excludes) > 0 or self.features.selected() or self.locked or self.offline
 
+    def conflicts_with_source(self) -> bool:
+        """Feature names are valid compile-time switches for source mode.
+
+        A manifest is still required for package/product selection, but a
+        standalone `app.tg --features ui-debug` build must not need one just
+        to select a guarded debug module.
+        """
+        return self.manifest_path != "" or self.package_name != "" or self.product_name != "" or self.product_kind != "bin" or self.workspace or len(self.excludes) > 0 or self.features.all or self.locked or self.offline
+
 
 def tigrc_run_project_args(args: list[str], project: ProjectOptions, native_linux: bool) -> list[str]:
     """Resolve project-mode run into the existing source-mode VM command."""
@@ -391,7 +400,7 @@ def tigrc_run_project_args(args: list[str], project: ProjectOptions, native_linu
         if arg == "--":
             break
         if arg != "" and arg[0] != "-":
-            if project.selected():
+            if project.conflicts_with_source():
                 project.problem = "project selection cannot be combined with a source file; use -- before application arguments"
             tigrc_run_config_args(out, config)
             while i < len(args):
@@ -581,6 +590,10 @@ def tigrc_main(args: list[str], host: int) -> int:
         run_args = tigrc_strict_run(prepared)
         if len(run_args) == 0:
             return 1
+        # Manifest features also govern source preprocessing for the VM path.
+        # Native builds set this in compile_driver; `daomai run` reaches the
+        # interpreter directly and must establish the same feature set here.
+        pipeline_set_features(run_project.features.names)
     # --- ONO-0467: --mem-stats counts in the image: `tigrc run --native` only (the interpreter: step M3) ---
     if len(run_args) > 2 and run_args[2] != "--native" and tigrc_run_has_mem_stats(run_args):
         print("daomai run: --mem-stats needs --native (counters in the interpreter are step M3 of MEMORY.md)")
@@ -779,7 +792,7 @@ def tigrc_main(args: list[str], host: int) -> int:
         else:
             source_path = arg
             i += 1
-    if build_command and source_path != "" and build_project.selected():
+    if build_command and source_path != "" and build_project.conflicts_with_source():
         return reporting.fail("daomai build: project selection cannot be combined with a source file", 2)
     optimize: bool = True
     if build_command:
@@ -909,6 +922,9 @@ def tigrc_main(args: list[str], host: int) -> int:
     invocation.quiet = quiet
     invocation.incremental = incremental
     invocation.no_cache = no_cache
+    for feature in build_project.features.names:
+        if feature not in invocation.features:
+            invocation.features.append(feature)
     if jobs > 1 and len(sources) > 1:
         return tigrc_build_parallel(plan, outputs, paths, ssa_args, target, selected_target.name, profile,
                                     invocation, reporting, jobs, build_project.keep_going)
@@ -960,8 +976,9 @@ def tigrc_worker_packet(source: str, output: str, paths: list[str], ssa_args: li
     flags += "t" if reporting.timings else ""
     flags += "c" if invocation.incremental else ""
     flags += "k" if invocation.no_cache else ""
-    fields: list[str] = ["tigr-worker-2", source, output, target, target_name, profile, reporting.format,
-                         reporting.color, flags, worker_pack(paths), worker_pack(ssa_args), invocation.compiler_digest]
+    fields: list[str] = ["tigr-worker-3", source, output, target, target_name, profile, reporting.format,
+                         reporting.color, flags, worker_pack(paths), worker_pack(ssa_args),
+                         worker_pack(invocation.features), invocation.compiler_digest]
     return worker_pack(fields)
 
 
@@ -971,11 +988,12 @@ def tigrc_worker_main(request: str) -> int:
         print("tigr worker: request file is missing")
         return 2
     fields: list[str] = worker_unpack(fs.read_text(request))
-    if len(fields) != 12 or fields[0] != "tigr-worker-2":
+    if len(fields) != 13 or fields[0] != "tigr-worker-3":
         print("tigr worker: invalid request")
         return 2
     paths: list[str] = worker_unpack(fields[9])
     ssa_args: list[str] = worker_unpack(fields[10])
+    invocation_features: list[str] = worker_unpack(fields[11])
     flags: str = fields[8]
     invocation = BuildInvocation()
     invocation.mem_stats = "m" in flags
@@ -990,7 +1008,8 @@ def tigrc_worker_main(request: str) -> int:
     invocation.quiet = "q" in flags
     invocation.library = "l" in flags
     invocation.incremental = "c" in flags
-    invocation.compiler_digest = fields[11]
+    invocation.features = invocation_features
+    invocation.compiler_digest = fields[12]
     invocation.no_cache = "k" in flags
     reporting = BuildReporting()
     reporting.format = fields[6]
