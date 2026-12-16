@@ -20,7 +20,7 @@
   "use strict";
 
   // Event kinds delivered to tigr_event (README_WASM.md).
-  var EV = { TIMER: 1, WS_OPEN: 2, WS_MESSAGE: 3, WS_CLOSE: 4, WS_ERROR: 5, FETCH: 6, KEY: 7, POINTER: 8, FRAME: 9 };
+  var EV = { TIMER: 1, WS_OPEN: 2, WS_MESSAGE: 3, WS_CLOSE: 4, WS_ERROR: 5, KEY: 7, POINTER: 8, FRAME: 9, TEXT: 10 };
 
   function TigrExit(code) { this.code = code; }
 
@@ -52,6 +52,11 @@
     var timers = new Map();
     var sockets = new Map();
     var inbox = new Map(); // id -> queue of Uint8Array (ws messages) / response bodies
+    var domTextInbox = new Map();
+    var domBound = new Set();
+    var domInputIds = new Map();
+    var domInputNames = new Map();
+    var nextDomInputId = 1;
     var canvas = null;
     var ctx = null;
     var canvasClipBaseline = false;
@@ -94,6 +99,7 @@
     // Enter the module at tigr_event; an exit or a trap ends the program.
     function dispatch(kind, a, b, c) {
       if (ended || !exports || !exports.tigr_event) return;
+      if (options.domStyleTrace) console.error("dispatch " + kind + " " + a + " " + b);
       try {
         exports.tigr_event(kind | 0, a | 0, b | 0, c | 0);
       } catch (e) { failure(e); return; }
@@ -312,6 +318,37 @@
         if (!doc) return;
         var el = doc.getElementById(text(idPtr, idLen));
         if (el) el.setAttribute(text(namePtr, nameLen), text(ptr, len));
+      },
+      dom_bind_input: function (idPtr, idLen) {
+        var doc = env.document;
+        if (!doc) return 0;
+        var id = text(idPtr, idLen);
+        var el = doc.getElementById(id);
+        if (!el) return 0;
+        if (domInputIds.has(id)) return domInputIds.get(id);
+        var inputId = nextDomInputId++;
+        domInputIds.set(id, inputId);
+        domInputNames.set(inputId, id);
+        domBound.add(id);
+        var pointer = function (e) {
+          var r = el.getBoundingClientRect();
+          dispatch(EV.POINTER, Math.round(e.clientX - r.left), Math.round(e.clientY - r.top), e.buttons | 0);
+        };
+        ["pointermove", "pointerdown", "pointerup"].forEach(function (name) { el.addEventListener(name, pointer); });
+        el.addEventListener("input", function (e) {
+          var value = e && e.target && typeof e.target.value === "string" ? e.target.value : "";
+          var raw = encoder.encode(value);
+          domTextInbox.set(inputId, raw);
+          dispatch(EV.TEXT, inputId, raw.length, 0);
+        });
+        return inputId;
+      },
+      dom_text_take: function (inputId, dst) {
+        var raw = domTextInbox.get(inputId);
+        if (!raw) return -1;
+        bytes(dst, raw.length).set(raw);
+        domTextInbox.delete(inputId);
+        return raw.length;
       },
     };
     // Browser input is wired by the page script through host.input(...).

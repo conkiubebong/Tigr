@@ -54,6 +54,9 @@ claim full DOM widget parity until the semantic tree is emitted and tested.
 For an opt-in semantic tree, call `dui_web_render_dom(ui.inspect)` in a
 `ui-debug` build and verify `data-tigr-node`, parentage, ARIA labels, bounds and
 computed style in the browser/host DOM before using DOM selectors for parity.
+Bind DOM interaction with `dui_web_bind_dom_input(root_id)` and compare the
+resulting `web_on_pointer` / `web_on_text` event trace against native input
+replay before claiming click or text-input parity.
 
 For every major view, run the same scenario on both targets and compare:
 

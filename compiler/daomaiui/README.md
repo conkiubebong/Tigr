@@ -64,6 +64,11 @@
 > accessibility/automation experiments; canvas remains the default visual
 > renderer until widget-by-widget DOM parity is verified.
 
+> `dui_web_bind_dom_input(root_id)` binds pointer down/move/up and committed
+> text from a DOM element to the shared `web_on_pointer` / `web_on_text`
+> callbacks. An application can feed those callbacks into `UiInput` while the
+> MCP bridge continues to use the same semantic node IDs.
+
 > **Web inspector transport.** `dui_web_debug.tg` provides the same
 > `ui.inspect_tree`, `ui.pick`, `ui.inspect_node`, input, highlight and bounded
 > stress JSON-line contract over the existing WASM WebSocket ABI. It is still
