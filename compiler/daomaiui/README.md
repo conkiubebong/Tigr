@@ -35,6 +35,11 @@
 > `compiler/daomaiui/test_dui_web.tg`. Native-only painter commands remain
 > explicit capability gaps until their browser ABI is defined.
 
+> The shared-core browser parity fixture is `test_dui_web_scene.tg`; run
+> `compiler/tests/check_daomaiui_web_scene.ps1` to build the same `Ui` button
+> scene to WASM, execute it in Node, and optionally execute it in headless
+> Chrome.
+
 > **Public facade.** Applications can import the core through `daomaiui` and get the debug
 > surface automatically in a debug build:
 >
