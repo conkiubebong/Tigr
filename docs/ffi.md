@@ -363,6 +363,9 @@ backends support scalar integer and floating-point reads and writes at byte
 addresses, including unaligned addresses. A null address traps. ARMv7 also
 traps when the address is outside its unsigned 32-bit pointer range.
 
+ARM64 and ARMv7 native builds support `mem.alloc`, `mem.free`, overlap-safe `mem.copy`,
+and the unsigned list transfers at 8, 16, 32, and 64 bits. Both handle unaligned raw spans.
+
 `mem.add_f64_span` adds each source value to the corresponding destination
 value with an ordinary binary64 addition. The operation allocates no memory.
 Supply readable source storage and readable, writable destination storage
@@ -476,8 +479,8 @@ What is checked, and what is not:
 `mem.alloc`:
 
 * The block is zero-filled, 16-byte aligned, at least one byte long (`mem.alloc(0)` is a valid
-  distinct block), and comes from the process heap (`HeapAlloc`), the heap the runtime itself
-  uses. It never moves and stays valid until `mem.free`; nothing frees it for you. Free it with
+  distinct block), and comes from the target's native allocator (`HeapAlloc` on Windows).
+  It never moves and stays valid until `mem.free`. Free it with
   `mem.free` only, and free only what `mem.alloc` returned (a pointer a C API allocated is freed
   by that API's own function: `CoTaskMemFree`, `LocalFree`, ...).
 * Use it for out-parameters that are not arrays (`IStream** out`), for structures C fills, and
