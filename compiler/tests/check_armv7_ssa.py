@@ -14,6 +14,7 @@ import tempfile
 from check_arm_buffers import check_buffers
 from check_arm_float import check_float
 from check_arm_raw_blocks import check_raw_blocks
+from check_callable_lifetime import check_callable_lifetime
 
 
 def check(driver: Path, work: Path, qemu: str) -> None:
@@ -128,6 +129,11 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     subprocess.run([driver, raw_blocks, elf, "linux"], check=True)
     elf.chmod(0o700)
     check_raw_blocks(command, [command[0], "-strace", *command[1:]], narrow=True)
+
+    callable_probe = Path(__file__).with_name("arm_callable_probe.tg")
+    subprocess.run([driver, callable_probe, elf, "linux"], check=True)
+    elf.chmod(0o700)
+    check_callable_lifetime([command[0], "-strace", *command[1:]])
 
     subprocess.run([driver, f"--path={root}", root / "tests/arm64_list_text_probe.tg", elf, "linux"], check=True)
     elf.chmod(0o700)
