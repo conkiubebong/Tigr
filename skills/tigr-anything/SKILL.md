@@ -69,6 +69,10 @@ For a fully Tigr-controlled Web check, build
 WebSocket port and drives the same MCP JSON contract; the app's WASM WebSocket
 client connects outbound to it. A JavaScript runtime may still host WASM in a
 headless check, but it is not the MCP peer or protocol implementation.
+When using a release package, prefer `daomai bridge-mcp-web`: the package ships
+the prebuilt `web-mcp-bridge.exe` beside `daomai.exe`, so the debug peer does
+not need a project build. Keep the bridge foregrounded during the test and
+pass bridge-specific arguments after the subcommand.
 For native/headless stress, run `compiler/daomaiui/test_dui_native_debug_stress.tg`
 with `--features ui-debug`; it consumes eight 10,000-event bursts through the
 same `Ui.begin_frame` and rasterizer lifecycle, checks the semantic tree after

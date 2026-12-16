@@ -145,6 +145,8 @@
 > includes a pure-Tigr WebSocket bridge. It owns the local `IP:port`, performs
 > the browser upgrade/masking protocol and drives MCP commands, so Node is not
 > required as the debug peer. Node is only an optional headless WASM runtime.
+> Release packages include that bridge beside `daomai.exe`; start it with
+> `daomai bridge-mcp-web` without compiling the example project first.
 
 > ```powershell
 > $env:TIGR_PATH = "<this directory>"

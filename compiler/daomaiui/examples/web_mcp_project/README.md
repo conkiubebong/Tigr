@@ -6,6 +6,16 @@ module roots are explicit on the command line.
 
 ## Build and run
 
+Windows x64 release packages ship `web-mcp-bridge.exe` beside `daomai.exe`. Start the
+prebuilt pure-Tigr bridge with:
+
+```powershell
+daomai bridge-mcp-web
+```
+
+It stays in the foreground and accepts optional bridge arguments. The manual
+bridge build below is only needed from a source checkout.
+
 From the repository root:
 
 ```powershell
