@@ -157,10 +157,12 @@ Applications can use `from daomaiui import Ui`; the same facade exposes the debu
 overlay only under `#if feature("ui-debug")`. See the [DaomaiUI inspector acceptance matrix](compiler/daomaiui/docs/MCP_UI_INSPECTOR_ACCEPTANCE.md),
 the [debug adapter design](docs/development/design/daomaiui-mcp-debug-adapter-2026-12-16.md),
 and the [`tigr-anything` UI porting skill](skills/tigr-anything/SKILL.md) for the
-current workflow. The host-side dispatcher and app-side authenticated bridge
-share a bounded JSON-lines contract; native screenshot capture and long-running
-stress acceptance remain platform-specific follow-up work. The in-tree recorder,
-bridge and overlay are intentionally safe to include only in debug builds.
+current workflow. The host-side dispatcher and native/Web app-side bridges
+share a bounded JSON-lines/WebSocket contract; the live Web check covers
+multi-node inspection, click refresh, `type_text` refresh and the 10,000-event
+stress cap. Native screenshot capture and long-running native stress acceptance
+remain platform-specific follow-up work. The in-tree recorder, bridges and
+overlay are intentionally safe to include only in debug builds.
 
 ## Native targets
 

@@ -106,9 +106,12 @@
 > for the localhost/token boundary. `dui_debug_overlay.tg` can outline a picked
 > node without changing the application's semantic tree.
 
-> The live host/app check is `python tools/daomaiui_mcp_transport/test_live_adapter.py
+> The live native host/app check is `python tools/daomaiui_mcp_transport/test_live_adapter.py
 > <path-to-daomai>`, which authenticates the real localhost bridge and exercises
-> `inspect_tree` plus `click`.
+> `inspect_tree`, `click` and bounded stress. The WebSocket/Web build check is
+> `node compiler/tests/web_debug_bridge_check.mjs compiler/wasm/host/run_node.mjs
+> <web-output>/app.wasm`; it additionally verifies multi-node inspection and
+> `type_text` followed by a refreshed semantic tree.
 
 > ```powershell
 > $env:TIGR_PATH = "<this directory>"

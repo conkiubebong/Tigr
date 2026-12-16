@@ -1,8 +1,10 @@
 # DaomaiUI MCP UI Inspector — test matrix and acceptance
 
-Status: recorder, app bridge contract, bounded control/stress input and overlay
-implemented; native screenshot and long-running stress acceptance remain in
-progress (2026-12-16).
+Status: recorder, native/Web app bridges, host MCP transport, DOM tree/style/
+input wiring, compile-time pruning, live click/type-text refresh and bounded
+Web stress are implemented and verified. Native screenshot capture, scenario
+recording and long-running native stress acceptance remain open
+(2026-12-17).
 
 This note defines the testable boundary for the `DaomaiUI` UI Inspector and
 MCP stress-testing adapter. The frame recorder, debug schema, compile-time
@@ -31,21 +33,25 @@ immediate-mode contract and the headless-first test style described in
   semantic node record that can later be shared with the accessibility tree,
   rather than pretending that an accessibility tree already exists.
 - `dui_inspect.tg`, automatic `Ui.interact` recording, the debug schema,
-  compile-time feature pruning, host-side MCP dispatcher, app-side command
-  bridge and configurable selection overlay now exist. Native screenshot
-  capture and long-running stress/resource acceptance remain open.
+  compile-time feature pruning, host-side MCP dispatcher, native and Web
+  app-side bridges, DOM materialization/input forwarding and configurable
+  selection overlay now exist. Native screenshot capture, scenario recording
+  and long-running native stress/resource acceptance remain open.
 
 The current executable evidence is `test_dui_inspect.tg`,
 `test_dui_ui_inspect.tg`, `test_dui_debug_bridge.tg`,
-`test_dui_debug_overlay.tg`, the Python MCP transport tests and
+`test_dui_debug_overlay.tg`, `test_dui_web_dom_tree.tg`,
+`test_dui_web_dom_style.tg`, `test_dui_web_dom_events.tg`,
+`compiler/tests/web_debug_bridge_check.mjs`, the Python MCP transport tests and
 `check_standalone_features.ps1`. The focused DaomaiUI production gate is
 `compiler/tests/check_daomaiui_production.ps1`; it builds native and web
 production artifacts, runs the facade in both profiles, scans both artifacts
 for documented debug markers, and executes the web artifact through the Node
 host. The bridge currently supports bounded pointer,
 click, scroll, key, text, highlight/clear-highlight and repeated-click stress
-commands. The bridge fixture now verifies the bounded 10,000-click input burst
-and rejects the 10,001st repeat. Screenshot capture, scenario recording and
+commands. The Web bridge fixture now verifies multi-node inspection, click
+refresh, dynamic `type_text` refresh and the bounded 10,000-click input burst;
+it rejects the 10,001st repeat. Screenshot capture, scenario recording and
 the full 10,000-iteration native render/stability profiles remain open.
 
 ## Scope and build profiles
