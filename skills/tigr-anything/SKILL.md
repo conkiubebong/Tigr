@@ -30,11 +30,15 @@ calls in shared view code.
 Use the target explicitly during validation:
 
 ```text
-daomai run app.tg                 # native development run
-daomai run app.tg --web           # web development run
-daomai build app.tg -o app.exe   # native production artifact
-daomai build app.tg --web -o dist/  # WASM + JS + HTML/CSS web package
+daomai run app.tg                    # native development run
+daomai build app.tg -o app.exe       # native production artifact
+daomai build app.tg --web -o dist/   # WASM + JS + HTML/CSS web package
+node compiler/wasm/host/serve.mjs dist/ 8080  # local browser host
 ```
+
+`daomai run app.tg --web` remains a planned convenience command until the
+driver can launch the browser host portably on every supported host; use the
+explicit build-and-serve flow above for web validation today.
 
 The web target is a separate backend, not a conversion of a native executable
 into JavaScript. The shared UI tree/layout/style representation should feed a

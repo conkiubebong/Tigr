@@ -56,6 +56,7 @@ On Windows use `-o hello.exe`, then run `.\hello.exe`.
 | `daomai run app.tg` | Run Tigr source in the host VM. |
 | `daomai run --strict app.tg` | Check ownership before running. |
 | `daomai build app.tg -o app` | Produce a native executable. Use an `.exe` output on Windows. |
+| `daomai build app.tg --web -o dist/` | Produce a browser package: `app.wasm`, `tigr_web.js`, `index.html` and `daomaiui.css`. |
 | `daomai build app.tg --release --target linux-x64 -o app-linux` | Build an optimized native executable for an explicit target. |
 | `daomai install tigr-base64` | Install the latest published module. Use `tigr-base64-0.1.3` to select a version. |
 | `daomai install modules.txt` | Read one module ID, versioned ID or release ZIP URL per line. |
@@ -133,6 +134,23 @@ daomai build app.tg --path compiler --path compiler/daomaiui -o app
 
 The second command has debug disabled by default. Manifest projects can use the
 equivalent `--manifest-path tigr.toml --features ui-debug` form.
+
+### Native and web backends
+
+DaomaiUI keeps the application view, input model, draw list and style tokens
+backend-neutral. Build the same source for native development/production or a
+browser package:
+
+```sh
+daomai build app.tg -o app
+daomai build app.tg --web -o dist/
+node compiler/wasm/host/serve.mjs dist/ 8080
+```
+
+The web package is compiled to WebAssembly and uses the shared browser host;
+the native build uses the platform backend. `daomai run app.tg --web` is a
+reserved development entry point and is not advertised until the CLI can
+launch the browser host portably on every supported host.
 
 Applications can use `from daomaiui import Ui`; the same facade exposes the debug bridge and
 overlay only under `#if feature("ui-debug")`. See the [DaomaiUI inspector acceptance matrix](compiler/daomaiui/docs/MCP_UI_INSPECTOR_ACCEPTANCE.md),
