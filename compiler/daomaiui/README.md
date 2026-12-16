@@ -27,6 +27,14 @@
 > model remains immediate-mode. CSS and kit buttons/toggles provide precise semantic type and label;
 > custom controls can use the generic hook or explicit metadata.
 
+> **Browser draw backend (`dui_web.tg`).** The shared draw list can be sent to
+> the WebAssembly canvas host. The portable slice preserves filled rectangles,
+> rounded rectangles, inside borders, line segments and absolute clip commands;
+> text uses the same draw-list strings and ARGB color tokens. Build and verify
+> it with `daomai build ... --web -o dist/` and
+> `compiler/daomaiui/test_dui_web.tg`. Native-only painter commands remain
+> explicit capability gaps until their browser ABI is defined.
+
 > **Public facade.** Applications can import the core through `daomaiui` and get the debug
 > surface automatically in a debug build:
 >

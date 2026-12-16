@@ -54,6 +54,7 @@
     var inbox = new Map(); // id -> queue of Uint8Array (ws messages) / response bodies
     var canvas = null;
     var ctx = null;
+    var canvasClipBaseline = false;
     var keepAlive = options.keepAlive === true;
 
     function bytes(ptr, len) { return new Uint8Array(memory.buffer, ptr >>> 0, len >>> 0); }
@@ -111,6 +112,7 @@
     }
 
     function ensureCanvas(w, h) {
+      if (ctx && canvasClipBaseline) { ctx.restore(); canvasClipBaseline = false; }
       var doc = env.document;
       if (options.canvas) canvas = options.canvas;
       else if (doc) {
@@ -121,6 +123,7 @@
         if (w > 0) canvas.width = w;
         if (h > 0) canvas.height = h;
         ctx = canvas.getContext("2d");
+        if (ctx) { ctx.save(); canvasClipBaseline = true; }
       }
     }
 
@@ -228,6 +231,34 @@
       // ---- canvas
       canvas_init: function (w, h) { ensureCanvas(w, h); },
       canvas_fill_rect: function (x, y, w, h, rgba) { if (ctx) { ctx.fillStyle = css(rgba); ctx.fillRect(x, y, w, h); } },
+      canvas_fill_rrect: function (x, y, w, h, radius, rgba) {
+        if (!ctx) return;
+        radius = Math.max(0, Math.min(radius, Math.abs(w) / 2, Math.abs(h) / 2));
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(x, y, w, h, radius);
+        else { ctx.rect(x, y, w, h); }
+        ctx.fillStyle = css(rgba); ctx.fill();
+      },
+      canvas_stroke_rrect: function (x, y, w, h, radius, width, rgba) {
+        if (!ctx || width <= 0) return;
+        radius = Math.max(0, Math.min(radius, Math.abs(w) / 2, Math.abs(h) / 2));
+        ctx.beginPath();
+        if (ctx.roundRect) ctx.roundRect(x + width / 2, y + width / 2, w - width, h - width, Math.max(0, radius - width / 2));
+        else { ctx.rect(x + width / 2, y + width / 2, w - width, h - width); }
+        ctx.strokeStyle = css(rgba); ctx.lineWidth = width; ctx.stroke();
+      },
+      canvas_line: function (x0, y0, x1, y1, width, rgba) {
+        if (!ctx) return;
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
+        ctx.strokeStyle = css(rgba); ctx.lineWidth = Math.max(1, width); ctx.stroke();
+      },
+      canvas_clip_rect: function (x, y, w, h) {
+        if (!ctx) return;
+        // canvas_init establishes one saved baseline. Each CLIP replaces the
+        // previous absolute clip so the draw-list contract does not accumulate
+        // stale intersections across frames.
+        ctx.restore(); ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+      },
       canvas_draw_rgba: function (x, y, w, h, ptr) {
         if (!ctx) return;
         var data = new Uint8ClampedArray(copyOut(ptr, w * h * 4).buffer);
