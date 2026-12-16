@@ -2,9 +2,8 @@
 
 Status: recorder, native/Web app bridges, host MCP transport, DOM tree/style/
 input wiring, compile-time pruning, live click/type-text refresh, split pointer
-press/release handling, native Win32 screenshot wiring and bounded Web stress
-are implemented and verified. Scenario recording and long-running native
-stress remain open
+press/release handling, native Win32 screenshot wiring and bounded native/Web
+stress are implemented and verified. Scenario recording remains open
 (2026-12-17).
 
 This note defines the testable boundary for the `DaomaiUI` UI Inspector and
@@ -39,8 +38,7 @@ immediate-mode contract and the headless-first test style described in
   selection overlay now exist. The native bridge now exposes
   `set_screenshot_handler`; Win32 now provides `screenshot_result` and owns
   capture/PPM serialization without coupling the protocol to a platform.
-  Scenario recording and long-running native stress/resource acceptance remain
-  open.
+  Scenario recording remains open.
 
 The current executable evidence is `test_dui_inspect.tg`,
 `test_dui_ui_inspect.tg`, `test_dui_debug_bridge.tg`,
@@ -48,7 +46,8 @@ The current executable evidence is `test_dui_inspect.tg`,
 `test_dui_web_dom_style.tg`, `test_dui_web_dom_events.tg`,
 `compiler/tests/web_debug_bridge_check.mjs`,
 `compiler/tests/web_pointer_split_check.mjs`, the Python MCP transport tests and
-`check_standalone_features.ps1`. The focused DaomaiUI production gate is
+`compiler/daomaiui/test_dui_native_debug_stress.tg`, the Python MCP transport
+tests and `check_standalone_features.ps1`. The focused DaomaiUI production gate is
 `compiler/tests/check_daomaiui_production.ps1`; it builds native and web
 production artifacts, runs the facade in both profiles, scans both artifacts
 for documented debug markers, and executes the web artifact through the Node
@@ -56,9 +55,10 @@ host. The bridge currently supports bounded pointer,
 click, scroll, key, text, highlight/clear-highlight and repeated-click stress
 commands. The Web bridge fixture now verifies multi-node inspection, click
 refresh, dynamic `type_text` refresh, separate pointer press/release delivery
-and the bounded 10,000-click input burst; it rejects the 10,001st repeat.
-Screenshot capture, scenario recording and the full 10,000-iteration native
-render/stability profiles remain open.
+and the bounded 10,000-click input burst; it rejects the 10,001st repeat. The
+native profile consumes eight 10,000-event bursts through `Ui.begin_frame` and
+the software rasterizer, verifies tree stability and clears each input batch.
+Scenario recording remains open.
 
 ## Scope and build profiles
 

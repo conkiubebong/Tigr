@@ -64,6 +64,10 @@ For MCP automation, install the app frame callback with
 `DuiWebDebugBridge.set_input_handler(frame)` and inspect again after `click` or
 `type_text`. Treat the 10,000-event stress command as a bounded transport burst;
 do not force it through one oversized UI frame.
+For native/headless stress, run `compiler/daomaiui/test_dui_native_debug_stress.tg`
+with `--features ui-debug`; it consumes eight 10,000-event bursts through the
+same `Ui.begin_frame` and rasterizer lifecycle, checks the semantic tree after
+each round, and verifies `UiInput.frame_done()` releases the batch.
 
 For every major view, run the same scenario on both targets and compare:
 

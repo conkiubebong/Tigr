@@ -130,6 +130,10 @@
 > `pointer_down` and `pointer_up` on separate host turns so a WASM callback
 > cannot re-enter the UI frame while the WebSocket handler is still active.
 
+> Native stress coverage is `test_dui_native_debug_stress.tg`: it consumes
+> eight bounded 10,000-event MCP bursts through the real UI frame and software
+> rasterizer lifecycle, then verifies the tree and input queue remain healthy.
+
 > ```powershell
 > $env:TIGR_PATH = "<this directory>"
 > daomai run test_dui_inspect.tg
