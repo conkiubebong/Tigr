@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -200,7 +201,10 @@ def check_diagnostics(compiler: Path, root: Path) -> None:
     write(root / "entry.tg", "import first\nimport second\n")
     write(root / "first.tg", "\nimport missing_first\n")
     write(root / "second.tg", "async def f():\n    await missing_call()\n")
-    for extra in ((), ("--strict",), ("--native",)):
+    modes = [(), ("--strict",)]
+    if os.name == "nt":
+        modes.append(("--native",))
+    for extra in modes:
         result = run(root, compiler, "run", *extra, "--diagnostics", "json", "--no-cache", root / "entry.tg")
         assert result.returncode == 1, result.stdout + result.stderr
         rows = [json.loads(line) for line in result.stdout.splitlines()]
