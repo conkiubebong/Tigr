@@ -20,6 +20,48 @@ debug build.
 - Start the MCP server/adapter on localhost and use an explicit debug token or capability when the adapter requires one.
 - Keep source and target at the same window size, DPI, theme, locale, data state, and selected controls before comparing them.
 
+## Cross-backend portability target
+
+Treat DaomaiUI as one application API with multiple render backends. A port
+must keep view construction, semantic node identity, events, state, and style
+tokens backend-neutral. Do not put Win32, native drawing, DOM, or browser-only
+calls in shared view code.
+
+Use the target explicitly during validation:
+
+```text
+daomai run app.tg                 # native development run
+daomai run app.tg --web           # web development run
+daomai build app.tg -o app.exe   # native production artifact
+daomai build app.tg --web -o dist/  # WASM + JS + HTML/CSS web package
+```
+
+The web target is a separate backend, not a conversion of a native executable
+into JavaScript. The shared UI tree/layout/style representation should feed a
+native renderer and a web renderer (WASM runtime plus JS/DOM/CSS glue). When a
+feature is backend-specific, record it as a capability or an explicit port gap
+instead of silently changing the shared API.
+
+For every major view, run the same scenario on both targets and compare:
+
+- semantic tree shape, stable node IDs, roles, labels, bounds, and states;
+- computed style tokens such as color, background, spacing, radius, border,
+  font, shadow, and responsive rules;
+- event order and state transitions for click, keyboard, focus, drag, scroll,
+  resize, popup, modal, theme, and DPI changes;
+- native screenshots against browser screenshots at the same logical viewport.
+
+Verify that a style call such as `ui.style(color="#fff", radius=8)` has a
+defined mapping in every supported backend. Native may apply it to a drawing
+primitive while web emits an equivalent CSS rule; backend differences must be
+documented in the component manifest.
+
+The MCP inspector contract is shared across targets. Native adapters may report
+native handles and web adapters may report DOM selectors/handles, but
+`inspect_tree`, `inspect_node`, `pick`, `click`, `type`, `scroll`, `highlight`,
+and event traces must use the same request/result schema. Run MCP parity and
+bounded stress tests on both debug targets before marking a port verified.
+
 ## Inspect before changing layout
 
 For every major view, capture a baseline from the running source and the Tigr debug build:
@@ -80,6 +122,10 @@ Do not mark a component `VERIFIED` or `DONE` until all applicable evidence is av
 - tree, layout/style, hit-test, and event results match or have documented unresolved gaps;
 - bounded replay and stress scenarios pass, with regressions checked;
 - the production profile was built without the UI Inspector/MCP feature and the exact production binary was smoke-tested.
+- the web production package was built without debug-only MCP code and its
+  generated WASM, JavaScript, HTML, and CSS were smoke-tested in a browser;
+- native and web component manifests agree on shared API behavior, with every
+  capability difference or unsupported browser/native feature recorded.
 
 ## Production verification
 
