@@ -24,9 +24,13 @@ daomai build app.tg -o app
 
 On Windows use `-o app.exe`. The example prints `VGlncg==`.
 
-DaoMai searches from the source directory through its parents. It uses the
-nearest project's `modules/` folder and any dependency directories listed in
-its registry lockfile. The project can contain just `app.tg` and `modules/`.
+DaoMai searches from the source directory through its parents. It uses a
+project-local `module/` folder first, then the nearest project's `modules/`
+folder and any dependency directories listed in its registry lockfile. A
+local `module/` folder also permits the explicit namespace spelling
+`from module.daomaiui.mcp import start`: the project root is searched after
+the `module/` root. The project can contain just `app.tg` and `module/` (or
+the package-managed `modules/` folder).
 The same imports work when invoked from another working directory. Project
 module paths come after local source files and explicit `--path` options.
 
