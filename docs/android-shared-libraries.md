@@ -31,10 +31,14 @@ powershell -File compiler/tests/check_android_shared_libraries.ps1 `
 powershell -File compiler/tests/package_android_shared_libraries.ps1 `
   -Daomai work/daomai.exe `
   -ManifestPath compiler/tests/android_shared_lib_probe/tigr.toml `
-  -OutputDirectory work/android-package
+  -OutputDirectory work/android-package `
+  -ArchivePath work/tigr-android-shared-libraries.zip
 powershell -File compiler/tests/check_android_shared_elf.ps1 ...
 powershell -File compiler/tests/check_android_shared_elf32.ps1 ...
 ```
+
+The optional archive preserves the ABI directories and `SHA256SUMS`; its own
+digest is written to the adjacent `.sha256` file for release attachment.
 
 For a device smoke test, build the NDK loader
 `compiler/tests/android_shared_load_probe.c` for the device ABI, push it and

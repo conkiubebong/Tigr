@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Daomai,
     [Parameter(Mandatory = $true)][string]$ManifestPath,
-    [Parameter(Mandatory = $true)][string]$OutputDirectory
+    [Parameter(Mandatory = $true)][string]$OutputDirectory,
+    [string]$ArchivePath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,4 +30,14 @@ foreach($artifact in $artifacts) {
     $hashLines += ($hash + "  " + $relative)
 }
 [IO.File]::WriteAllLines((Join-Path $OutputDirectory "SHA256SUMS"), $hashLines)
-Write-Output ("ANDROID-SHARED-PACKAGE OK artifacts=" + $artifacts.Count + " checksums=SHA256SUMS")
+if ($ArchivePath -ne "") {
+    $archiveParent = Split-Path -Parent $ArchivePath
+    if ($archiveParent -ne "") { New-Item -ItemType Directory -Force -Path $archiveParent | Out-Null }
+    if (Test-Path -LiteralPath $ArchivePath) { Remove-Item -LiteralPath $ArchivePath -Force }
+    Compress-Archive -Path (Join-Path $OutputDirectory "*") -DestinationPath $ArchivePath -CompressionLevel Optimal
+    $archiveHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchivePath).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText($ArchivePath + ".sha256", ($archiveHash + "  " + [IO.Path]::GetFileName($ArchivePath) + "`n"))
+}
+$message = "ANDROID-SHARED-PACKAGE OK artifacts=" + $artifacts.Count + " checksums=SHA256SUMS"
+if ($ArchivePath -ne "") { $message += " archive=" + [IO.Path]::GetFileName($ArchivePath) }
+Write-Output $message
