@@ -6,8 +6,8 @@ Windows host (Intel Xeon E5-2686 v4, 18 cores/36 logical processors).
 
 | implementation | parser | throughput | release image |
 | --- | --- | ---: | ---: |
-| Tigr/DaoMai 0.2.28 | `tigr_http.parser.parse_request_head` | 62,867 req/s (20.08 MB/s) | 204,288-byte ViewBoost native image* |
-| Rust 1.100.0 | `httparse` 1.10.1 | 3,375,584 req/s (1,078.43 MB/s) | 1,258,073-byte benchmark image |
+| Tigr/DaoMai 0.2.28 | `tigr_http.parser.parse_request_head` | **66,688 req/s** (21.31 MB/s), 5-run median; range 62,761–68,406 | 204,288-byte ViewBoost native image* |
+| Rust 1.100.0 | `httparse` 1.10.1 | **3,353,847 req/s** (1,071.49 MB/s), 5-run median; range 3,334,000–3,975,747 | 1,258,073-byte benchmark image |
 
 `*` The Tigr number is from the release-native `tigr_http` benchmark fixture;
 the image-size column records the separately built ViewBoost `app/run.tg`
@@ -24,6 +24,7 @@ The first optimization targets are therefore parser allocation shape and
 temporary ownership traffic; only after a no-allocation/arena experiment should
 the result be attributed to instruction selection or branch prediction.
 
-The measurement is a baseline, not a claim that all Tigr code is 53.7x slower.
+The median parser gap in this run is about **50.3x**; it is a baseline, not a
+claim that all Tigr code is 50x slower.
 The next paired probe should keep the same input and report parse-only time,
 allocation count, peak RSS, and a version using reusable parser storage.
