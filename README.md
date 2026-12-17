@@ -63,6 +63,7 @@ On Windows use `-o hello.exe`, then run `.\hello.exe`.
 | `daomai update --check` | Compare the installed version with the latest stable release on Windows x64 or Linux x64. |
 | `daomai graph app.tg` | Export module and function relationships into a sibling `Tigr-Graph/` directory. |
 | `daomai target list` | List supported output targets. |
+| `daomai mcp --json` | Report the compiler's MCP/DaomaiUI inspector capability contract. The `mcp` build feature implies `ui-debug`. |
 | `daomai build --help`, `daomai run --help`, `daomai install --help` | Show the options for each command. |
 
 ### Pass arguments to your app
@@ -120,7 +121,7 @@ DaomaiUI includes a debug-only frame inspection foundation for AI-assisted UI
 porting and stress testing. A debug adapter can record semantic nodes from an
 immediate-mode frame, including stable IDs, parent scopes, bounds, interaction
 state, style tokens, layers and hit-test metadata. The adapter contract covers
-tree inspection, picking, highlighting, screenshots, event replay and bounded
+tree/accessibility-tree inspection, picking, highlighting, screenshots, event replay and bounded
 stress scenarios through the host-side MCP dispatcher.
 
 The inspection code is opt-in at compile time. For a standalone source file,
@@ -131,17 +132,48 @@ daomai build app.tg --features ui-debug --path compiler --path compiler/daomaiui
 daomai build app.tg --path compiler --path compiler/daomaiui -o app
 ```
 
-The second command has debug disabled by default. Manifest projects can use the
-equivalent `--manifest-path tigr.toml --features ui-debug` form.
+The second command has debug disabled by default. The feature flag is the only
+switch needed; no project TOML manifest is required for this workflow.
 
 Applications can use `from daomaiui import Ui`; the same facade exposes the debug bridge and
 overlay only under `#if feature("ui-debug")`. See the [DaomaiUI inspector acceptance matrix](compiler/daomaiui/docs/MCP_UI_INSPECTOR_ACCEPTANCE.md),
 the [debug adapter design](docs/development/design/daomaiui-mcp-debug-adapter-2026-12-16.md),
 and the [`tigr-anything` UI porting skill](skills/tigr-anything/SKILL.md) for the
 current workflow. The host-side dispatcher and app-side authenticated bridge
-share a bounded JSON-lines contract; native screenshot capture and long-running
-stress acceptance remain platform-specific follow-up work. The in-tree recorder,
+share a bounded JSON-lines contract; native pixel screenshot capture and
+long-lived heap profiling remain platform-specific follow-up work. Bounded native
+and browser stress replay are implemented. The in-tree recorder,
 bridge and overlay are intentionally safe to include only in debug builds.
+
+For Web MCP, Node.js is not part of the product runtime. Start the built-in
+Tigr/native bridge with `daomai bridge-mcp-web [PORT] [TOKEN] [ORIGIN]`; the
+browser WebSocket is translated to the MCP stdio contract by DaoMai itself.
+Node fixtures are optional interoperability checks only and are not required
+to run, debug, or stress-test a DaoMaiUI Web application. Web error boundaries
+retain a zero-JS alert/retry fallback; the opt-in enhancement reports uncaught
+browser errors and disables retry controls while offline.
+
+For least-privilege browser debugging, `TOKEN` may be scoped, for example
+`inspect=tree-secret;capture=shot-secret;interact=input-secret;stress=load-secret`.
+The query token selects one capability session; an inspect token cannot inject
+input or run stress. A plain token keeps the legacy local-debug behaviour.
+
+For local Web iteration, `daomai web-dev [DIRECTORY] [PORT] [--no-reload]`
+starts the Tigr-native loopback server and exposes bounded capability/version
+diagnostics. Reload polling is development-only; production asset emission does
+not import this server.
+
+DaoMaiUI Web also supports a zero-JS server baseline with shared semantic
+controls, date/time/list/image/canvas fallbacks, flex/grid/container-query
+layout, CSS theme/motion tokens, realtime enhancement, and multipart
+upload/download fallbacks. The debug MCP supports bounded inspect, accessibility,
+click, type, keyboard, touch, drag, wait, highlight and stress replay. Use `--web=server` for HTML/CSS only; opt into
+`--web=enhanced` and named capabilities such as `upload` when browser
+progressive enhancement is wanted. The upload runtime adds progress and
+cancellation while ordinary form/download behavior remains available to
+non-scripting clients.
+See the runnable [Web MCP example](modules/tigr_daomaiui/examples/web_mcp_project/README.md)
+for the complete `app.tg` → `web-dev` → `bridge-mcp-web` workflow.
 
 ## Native targets
 
