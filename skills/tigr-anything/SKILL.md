@@ -232,10 +232,12 @@ documented in the component manifest.
 The MCP inspector contract is shared across targets. Native adapters may report
 native handles and web adapters may report DOM selectors/handles, but
 `inspect_tree`, `inspect_node`, `pick`, `click`, `type`, `key`, `touch`, `scroll`,
-`highlight`, `stress`, and event traces must use the same request/result schema. Web
-`key` dispatches a bounded keyboard pair and `touch` dispatches a bounded
-touch pointer pair, making mobile and keyboard stress replayable. Run MCP parity and
-bounded stress tests on both debug targets before marking a port verified.
+`highlight`, `scenario`, `stress`, and event traces must use the same request/result
+schema. Web `key` dispatches a bounded keyboard pair and `touch` dispatches a
+bounded touch pointer pair, making mobile and keyboard stress replayable. Web and
+native `scenario` accept the bounded `click`/`key`/`type`/`touch`/`drag`/`wait`
+steps with seed, repeat and virtual timeout. Run MCP parity and bounded stress
+tests on both debug targets before marking a port verified.
 
 ## Inspect before changing layout
 
