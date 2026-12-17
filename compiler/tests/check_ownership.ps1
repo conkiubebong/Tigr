@@ -145,6 +145,29 @@ function Invoke-Tigr([string[]]$arguments) {
 
 function Quote-Arg([string]$s) { return '"' + $s + '"' }
 
+function Strip-OwnershipImports([string]$text) {
+    # own_driver.tg used to do this inside Tigr.  The current Tigr runtime
+    # intentionally has no subprocess module, so keep the source splice in
+    # this PowerShell harness instead and preserve one blank line per import.
+    $lines = $text -split "`n", -1
+    $out = New-Object System.Text.StringBuilder
+    $head = $true
+    foreach ($line in $lines) {
+        $clean = $line.TrimEnd("`r")
+        if ($head -and ($clean.StartsWith("class ") -or $clean.StartsWith("def "))) { $head = $false }
+        if ($head -and $clean.StartsWith("from ")) { [void]$out.Append("`n") }
+        else { [void]$out.Append($clean); [void]$out.Append("`n") }
+    }
+    return $out.ToString()
+}
+
+function Cut-OwnershipMain([string]$text) {
+    $marker = "`nmain()"
+    $at = $text.LastIndexOf($marker)
+    if ($at -lt 0) { return $text }
+    return $text.Substring(0, $at) + "`n"
+}
+
 function Get-RustVerdict([string]$path) {
     # `accept`, or `reject <code@line>...` (sorted, each once) from `tigr check`.
     $r = Invoke-Tigr @("check", (Quote-Arg $path))
@@ -411,13 +434,21 @@ $fail = 0
 Push-Location $scratch
 try {
     # 1. One interpreter run builds the program and checks every test file.
+    # The old own_driver.tg attempted to spawn tigr through a removed
+    # subprocess API.  Splice the three source parts here, then invoke the
+    # already available PowerShell process wrapper below.
     $program = Join-Path $scratch "own_program.tg"
-    if (Test-Path $program) { Remove-Item $program -Force }
-    $job = "frontend=$FrontEnd`nchecker=" + (Join-Path $selfHosting "pipeline\ownership.tg") + "`nrunner=" + (Join-Path $testsDir "own_runner.tg") + "`nout=$program`ntigr=$Tigr`n"
-    [IO.File]::WriteAllText((Join-Path $scratch "own_driver.job"), $job, $utf8)
+    $front = Cut-OwnershipMain ([IO.File]::ReadAllText($FrontEnd))
+    $dataflow = Strip-OwnershipImports ([IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\own_dataflow.tg")))
+    # pipeline_v2 already carries its str_list_contains helper; avoid defining
+    # that legacy helper twice while adding the standalone CFG/dataflow pass.
+    $dataflow = $dataflow -replace '(?s)def str_list_contains\(items: list\[str\], value: str\) -> bool:.*?(?=def candidate_locals)', ''
+    $checker = Strip-OwnershipImports ([IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership.tg")))
+    $runner = Strip-OwnershipImports ([IO.File]::ReadAllText((Join-Path $testsDir "own_runner.tg")))
+    [IO.File]::WriteAllText($program, $front + $dataflow + $checker + $runner, $utf8)
     [IO.File]::WriteAllText((Join-Path $scratch "own_cases.txt"), ((@($tests | ForEach-Object { $_.FullName }) -join "`n") + "`n"), $utf8)
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $run = Invoke-Tigr @("run", (Quote-Arg (Join-Path $testsDir "own_driver.tg")))
+    $run = Invoke-Tigr @("run", (Quote-Arg $program))
     $seconds = $sw.Elapsed.TotalSeconds
     [IO.File]::WriteAllText((Join-Path $scratch "own_program.log"), $run.Out + $run.Err, $utf8)
     $lines = @(($run.Out -split "`r?`n") | Where-Object { $_ -ne "" })
