@@ -76,6 +76,11 @@ fallback when JavaScript is unavailable.
   The static server/enhanced accessibility contract gate now covers skip links,
   landmarks, labels, tabs, live regions, tables and virtual-list roles; real
   keyboard/focus and screen-reader acceptance remains open.
+- [x] Web DOM semantic projection for the shared inspection frame: widget roles,
+  reliable `aria-disabled`/`aria-hidden` states, and keyboard tab stops for
+  custom slider/checkbox controls. `check_web_dom_accessibility.ps1` exercises
+  the generated WASM DOM host; this is a bounded interoperability slice, not a
+  full WCAG or screen-reader conformance claim.
 - [x] Chromium browser accessibility fixture executes real DOM focus and
   keyboard events for tabs/menu, verifies ARIA selection/focus movement and
   live-region mutation in desktop and mobile/reduced-motion runs; screen-reader

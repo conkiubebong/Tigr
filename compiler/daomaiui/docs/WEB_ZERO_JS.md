@@ -73,6 +73,24 @@ convert arbitrary native `Ui` calls into HTML. `--web=wasm` selects the existing
 WASM target and its JavaScript browser host, so it is a separate
 WASM-plus-JavaScript mode.
 
+## DOM accessibility projection
+
+When a WASM application opts into `dui_web_render_dom`, the shared inspection
+frame is projected into semantic DOM metadata. Known widget kinds receive a
+stable ARIA role; disabled and invisible nodes receive only the corresponding
+states that the frame can prove; custom slider/checkbox nodes receive a
+`tabindex="0"` when enabled. Unknown widgets stay generic, and the renderer
+does not invent values, checked states, or DOM focus that the immediate-mode
+frame did not provide. The regression gate is:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File compiler/tests/check_web_dom_accessibility.ps1 `
+  -Compiler out/daomai.exe -Output .tmp/web-dom-accessibility
+```
+
+This validates the Tigr WASM host and a deterministic DOM adapter. It is not a
+substitute for full keyboard, browser-engine, or screen-reader acceptance.
+
 The implementation is complete only when:
 
 1. `daomai build app.tg --web` defaults to `server`, enables the `web` feature,

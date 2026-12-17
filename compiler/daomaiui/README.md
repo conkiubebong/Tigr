@@ -91,6 +91,13 @@ Without a published framebuffer the response intentionally falls back to the
 portable semantic screenshot envelope. Window/GPU readback remains owned by
 the platform adapter.
 
+For a WASM DOM projection, `dui_web_render_dom(ui.inspect)` emits stable
+`role`, `data-tigr-role`, `aria-disabled` and `aria-hidden` metadata for known
+widget kinds, and makes enabled custom sliders/checkboxes keyboard reachable.
+Unknown widgets remain generic. Run
+`compiler/tests/check_web_dom_accessibility.ps1` to verify this bounded
+semantic projection; it does not claim full WCAG or screen-reader conformance.
+
 > The live host/app check is `python tools/daomaiui_mcp_transport/test_live_adapter.py
 > <path-to-daomai>`, which authenticates the real localhost bridge and exercises
 > `inspect_tree` plus `click`.

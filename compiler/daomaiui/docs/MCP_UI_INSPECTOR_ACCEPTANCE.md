@@ -58,6 +58,12 @@ input. A native app can call `publish_pixel_snapshot` after rendering to make
 portable semantic envelope remains the fallback. Automatic window/GPU readback
 and the 10,000-iteration native resource acceptance remain open.
 
+The Web renderer also has a bounded semantic-DOM gate:
+`compiler/tests/check_web_dom_accessibility.ps1` builds
+`test_dui_web_dom_tree.tg` and checks the real Tigr WASM host adapter for
+roles, a disabled state, and keyboard tab stops on custom controls. This gate
+does not imply full WCAG, browser-engine, or screen-reader conformance.
+
 ## Scope and build profiles
 
 The feature is available only in a debug/staging build selected at compile time:

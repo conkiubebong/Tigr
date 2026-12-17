@@ -6,6 +6,17 @@ All notable changes to `DaomaiUI` are documented in this file. Format loosely fo
 
 ## [Unreleased] - 2026-12-07 (GPU opt-in flag, scaffolding)
 
+### Web DOM semantics (2026-12-17)
+
+- `dui_web_render_dom` now projects known shared widget kinds to explicit
+  semantic roles and reliable disabled/hidden states. Enabled custom
+  slider/checkbox nodes receive a keyboard tab stop; unknown widgets remain
+  generic rather than receiving guessed semantics.
+- Added the deterministic `check_web_dom_accessibility.ps1` regression gate
+  and `web_dom_tree_check.mjs` host assertion. This is intentionally a bounded
+  DOM interoperability check, not a full WCAG or screen-reader conformance
+  claim.
+
 Added a `gpu: bool = False` opt-in parameter to the draw-call entry points, per the owner's
 standing directive that DaomaiUI must not assume an always-on GPU path. Being precise about what
 this is and is not, since this project has been burned before by a docs entry claiming more than
