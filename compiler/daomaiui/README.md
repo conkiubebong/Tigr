@@ -292,6 +292,10 @@ See [docs/WEB_ZERO_JS.md](docs/WEB_ZERO_JS.md) for the contract and gates.
 The production asset gate is `compiler/tests/check_web_assets.ps1`.
 The production debug-isolation scan is
 `compiler/tests/check_web_production_scan.ps1`.
+The native compile-time/runtime exclusion gate is
+`compiler/tests/check_native_production_scan.ps1`; it builds the same direct
+entry with and without `--features ui-debug`, runs both artifacts, and scans
+the production binary for debug/MCP markers.
 Inspector fixtures require `--features ui-debug`; production builds omit that
 feature and the debug-only Web code is removed before module compilation.
 The browser gate is `compiler/tests/check_web_browser.ps1` and requires a
