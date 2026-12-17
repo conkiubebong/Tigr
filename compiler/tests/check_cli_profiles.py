@@ -57,6 +57,7 @@ def check(driver: Path, work: Path, other_output: Path) -> None:
     listed = invoke("target", "list").splitlines()
     assert "android-arm64 aarch64 arm64-v8a aapcs64 64 ELF64" in listed
     assert "android-armv7 armv7 armeabi-v7a aapcs32-softfp 32 ELF32" in listed
+    assert "android-x86_64 x86_64 x86_64 sysv-amd64 64 ELF64" in listed
     assert "macos-x64 x86_64 darwin-x86_64 sysv-amd64 64 Mach-O64" in listed
     assert "macos-arm64 aarch64 darwin-arm64 darwin-aapcs64 64 Mach-O64" in listed
     assert "uefi-x64 x86_64 efi microsoft-x64 64 PE32+" in listed
@@ -82,6 +83,7 @@ def check(driver: Path, work: Path, other_output: Path) -> None:
     for name, elf_class, machine, option in (
         ("android-arm64", 2, 183, ("--target", "android-arm64")),
         ("android-armv7", 1, 40, ("--target=android-armv7",)),
+        ("android-x86_64", 2, 62, ("--target=android-x86_64",)),
     ):
         invoke("build", source, *option, "--target-dir", artifacts)
         android = artifacts / f"ví dụ.{name}.elf"
@@ -421,10 +423,10 @@ def check(driver: Path, work: Path, other_output: Path) -> None:
     )
     library_extension = ".dll" if os.name == "nt" else ".so"
     invoke("build", "--manifest-path", library_manifest, "--lib=math")
-    assert "shared libraries are not supported for android-arm64" in invoke(
-        "build", "--manifest-path", library_manifest, "--lib=math", "--target=android-arm64", code=2,
-    )
-    assert not (library_project / "math.android-arm64.so").exists()
+    invoke("build", "--manifest-path", library_manifest, "--lib=math", "--target=android-arm64")
+    android_library = library_project / "math.android-arm64.so"
+    android_blob = android_library.read_bytes()
+    assert android_blob[:4] == b"\x7fELF" and int.from_bytes(android_blob[16:18], "little") == 3
     library_image = library_project / f"math.{target}{library_extension}"
     if os.name != "nt":
         assert library_image.stat().st_mode & 0o111 == 0

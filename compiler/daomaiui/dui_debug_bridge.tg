@@ -15,19 +15,80 @@
 
 #if feature("ui-debug")
 import net
+import time
 from dui_types import UiInput, DUI_BTN_PRIMARY, DUI_BTN_SECONDARY, DUI_BTN_MIDDLE, DUI_KEY_ENTER, DUI_KEY_ESCAPE, DUI_KEY_TAB, DUI_KEY_SPACE, DUI_KEY_BACKSPACE, DUI_KEY_DELETE, DUI_KEY_LEFT, DUI_KEY_RIGHT, DUI_KEY_UP, DUI_KEY_DOWN, DUI_KEY_HOME, DUI_KEY_END, DUI_KEY_PAGE_UP, DUI_KEY_PAGE_DOWN
 from dui_inspect import DuiInspectFrame
 from dui_debug_overlay import DuiDebugOverlay
+from dui_debug_adapter import DUI_DBG_CAP_INSPECT, DUI_DBG_CAP_CAPTURE, DUI_DBG_CAP_INTERACT, DUI_DBG_CAP_STRESS, DUI_DBG_CAP_MUTATE, DUI_DBG_CAP_ALL
+from dui_debug_scenario import DuiDebugScenario, DuiDebugScenarioStep, DuiDebugScenarioDriver, DuiDebugScenarioRunner, dui_scenario_click, dui_scenario_key, dui_scenario_type, dui_scenario_touch, dui_scenario_drag, dui_scenario_wait, DUI_SCENARIO_OK
 
 DUI_BRIDGE_MAX_LINE = 65536
 DUI_BRIDGE_MAX_TEXT = 16384
 DUI_BRIDGE_MAX_READ = 4096
-DUI_BRIDGE_MAX_STRESS = 10000
+DUI_BRIDGE_MAX_PIXEL_BYTES = 49152
 DUI_BRIDGE_OK = 0
 DUI_BRIDGE_BAD_REQUEST = 1
 DUI_BRIDGE_TOO_LARGE = 2
 DUI_BRIDGE_UNAUTHORIZED = 3
 DUI_BRIDGE_UNSUPPORTED = 4
+
+
+class _DuiBridgeScenarioDriver(DuiDebugScenarioDriver):
+    """Translate a bounded scenario into the app's existing UiInput path.
+
+    The app remains the frame owner: the bridge injects events into the
+    supplied input batch and the next normal frame renders them.  This keeps
+    scenario replay on exactly the same path as MCP click/key/drag commands.
+    """
+    inp: UiInput
+    frame: DuiInspectFrame
+    trace: list[str]
+
+    def __init__(self, inp: UiInput, frame: DuiInspectFrame):
+        self.inp = inp
+        self.frame = frame
+        self.trace = []
+
+    def dispatch(self, step, run_index: int, sequence: int, step_seed: int) -> int:
+        self.trace.append(step.kind + ":" + str(run_index) + ":" + str(sequence))
+        if step.kind == "click" or step.kind == "touch":
+            self.inp.pointer_move(step.x, step.y)
+            self.inp.pointer_button(DUI_BTN_PRIMARY, True)
+            self.inp.pointer_button(DUI_BTN_PRIMARY, False)
+        elif step.kind == "key":
+            self.inp.key(step.key, True)
+            self.inp.key(step.key, False)
+        elif step.kind == "type":
+            self.inp.text(step.text)
+        elif step.kind == "drag":
+            self.inp.pointer_move(step.x1, step.y1)
+            self.inp.pointer_button(DUI_BTN_PRIMARY, True)
+            i = 1
+            while i <= 8:
+                self.inp.pointer_move(step.x1 + (step.x2 - step.x1) * i // 8, step.y1 + (step.y2 - step.y1) * i // 8)
+                i += 1
+            self.inp.pointer_button(DUI_BTN_PRIMARY, False)
+        elif step.kind == "wait":
+            pass
+        else:
+            return 1
+        return DUI_SCENARIO_OK
+
+    def tree_json(self) -> str:
+        return self.frame.tree_json(128, "debug")
+
+    def screenshot_json(self) -> str:
+        return "{\"schema\":\"tigr-ui-screenshot/1\",\"kind\":\"semantic\",\"viewport\":{\"width\":" + str(self.frame.screen_w) + ",\"height\":" + str(self.frame.screen_h) + "},\"tree\":" + self.frame.tree_json(128, "debug") + "}"
+
+    def trace_json(self) -> str:
+        out = "["
+        i = 0
+        while i < len(self.trace):
+            if i > 0:
+                out = out + ","
+            out = out + "\"" + self.trace[i] + "\""
+            i += 1
+        return out + "]"
 
 
 class DuiDebugBridge:
@@ -40,10 +101,15 @@ class DuiDebugBridge:
     connected: bool
     max_line: int
     last_status: int
+    capabilities: int
+    session_capabilities: int
+    pixel_ppm: str
+    pixel_w: int
+    pixel_h: int
+    pixel_scale_permille: int
     overlay: DuiDebugOverlay
-    _screenshot_handler: Callable[[], str]
 
-    def __init__(self, token: str = ""):
+    def __init__(self, token: str = "", capabilities: int = DUI_DBG_CAP_ALL):
         self.listener = -1
         self.client = -1
         self.token = token
@@ -51,20 +117,109 @@ class DuiDebugBridge:
         self.connected = False
         self.max_line = DUI_BRIDGE_MAX_LINE
         self.last_status = DUI_BRIDGE_OK
+        self.capabilities = capabilities
+        self.session_capabilities = capabilities & DUI_DBG_CAP_ALL
+        self.pixel_ppm = ""
+        self.pixel_w = 0
+        self.pixel_h = 0
+        self.pixel_scale_permille = 1000
         self.overlay = DuiDebugOverlay()
-        self._screenshot_handler = self._no_screenshot
 
-    def _no_screenshot(self) -> str:
-        return ""
+    def publish_pixel_snapshot(self, ppm: str, width: int, height: int, scale_permille: int = 1000) -> bool:
+        """Publish the last rendered software framebuffer for `ui.screenshot`.
 
-    def set_screenshot_handler(self, handler: Callable[[], str]):
-        """Attach a backend capture callback returning a JSON result object.
-
-        The bridge stays renderer-neutral; a native window can return a
-        bounded image metadata/PPM reference while a different backend can
-        provide its own capture representation.
+        The app calls this after rendering/presenting its framebuffer. The
+        bridge never owns or copies a UiFramebuffer, and the byte cap keeps a
+        pixel response inside the single-line debug protocol budget. Returning
+        false leaves the previous snapshot untouched.
         """
-        self._screenshot_handler = handler
+        if width < 1 or height < 1 or len(ppm) < 3 or len(ppm) > DUI_BRIDGE_MAX_PIXEL_BYTES:
+            return False
+        if ppm[0:2] != "P3" and ppm[0:2] != "P6":
+            return False
+        self.pixel_ppm = ppm
+        self.pixel_w = width
+        self.pixel_h = height
+        self.pixel_scale_permille = scale_permille if scale_permille > 0 else 1000
+        return True
+
+    def clear_pixel_snapshot(self):
+        self.pixel_ppm = ""
+        self.pixel_w = 0
+        self.pixel_h = 0
+
+    def set_capabilities(self, capabilities: int):
+        """Restrict this debug session to the named MCP capability bits.
+
+        The default keeps the historical debug-bridge behaviour. Production
+        or shared-machine hosts should pass an explicit read-only or scoped
+        mask when constructing the bridge.
+        """
+        self.capabilities = capabilities & DUI_DBG_CAP_ALL
+
+    def _required_capability(self, tool: str) -> int:
+        if tool == "ui.inspect_tree" or tool == "ui.accessibility_tree" or tool == "ui.inspect_node" or tool == "ui.pick" or tool == "ui.watch_events":
+            return DUI_DBG_CAP_INSPECT
+        if tool == "ui.screenshot":
+            return DUI_DBG_CAP_CAPTURE
+        if tool == "ui.highlight" or tool == "ui.clear_highlight":
+            return DUI_DBG_CAP_CAPTURE
+        if tool == "ui.stress" or tool == "ui.scenario":
+            return DUI_DBG_CAP_STRESS
+        if tool.find("ui.") == 0:
+            return DUI_DBG_CAP_INTERACT
+        return 0
+
+    def _authorized(self, tool: str) -> bool:
+        required = self._required_capability(tool)
+        return required == 0 or (self.session_capabilities & required) == required
+
+    def _token_capabilities(self, candidate: str) -> int:
+        """Resolve one handshake token to the configured session mask.
+
+        A plain token keeps the legacy all-scoped behaviour. A policy token is
+        a semicolon-separated list such as `inspect=read;interact=write`;
+        matching a scoped token grants only that capability. Values must not
+        contain `;` or `=` and are compared exactly.
+        """
+        if self.token == "":
+            return self.capabilities & DUI_DBG_CAP_ALL
+        if self.token.find("=") < 0:
+            if candidate == self.token:
+                return self.capabilities & DUI_DBG_CAP_ALL
+            return 0
+        i = 0
+        while i <= len(self.token):
+            end = self.token.find(";", i)
+            if end < 0:
+                end = len(self.token)
+            item = self.token[i:end]
+            split = item.find("=")
+            if split > 0 and item[split + 1:len(item)] == candidate:
+                name = item[0:split].lower()
+                if name == "inspect":
+                    return DUI_DBG_CAP_INSPECT
+                if name == "capture":
+                    return DUI_DBG_CAP_CAPTURE
+                if name == "interact":
+                    return DUI_DBG_CAP_INTERACT
+                if name == "stress":
+                    return DUI_DBG_CAP_STRESS
+                if name == "mutate":
+                    return DUI_DBG_CAP_MUTATE
+            if end == len(self.token):
+                break
+            i = end + 1
+        return 0
+
+    def authenticate(self, candidate: str) -> bool:
+        """Select the session capabilities for a handshake token."""
+        granted = self._token_capabilities(candidate)
+        if granted == 0 and self.token != "":
+            self.session_capabilities = 0
+            return False
+        self.session_capabilities = granted
+        return True
 
     def listen(self, port: int) -> int:
         """Bind loopback and block until the MCP host authenticates."""
@@ -72,8 +227,8 @@ class DuiDebugBridge:
         self.listener = net.tcp_listen("127.0.0.1", port)
         self.client = net.tcp_accept(self.listener)
         hello = self._read_line()
-        expected = "DAOMAIUI-DEBUG/1 " + self.token
-        if hello != expected:
+        prefix = "DAOMAIUI-DEBUG/1 "
+        if hello.find(prefix) != 0 or not self.authenticate(hello[len(prefix):len(hello)]):
             self._send_line("{\"error\":\"unauthorized\"}")
             self.close()
             self.last_status = DUI_BRIDGE_UNAUTHORIZED
@@ -162,6 +317,132 @@ class DuiDebugBridge:
             return default
         return sign * int(line[start:i])
 
+    def _json_value(self, line: str, key: str) -> str:
+        """Extract one bounded JSON value without allocating a JSON object.
+
+        The bridge only needs the `steps` array for scenario replay. Keeping
+        this parser structural and bounded avoids making a general-purpose
+        JSON runtime part of the debug-only native binary.
+        """
+        marker = "\"" + key + "\":"
+        at = line.find(marker)
+        if at < 0:
+            return ""
+        i = at + len(marker)
+        while i < len(line) and (line[i:i + 1] == " " or line[i:i + 1] == "\t"):
+            i += 1
+        if i >= len(line):
+            return ""
+        first = line[i:i + 1]
+        if first != "[" and first != "{" and first != "\"":
+            start = i
+            while i < len(line) and line[i:i + 1] != "," and line[i:i + 1] != "}":
+                i += 1
+            return line[start:i]
+        if first == "\"":
+            i += 1
+            escaped = False
+            while i < len(line):
+                ch = line[i:i + 1]
+                if not escaped and ch == "\"":
+                    return line[at + len(marker):i + 1]
+                if ch == "\\" and not escaped:
+                    escaped = True
+                else:
+                    escaped = False
+                i += 1
+            return ""
+        opening = first
+        closing = "]" if opening == "[" else "}"
+        depth = 0
+        in_string = False
+        escaped = False
+        start = i
+        while i < len(line):
+            ch = line[i:i + 1]
+            if in_string:
+                if ch == "\\" and not escaped:
+                    escaped = True
+                elif ch == "\"" and not escaped:
+                    in_string = False
+                else:
+                    escaped = False
+            else:
+                if ch == "\"":
+                    in_string = True
+                elif ch == opening:
+                    depth += 1
+                elif ch == closing:
+                    depth -= 1
+                    if depth == 0:
+                        return line[start:i + 1]
+            i += 1
+            if i - start > DUI_BRIDGE_MAX_LINE:
+                return ""
+        return ""
+
+    def _json_array_items(self, value: str) -> list[str]:
+        """Split a top-level JSON array into bounded object values."""
+        items: list[str] = []
+        if len(value) < 2 or value[0:1] != "[" or value[len(value) - 1:len(value)] != "]":
+            return items
+        start = 1
+        depth = 0
+        in_string = False
+        escaped = False
+        i = 1
+        while i < len(value) - 1:
+            ch = value[i:i + 1]
+            if in_string:
+                if ch == "\\" and not escaped:
+                    escaped = True
+                elif ch == "\"" and not escaped:
+                    in_string = False
+                else:
+                    escaped = False
+            else:
+                if ch == "\"":
+                    in_string = True
+                elif ch == "{" or ch == "[":
+                    depth += 1
+                elif ch == "}" or ch == "]":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    item = value[start:i]
+                    if len(item) > 0:
+                        items.append(item)
+                    start = i + 1
+            i += 1
+        item = value[start:len(value) - 1]
+        if len(item) > 0:
+            items.append(item)
+        return items
+
+    def _scenario_from_line(self, line: str, stress: bool = False) -> DuiDebugScenario:
+        name = self._json_string(line, "name")
+        if name == "":
+            name = "stress" if stress else "scenario"
+        repeat = self._json_int(line, "repeat", 1 if not stress else 1)
+        scenario = DuiDebugScenario(name, self._json_int(line, "seed", 1), repeat, self._json_int(line, "timeout_ms", 60000))
+        raw_steps = self._json_value(line, "steps")
+        for item in self._json_array_items(raw_steps):
+            action = self._json_string(item, "action")
+            if action == "click":
+                scenario.add(dui_scenario_click(self._json_int(item, "x"), self._json_int(item, "y"), self._json_string(item, "label")))
+            elif action == "touch":
+                scenario.add(dui_scenario_touch(self._json_int(item, "x"), self._json_int(item, "y"), self._json_string(item, "label")))
+            elif action == "key":
+                scenario.add(dui_scenario_key(self._key_arg(item), self._json_string(item, "label")))
+            elif action == "type" or action == "type_text":
+                scenario.add(dui_scenario_type(self._json_string(item, "text"), self._json_string(item, "label")))
+            elif action == "drag":
+                scenario.add(dui_scenario_drag(self._json_int(item, "x1"), self._json_int(item, "y1"), self._json_int(item, "x2"), self._json_int(item, "y2"), self._json_string(item, "label")))
+            elif action == "wait":
+                scenario.add(dui_scenario_wait(self._json_int(item, "ms"), self._json_string(item, "label")))
+            else:
+                scenario.add(DuiDebugScenarioStep(action, self._json_string(item, "label")))
+        return scenario
+
     def _text_int(self, value: str, default: int = 0) -> int:
         sign = 1
         i = 0
@@ -180,6 +461,26 @@ class DuiDebugBridge:
 
     def _error(self, tool: str, code: int, message: str) -> str:
         return "{\"ok\":false,\"tool\":" + self._quote(tool) + ",\"error\":{\"code\":" + str(code) + ",\"message\":" + self._quote(message) + "}}"
+
+    def _screenshot_json(self, frame: DuiInspectFrame, max_nodes: int = 4096, profile: str = "debug") -> str:
+        """Return the bounded cross-target semantic screenshot envelope.
+
+        Pixel capture belongs to the native window/browser adapter. The bridge
+        returns the same inspectable semantic snapshot shape as Web so MCP
+        clients can compare structure, viewport and state portably.
+        """
+        if len(self.pixel_ppm) > 0:
+            return "{\"schema\":\"tigr-ui-screenshot/1\",\"kind\":\"pixel\",\"format\":\"ppm\",\"viewport\":{\"width\":" + str(self.pixel_w) + ",\"height\":" + str(self.pixel_h) + "},\"dpr\":" + str(self.pixel_scale_permille) + ",\"data\":" + self._quote(self.pixel_ppm) + "}"
+        scale = frame.scale_permille
+        if scale < 1:
+            scale = 1
+        whole = scale // 1000
+        fraction = scale % 1000
+        fraction_text = str(fraction)
+        while len(fraction_text) < 3:
+            fraction_text = "0" + fraction_text
+        dpr = str(whole) + "." + fraction_text
+        return "{\"schema\":\"tigr-ui-screenshot/1\",\"kind\":\"semantic\",\"viewport\":{\"width\":" + str(frame.screen_w) + ",\"height\":" + str(frame.screen_h) + "},\"dpr\":" + dpr + ",\"tree\":" + frame.tree_json(max_nodes, profile) + "}"
 
     def _quote(self, value: str) -> str:
         out = "\""
@@ -285,9 +586,18 @@ class DuiDebugBridge:
         if tool == "":
             self.last_status = DUI_BRIDGE_BAD_REQUEST
             return self._error("", DUI_BRIDGE_BAD_REQUEST, "missing tool")
+        if not self._authorized(tool):
+            self.last_status = DUI_BRIDGE_UNAUTHORIZED
+            return self._error(tool, DUI_BRIDGE_UNAUTHORIZED, "capability is not granted")
         if tool == "ui.inspect_tree":
             self.last_status = DUI_BRIDGE_OK
-            return self._response(tool, frame.tree_json())
+            return self._response(tool, frame.tree_json(self._json_int(line, "max_nodes", 128), self._json_string(line, "profile")))
+        if tool == "ui.accessibility_tree":
+            self.last_status = DUI_BRIDGE_OK
+            return self._response(tool, frame.accessibility_json(self._json_int(line, "max_nodes", 128)))
+        if tool == "ui.screenshot":
+            self.last_status = DUI_BRIDGE_OK
+            return self._response(tool, self._screenshot_json(frame, self._json_int(line, "max_nodes", 128), self._json_string(line, "profile")))
         if tool == "ui.pick":
             x = self._json_int(line, "x")
             y = self._json_int(line, "y")
@@ -301,14 +611,7 @@ class DuiDebugBridge:
                 self.last_status = DUI_BRIDGE_BAD_REQUEST
                 return self._error(tool, DUI_BRIDGE_BAD_REQUEST, "node not found")
             self.last_status = DUI_BRIDGE_OK
-            return self._response(tool, frame.node_json(at))
-        if tool == "ui.screenshot":
-            result = self._screenshot_handler()
-            if result == "":
-                self.last_status = DUI_BRIDGE_UNSUPPORTED
-                return self._error(tool, DUI_BRIDGE_UNSUPPORTED, "screenshot backend is not attached")
-            self.last_status = DUI_BRIDGE_OK
-            return self._response(tool, result)
+            return self._response(tool, frame.profile_node_json(at, self._json_string(line, "profile")))
         if tool == "ui.highlight":
             raw_id = self._json_string(line, "id")
             node_id = self._text_int(raw_id, self._json_int(line, "id", -1))
@@ -342,6 +645,11 @@ class DuiDebugBridge:
             inp.pointer_button(DUI_BTN_PRIMARY, True)
             inp.pointer_button(DUI_BTN_PRIMARY, False)
             return self._response(tool, "{\"applied\":true}")
+        if tool == "ui.touch":
+            inp.pointer_move(self._json_int(line, "x"), self._json_int(line, "y"))
+            inp.pointer_button(DUI_BTN_PRIMARY, True)
+            inp.pointer_button(DUI_BTN_PRIMARY, False)
+            return self._response(tool, "{\"applied\":true,\"pointer_type\":\"touch\"}")
         if tool == "ui.double_click":
             inp.pointer_move(self._json_int(line, "x"), self._json_int(line, "y"))
             inp.pointer_button(DUI_BTN_PRIMARY, True)
@@ -366,6 +674,24 @@ class DuiDebugBridge:
                 i += 1
             inp.pointer_button(DUI_BTN_PRIMARY, False)
             return self._response(tool, "{\"applied\":true}")
+        if tool == "ui.wait":
+            wait_ms = self._json_int(line, "ms", 0)
+            if wait_ms < 0:
+                wait_ms = 0
+            if wait_ms > 5000:
+                wait_ms = 5000
+            time.sleep(float(wait_ms) / 1000.0)
+            return self._response(tool, "{\"applied\":true,\"ms\":" + str(wait_ms) + "}")
+        if tool == "ui.scenario" or (tool == "ui.stress" and len(self._json_value(line, "steps")) > 0):
+            raw_steps = self._json_value(line, "steps")
+            if len(raw_steps) == 0:
+                self.last_status = DUI_BRIDGE_BAD_REQUEST
+                return self._error(tool, DUI_BRIDGE_BAD_REQUEST, "scenario requires steps")
+            scenario = self._scenario_from_line(line, tool == "ui.stress")
+            driver = _DuiBridgeScenarioDriver(inp, frame)
+            result = DuiDebugScenarioRunner().run(scenario, driver)
+            self.last_status = DUI_BRIDGE_OK if result.status == DUI_SCENARIO_OK else DUI_BRIDGE_BAD_REQUEST
+            return self._response(tool, result.json)
         if tool == "ui.type_text":
             text = self._json_string(line, "text")
             if len(text) > DUI_BRIDGE_MAX_TEXT:
@@ -376,23 +702,39 @@ class DuiDebugBridge:
         if tool == "ui.key_down" or tool == "ui.key_up":
             inp.key(self._key_arg(line), tool == "ui.key_down")
             return self._response(tool, "{\"applied\":true}")
+        if tool == "ui.key":
+            key = self._key_arg(line)
+            inp.key(key, True)
+            inp.key(key, False)
+            return self._response(tool, "{\"applied\":true}")
         if tool == "ui.stress":
             repeat = self._json_int(line, "repeat", 1)
             if repeat < 1:
                 repeat = 1
-            if repeat > DUI_BRIDGE_MAX_STRESS:
+            if repeat > 1000:
                 self.last_status = DUI_BRIDGE_TOO_LARGE
-                return self._error(tool, DUI_BRIDGE_TOO_LARGE, "stress repeat exceeds " + str(DUI_BRIDGE_MAX_STRESS))
+                return self._error(tool, DUI_BRIDGE_TOO_LARGE, "stress repeat exceeds 1000")
+            action = self._json_string(line, "action")
+            if action == "":
+                action = "click"
+            if action != "click" and action != "key" and action != "touch":
+                self.last_status = DUI_BRIDGE_UNSUPPORTED
+                return self._error(tool, DUI_BRIDGE_UNSUPPORTED, "stress action is not supported")
             x = self._json_int(line, "x")
             y = self._json_int(line, "y")
             i = 0
             while i < repeat:
-                inp.pointer_move(x, y)
-                inp.pointer_button(DUI_BTN_PRIMARY, True)
-                inp.pointer_button(DUI_BTN_PRIMARY, False)
+                if action == "key":
+                    key = self._key_arg(line)
+                    inp.key(key, True)
+                    inp.key(key, False)
+                else:
+                    inp.pointer_move(x, y)
+                    inp.pointer_button(DUI_BTN_PRIMARY, True)
+                    inp.pointer_button(DUI_BTN_PRIMARY, False)
                 i += 1
             self.last_status = DUI_BRIDGE_OK
-            return self._response(tool, "{\"applied\":true,\"repeat\":" + str(repeat) + "}")
+            return self._response(tool, "{\"applied\":true,\"repeat\":" + str(repeat) + ",\"action\":" + self._quote(action) + "}")
         self.last_status = DUI_BRIDGE_UNSUPPORTED
         return self._error(tool, DUI_BRIDGE_UNSUPPORTED, "tool is not supported by app bridge")
 

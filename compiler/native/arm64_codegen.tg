@@ -24,6 +24,7 @@ from arm64_ssa import Arm64Call, Arm64Traps, arm64_lower_ssa
 from linux_elf import elf_put_uint, elf_append
 from linux_elf2 import ElfImage, elf_new, elf_add_rdata, elf_add_bss, elf_layout, elf_emit
 from linux_dyn import ElfImports, elf_dyn_import, elf_dyn_prepare, elf_dyn_finish, elf_dyn_slot
+from linux_library import linux_library_exports
 from macos_macho import MachoLayout, MACHO_ARM64, macho_emit
 from ssa_driver import ssa_backend_classes, ssa_backend_data, ssa_backend_functions, ssa_backend_mro
 from ssa_front import ssa_front
@@ -45,12 +46,14 @@ class Arm64Build:
     error: str
     host_compiler: bool
     opt_off: int
+    library: bool
 
     def __init__(self) -> None:
         """Start with an empty diagnostic."""
         self.error = ""
         self.host_compiler = False
         self.opt_off = 0
+        self.library = False
 
 
 def arm64_build_image(lines: list[str], target: str, result: Arm64Build) -> list[int]:
@@ -58,6 +61,7 @@ def arm64_build_image(lines: list[str], target: str, result: Arm64Build) -> list
     macos: bool = target == "macos"
     bionic: bool = target == "android"
     android: bool = bionic or target == "android-static"
+    library: bool = result.library
     if not macos and target != "linux" and not android:
         result.error = "unknown internal ARM64 target"
         return []
@@ -315,8 +319,8 @@ def arm64_build_image(lines: list[str], target: str, result: Arm64Build) -> list
             win_ffi_split(win_arg(line), " ", words)
             if _windows_memrun(result, words[0]):
                 continue
-            library: str = words[1]
-            if library != "libSystem.B.dylib" and library != "/usr/lib/libSystem.B.dylib":
+            dylib: str = words[1]
+            if dylib != "libSystem.B.dylib" and dylib != "/usr/lib/libSystem.B.dylib":
                 result.error = "ARM64 macOS direct imports currently require libSystem.B.dylib: " + line
                 return []
             symbol: str = "_" + (words[2] if len(words) > 2 else words[0])
@@ -364,9 +368,10 @@ def arm64_build_image(lines: list[str], target: str, result: Arm64Build) -> list
                 file_slots.append(macho.import_address(9))
     else:
         elf.machine = 183  # EM_AARCH64
+        elf.shared = library
         if android:
             elf.image_base = 0
-            elf.pie = True
+            elf.pie = not library
             elf.page_size = 16384
         elf_add_rdata(elf, rodata, 8)
         elf_add_bss(elf, globals_size, 8)
@@ -399,10 +404,15 @@ def arm64_build_image(lines: list[str], target: str, result: Arm64Build) -> list
                     ffi_names.append(words[0])
                     ffi_signatures.append(words[3] if len(words) == 4 else "")
                     ffi_slots.append(elf_dyn_import(elf, imports, "libc.so", symbol))
+            if library:
+                result.error = linux_library_exports(p, imports)
+                if result.error != "":
+                    return []
             elf_dyn_prepare(elf, imports, "/system/bin/linker64")
         elf_layout(elf, capacity)
         if bionic:
-            elf_dyn_finish(elf, imports)
+            if not library:
+                elf_dyn_finish(elf, imports)
             exit_slot = elf_dyn_slot(elf, imports, exit_slot)
             write_slot = elf_dyn_slot(elf, imports, write_slot)
             errno_slot = elf_dyn_slot(elf, imports, errno_slot)
@@ -752,6 +762,28 @@ def arm64_build_image(lines: list[str], target: str, result: Arm64Build) -> list
         a.mov_u64(8, u64(93))
         a.svc(0)
 
+    if library:
+        detach: int = win_ffi_find(p.fn_names, "__library_detach")
+        if detach < 0:
+            result.error = "ELF library cleanup routine is missing"
+            return []
+        init_label: int = a.new_label()
+        fini_label: int = a.new_label()
+        imports.init = base + len(a.words) * 4
+        _arm64_library_lifecycle(a, init_label, top)
+        imports.fini = base + len(a.words) * 4
+        _arm64_library_lifecycle(a, fini_label, labels[detach])
+        for name in imports.exports:
+            index: int = win_ffi_find(p.fn_names, name)
+            if index < 0:
+                result.error = "ELF export has no generated function: " + name
+                return []
+            imports.export_values.append(base + a.labels[labels[index]] * 4)
+        elf_dyn_finish(elf, imports)
+        if elf.error != "":
+            result.error = elf.error
+            return []
+
     code: list[int] = a.finish()
     if a.error != "":
         result.error = a.error
@@ -786,6 +818,15 @@ def _virtual_stubs(a: Arm64Asm, p: WinProgram, ctx: SsaBackend) -> str:
 
 def _windows_memrun(result: Arm64Build, name: str) -> bool:
     return result.host_compiler and name.startswith("win_memrun::")
+
+
+def _arm64_library_lifecycle(a: Arm64Asm, label: int, target: int) -> None:
+    """Emit an AAPCS64 loader hook that calls a Tigr initializer/finalizer."""
+    a.bind(label)
+    arm64_save_frame(a, 16)
+    a.branch(target, True)
+    arm64_restore_frame(a, 16)
+    a.ret()
 
 
 def _emit_trap(a: Arm64Asm, env: TargetEnv, base: int, message: int, size: int, status: int) -> None:
