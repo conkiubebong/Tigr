@@ -362,7 +362,7 @@ Android task packet for the test environments and exact revisions.
 
 Use `build --target android-arm64` for `arm64-v8a`,
 `build --target android-armv7` for `armeabi-v7a`, and
-`build --target android-x86_64` for `x86_64`. These targets emit `.elf`
+`build --target android-x86_64` for `x86_64`. These targets emit Android
 executables and `.so` shared libraries when `--lib` is selected. The bare
 `android` alias is ambiguous and is rejected. With no explicit or configured
 target, the modern native build driver uses the host ID embedded in
