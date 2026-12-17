@@ -94,7 +94,7 @@ try {
     if ($targets.Count -lt 1) { throw 'Chrome exposed no debug page target' }
     'Chrome target: ' + $targets[0].url
     $toolNames = @($listed.result.tools | ForEach-Object { $_.name })
-    if ('ui.screenshot' -notin $toolNames -or 'ui.click' -notin $toolNames -or 'ui.key' -notin $toolNames -or 'ui.touch' -notin $toolNames -or 'ui.accessibility_tree' -notin $toolNames) { throw 'browser MCP tool list is incomplete' }
+    if ('ui.screenshot' -notin $toolNames -or 'ui.click' -notin $toolNames -or 'ui.key' -notin $toolNames -or 'ui.touch' -notin $toolNames -or 'ui.scenario' -notin $toolNames -or 'ui.accessibility_tree' -notin $toolNames) { throw 'browser MCP tool list is incomplete' }
     'MCP browser call: screenshot'
     $shot = Call-Mcp $bridge 1 'ui.screenshot' @{max_nodes=32}
     'MCP browser call: inspect_tree'
@@ -119,6 +119,13 @@ try {
     $wait = Call-Mcp $bridge 9 'ui.wait' @{ms=10}
     'MCP browser call: bounded stress'
     $stress = Call-Mcp $bridge 10 'ui.stress' @{id='asset-name';action='key';key='Tab';repeat=3}
+    'MCP browser call: deterministic scenario'
+    $scenario = Call-Mcp $bridge 15 'ui.scenario' @{seed=19;repeat=2;timeout_ms=100;steps=@(
+        @{action='click';id='asset-name'},
+        @{action='key';id='asset-name';key='Tab';code='Tab'},
+        @{action='type';id='asset-name';text='Ada'},
+        @{action='wait';ms=3}
+    )}
     'MCP browser call: scroll'
     [void](Call-Mcp $bridge 11 'ui.scroll' @{x=0;y=40})
     'MCP browser call: highlight'
@@ -134,6 +141,7 @@ try {
     $a11yText = ($a11y.result.content | ForEach-Object { $_.text }) -join ''
     $clickText = ($click.result.content | ForEach-Object { $_.text }) -join ''
     $stressText = ($stress.result.content | ForEach-Object { $_.text }) -join ''
+    $scenarioText = ($scenario.result.content | ForEach-Object { $_.text }) -join ''
     $dragText = ($drag.result.content | ForEach-Object { $_.text }) -join ''
     $waitText = ($wait.result.content | ForEach-Object { $_.text }) -join ''
     $eventText = ($events.result.content | ForEach-Object { $_.text }) -join ''
@@ -141,6 +149,7 @@ try {
     if ($dragText -notmatch '"applied":true' -or $dragText -notmatch '"steps":3') { throw 'real browser drag was not applied' }
     if ($waitText -notmatch '"applied":true' -or $waitText -notmatch '"ms":10') { throw 'real browser wait was not applied' }
     if ($stressText -notmatch '"applied":true' -or $stressText -notmatch '"repeat":3') { throw 'real browser bounded stress was not applied' }
+    if ($scenarioText -notmatch 'tigr-ui-scenario/1' -or $scenarioText -notmatch '"ok":true' -or $scenarioText -notmatch '"completed":2' -or $scenarioText -notmatch '"steps_executed":8') { throw 'real browser deterministic scenario was not applied' }
     if ($eventText -notmatch '"type":"click"' -or $eventText -notmatch '"type":"keydown"' -or $eventText -notmatch '"type":"pointerdown"' -or $eventText -notmatch '"type":"pointermove"' -or $eventText -notmatch '"id":"asset-name"') { throw 'real browser event trace did not capture click/key/touch/drag target' }
     if ($shotText -notmatch 'tigr-ui-screenshot/1') { throw 'real browser screenshot schema missing' }
     if ($treeText -notmatch '"nodes"') { throw 'real browser tree missing' }
