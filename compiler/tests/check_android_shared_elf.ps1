@@ -20,6 +20,21 @@ Require (($bytes[0..3] -join ',') -eq '127,69,76,70') "missing ELF magic"
 Require ($bytes[4] -eq 2 -and $bytes[5] -eq 1) "expected little-endian ELF64"
 Require ((U16 16) -eq 3) "expected ET_DYN shared object"
 Require ((U16 18) -eq $ExpectedMachine) ("expected " + $ExpectedMachineName)
+Require ((U16 58) -eq 64) "expected ELF64 section header size"
+$sectionOffset = [int](U64 40); $sectionCount = U16 60; $stringSection = U16 62
+Require ($sectionOffset -gt 0 -and $sectionCount -ge 4 -and $stringSection -lt $sectionCount) "invalid ELF64 section header table"
+$dynamicSection = $false
+for($i = 0; $i -lt $sectionCount; $i++) {
+    $sectionAt = $sectionOffset + $i * 64
+    Require ($sectionAt + 64 -le $bytes.Length) "truncated ELF64 section header"
+    if((U32 ($sectionAt + 4)) -eq 6) {
+        $dynamicSection = $true
+        $link = U32 ($sectionAt + 40)
+        Require ($link -lt $sectionCount) "invalid ELF64 .dynamic link"
+        Require ((U32 ($sectionOffset + [int]$link * 64 + 4)) -eq 3) "ELF64 .dynamic is not linked to .dynstr"
+    }
+}
+Require $dynamicSection "missing ELF64 .dynamic section header"
 
 $phoff = [int](U64 32); $phentsize = U16 54; $phnum = U16 56
 $dynamicOffset = -1; $dynamicSize = 0
