@@ -66,6 +66,18 @@ final semantic tree, screenshot envelope and trace. The next application
 frame consumes the injected events; the bridge does not replace the app's
 frame loop.
 
+For a native software-rendered surface, publish the framebuffer after the
+normal render call so `ui.screenshot` can return real pixels (bounded to 48 KiB
+per debug response):
+
+```text
+bridge.publish_pixel_snapshot(dui_fb_to_ppm(fb), fb.w, fb.h, ui.scale_permille)
+```
+
+Without a published framebuffer the response intentionally falls back to the
+portable semantic screenshot envelope. Window/GPU readback remains owned by
+the platform adapter.
+
 > The live host/app check is `python tools/daomaiui_mcp_transport/test_live_adapter.py
 > <path-to-daomai>`, which authenticates the real localhost bridge and exercises
 > `inspect_tree` plus `click`.
