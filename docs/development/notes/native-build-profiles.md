@@ -360,10 +360,11 @@ fixed point with API 21 Bionic. ARM64 reached a fixed point on the stock
 API 35 kernel and Bionic with 16 KiB pages in a QEMU CLI guest. See the
 Android task packet for the test environments and exact revisions.
 
-Use `build --target android-arm64` for `arm64-v8a` and
-`build --target android-armv7` for `armeabi-v7a`. Both emit `.elf`
-executables and reject shared-library products. The bare `android`
-alias is ambiguous and is rejected. With no explicit or configured
+Use `build --target android-arm64` for `arm64-v8a`,
+`build --target android-armv7` for `armeabi-v7a`, and
+`build --target android-x86_64` for `x86_64`. These targets emit `.elf`
+executables and `.so` shared libraries when `--lib` is selected. The bare
+`android` alias is ambiguous and is rejected. With no explicit or configured
 target, the modern native build driver uses the host ID embedded in
 the compiler image. `--release` enables optional SSA constant
 folding on the Android backends and `--debug` skips it. Both keep the
