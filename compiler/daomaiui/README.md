@@ -27,64 +27,6 @@
 > model remains immediate-mode. CSS and kit buttons/toggles provide precise semantic type and label;
 > custom controls can use the generic hook or explicit metadata.
 
-> **Browser draw backend (`dui_web.tg`).** The shared draw list can be sent to
-> the WebAssembly canvas host. The portable slice preserves filled rectangles,
-> rounded rectangles, inside borders, line segments and absolute clip commands;
-> text uses the same draw-list strings and ARGB color tokens. Build and verify
-> it with `daomai build ... --web -o dist/` and
-> `compiler/daomaiui/test_dui_web.tg`. Native-only painter commands remain
-> explicit capability gaps until their browser ABI is defined.
-
-> The shared-core browser parity fixture is `test_dui_web_scene.tg`; run
-> `compiler/tests/check_daomaiui_web_scene.ps1` to build the same `Ui` button
-> scene to WASM, execute it in Node, and optionally execute it in headless
-> Chrome.
-
-> **Portable style tokens.** `UiStyle.apply` is the shared CSS-like style entry
-> point for native and web. For example:
->
-> ```tg
-> ui.style.apply(color="#fff", background="#123456", radius=8,
->                border="#0f0", border_width=2)
-> ```
->
-> Colors accept `#rgb`, `#rgba`, `#rrggbb` and `#rrggbbaa`; dimensions are
-> points and omitted values remain unchanged. Existing `ui.style.<token>`
-> fields remain available for compatibility.
-
-> **DOM/CSS bridge.** The web ABI also exposes `web_dom_set_style` and
-> `dui_web_apply_style`, which apply the same ARGB tokens as CSS declarations
-> to a DOM element. This is the foundation for DOM-backed widgets; the current
-> shared draw-list renderer remains canvas-backed and does not silently replace
-> it with a parallel DOM tree.
-
-> `dui_web_render_dom(frame)` is the opt-in semantic-tree bridge. It materializes
-> the current `DuiInspectFrame` into stable `data-tigr-node` elements with
-> parentage, bounds, text, ARIA labels and computed style. It is suitable for
-> accessibility/automation experiments; canvas remains the default visual
-> renderer until widget-by-widget DOM parity is verified.
-
-> `dui_web_bind_dom_input(root_id)` binds pointer down/move/up and committed
-> text from a DOM element to the shared `web_on_pointer` / `web_on_text`
-> callbacks. An application can feed those callbacks into `UiInput` while the
-> MCP bridge continues to use the same semantic node IDs.
-
-> `DuiWebInputBridge(inp)` is the ready-to-use adapter: it subscribes to those
-> callbacks and appends the normalized events to `UiInput`, including button
-> transitions and committed text, before `Ui.begin_frame(inp)` consumes them.
-
-> `DuiWebDebugBridge.set_input_handler(frame)` lets MCP input run the same app
-> frame callback. The live contract test verifies `ui.click` followed by
-> `ui.inspect_tree` reports `clicked:true`; a maximum `ui.stress` burst injects
-> events without forcing one oversized UI frame and is consumed by the next
-> normal frame.
-
-> **Web inspector transport.** `dui_web_debug.tg` provides the same
-> `ui.inspect_tree`, `ui.pick`, `ui.inspect_node`, input, highlight and bounded
-> stress JSON-line contract over the existing WASM WebSocket ABI. It is still
-> feature-gated by `ui-debug` and has no native socket dependency; the host-side
-> MCP WebSocket adapter remains a separate process boundary.
-
 > **Public facade.** Applications can import the core through `daomaiui` and get the debug
 > surface automatically in a debug build:
 >
@@ -99,54 +41,25 @@
 > removed before module resolution. The facade stays usable for production UI code.
 
 > The companion `dui_debug_adapter.tg` defines the stable tool and capability
-> schema for inspection, picking, input replay and stress scenarios. Its current
-> app-side bridge is debug-only and transport-boundary compatible; see
+> schema for inspection, accessibility-tree inspection, picking, input replay and stress scenarios. Its current
+> app-side bridge is debug-only and enforces the configured capability mask before dispatch; see
 > [`docs/MCP_UI_INSPECTOR_ACCEPTANCE.md`](docs/MCP_UI_INSPECTOR_ACCEPTANCE.md) and
 > the [adapter design](../../docs/development/design/daomaiui-mcp-debug-adapter-2026-12-16.md)
 > for the localhost/token boundary. `dui_debug_overlay.tg` can outline a picked
 > node without changing the application's semantic tree.
 
-> The live native host/app check is `python tools/daomaiui_mcp_transport/test_live_adapter.py
+The bridge constructor accepts `DuiDebugBridge(token, capabilities)`. Use the
+`DUI_DBG_CAP_*` bits from `dui_debug_adapter`: `INSPECT` for tree/node/pick,
+`CAPTURE` for semantic screenshots and highlight overlays, `INTERACT` for
+input injection, `STRESS` for repeated/scenario work, and `MUTATE` for future
+application-state mutation. The default mask preserves historical local debug
+behaviour; shared or CI adapters should pass an explicit least-privilege mask.
+A denied tool returns a typed capability error before input or overlay state is
+changed.
+
+> The live host/app check is `python tools/daomaiui_mcp_transport/test_live_adapter.py
 > <path-to-daomai>`, which authenticates the real localhost bridge and exercises
-> `inspect_tree`, `click` and bounded stress. The WebSocket/Web build check is
-> `node compiler/tests/web_debug_bridge_check.mjs compiler/wasm/host/run_node.mjs
-> <web-output>/app.wasm`; it additionally verifies multi-node inspection and
-> `type_text` followed by a refreshed semantic tree.
-
-> A complete standalone project is in
-> [`examples/web_mcp_project`](examples/web_mcp_project): `app.tg` builds the
-> shared UI plus Web canvas/MCP bridge, `test.tg` checks the pure Tigr contract,
-> and its README gives the build and live transport commands. The live harness
-> accepts optional token and label arguments so the project can use its own
-> identity without duplicating the WebSocket test implementation.
-
-> Native screenshot capture is a backend callback rather than a Win32 import in
-> the bridge: call `bridge.set_screenshot_handler(handler)` where `handler`
-> returns the bounded JSON result for `ui.screenshot` (for example, a PPM
-> artifact path plus width/height). The bridge returns a typed unsupported
-> error until a renderer/window attaches that callback, so headless apps never
-> pretend that a screenshot exists.
-
-> The native Win32 adapter supplies that callback directly:
-> `win.set_screenshot_path("out/ui.ppm")` followed by
-> `bridge.set_screenshot_handler(win.screenshot_result)`. The window owns the
-> `capture()`/PPM readback and returns the artifact path and dimensions to MCP.
-
-> Separate Web MCP pointer commands are also covered by
-> `node compiler/tests/web_pointer_split_check.mjs ...`: the bridge completes
-> `pointer_down` and `pointer_up` on separate host turns so a WASM callback
-> cannot re-enter the UI frame while the WebSocket handler is still active.
-
-> Native stress coverage is `test_dui_native_debug_stress.tg`: it consumes
-> eight bounded 10,000-event MCP bursts through the real UI frame and software
-> rasterizer lifecycle, then verifies the tree and input queue remain healthy.
-
-> The standalone [`examples/web_mcp_project`](examples/web_mcp_project) also
-> includes a pure-Tigr WebSocket bridge. It owns the local `IP:port`, performs
-> the browser upgrade/masking protocol and drives MCP commands, so Node is not
-> required as the debug peer. Node is only an optional headless WASM runtime.
-> Release packages include that bridge beside `daomai.exe`; start it with
-> `daomai bridge-mcp-web` without compiling the example project first.
+> `inspect_tree` plus `click`.
 
 > ```powershell
 > $env:TIGR_PATH = "<this directory>"
@@ -291,27 +204,6 @@
 > Everything below this box predates ADR-0019. The tkinter-modelled API and the Rust rendering core
 > it describes are superseded; `immediate_button.tg` is kept only because
 > `../all_libs_smoke.tg` still imports it.
-## Native and web backends
-
-The UI core emits the same `UiDrawList` for every backend. The native painter
-consumes it as before. `dui_web.tg` is the first browser backend slice: it
-converts the core's 24.8 coordinates and ARGB colors to the WASM host canvas,
-and exposes CSS token helpers for a future DOM renderer.
-
-```powershell
-daomai build app.tg --web -o dist/ `
-  --path compiler/wasm/lib --path compiler/daomaiui
-node compiler/wasm/host/run_node.mjs dist/app.wasm
-```
-
-The web module deliberately imports the `tigr_web` host ABI, so its tests run
-under WASM/Node rather than as native executables. Native and web applications
-should share view construction, semantic IDs, events, and style tokens; only
-the renderer and host input adapter should differ. Exact DOM/CSS emission and
-The package contains `app.wasm`, `tigr_web.js`, `index.html`, and a minimal
-`daomaiui.css`. Exact DOM/CSS widget emission and the `--web` development
-browser runner remain the next implementation stage.
-
 ## Importing and testing (import hygiene pass, 2026-12-02)
 
 This section is current; older notes further down about same-directory helper
@@ -335,6 +227,43 @@ E0907 name collision. `<new-repos>` below is the absolute path of
 
 Native GUI toolkit (windows, widgets, event loop, GPU-accelerated rendering) for the
 [Tigr](https://github.com/conkiubebong/Tigr) language.
+
+## Web direction: zero-JS by default
+
+DaoMaiUI's Web contract is **zero-JS by default, progressive enhancement when
+needed**. The `--web`/`server` mode renders semantic HTML and CSS for admin CRUD,
+forms, settings and reports; normal links and forms remain the fallback. Optional
+capabilities add a small runtime only when explicitly requested. At present,
+`partial-navigation`, animation, drag/drop, optimistic update and endpoint-based
+realtime are implemented opt-in enhancements. The existing `wasm32` browser host is a separate
+explicitly requested. The existing `wasm32` browser host is a separate
+WASM-plus-JavaScript mode and is not zero-JS.
+
+The selector forms are `--web` (server), `--web=enhanced`, and `--web=wasm`.
+Server modes enable the `web` compile-time feature; application code uses
+`WebDocument` to produce the response at runtime. `web_write_assets` can emit
+the resulting HTML/CSS pair without adding JavaScript. Implemented enhancements
+include opt-in `partial-navigation`, `animation`, `drag-drop`,
+`optimistic-update`, endpoint-based `realtime`, browser state reconciliation,
+and accessible popover/menu/toast primitives; unknown capabilities emit no
+runtime. Development runs use
+`daomai run --web app.tg` or `daomai run --web=enhanced app.tg`.
+For emitted bundles, `daomai web-dev [DIRECTORY] [PORT] [--no-reload]` provides
+a Tigr-native loopback server with development-only reload and diagnostics.
+
+For portable screens, `DuiViewNode` provides a shared semantic tree that can be
+rendered by the native `Ui` backend or `WebDocument`.
+
+See [docs/WEB_ZERO_JS.md](docs/WEB_ZERO_JS.md) for the contract and gates.
+The production asset gate is `compiler/tests/check_web_assets.ps1`.
+The production debug-isolation scan is
+`compiler/tests/check_web_production_scan.ps1`.
+Inspector fixtures require `--features ui-debug`; production builds omit that
+feature and the debug-only Web code is removed before module compilation.
+The browser gate is `compiler/tests/check_web_browser.ps1` and requires a
+Chrome-compatible executable.
+The full remaining capability matrix is tracked in
+[docs/WEB_CAPABILITY_ROADMAP.md](docs/WEB_CAPABILITY_ROADMAP.md).
 
 ## Why this exists
 
