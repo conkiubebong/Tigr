@@ -1,8 +1,9 @@
 # DaomaiUI MCP UI Inspector — test matrix and acceptance
 
-Status: recorder, app bridge contract, bounded control/stress input and overlay
-implemented; native screenshot and long-running stress acceptance remain in
-progress (2026-12-16).
+Status: recorder, app bridge contract, bounded control/stress input, semantic
+screenshot envelope, overlay and capability-mask enforcement implemented;
+pixel screenshot and long-running resource acceptance remain in progress
+(2026-12-17).
 
 This note defines the testable boundary for the `DaomaiUI` UI Inspector and
 MCP stress-testing adapter. The frame recorder, debug schema, compile-time
@@ -32,15 +33,18 @@ immediate-mode contract and the headless-first test style described in
   rather than pretending that an accessibility tree already exists.
 - `dui_inspect.tg`, automatic `Ui.interact` recording, the debug schema,
   compile-time feature pruning, host-side MCP dispatcher, app-side command
-  bridge and configurable selection overlay now exist. Native screenshot
-  capture and long-running stress/resource acceptance remain open.
+  bridge, configurable selection overlay and capability-mask enforcement now
+  exist. Native semantic screenshot envelopes are implemented; pixel capture
+  and long-running stress/resource acceptance remain open.
 
 The current executable evidence is `test_dui_inspect.tg`,
 `test_dui_ui_inspect.tg`, `test_dui_debug_bridge.tg`,
 `test_dui_debug_overlay.tg`, the Python MCP transport tests and
 `check_standalone_features.ps1`. The bridge currently supports bounded pointer,
-click, scroll, key, text, highlight/clear-highlight and repeated-click stress
-commands. Screenshot capture, scenario recording and the 10,000-iteration
+click, scroll, key, text, highlight/clear-highlight, drag/wait and repeated-click
+stress commands. Each request is checked against the configured `DUI_DBG_CAP_*`
+mask before dispatch; read-only sessions can inspect/capture without injecting
+input. Pixel screenshot capture, scenario recording and the 10,000-iteration
 native stress profiles are intentionally not marked complete by those tests.
 
 ## Scope and build profiles
@@ -109,11 +113,11 @@ numeric units and node ordering.
 | INS-11 | Screenshot | `dui_raster`/Win32 framebuffer capture | Screenshot dimensions, scale and selected-frame metadata agree with the tree; failure includes a reproducible artifact path | debug |
 | INS-12 | Event trace | Click, double-click, drag, wheel, key, text, focus and modal scenarios | Trace preserves order, frame, coordinates/key/text and target; bounded duration/size prevents unbounded capture | debug |
 | MCP-01 | MCP discovery | MCP client fixture against debug build | Server advertises only documented tools/resources and returns schema-valid results | debug |
-| MCP-02 | Read tools | `inspect_tree`, `inspect_node`, `screenshot`, `pick` | Valid calls return deterministic structured data; unknown node/invalid coordinates return typed errors, not crashes | debug |
-| MCP-03 | Control tools | `pointer_move`, `click`, `scroll`, `key`, `type_text`, `highlight`, `clear_highlight` | Implemented through the app bridge and `UiInput`; drag/wait remain open acceptance cases | debug |
+| MCP-02 | Read tools | `inspect_tree`, `inspect_node`, `screenshot`, `pick` | Valid calls return deterministic structured data; `minimal`, `debug`, `design` and `full` profiles are bounded subsets; unknown node/invalid coordinates return typed errors, not crashes | debug |
+| MCP-03 | Control tools | `pointer_move`, `click`, `scroll`, `key`, `type_text`, `drag`, `wait`, `highlight`, `clear_highlight` | Implemented through the app bridge and `UiInput`; drag is bounded to eight native pointer steps/32 Web steps and wait is bounded to five seconds | debug |
 | MCP-04 | Scenario runner | Recorded login/dialog/tab workflow | Scenario supports seed, repeat count, timeout, step index and final tree/screenshot/trace on failure | stress |
-| MCP-05 | Stress safety | Rapid click, resize, popup churn, Unicode text, wheel extremes and disappearing widgets | No crash, deadlock, invalid node, unbounded memory growth or event queue growth within declared limits | stress |
-| MCP-06 | Capabilities | Separate inspect/interact/mutate/stress capability tokens | Read-only clients cannot inject events or mutate style; destructive/high-volume tools require explicit capability | debug/staging |
+| MCP-05 | Stress safety | Rapid click/key/touch, bounded drag/wait, resize, popup churn, Unicode text, wheel extremes and disappearing widgets | No crash, deadlock, invalid node, unbounded memory growth or event queue growth within declared limits | stress |
+| MCP-06 | Capabilities | Separate inspect/interact/capture/mutate/stress capability masks | Read-only clients cannot inject events or mutate style; high-volume tools require explicit capability | debug/staging |
 | MCP-07 | Transport boundary | Local process/IPC/WebSocket fixture | Default bind is loopback or private IPC; authentication, origin/peer checks and shutdown are tested | staging |
 | PROD-01 | Compile-time exclusion | Build the same fixture with and without `ui-debug` | Production build has no inspector/MCP entry point, debug adapter, overlay/event recorder or debug listener | production |
 | PROD-02 | Runtime exclusion | Launch production binary and probe expected debug transport | No port/IPC endpoint is opened and debug commands cannot be enabled by environment/configuration | production |

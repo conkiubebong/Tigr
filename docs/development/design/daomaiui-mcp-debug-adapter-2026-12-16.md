@@ -1,8 +1,8 @@
 # DaomaiUI MCP and debug-adapter contract
 
-Status: design draft. This note defines the contract and a schema-only Tigr
-skeleton; it does not add a transport, change `dui_ui.tg`, or make production
-builds inspectable.
+Status: design and implementation contract. The schema, debug-only native
+bridge, semantic recorder and bounded transport are implemented; pixel capture,
+scenario replay and long-running resource acceptance remain follow-up gates.
 
 Date: 2026-12-16
 
@@ -60,11 +60,11 @@ Existing sources of information are:
 | `UiStyle` and stylesheet records | design/debug style metadata where available |
 | `UiFramebuffer` and `dui_render` | screenshot capture in a renderer-specific adapter |
 
-The first adapter implementation should be an explicit recorder/provider
-hook owned by debug code. It must not reach into private core fields through
-reflection or alter event arbitration. A later core change can add a native
-inspection recorder once this contract is accepted; that is deliberately out
-of scope for this skeleton.
+The implementation is an explicit recorder/provider hook owned by debug code.
+It does not reach into private core fields through reflection or alter event
+arbitration. The native bridge checks the configured capability mask before
+dispatching every tool; a read-only session can inspect/capture while input,
+stress and future mutation tools remain denied.
 
 ## Session and capability model
 

@@ -41,12 +41,21 @@
 > removed before module resolution. The facade stays usable for production UI code.
 
 > The companion `dui_debug_adapter.tg` defines the stable tool and capability
-> schema for inspection, picking, input replay and stress scenarios. Its current
-> app-side bridge is debug-only and transport-boundary compatible; see
+> schema for inspection, accessibility-tree inspection, picking, input replay and stress scenarios. Its current
+> app-side bridge is debug-only and enforces the configured capability mask before dispatch; see
 > [`docs/MCP_UI_INSPECTOR_ACCEPTANCE.md`](docs/MCP_UI_INSPECTOR_ACCEPTANCE.md) and
 > the [adapter design](../../docs/development/design/daomaiui-mcp-debug-adapter-2026-12-16.md)
 > for the localhost/token boundary. `dui_debug_overlay.tg` can outline a picked
 > node without changing the application's semantic tree.
+
+The bridge constructor accepts `DuiDebugBridge(token, capabilities)`. Use the
+`DUI_DBG_CAP_*` bits from `dui_debug_adapter`: `INSPECT` for tree/node/pick,
+`CAPTURE` for semantic screenshots and highlight overlays, `INTERACT` for
+input injection, `STRESS` for repeated/scenario work, and `MUTATE` for future
+application-state mutation. The default mask preserves historical local debug
+behaviour; shared or CI adapters should pass an explicit least-privilege mask.
+A denied tool returns a typed capability error before input or overlay state is
+changed.
 
 > The live host/app check is `python tools/daomaiui_mcp_transport/test_live_adapter.py
 > <path-to-daomai>`, which authenticates the real localhost bridge and exercises
@@ -218,6 +227,43 @@ E0907 name collision. `<new-repos>` below is the absolute path of
 
 Native GUI toolkit (windows, widgets, event loop, GPU-accelerated rendering) for the
 [Tigr](https://github.com/conkiubebong/Tigr) language.
+
+## Web direction: zero-JS by default
+
+DaoMaiUI's Web contract is **zero-JS by default, progressive enhancement when
+needed**. The `--web`/`server` mode renders semantic HTML and CSS for admin CRUD,
+forms, settings and reports; normal links and forms remain the fallback. Optional
+capabilities add a small runtime only when explicitly requested. At present,
+`partial-navigation`, animation, drag/drop, optimistic update and endpoint-based
+realtime are implemented opt-in enhancements. The existing `wasm32` browser host is a separate
+explicitly requested. The existing `wasm32` browser host is a separate
+WASM-plus-JavaScript mode and is not zero-JS.
+
+The selector forms are `--web` (server), `--web=enhanced`, and `--web=wasm`.
+Server modes enable the `web` compile-time feature; application code uses
+`WebDocument` to produce the response at runtime. `web_write_assets` can emit
+the resulting HTML/CSS pair without adding JavaScript. Implemented enhancements
+include opt-in `partial-navigation`, `animation`, `drag-drop`,
+`optimistic-update`, endpoint-based `realtime`, browser state reconciliation,
+and accessible popover/menu/toast primitives; unknown capabilities emit no
+runtime. Development runs use
+`daomai run --web app.tg` or `daomai run --web=enhanced app.tg`.
+For emitted bundles, `daomai web-dev [DIRECTORY] [PORT] [--no-reload]` provides
+a Tigr-native loopback server with development-only reload and diagnostics.
+
+For portable screens, `DuiViewNode` provides a shared semantic tree that can be
+rendered by the native `Ui` backend or `WebDocument`.
+
+See [docs/WEB_ZERO_JS.md](docs/WEB_ZERO_JS.md) for the contract and gates.
+The production asset gate is `compiler/tests/check_web_assets.ps1`.
+The production debug-isolation scan is
+`compiler/tests/check_web_production_scan.ps1`.
+Inspector fixtures require `--features ui-debug`; production builds omit that
+feature and the debug-only Web code is removed before module compilation.
+The browser gate is `compiler/tests/check_web_browser.ps1` and requires a
+Chrome-compatible executable.
+The full remaining capability matrix is tracked in
+[docs/WEB_CAPABILITY_ROADMAP.md](docs/WEB_CAPABILITY_ROADMAP.md).
 
 ## Why this exists
 
