@@ -22,15 +22,27 @@ if ($LASTEXITCODE -ne 0) { throw 'web dev server build failed' }
 
 $port = 18785
 $proc = $null
+$stdoutLog = Join-Path $out 'web-dev.stdout.log'
+$stderrLog = Join-Path $out 'web-dev.stderr.log'
 try {
-  $proc = Start-Process -FilePath $server -ArgumentList @($site, $port) -PassThru -WindowStyle Hidden
+  Remove-Item -LiteralPath $stdoutLog, $stderrLog -Force -ErrorAction SilentlyContinue
+  $proc = Start-Process -FilePath $server -ArgumentList @($site, $port) -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
   $base = "http://127.0.0.1:$port"
   $ready = $false
   for ($i = 0; $i -lt 50; $i++) {
     Start-Sleep -Milliseconds 100
+    if ($proc.HasExited) {
+      $stdout = if (Test-Path -LiteralPath $stdoutLog) { Get-Content -Raw -LiteralPath $stdoutLog } else { '' }
+      $stderr = if (Test-Path -LiteralPath $stderrLog) { Get-Content -Raw -LiteralPath $stderrLog } else { '' }
+      throw "web dev server exited before ready (exit=$($proc.ExitCode)); stdout=$stdout; stderr=$stderr"
+    }
     try { Invoke-WebRequest -UseBasicParsing -Uri "$base/__tigr_dev/version" -TimeoutSec 1 | Out-Null; $ready = $true; break } catch {}
   }
-  if (-not $ready) { throw 'web dev server did not start' }
+  if (-not $ready) {
+    $stdout = if (Test-Path -LiteralPath $stdoutLog) { Get-Content -Raw -LiteralPath $stdoutLog } else { '' }
+    $stderr = if (Test-Path -LiteralPath $stderrLog) { Get-Content -Raw -LiteralPath $stderrLog } else { '' }
+    throw "web dev server did not start (pid=$($proc.Id), exit=$($proc.ExitCode)); stdout=$stdout; stderr=$stderr"
+  }
 
   $index = Invoke-WebRequest -UseBasicParsing -Uri "$base/" -TimeoutSec 5
   if ($index.StatusCode -ne 200 -or $index.Content -notmatch 'dev' -or $index.Content -notmatch '__tigr_dev/version') { throw 'index response or reload hook contract failed' }
