@@ -311,6 +311,12 @@ transport must enforce the session capability mask and return the first failing
 step rather than only a final screenshot. The app still owns the frame loop,
 so inspect the following rendered frame when validating state changes.
 
+For native pixel evidence, call `publish_pixel_snapshot` after the software
+framebuffer is rendered; `ui.screenshot` then returns a bounded PPM envelope.
+If no provider is published, record that the result is semantic-only. Do not
+call semantic output a pixel/golden pass, and do not assume GPU/window capture
+is wired merely because the rasterizer can write PPM.
+
 ## Gate the port
 
 Do not mark a component `VERIFIED` or `DONE` until all applicable evidence is available:

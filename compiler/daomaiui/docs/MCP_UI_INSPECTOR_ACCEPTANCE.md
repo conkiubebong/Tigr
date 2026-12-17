@@ -36,8 +36,8 @@ immediate-mode contract and the headless-first test style described in
   bridge, configurable selection overlay and capability-mask enforcement now
   exist. The bounded headless scenario contract and deterministic Web
   accessibility contract gate now exist. Native semantic screenshot envelopes
-  are implemented; pixel capture and long-running stress/resource acceptance
-  remain open.
+  and a bounded post-render pixel provider are implemented; automatic window/
+  GPU readback and long-running stress/resource acceptance remain open.
 
 The current executable evidence is `test_dui_inspect.tg`,
 `test_dui_ui_inspect.tg`, `test_dui_debug_bridge.tg`,
@@ -53,9 +53,10 @@ a second input path. The bridge also supports bounded pointer, click, scroll,
 key, text, highlight/clear-highlight, drag/wait and repeated-click stress
 commands. Each request is checked against the configured `DUI_DBG_CAP_*` mask
 before dispatch; read-only sessions can inspect/capture without injecting
-input. Pixel screenshot capture and the 10,000-iteration native resource
-acceptance remain open; the current screenshot response is intentionally a
-semantic envelope.
+input. A native app can call `publish_pixel_snapshot` after rendering to make
+`ui.screenshot` return a bounded PPM pixel envelope; without that provider the
+portable semantic envelope remains the fallback. Automatic window/GPU readback
+and the 10,000-iteration native resource acceptance remain open.
 
 ## Scope and build profiles
 
