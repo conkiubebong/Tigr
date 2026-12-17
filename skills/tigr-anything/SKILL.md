@@ -303,9 +303,13 @@ The native headless contract in `compiler/daomaiui/dui_debug_scenario.tg`
 supports deterministic `click`, `key`, `type`, `touch`, `drag` and `wait`
 steps with bounded `seed`, `repeat` and virtual `timeout` accounting. Run
 `test_dui_debug_scenario.tg` before wiring a transport; it proves the scenario
-result, trace and semantic snapshot are deterministic. Transport integration
-must still enforce the session capability mask and return the first failing
-step rather than only a final screenshot.
+result, trace and semantic snapshot are deterministic. The native debug bridge
+now accepts the MCP `ui.scenario` payload and the step-based `ui.stress`
+payload, translating actions through the same `UiInput` path used by ordinary
+commands. Verify `test_dui_debug_bridge.tg --features ui-debug` as well: the
+transport must enforce the session capability mask and return the first failing
+step rather than only a final screenshot. The app still owns the frame loop,
+so inspect the following rendered frame when validating state changes.
 
 ## Gate the port
 
