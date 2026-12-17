@@ -28,6 +28,10 @@ The repository's structural checks are:
 ```text
 powershell -File compiler/tests/check_android_shared_libraries.ps1 `
   -Daomai work/daomai.exe -Root . -OutputDirectory work/android-libs
+powershell -File compiler/tests/package_android_shared_libraries.ps1 `
+  -Daomai work/daomai.exe `
+  -ManifestPath compiler/tests/android_shared_lib_probe/tigr.toml `
+  -OutputDirectory work/android-package
 powershell -File compiler/tests/check_android_shared_elf.ps1 ...
 powershell -File compiler/tests/check_android_shared_elf32.ps1 ...
 ```
