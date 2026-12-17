@@ -1,0 +1,29 @@
+# HTTP header parser baseline (2026-12-17)
+
+This is a runtime/code-generation comparison. Build time is excluded. Both
+programs parse the same 335-byte HTTP/1.1 request head 20,000 times on the same
+Windows host (Intel Xeon E5-2686 v4, 18 cores/36 logical processors).
+
+| implementation | parser | throughput | release image |
+| --- | --- | ---: | ---: |
+| Tigr/DaoMai 0.2.28 | `tigr_http.parser.parse_request_head` | 62,867 req/s (20.08 MB/s) | 204,288-byte ViewBoost native image* |
+| Rust 1.100.0 | `httparse` 1.10.1 | 3,375,584 req/s (1,078.43 MB/s) | 1,258,073-byte benchmark image |
+
+`*` The Tigr number is from the release-native `tigr_http` benchmark fixture;
+the image-size column records the separately built ViewBoost `app/run.tg`
+release image used by the integration smoke, not the benchmark's temporary
+executable. Rust compilation and Tigr compilation are intentionally absent from
+the timing.
+
+## Interpretation
+
+This is not a network comparison: no sockets are used. The Tigr parser creates
+managed request/header values and crosses the current managed-list/string
+runtime on every iteration, while `httparse` writes into a stack header array.
+The first optimization targets are therefore parser allocation shape and
+temporary ownership traffic; only after a no-allocation/arena experiment should
+the result be attributed to instruction selection or branch prediction.
+
+The measurement is a baseline, not a claim that all Tigr code is 53.7x slower.
+The next paired probe should keep the same input and report parse-only time,
+allocation count, peak RSS, and a version using reusable parser storage.
