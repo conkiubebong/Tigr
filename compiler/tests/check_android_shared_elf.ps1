@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Path,
-    [string[]]$ExpectedExport = @()
+    [string[]]$ExpectedExport = @(),
+    [int]$ExpectedMachine = 183,
+    [string]$ExpectedMachineName = "EM_AARCH64"
 )
 
 $bytes = [IO.File]::ReadAllBytes($Path)
@@ -17,7 +19,7 @@ Require ($bytes.Length -ge 64) "ELF is truncated"
 Require (($bytes[0..3] -join ',') -eq '127,69,76,70') "missing ELF magic"
 Require ($bytes[4] -eq 2 -and $bytes[5] -eq 1) "expected little-endian ELF64"
 Require ((U16 16) -eq 3) "expected ET_DYN shared object"
-Require ((U16 18) -eq 183) "expected EM_AARCH64"
+Require ((U16 18) -eq $ExpectedMachine) ("expected " + $ExpectedMachineName)
 
 $phoff = [int](U64 32); $phentsize = U16 54; $phnum = U16 56
 $dynamicOffset = -1; $dynamicSize = 0
@@ -49,4 +51,4 @@ for($i = 0; $i -lt $chainCount; $i++) {
     }
 }
 foreach($name in $ExpectedExport) { Require ($exports.ContainsKey($name) -and $exports[$name] -ne 0) "missing exported symbol: $name" }
-Write-Output ("ANDROID-SHARED-ELF OK type=ET_DYN machine=EM_AARCH64 exports=" + ($exports.Keys -join ','))
+Write-Output ("ANDROID-SHARED-ELF OK type=ET_DYN machine=" + $ExpectedMachineName + " exports=" + ($exports.Keys -join ','))
