@@ -40,7 +40,11 @@ For a device smoke test, build the NDK loader
 `compiler/tests/android_shared_load_probe.c` for the device ABI, push it and
 the `.so` with `adb`, then invoke the loader. The checked probe loads with
 `dlopen`, resolves `sum_six` and `adjust` with `dlsym`, calls both functions,
-and verifies their results.
+and verifies their results. The repository has completed this runtime smoke
+test for `arm64-v8a` and `armeabi-v7a` on a physical Android device. The
+`x86_64` target currently has structural ELF and packaging coverage only; no
+x86_64 Android emulator or physical device is available in the verification
+environment, so its runtime loader status must not be reported as device-tested.
 
 Android `x86` (32-bit) is not registered: this compiler has no x86 32-bit
 machine-code backend, so it must not be advertised as supported until one is
