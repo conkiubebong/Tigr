@@ -13,9 +13,16 @@ if (-not (Test-Path -LiteralPath $Loader)) { throw "loader not found: $Loader" }
 if (-not (Test-Path -LiteralPath $Library)) { throw "library not found: $Library" }
 
 function Invoke-Adb([string[]] $Arguments) {
-    $output = & $Adb -s $Serial @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        throw "adb failed ($LASTEXITCODE): $($Arguments -join ' ')`n$output"
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $Adb -s $Serial @Arguments 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorAction
+    }
+    if ($exitCode -ne 0) {
+        throw "adb failed ($exitCode): $($Arguments -join ' ')`n$output"
     }
     return @($output)
 }
