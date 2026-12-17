@@ -1,6 +1,6 @@
 """Internal ARMv7 scalar backend for Android Bionic and Linux test execution."""
 
-from armv7_asm import Armv7Asm, ARM32_AL, ARM32_EQ, ARM32_NE, ARM32_SUB
+from armv7_asm import Armv7Asm, ARM32_AL, ARM32_EQ, ARM32_NE, ARM32_OR, ARM32_SUB
 from arm_virtual import ArmVirtualPlan, arm_virtual_plan, arm_virtual_sites
 from armv7_f64_span import armv7_emit_add_f64_span, armv7_emit_sum_f64_span
 from armv7_u8_threshold import armv7_emit_threshold_u8_span
@@ -27,7 +27,8 @@ from armv7_string import armv7_emit_string_locate, armv7_emit_string_cp_at, armv
 from armv7_string import armv7_emit_string_contains, armv7_emit_string_join
 from armv7_argv import armv7_capture_argv, armv7_emit_argv
 from armv7_ffi import Armv7Ffi
-from elf32_arm import ARM32_RODATA, Elf32Bionic, elf32_bionic_emit, elf32_arm_static_emit
+from elf32_arm import ARM32_RODATA, Elf32Bionic, elf32_bionic_emit, elf32_bionic_shared_emit, elf32_arm_static_emit
+from linux_dyn import elf_dyn_name_ok
 from linux_elf import elf_put_uint, elf_append
 from ssa_driver import ssa_backend_classes, ssa_backend_data, ssa_backend_functions, ssa_backend_mro
 from ssa_front import ssa_front
@@ -35,7 +36,8 @@ from ssa_ir import SsaBackend, SsaFn
 from ssa_opt import ssa_optimise
 from host_platform import HOST_ANDROID_ARMV7, HOST_LINUX_ARMV7
 from win_codegen import WinProgram, win_scan, win_op, win_arg
-from win_ffi import win_ffi_msg_alloc_neg, win_ffi_msg_alloc_oom, win_ffi_msg_copy_neg, win_ffi_msg_null, win_ffi_msg_rva
+from win_ffi import win_ffi_find, win_ffi_msg_alloc_neg, win_ffi_msg_alloc_oom, win_ffi_msg_copy_neg, win_ffi_msg_null, win_ffi_msg_rva
+from win_ffi import win_ffi_split
 from win_ffi import win_ffi_bulk_width, win_ffi_msg_bulk_neg
 from win_sized import win_sx_type_names
 from win_pe import win_append_utf8
@@ -48,12 +50,14 @@ class Armv7Build:
     error: str
     host_compiler: bool
     opt_off: int
+    library: bool
 
     def __init__(self) -> None:
         """Initialize the result before building an image."""
         self.error = ""
         self.host_compiler = False
         self.opt_off = 0
+        self.library = False
 
 
 def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> list[int]:
@@ -166,10 +170,21 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
             str_chr = True
         elif op == "str_contains":
             str_contains = True
+    library: bool = result.library
+    export_names: list[str] = []
     for callback in p.ffi.cb_names:
-        if not _windows_memrun(result, callback):
+        if _windows_memrun(result, callback):
+            continue
+        if not library:
             result.error = "ARMv7 C callbacks are not implemented: " + callback
             return []
+        if not elf_dyn_name_ok(callback) or callback in export_names:
+            result.error = "invalid or conflicting ARMv7 C export: " + callback
+            return []
+        export_names.append(callback)
+    if library and len(export_names) == 0:
+        result.error = "ELF library needs root functions declared with @callback(\"C\")"
+        return []
     str_character: bool = str_index or str_cp
     str_offset: bool = str_character or str_slice
     str_builder: bool = str_index or str_slice or str_chr or int_to_str or host_cwd
@@ -677,17 +692,111 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
     a.mov_byte(7, 1)
     a.svc(0)
 
+    init: int = 0
+    fini: int = 0
+    export_values: list[int] = []
+    if library:
+        detach: int = win_ffi_find(p.fn_names, "__library_detach")
+        if detach < 0:
+            result.error = "ELF library cleanup routine is missing"
+            return []
+        init_label: int = a.new_label()
+        fini_label: int = a.new_label()
+        init = image.text_address() + len(a.words) * 4
+        _armv7_library_lifecycle(a, init_label, top)
+        fini = image.text_address() + len(a.words) * 4
+        _armv7_library_lifecycle(a, fini_label, functions[detach])
+        for name in export_names:
+            index: int = win_ffi_find(p.fn_names, name)
+            if index < 0:
+                result.error = "ELF export has no generated function: " + name
+                return []
+            cb_index: int = win_ffi_find(p.ffi.cb_names, name)
+            if cb_index < 0:
+                result.error = "ELF export has no callback declaration: " + name
+                return []
+            widths: list[str] = []
+            if p.ffi.cb_params[cb_index] != "":
+                win_ffi_split(p.ffi.cb_params[cb_index], ",", widths)
+            if len(widths) != p.fn_arity[index] or len(widths) > 6:
+                result.error = "ARMv7 C export has unsupported parameter count: " + name
+                return []
+            thunk: int = a.new_label()
+            export_values.append(image.text_address() + len(a.words) * 4)
+            _armv7_library_thunk(a, thunk, functions[index], widths)
     bytes: list[int] = a.finish()
     if a.error != "":
         result.error = a.error
         return []
     out: list[int] = []
-    if android:
+    if android and library:
+        out = elf32_bionic_shared_emit(image, bytes, rodata, globals_size, export_names, export_values, init, fini)
+    elif android:
         out = elf32_bionic_emit(image, bytes, rodata, globals_size)
     else:
         out = elf32_arm_static_emit(image, bytes, rodata, globals_size)
     result.error = image.error
     return out
+
+
+def _armv7_library_lifecycle(a: Armv7Asm, label: int, target: int) -> None:
+    """Emit an AAPCS32 loader hook that calls a Tigr initializer/finalizer."""
+    a.bind(label)
+    a.enter(0)
+    a.branch(target, ARM32_AL, True)
+    a.leave()
+
+
+def _armv7_library_thunk(a: Armv7Asm, label: int, target: int, widths: list[str]) -> None:
+    """Adapt AAPCS32 C scalar arguments to Tigr's 64-bit integer pairs."""
+    count: int = len(widths)
+    a.bind(label)
+    a.enter(max(0, count - 2) * 8)
+    if count > 2:
+        _armv7_store_c_arg(a, 2, 13, 0, widths[2])
+    if count > 3:
+        _armv7_store_c_arg(a, 3, 13, 8, widths[3])
+    if count > 4:
+        a.mem32(2, 11, 8, False)
+        _armv7_store_c_arg(a, 2, 13, 16, widths[4])
+    if count > 5:
+        a.mem32(2, 11, 12, False)
+        _armv7_store_c_arg(a, 2, 13, 24, widths[5])
+    if count > 0:
+        if count > 1:
+            a.alu(ARM32_OR, 12, 1, 1, False)
+        _armv7_normalize_c_arg(a, 0, widths[0])
+        a.asr(1, 0, 31)
+    if count > 1:
+        a.alu(ARM32_OR, 2, 12, 12, False)
+        _armv7_normalize_c_arg(a, 2, widths[1])
+        a.asr(3, 2, 31)
+    a.branch(target, ARM32_AL, True)
+    a.leave()
+
+
+def _armv7_store_c_arg(a: Armv7Asm, source: int, base: int, offset: int, width: str) -> None:
+    """Store one normalized 32-bit C argument as a Tigr 64-bit stack pair."""
+    _armv7_normalize_c_arg(a, source, width)
+    a.mem32(source, base, offset, True)
+    a.asr(12, source, 31)
+    a.mem32(12, base, offset + 4, True)
+
+
+def _armv7_normalize_c_arg(a: Armv7Asm, reg: int, width: str) -> None:
+    """Normalize the supported integer C widths before widening to 64 bits."""
+    if width == "i8":
+        a.lsl(reg, reg, 24)
+        a.asr(reg, reg, 24)
+    elif width == "u8":
+        a.lsl(reg, reg, 24)
+        a.lsr(reg, reg, 24)
+    elif width == "i16":
+        a.lsl(reg, reg, 16)
+        a.asr(reg, reg, 16)
+    elif width == "u16":
+        a.lsl(reg, reg, 16)
+        a.lsr(reg, reg, 16)
 
 
 def _virtual_stubs(a: Armv7Asm, p: WinProgram, ctx: SsaBackend) -> str:
