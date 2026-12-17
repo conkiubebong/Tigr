@@ -9,6 +9,12 @@ Windows host (Intel Xeon E5-2686 v4, 18 cores/36 logical processors).
 | Tigr/DaoMai 0.2.28 | `tigr_http.parser.parse_request_head` | **66,688 req/s** (21.31 MB/s), 5-run median; range 62,761–68,406 | 204,288-byte ViewBoost native image* |
 | Rust 1.100.0 | `httparse` 1.10.1 | **3,353,847 req/s** (1,071.49 MB/s), 5-run median; range 3,334,000–3,975,747 | 1,258,073-byte benchmark image |
 
+With the same Tigr fixture built using `--mem-stats`, the full three-part run
+reported `alloc=761552 free=761552 live=0 peak=75516983 bytes=364676537`.
+The parser portion therefore performs roughly 38 managed allocations per
+request (the body tests account for the remainder), while still returning to
+`live=0`; this is a real allocation-shape bottleneck, not a leak.
+
 `*` The Tigr number is from the release-native `tigr_http` benchmark fixture;
 the image-size column records the separately built ViewBoost `app/run.tg`
 release image used by the integration smoke, not the benchmark's temporary
