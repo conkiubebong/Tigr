@@ -7,6 +7,18 @@ Paths are relative to `repos/tigr/compiler/`. A fact about today's code has `fil
 commit and CPython 3.11.0 (`python -I -X utf8`); "not verified" means exactly that. The experiment
 programs were kept out of Git (`.scratch/memdesign/`); section 7 turns their shapes into tests.
 
+## Leak-hypothesis regression gate
+
+`tests/leak_hypothesis_probes.tg` exercises ownership shapes outside the
+MIR/M5-M9 corpus (comprehensions passed as arguments, tuple unpacking from a
+call, and a default value created by a call). `tests/check_leak_hypotheses.ps1`
+builds the same probe at N=1, 10, 100, 500 and 1000 with `--mem-stats
+--mem-debug` and rejects any increase in the final live-block count. The
+current release compiler reports `live=2` at every N; those two blocks are a
+stable runtime baseline, while alloc/free grow with the workload. This gate
+therefore detects an N-scaling leak without misclassifying a fixed runtime
+cache as an application leak.
+
 ## M7 exit cleanup
 
 On normal return, `sys.exit`, and an uncaught exception, the shared exit walk

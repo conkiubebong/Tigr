@@ -74,6 +74,8 @@ $layers += @{ Id = "L4g"; Name = "mem"; Script = "check_mem.ps1"; Needs = @(); G
               Args = @("-Tigr", $Tigr) }
 $layers += @{ Id = "L4f"; Name = "exit-cleanup"; Script = "check_exit_cleanup.ps1"; Needs = @("L0"); Gates = "round full"
               Args = @("-Compiler", $compiler) }
+$layers += @{ Id = "L4h"; Name = "leak-hypotheses"; Script = "check_leak_hypotheses.ps1"; Needs = @("L0"); Gates = "round full"
+              Args = @("-Compiler", $compiler) }
 $layers += @{ Id = "L5"; Name = "corpus"; Script = "check_corpus.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
 $layers += @{ Id = "L9"; Name = "determinism"; Script = "check_determinism.ps1"; Needs = @("L0"); Gates = "round full"
               Args = @("-Compiler", $compiler) }
