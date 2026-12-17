@@ -113,8 +113,12 @@ foreach ($required in @('role="listbox"', 'role="option"', 'data-tigr-index=', '
 
 Assert-Contains $serverCss 'color:#fff' 'generated contrast foreground token is missing'
 Assert-Contains $serverCss 'background:#4f6bff' 'generated contrast background token is missing'
-$generatedRatio = Get-ContrastRatio '#fff' '#4f6bff'
-if ($generatedRatio -lt 3.0) { throw "generated primary contrast token ratio $generatedRatio is unsafe" }
+Assert-Contains $serverCss 'color:#172033' 'generated normal-text foreground token is missing'
+Assert-Contains $serverCss 'background:#ffffff' 'generated normal-text background token is missing'
+$generatedTextRatio = Get-ContrastRatio '#172033' '#ffffff'
+$generatedBoundaryRatio = Get-ContrastRatio '#fff' '#4f6bff'
+if ($generatedTextRatio -lt 4.5) { throw "generated normal-text contrast ratio $generatedTextRatio is below WCAG AA 4.5" }
+if ($generatedBoundaryRatio -lt 3.0) { throw "generated UI boundary contrast ratio $generatedBoundaryRatio is below WCAG 3.0" }
 Assert-Contains $enhancedJs 'prefers-reduced-motion: reduce' 'enhanced runtime has no reduced-motion guard'
 
-"web accessibility contract smoke: names, state references, dialog focus metadata, contrast (fixture >= 4.5; generated token sanity >= 3.0; ratio $generatedRatio), and reduced-motion checks passed"
+"web accessibility contract smoke: names, state references, dialog focus metadata, WCAG contrast (text >= 4.5; boundary >= 3.0; ratios $generatedTextRatio/$generatedBoundaryRatio), and reduced-motion checks passed"

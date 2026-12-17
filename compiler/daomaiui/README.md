@@ -66,6 +66,19 @@ final semantic tree, screenshot envelope and trace. The next application
 frame consumes the injected events; the bridge does not replace the app's
 frame loop.
 
+For a Web build, start the Tigr-native bridge with:
+
+```powershell
+daomai bridge-mcp-web [PORT] [TOKEN] [ORIGIN]
+```
+
+`TOKEN` is optional. If supplied, it authenticates non-browser MCP clients;
+without it, the bridge remains loopback-only and accepts localhost Origins.
+`ORIGIN`, when supplied, is an exact allowlist value such as
+`http://127.0.0.1:8080`. The bridge binds locally and does not require
+Node.js. The Web runtime is zero-JS by default; enhanced interaction and the
+debug transport are emitted only when explicitly enabled in a debug build.
+
 For a native software-rendered surface, publish the framebuffer after the
 normal render call so `ui.screenshot` can return real pixels (bounded to 48 KiB
 per debug response):
@@ -279,6 +292,10 @@ See [docs/WEB_ZERO_JS.md](docs/WEB_ZERO_JS.md) for the contract and gates.
 The production asset gate is `compiler/tests/check_web_assets.ps1`.
 The production debug-isolation scan is
 `compiler/tests/check_web_production_scan.ps1`.
+The native compile-time/runtime exclusion gate is
+`compiler/tests/check_native_production_scan.ps1`; it builds the same direct
+entry with and without `--features ui-debug`, runs both artifacts, and scans
+the production binary for debug/MCP markers.
 Inspector fixtures require `--features ui-debug`; production builds omit that
 feature and the debug-only Web code is removed before module compilation.
 The browser gate is `compiler/tests/check_web_browser.ps1` and requires a
