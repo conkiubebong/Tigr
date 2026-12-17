@@ -22,8 +22,16 @@ const host = TigrHost.create({ document, stdout: () => {}, stderr: (bytes) => pr
 const status = await host.run(readFileSync(wasm));
 const root = elements.get("daomaiui-root");
 const node = root && root.firstChild;
-if (status !== 0 || !root || !node || node.tagName !== "BUTTON" || node.textContent !== "DOM button" || node.attributes["data-tigr-type"] !== "Button" || !node.style.cssText.includes("position:absolute")) {
-  console.error("WEB DOM TREE FAIL", { status, root, node });
+const slider = root && root.children && root.children[1];
+const disabled = root && root.children && root.children[2];
+if (status !== 0 || !root || !node || node.tagName !== "BUTTON" || node.textContent !== "DOM button" ||
+    node.attributes["data-tigr-type"] !== "Button" || node.attributes["role"] !== "button" ||
+    node.attributes["data-tigr-role"] !== "button" || !node.style.cssText.includes("position:absolute") ||
+    !slider || slider.attributes["data-tigr-type"] !== "Slider" || slider.attributes["role"] !== "slider" ||
+    slider.attributes["data-tigr-role"] !== "slider" || slider.attributes["tabindex"] !== "0" ||
+    !disabled || disabled.attributes["data-tigr-type"] !== "Button" ||
+    disabled.attributes["aria-disabled"] !== "true") {
+  console.error("WEB DOM ACCESSIBILITY FAIL", { status, root, node, slider, disabled });
   process.exit(1);
 }
-console.log("WEB DOM TREE CHECK PASSED");
+console.log("WEB DOM ACCESSIBILITY CHECK PASSED");
