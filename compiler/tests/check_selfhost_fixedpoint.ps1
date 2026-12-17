@@ -52,9 +52,22 @@ New-Item -ItemType Directory -Force $work | Out-Null
 if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }
 
 # The folders of the compiler's modules: TIGR_PATH for the interpreter, --path for tigrc itself.
-# ONO-0488: tigr-sha256 / tigr-checksums added alongside tigr-bytesutil (hexcodec/byteints/strbytes)
-# so the module search path agrees with the other self-hosted test tooling.
-$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
+# Keep this list aligned with check_mem.ps1. The compiler imports modules from the
+# compiler root (including runtime/host helpers) as well as the split pipeline,
+# backend and vendor trees; passing only pipeline/native/interp makes stage 1
+# report dozens of false "module not found" errors before self-hosting begins.
+$modulePaths = @(
+    (Join-Path $repo "compiler"),
+    (Join-Path $repo "compiler\pipeline"),
+    (Join-Path $repo "compiler\native"),
+    (Join-Path $repo "compiler\interp"),
+    (Join-Path $repo "compiler\rt"),
+    (Join-Path $repo "compiler\wasm"),
+    (Join-Path $repo "vendor\tigr_pe"),
+    (Join-Path $repo "vendor\tigr_bytesutil"),
+    (Join-Path $repo "vendor\tigr_sha256"),
+    (Join-Path $repo "vendor\tigr_checksums")
+)
 $env:TIGR_PATH = $modulePaths -join ";"
 $source = Join-Path $selfHosting "tigrc.tg"
 $sourceFiles = @($source, (Join-Path $selfHosting "pipeline\pipeline_v2.tg"))
@@ -63,7 +76,7 @@ $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "win_*
 $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "ssa_*.tg" | ForEach-Object { $_.FullName })
 $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "x64_*.tg" | ForEach-Object { $_.FullName })
 $sourceFiles += @((Join-Path $selfHosting "interp\mir_interp.tg"))  # ONO-0425: the interpreter is part of tigrc
-$sourceFiles += @((Join-Path $newRepos "tigr-pe\pe_writer.tg"), (Join-Path $newRepos "tigr-bytesutil\byteints.tg"), (Join-Path $newRepos "tigr-bytesutil\hexcodec.tg"))
+$sourceFiles += @((Join-Path $repo "vendor\tigr_pe\pe_writer.tg"), (Join-Path $repo "vendor\tigr_bytesutil\byteints.tg"), (Join-Path $repo "vendor\tigr_bytesutil\hexcodec.tg"))
 $sourceBytes = 0; $sourceLines = 0
 foreach ($f in $sourceFiles) { $sourceBytes += (Get-Item $f).Length; $sourceLines += @(Get-Content $f).Count }
 
@@ -80,8 +93,16 @@ function Invoke-Stage([string]$exe, [string[]]$prefix, [string]$output, [string]
             Move-Item -LiteralPath $output -Destination (Join-Path $stale ((Split-Path $output -Leaf) + "." + [DateTime]::UtcNow.Ticks)) -Force
         }
     }
-    $arguments = @($prefix) + @((Quote-Arg $source), "-o", (Quote-Arg $output))
-    foreach ($p in $modulePaths) { $arguments += @("--path", (Quote-Arg $p)) }
+    $pathArgs = @()
+    foreach ($p in $modulePaths) { $pathArgs += @("--path", (Quote-Arg $p)) }
+    if (@($prefix).Count -gt 0 -and $prefix[0] -eq "run") {
+        # Outer `run` must see --path before its program. The second source and
+        # output belong to tigrc itself after `--`; putting the paths only there
+        # makes the interpreter fail during import analysis.
+        $arguments = @("run") + $pathArgs + @((Quote-Arg $source), "--", (Quote-Arg $source), "-o", (Quote-Arg $output)) + $pathArgs
+    } else {
+        $arguments = @($prefix) + @((Quote-Arg $source), "-o", (Quote-Arg $output)) + $pathArgs
+    }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $p = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $work -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
     $seconds = $sw.Elapsed.TotalSeconds
@@ -117,7 +138,7 @@ if ($reuse) {
     Write-Host "stage 1: reusing $exe1 (newer than every source file)"
 } else {
     Write-Host "stage 1: tigr run tigrc.tg -- tigrc.tg -o tigrc1.exe  (the interpreter; this takes minutes) ..."
-    $s1 = Invoke-Stage $Tigr @("run", (Quote-Arg $source), "--") $exe1 (Join-Path $work "stage1")
+    $s1 = Invoke-Stage $Tigr @("run") $exe1 (Join-Path $work "stage1")
     if (-not $s1.Ok) { Fail ("stage 1 (tigr run tigrc.tg) failed, exit=$($s1.Code): " + ($s1.Text -replace "`r?`n", " | ")) }
     $stage1Seconds = $s1.Seconds
 }
