@@ -57,6 +57,15 @@ behaviour; shared or CI adapters should pass an explicit least-privilege mask.
 A denied tool returns a typed capability error before input or overlay state is
 changed.
 
+`ui.scenario` is available in the same debug bridge. Its bounded `steps` array
+accepts `click`, `key`, `type`, `touch`, `drag` and `wait` actions plus
+`seed`, `repeat` and `timeout_ms`; `ui.stress` accepts the same payload for
+repeatable interaction loads. The bridge translates these actions into the
+normal `UiInput` path and returns the `tigr-ui-scenario/1` result with the
+final semantic tree, screenshot envelope and trace. The next application
+frame consumes the injected events; the bridge does not replace the app's
+frame loop.
+
 > The live host/app check is `python tools/daomaiui_mcp_transport/test_live_adapter.py
 > <path-to-daomai>`, which authenticates the real localhost bridge and exercises
 > `inspect_tree` plus `click`.

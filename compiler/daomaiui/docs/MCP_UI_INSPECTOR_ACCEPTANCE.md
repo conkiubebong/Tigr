@@ -44,13 +44,18 @@ The current executable evidence is `test_dui_inspect.tg`,
 `test_dui_debug_overlay.tg`, the Python MCP transport tests and
 `check_standalone_features.ps1`. `dui_debug_scenario.tg` now provides a
 headless bounded contract for click/key/type/touch/drag/wait steps with seed,
-repeat, virtual timeout, deterministic trace and semantic snapshots; transport
-integration remains a separate gate. The bridge currently supports bounded pointer,
-click, scroll, key, text, highlight/clear-highlight, drag/wait and repeated-click
-stress commands. Each request is checked against the configured `DUI_DBG_CAP_*`
-mask before dispatch; read-only sessions can inspect/capture without injecting
-input. Pixel screenshot capture, scenario recording and the 10,000-iteration
-native stress profiles are intentionally not marked complete by those tests.
+repeat, virtual timeout, deterministic trace and semantic snapshots. The native
+bridge now accepts the MCP `ui.scenario` payload (and the same `steps` payload
+for `ui.stress`), normalizes each action into the existing `UiInput` path, and
+returns the scenario result envelope. The app still owns the frame loop:
+injected events are consumed by the next normal frame, so this does not create
+a second input path. The bridge also supports bounded pointer, click, scroll,
+key, text, highlight/clear-highlight, drag/wait and repeated-click stress
+commands. Each request is checked against the configured `DUI_DBG_CAP_*` mask
+before dispatch; read-only sessions can inspect/capture without injecting
+input. Pixel screenshot capture and the 10,000-iteration native resource
+acceptance remain open; the current screenshot response is intentionally a
+semantic envelope.
 
 ## Scope and build profiles
 

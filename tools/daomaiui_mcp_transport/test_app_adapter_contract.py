@@ -41,6 +41,15 @@ CASES: tuple[tuple[str, dict[str, Any]], ...] = (
         "seed": 17,
         "timeout_ms": 2500,
     }),
+    ("ui.scenario", {
+        "steps": [
+            {"action": "click", "x": 120, "y": 80},
+            {"action": "key", "key": "ENTER"},
+            {"action": "wait", "ms": 3},
+        ],
+        "seed": 19,
+        "timeout_ms": 2500,
+    }),
     ("ui.clear_highlight", {}),
 )
 
