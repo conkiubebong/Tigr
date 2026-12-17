@@ -175,6 +175,11 @@ non-scripting clients.
 See the runnable [Web MCP example](modules/tigr_daomaiui/examples/web_mcp_project/README.md)
 for the complete `app.tg` → `web-dev` → `bridge-mcp-web` workflow.
 
+UI porting/debug work also has a bounded native scenario contract
+(`compiler/daomaiui/dui_debug_scenario.tg`) and a deterministic Web accessibility
+contract gate (`compiler/tests/check_web_a11y.ps1`). These complement, but do
+not replace, real browser and screen-reader acceptance.
+
 ## Native targets
 
 `daomai target list` shows the compiler's targets. The same Tigr source can be

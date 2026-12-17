@@ -34,13 +34,18 @@ immediate-mode contract and the headless-first test style described in
 - `dui_inspect.tg`, automatic `Ui.interact` recording, the debug schema,
   compile-time feature pruning, host-side MCP dispatcher, app-side command
   bridge, configurable selection overlay and capability-mask enforcement now
-  exist. Native semantic screenshot envelopes are implemented; pixel capture
-  and long-running stress/resource acceptance remain open.
+  exist. The bounded headless scenario contract and deterministic Web
+  accessibility contract gate now exist. Native semantic screenshot envelopes
+  are implemented; pixel capture and long-running stress/resource acceptance
+  remain open.
 
 The current executable evidence is `test_dui_inspect.tg`,
 `test_dui_ui_inspect.tg`, `test_dui_debug_bridge.tg`,
 `test_dui_debug_overlay.tg`, the Python MCP transport tests and
-`check_standalone_features.ps1`. The bridge currently supports bounded pointer,
+`check_standalone_features.ps1`. `dui_debug_scenario.tg` now provides a
+headless bounded contract for click/key/type/touch/drag/wait steps with seed,
+repeat, virtual timeout, deterministic trace and semantic snapshots; transport
+integration remains a separate gate. The bridge currently supports bounded pointer,
 click, scroll, key, text, highlight/clear-highlight, drag/wait and repeated-click
 stress commands. Each request is checked against the configured `DUI_DBG_CAP_*`
 mask before dispatch; read-only sessions can inspect/capture without injecting
