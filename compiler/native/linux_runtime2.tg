@@ -439,7 +439,7 @@ def linux_rt_emit_io(a: X64Asm, e: TargetEnv) -> None:
     a.int3()
 
 
-def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, cursor: int, limit: int, raw_heads: int) -> None:
+def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, cursor: int, limit: int, raw_heads: int, heap_lock: int) -> None:
     """Emit a zero-filled Linux allocator using volatile registers for pooled blocks.
 
     Managed blocks store their size before the existing count word. A fresh
@@ -451,7 +451,23 @@ def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, 
     unused_class: int = a.new_label()
     finish: int = a.new_label()
     oom: int = a.new_label()
+    lock_wait: int = a.new_label()
+    lock_acquired: int = a.new_label()
     a.bind(label)
+    # The arena cursor and raw free-list are process-global.  Serialize the
+    # complete allocation path so pthread-backed Tigr code cannot hand out the
+    # same slot or overlap cursor ranges.  This is deliberately a tiny
+    # spinlock: allocation is short and the mmap slow path is rare.
+    a.lea_rip(X64_R11, heap_lock)
+    a.bind(lock_wait)
+    a.mov_ri(X64_RAX, 0)
+    a.mov_ri(X64_RDX, 1)
+    a.lock_cmpxchg(X64_R11, 0, X64_RDX)
+    a.jcc(X64_CC_E, lock_acquired)
+    a.b(0xF3)  # pause
+    a.b(0x90)
+    a.jmp(lock_wait)
+    a.bind(lock_acquired)
     if header == 0:
         a.alu_ri(X64_I_CMP, X64_RCX, 0)
         a.jcc(X64_CC_E, large)
@@ -512,6 +528,9 @@ def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, 
     a.bind(have_space)
     a.store_rip(cursor, X64_R8)
     a.bind(finish)
+    a.lea_rip(X64_R11, heap_lock)
+    a.mov_ri(X64_RDX, 0)
+    a.store(X64_R11, 0, X64_RDX)
     if header != 0:
         a.store(X64_RAX, 0, X64_R9)
         a.alu_ri(X64_I_ADD, X64_RAX, header)
@@ -544,20 +563,34 @@ def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, 
     posix_x64_call(a, ops, POSIX_EXIT)
     a.int3()
 
-def linux_rt_emit_heap(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_heads: int) -> None:
+def linux_rt_emit_heap(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_heads: int, heap_lock: int) -> None:
     """Emit the Linux allocators and the size-aware raw deallocator."""
     # alloc(rcx = size) returns a zero-filled block, or exits 71.
-    linux_rt_emit_alloc_body(a, e.posix, e.l_alloc, 0, cursor, limit, raw_heads)
+    linux_rt_emit_alloc_body(a, e.posix, e.l_alloc, 0, cursor, limit, raw_heads, heap_lock)
     # The runtime-private size precedes the count at p - 8. The public
     # managed pointer layout matches the Windows runtime.
-    linux_rt_emit_alloc_body(a, e.posix, e.l_alloc_obj, LINUX_MANAGED_HEADER, cursor, limit, raw_heads)
+    linux_rt_emit_alloc_body(a, e.posix, e.l_alloc_obj, LINUX_MANAGED_HEADER, cursor, limit, raw_heads, heap_lock)
 
     # free(rcx = block, rdx = original length): recycle a raw slot or unmap.
     unmap: int = a.new_label()
     done: int = a.new_label()
+    lock_wait: int = a.new_label()
+    lock_acquired: int = a.new_label()
     a.bind(e.l_free)
     a.alu_ri(X64_I_CMP, X64_RCX, 0)
     a.jcc(X64_CC_E, done)
+    a.mov_rr(X64_R9, X64_RDX)
+    a.lea_rip(X64_R8, heap_lock)
+    a.bind(lock_wait)
+    a.mov_ri(X64_RAX, 0)
+    a.mov_ri(X64_RDX, 1)
+    a.lock_cmpxchg(X64_R8, 0, X64_RDX)
+    a.jcc(X64_CC_E, lock_acquired)
+    a.b(0xF3)  # pause
+    a.b(0x90)
+    a.jmp(lock_wait)
+    a.bind(lock_acquired)
+    a.mov_rr(X64_RDX, X64_R9)
     a.alu_ri(X64_I_CMP, X64_RDX, 0)
     a.jcc(X64_CC_E, unmap)
     a.alu_ri(X64_I_CMP, X64_RDX, LINUX_RAW_POOL_LIMIT)
@@ -578,6 +611,9 @@ def linux_rt_emit_heap(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_hea
     a.pop(X64_RSI)
     a.pop(X64_RDI)
     a.bind(done)
+    a.lea_rip(X64_R8, heap_lock)
+    a.mov_ri(X64_RDX, 0)
+    a.store(X64_R8, 0, X64_RDX)
     a.mov_ri(X64_RAX, 0)
     a.ret()
 
@@ -1709,7 +1745,7 @@ def linux_rt_emit_files(a: X64Asm, e: TargetEnv) -> None:
     win_rt_leave(a)
 
 
-def linux_rt_emit_all(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_heads: int,
+def linux_rt_emit_all(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_heads: int, heap_lock: int,
                       include_executable: bool = False) -> None:
     """Emits every routine this file implements, in the order
     linux_codegen.tg (LINUXSSA-06) should call them after linux_rt_declare.
@@ -1721,7 +1757,7 @@ def linux_rt_emit_all(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_head
     throughout win_runtime.tg's emit order too), but keeping definition order
     matching call-dependency order here is clearer to read."""
     linux_rt_emit_io(a, e)
-    linux_rt_emit_heap(a, e, cursor, limit, raw_heads)
+    linux_rt_emit_heap(a, e, cursor, limit, raw_heads, heap_lock)
     linux_rt_emit_str(a, e)
     linux_rt_emit_str_scalars(a, e)
     if e.rf.chars != 0:
