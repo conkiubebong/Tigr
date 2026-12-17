@@ -17021,7 +17021,7 @@ class MirLowerer:
         instrs.append("store_global " + name)
         instrs.append("destroy")
 
-    def emit_exit_walk_function(self, root: int, counted: list[str], class_drops: list[str], module_drops: list[str], instrs: list[str]) -> None:
+    def emit_exit_walk_function(self, root: int, counted: list[str], class_drops: list[str], module_drops: list[str], call_roots: list[str], instrs: list[str]) -> None:
         """Release counted module bindings, run static module drops, then free the
         runtime tables those drops may still use (ONO-0506, MEMORY.md M7).
         The static list describes module fall-through, so an early exit can miss
@@ -17038,6 +17038,13 @@ class MirLowerer:
         # release enters the ordinary destruction walk and cascades class fields.
         for name in class_drops:
             self.emit_release_global(name, instrs)
+        # A module-level call result is an owning binding even when the source
+        # omitted an annotation and therefore produced no DK_END row. Release
+        # these roots before static module drops; unlike destroy, release also
+        # preserves aliasing when another root still owns the value.
+        for name in call_roots:
+            if not str_list_contains(counted, name) and not str_list_contains(module_drops, name):
+                self.emit_release_global(name, instrs)
         drops: list[str] = self.drops.end_at(root)
         for name in module_drops:
             if not str_list_contains(drops, name):
@@ -17740,6 +17747,12 @@ class MirLowerer:
         if self.temp_str(ast, info, e) or (self.m8_callable(info, t) and self.m8_owned_expr(ast, info, e)):
             op = "release"
         elif self.temp_list(ast, info, e) or self.temp_obj(ast, info, e) or self.temp_dict(ast, info, e):
+            op = "release" if self.drops.counted_type(t) else "destroy"
+        elif self.m8_ptr(info, t) and self.m8_owned_expr(ast, info, e):
+            # A user function can return a fresh managed list/dict/object even
+            # when the expression is not a literal constructor.  Such a result
+            # is still a temporary borrowed by the callee's initializer and
+            # must be released after the call (e.g. Headers.to_dict()).
             op = "release" if self.drops.counted_type(t) else "destroy"
         if op == "":
             return ""
@@ -18468,6 +18481,7 @@ class MirLowerer:
         counted: list[str] = []
         class_drops: list[str] = []
         module_drops: list[str] = []
+        call_roots: list[str] = []
         if self.drops.m8_on:
             # Only module-level stores go through the binding protocol here.
             # Build the exit walk afterwards so its slot clears are raw stores.
@@ -18476,6 +18490,30 @@ class MirLowerer:
                 class_drops = self.m8_class_exit_globals(info, counted)
             instrs = self.m8_rewrite(instrs, 0, True)
         module_drops = self.module_end_globals(ast, instrs)
+        depth_calls: int = 0
+        k_calls: int = 0
+        while k_calls < len(instrs):
+            op_calls: str = mir_op_of(instrs[k_calls])
+            if op_calls == "func_begin":
+                depth_calls += 1
+            elif op_calls == "func_end":
+                depth_calls -= 1
+            elif depth_calls == 0 and (op_calls == "store" or op_calls == "store_global") and k_calls > 0:
+                prev_calls: str = instrs[k_calls - 1]
+                if mir_op_of(prev_calls) == "call":
+                    callee_calls: str = mir_arg_of(prev_calls)
+                    managed_call: bool = False
+                    ci_calls: int = info.find_class(callee_calls)
+                    if ci_calls >= 0:
+                        managed_call = True
+                    fi_calls: int = info.find_fn(callee_calls)
+                    if fi_calls >= 0 and self.m8_ptr(info, info.fn_ret[fi_calls]):
+                        managed_call = True
+                    if "::" in callee_calls and managed_call:
+                        bound_calls: str = mir_arg_of(instrs[k_calls])
+                        if not bound_calls.startswith("__") and not str_list_contains(call_roots, bound_calls):
+                            call_roots.append(bound_calls)
+            k_calls += 1
         if self.library:
             instrs.append("func_begin __library_detach")
             for instruction in cleanup:
@@ -18486,7 +18524,7 @@ class MirLowerer:
             instrs.append("func_end __library_detach")
         else:
             self.emit_exit_walk_call(instrs)  # ONO-0506 (M7): same walk as sys.exit / an uncaught exception
-        self.emit_exit_walk_function(root, counted, class_drops, module_drops, instrs)
+        self.emit_exit_walk_function(root, counted, class_drops, module_drops, call_roots, instrs)
         self.lower_function_values(info, instrs, imports)
         if len(self.dflt_globals) > 0:
             instrs = self.dflt_prelude(instrs)  # ONO-0470
@@ -18749,7 +18787,14 @@ class MirLowerer:
             if ast.nodes[value].kind != N_STR:
                 self.lower_expr(ast, info, value, out, imports)
                 if self.drops.has_value(stmt):  # ONO-0504 (M5): DK_VALUE
-                    out.append("destroy")
+                    # M8 counted call results own a reference-counted root.  A
+                    # DK_VALUE row predates that protocol and used destroy,
+                    # which skips the last-owner transition for constructor /
+                    # user-call results and leaves their class field graph live.
+                    if self.m8_ptr(info, info.node_type[value]):
+                        out.append("release")
+                    else:
+                        out.append("destroy")
                 elif self.m8_counted(info, info.node_type[value]) and self.m8_owned_expr(ast, info, value):
                     out.append("release")  # MEM-M8: an owned counted value nobody keeps
                 else:
