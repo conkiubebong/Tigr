@@ -20,7 +20,7 @@ name `daomai.exe` on Windows or `daomai` on other hosts.
 daomai target list
 ```
 
-The current release is [v0.2.26](https://github.com/conkiubebong/Tigr/releases/tag/v0.2.26).
+The current release is [v0.2.4](https://github.com/conkiubebong/Tigr/releases/tag/v0.2.4).
 The Windows setup can optionally register the per-user PATH entry; open a new
 Command Prompt after installation before invoking `daomai`. Every release also
 contains portable Linux, macOS Intel/Apple Silicon and Android ARM archives,
@@ -54,10 +54,8 @@ On Windows use `-o hello.exe`, then run `.\hello.exe`.
 | Command | Purpose |
 | --- | --- |
 | `daomai run app.tg` | Run Tigr source in the host VM. |
-| `daomai run app.tg --web` | Build a browser package beside the source and print portable serve/open commands. |
 | `daomai run --strict app.tg` | Check ownership before running. |
 | `daomai build app.tg -o app` | Produce a native executable. Use an `.exe` output on Windows. |
-| `daomai build app.tg --web -o dist/` | Produce a browser package: `app.wasm`, `tigr_web.js`, `index.html` and `daomaiui.css`. |
 | `daomai build app.tg --release --target linux-x64 -o app-linux` | Build an optimized native executable for an explicit target. |
 | `daomai install tigr-base64` | Install the latest published module. Use `tigr-base64-0.1.3` to select a version. |
 | `daomai install modules.txt` | Read one module ID, versioned ID or release ZIP URL per line. |
@@ -65,6 +63,7 @@ On Windows use `-o hello.exe`, then run `.\hello.exe`.
 | `daomai update --check` | Compare the installed version with the latest stable release on Windows x64 or Linux x64. |
 | `daomai graph app.tg` | Export module and function relationships into a sibling `Tigr-Graph/` directory. |
 | `daomai target list` | List supported output targets. |
+| `daomai mcp --json` | Report the compiler's MCP/DaomaiUI inspector capability contract. The `mcp` build feature implies `ui-debug`. |
 | `daomai build --help`, `daomai run --help`, `daomai install --help` | Show the options for each command. |
 
 ### Pass arguments to your app
@@ -122,7 +121,7 @@ DaomaiUI includes a debug-only frame inspection foundation for AI-assisted UI
 porting and stress testing. A debug adapter can record semantic nodes from an
 immediate-mode frame, including stable IDs, parent scopes, bounds, interaction
 state, style tokens, layers and hit-test metadata. The adapter contract covers
-tree inspection, picking, highlighting, screenshots, event replay and bounded
+tree/accessibility-tree inspection, picking, highlighting, screenshots, event replay and bounded
 stress scenarios through the host-side MCP dispatcher.
 
 The inspection code is opt-in at compile time. For a standalone source file,
@@ -133,41 +132,48 @@ daomai build app.tg --features ui-debug --path compiler --path compiler/daomaiui
 daomai build app.tg --path compiler --path compiler/daomaiui -o app
 ```
 
-The second command has debug disabled by default. Manifest projects can use the
-equivalent `--manifest-path tigr.toml --features ui-debug` form.
-
-### Native and web backends
-
-DaomaiUI keeps the application view, input model, draw list and style tokens
-backend-neutral. Build the same source for native development/production or a
-browser package:
-
-```sh
-daomai build app.tg -o app
-daomai build app.tg --web -o dist/
-node compiler/wasm/host/serve.mjs dist/ 8080
-```
-
-The web package is compiled to WebAssembly and uses the shared browser host;
-the native build uses the platform backend. `run --web` currently creates
-`<source-name>.web/` and prints the Node serve/open commands. It does not
-spawn a browser process, so the same workflow remains portable across hosts.
+The second command has debug disabled by default. The feature flag is the only
+switch needed; no project TOML manifest is required for this workflow.
 
 Applications can use `from daomaiui import Ui`; the same facade exposes the debug bridge and
 overlay only under `#if feature("ui-debug")`. See the [DaomaiUI inspector acceptance matrix](compiler/daomaiui/docs/MCP_UI_INSPECTOR_ACCEPTANCE.md),
 the [debug adapter design](docs/development/design/daomaiui-mcp-debug-adapter-2026-12-16.md),
 and the [`tigr-anything` UI porting skill](skills/tigr-anything/SKILL.md) for the
-current workflow. The host-side dispatcher and native/Web app-side bridges
-share a bounded JSON-lines/WebSocket contract; the live Web check covers
-multi-node inspection, click refresh, `type_text` refresh and the 10,000-event
-stress cap. Native screenshot capture and long-running native stress acceptance
-remain platform-specific follow-up work. The in-tree recorder, bridges and
-overlay are intentionally safe to include only in debug builds.
+current workflow. The host-side dispatcher and app-side authenticated bridge
+share a bounded JSON-lines contract; native pixel screenshot capture and
+long-lived heap profiling remain platform-specific follow-up work. Bounded native
+and browser stress replay are implemented. The in-tree recorder,
+bridge and overlay are intentionally safe to include only in debug builds.
 
-UI porting/debug work also has a bounded native scenario contract
-(`compiler/daomaiui/dui_debug_scenario.tg`) and a deterministic Web accessibility
-contract gate (`compiler/tests/check_web_a11y.ps1`). These complement, but do
-not replace, real browser and screen-reader acceptance.
+For Web MCP, Node.js is not part of the product runtime. Start the built-in
+Tigr/native bridge with `daomai bridge-mcp-web [PORT] [TOKEN] [ORIGIN]`; the
+browser WebSocket is translated to the MCP stdio contract by DaoMai itself.
+Node fixtures are optional interoperability checks only and are not required
+to run, debug, or stress-test a DaoMaiUI Web application. Web error boundaries
+retain a zero-JS alert/retry fallback; the opt-in enhancement reports uncaught
+browser errors and disables retry controls while offline.
+
+For least-privilege browser debugging, `TOKEN` may be scoped, for example
+`inspect=tree-secret;capture=shot-secret;interact=input-secret;stress=load-secret`.
+The query token selects one capability session; an inspect token cannot inject
+input or run stress. A plain token keeps the legacy local-debug behaviour.
+
+For local Web iteration, `daomai web-dev [DIRECTORY] [PORT] [--no-reload]`
+starts the Tigr-native loopback server and exposes bounded capability/version
+diagnostics. Reload polling is development-only; production asset emission does
+not import this server.
+
+DaoMaiUI Web also supports a zero-JS server baseline with shared semantic
+controls, date/time/list/image/canvas fallbacks, flex/grid/container-query
+layout, CSS theme/motion tokens, realtime enhancement, and multipart
+upload/download fallbacks. The debug MCP supports bounded inspect, accessibility,
+click, type, keyboard, touch, drag, wait, highlight and stress replay. Use `--web=server` for HTML/CSS only; opt into
+`--web=enhanced` and named capabilities such as `upload` when browser
+progressive enhancement is wanted. The upload runtime adds progress and
+cancellation while ordinary form/download behavior remains available to
+non-scripting clients.
+See the runnable [Web MCP example](modules/tigr_daomaiui/examples/web_mcp_project/README.md)
+for the complete `app.tg` → `web-dev` → `bridge-mcp-web` workflow.
 
 ## Native targets
 
