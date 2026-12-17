@@ -14,7 +14,8 @@ page=${4#*:}
 case "$target" in
   android-arm64) argv_probe=arm64_argv_probe; elf_class=2; elf_machine=183 ;;
   android-armv7) argv_probe=armv7_argv_probe; elf_class=1; elf_machine=40 ;;
-  *) echo 'expected target android-arm64 or android-armv7' >&2; exit 2 ;;
+  android-x86_64) argv_probe=arm64_argv_probe; elf_class=2; elf_machine=62 ;;
+  *) echo 'expected target android-arm64, android-armv7 or android-x86_64' >&2; exit 2 ;;
 esac
 if [[ ! $api =~ ^[1-9][0-9]*$ || ! $page =~ ^[1-9][0-9]*$ || $4 != *:* ]]; then
   echo 'expected numeric API:PAGE_BYTES' >&2
@@ -39,6 +40,7 @@ actual_api=$("${adb[@]}" shell -n 'getprop ro.build.version.sdk' | tr -d '\r')
 primary_abi=$("${adb[@]}" shell -n 'getprop ro.product.cpu.abi' | tr -d '\r')
 case "$target:$primary_abi" in
   android-arm64:arm64-v8a|android-armv7:arm64-v8a|android-armv7:armeabi-v7a) ;;
+  android-x86_64:x86_64) ;;
   *) echo "Android ABI $primary_abi does not match $target" >&2; exit 2 ;;
 esac
 echo "Android API $actual_api, primary ABI $primary_abi"

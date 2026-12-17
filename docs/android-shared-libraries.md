@@ -1,0 +1,41 @@
+# Android shared libraries
+
+The native compiler can emit Tigr libraries as Android ELF shared objects with
+`--lib`:
+
+```text
+daomai build --manifest-path project/tigr.toml --lib --target android-arm64 -o libproject.so
+daomai build --manifest-path project/tigr.toml --lib --target android-armv7 -o libproject.so
+daomai build --manifest-path project/tigr.toml --lib --target android-x86_64 -o libproject.so
+```
+
+The supported ABI metadata is:
+
+| Target | Android ABI | ELF | Calling convention | Loader |
+| --- | --- | --- | --- | --- |
+| `android-arm64` | `arm64-v8a` | ELF64 `EM_AARCH64` | AAPCS64 | `/system/bin/linker64` |
+| `android-armv7` | `armeabi-v7a` | ELF32 `EM_ARM` | AAPCS32 soft-float | `/system/bin/linker` |
+| `android-x86_64` | `x86_64` | ELF64 `EM_X86_64` | SysV AMD64 | `/system/bin/linker64` |
+
+Functions exposed to native Android code must be declared with
+`@callback("C")`. The ARMv7 emitter adapts C 32-bit scalar arguments to the
+compiler's internal 64-bit integer-pair convention. The output contains Bionic
+`DT_NEEDED`, dynamic symbol/relocation tables, `DT_INIT`/`DT_FINI`, and the
+section metadata required by the Android linker.
+
+The repository's structural checks are:
+
+```text
+powershell -File compiler/tests/check_android_shared_elf.ps1 ...
+powershell -File compiler/tests/check_android_shared_elf32.ps1 ...
+```
+
+For a device smoke test, build the NDK loader
+`compiler/tests/android_shared_load_probe.c` for the device ABI, push it and
+the `.so` with `adb`, then invoke the loader. The checked probe loads with
+`dlopen`, resolves `sum_six` and `adjust` with `dlsym`, calls both functions,
+and verifies their results.
+
+Android `x86` (32-bit) is not registered: this compiler has no x86 32-bit
+machine-code backend, so it must not be advertised as supported until one is
+implemented and device-tested.
