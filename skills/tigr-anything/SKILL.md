@@ -299,6 +299,14 @@ Run bounded stress scenarios in the debug build. Use a fixed seed and virtual ti
 
 After each scenario collect the result, final tree, screenshot, event trace, and available metrics such as frame time, node count, repaint count, memory, and error/crash status. A failed step must identify the node and preserve the smallest reproducible scenario in the port work notes.
 
+The native headless contract in `compiler/daomaiui/dui_debug_scenario.tg`
+supports deterministic `click`, `key`, `type`, `touch`, `drag` and `wait`
+steps with bounded `seed`, `repeat` and virtual `timeout` accounting. Run
+`test_dui_debug_scenario.tg` before wiring a transport; it proves the scenario
+result, trace and semantic snapshot are deterministic. Transport integration
+must still enforce the session capability mask and return the first failing
+step rather than only a final screenshot.
+
 ## Gate the port
 
 Do not mark a component `VERIFIED` or `DONE` until all applicable evidence is available:
