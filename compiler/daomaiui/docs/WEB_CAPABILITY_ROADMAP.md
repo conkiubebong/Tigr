@@ -105,8 +105,10 @@ fallback when JavaScript is unavailable.
 - [x] MCP Web/native adapters with the same `inspect_tree`, `inspect_node`,
   `accessibility_tree`, `pick`, `click`, `type`, `scroll`, `highlight`,
   `key`, `touch`, `stress`, `watch_events`, profile selection and bounded
-  `tigr-ui-screenshot/1` semantic screenshot schema; pixel capture remains
-  adapter-owned.
+  `tigr-ui-screenshot/1` semantic screenshot schema. Native apps can now
+  replay the shared bounded `ui.scenario` step payload through `UiInput` and
+  publish a post-render PPM pixel snapshot; automatic platform window/GPU
+  readback remains adapter-owned.
 - [x] Browser debug runtime and native MCP wrapper expose bounded
   `inspect_node`, `type` and `scroll` commands.
 - [x] Browser MCP exposes bounded `ui.accessibility_tree` snapshots with
