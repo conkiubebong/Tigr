@@ -57,9 +57,11 @@ try {
   try { $missing = Invoke-WebRequest -UseBasicParsing -Uri "$base/missing.css" -TimeoutSec 5 -ErrorAction Stop } catch { if ($_.Exception.Response.StatusCode.value__ -ne 404) { throw } }
   if ($null -ne $missing) { throw 'missing file was not rejected' }
 
-  $bad = $null
-  try { $bad = Invoke-WebRequest -UseBasicParsing -Uri "$base/%2e%2e/%2e%2e/index.html" -TimeoutSec 5 -ErrorAction Stop } catch { if ($_.Exception.Response.StatusCode.value__ -notin @(400,404)) { throw } }
-  if ($null -ne $bad) { throw 'traversal path was served' }
+  # Invoke-WebRequest normalizes dot segments before sending them on some
+  # Windows builds. Keep the encoded traversal intact so this gate tests the
+  # server's actual path sanitizer rather than the client URL normalizer.
+  $badStatus = (& curl.exe --path-as-is --silent --show-error --output NUL --write-out '%{http_code}' "$base/%2e%2e/%2e%2e/index.html").Trim()
+  if ($LASTEXITCODE -ne 0 -or $badStatus -notin @('400', '404')) { throw "traversal path was served (status=$badStatus)" }
 
   Write-Host 'web dev server gate passed'
 }
