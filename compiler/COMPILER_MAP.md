@@ -9,24 +9,26 @@ module move with a semantic or memory-management fix.
 | Current source | Target responsibility | Planned file(s) | Main consumers | Status |
 | --- | --- | --- | --- | --- |
 | `pipeline/pipeline_v2.tg` | feature flags and conditional source | `pipeline/pipeline_config.tg` | CLI, pipeline driver | moved |
+| `pipeline/pipeline_v2.tg` | source feature directives | `pipeline/source_features.tg` | lexer, parser, driver | pending |
 | `pipeline/pipeline_v2.tg` | character and shared text helpers | `pipeline/text_utils.tg` | lexer, parser | moved |
 | `pipeline/pipeline_v2.tg` | integer literal normalization | `pipeline/numeric_literals.tg` | lexer, parser | moved |
 | `pipeline/pipeline_v2.tg` | float literal conversion and operators | `pipeline/float_literals.tg` | lexer, parser, MIR | pending |
 | `pipeline/pipeline_v2.tg` | reserved keyword table | `pipeline/lexer_keywords.tg` | lexer, parser | moved |
 | `pipeline/pipeline_v2.tg` | token data model | `pipeline/token.tg` | lexer, parser, type checker | moved |
-| `pipeline/pipeline_v2.tg` | token kinds and token data | `pipeline/token_kind.tg`, `pipeline/token.tg` | lexer, parser, ownership | pending |
-| `pipeline/pipeline_v2.tg` | lexical scanning | `lexer/lexer_core.tg` | parser, tests | pending |
-| `pipeline/pipeline_v2.tg` | AST node kinds and storage | `parser/ast_kind.tg`, `parser/ast_model.tg` | parser, sema, MIR | pending |
-| `pipeline/pipeline_v2.tg` | recursive-descent parsing | `parser/parser_core.tg`, `parser/parser_expressions.tg`, `parser/parser_statements.tg`, `parser/parser_patterns.tg` | front end | pending |
-| `pipeline/pipeline_v2.tg` | source maps and module paths | `sema/source_map.tg`, `sema/module_paths.tg` | loader, diagnostics | pending |
-| `pipeline/pipeline_v2.tg` | module discovery and import resolution | `sema/module_loader.tg`, `sema/module_names.tg` | front end | pending |
-| `pipeline/pipeline_v2.tg` | type representation and type utilities | `type_checker/type_model.tg`, `type_checker/type_literals.tg` | checker, ownership | pending |
-| `pipeline/pipeline_v2.tg` | type checking | `type_checker/checker_core.tg`, `type_checker/checker_calls.tg`, `type_checker/checker_protocols.tg` | front end | pending |
-| `pipeline/pipeline_v2.tg` | FFI and standard-module checks | `type_checker/ffi_checker.tg`, `type_checker/stdmod_checker.tg` | checker, MIR | pending |
-| `pipeline/pipeline_v2.tg` | MIR data and lowering | `mir/mir_model.tg`, `mir_lowering/lower_expr.tg`, `mir_lowering/lower_stmt.tg`, `mir_lowering/lower_calls.tg` | codegen, interpreter | pending |
-| `pipeline/pipeline_v2.tg` | drops and reachability | `mir_lowering/drop_lowering.tg`, `mir_lowering/reachability.tg` | native, wasm | pending |
-| `pipeline/pipeline_v2.tg` | FFI and stdmod lowering | `mir_lowering/ffi_lowering.tg`, `mir_lowering/stdmod_lowering.tg` | native, wasm | pending |
-| `pipeline/pipeline_v2.tg` | compilation result and orchestration | `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
+| `pipeline/pipeline_v2.tg` | token kinds | `pipeline/token_kind.tg` | lexer, parser, ownership | pending |
+| `pipeline/pipeline_v2.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | pending |
+| `pipeline/pipeline_v2.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | pending |
+| `pipeline/pipeline_v2.tg` | recursive-descent parsing | `pipeline/parser_core.tg`, `pipeline/parser_expressions.tg`, `pipeline/parser_statements.tg`, `pipeline/parser_patterns.tg` | front end | pending |
+| `pipeline/pipeline_v2.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | pending |
+| `pipeline/pipeline_v2.tg` | module discovery and import resolution | `pipeline/module_loader.tg`, `pipeline/module_names.tg` | front end | pending |
+| `pipeline/pipeline_v2.tg` | type representation and type utilities | `pipeline/type_model.tg`, `pipeline/type_literals.tg` | checker, ownership | pending |
+| `pipeline/pipeline_v2.tg` | type checking | `pipeline/type_checker_core.tg`, `pipeline/type_checker_calls.tg`, `pipeline/type_checker_protocols.tg` | front end | pending |
+| `pipeline/pipeline_v2.tg` | ownership bridge | `pipeline/ownership_bridge.tg` | checker, MIR | pending |
+| `pipeline/pipeline_v2.tg` | FFI and standard-module checks | `pipeline/ffi_types.tg`, `pipeline/ffi_checker.tg`, `pipeline/stdmod_registry.tg` | checker, MIR | pending |
+| `pipeline/pipeline_v2.tg` | MIR data and lowering | `pipeline/mir_model.tg`, `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | pending |
+| `pipeline/pipeline_v2.tg` | drops and reachability | `pipeline/mir_drop.tg`, `pipeline/mir_reachability.tg` | native, wasm | pending |
+| `pipeline/pipeline_v2.tg` | FFI lowering | `pipeline/ffi_lowering.tg` | native, wasm | pending |
+| `pipeline/pipeline_v2.tg` | IR and compilation orchestration | `pipeline/codegen_ir.tg`, `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
 | `pipeline/pipeline_v2.tg` | compatibility exports | `pipeline/pipeline_v2.tg` | all existing importers | facade |
 
 ## Ownership
