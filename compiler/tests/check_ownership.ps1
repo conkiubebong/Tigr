@@ -202,6 +202,14 @@ $newRepos = Join-Path $control ".scratch\new-repos"
 # program on this search path (pipeline_v2.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
 $libPaths = @((Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"), $selfHosting)
+# The ownership driver starts a second `tigr run` for the concatenated checker
+# program. Pass the same module roots to that child; inheriting only the parent
+# process' working directory is not enough for `from pipeline` / `from ownership`.
+$env:TIGR_PATH = (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli")) + $libPaths) -join ";"
+$runPathArgs = @()
+foreach ($p in (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli")) + $libPaths)) {
+    $runPathArgs += @("--path", (Quote-Arg $p))
+}
 
 function Invoke-Many([object[]]$jobs, [int]$workers) {
     # Runs $Compiler once per job (an argument list), at most $workers at a time, in the tests folder;
@@ -413,13 +421,20 @@ try {
     # 1. One interpreter run builds the program and checks every test file.
     $program = Join-Path $scratch "own_program.tg"
     if (Test-Path $program) { Remove-Item $program -Force }
-    $job = "frontend=$FrontEnd`nchecker=" + (Join-Path $selfHosting "pipeline\ownership.tg") + "`nrunner=" + (Join-Path $testsDir "own_runner.tg") + "`nout=$program`ntigr=$Tigr`n"
+    # own_driver only concatenates the checker. Execute the generated program
+    # here in PowerShell; the Tigr `subprocess` stdmod is not part of the
+    # self-hosted compiler contract and cannot reliably spawn this child.
+    $job = "frontend=$FrontEnd`nchecker=" + (Join-Path $selfHosting "pipeline\ownership.tg") + "`nrunner=" + (Join-Path $testsDir "own_runner.tg") + "`nout=$program`n"
     [IO.File]::WriteAllText((Join-Path $scratch "own_driver.job"), $job, $utf8)
     [IO.File]::WriteAllText((Join-Path $scratch "own_cases.txt"), ((@($tests | ForEach-Object { $_.FullName }) -join "`n") + "`n"), $utf8)
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $run = Invoke-Tigr @("run", (Quote-Arg (Join-Path $testsDir "own_driver.tg")))
+    $driver = Invoke-Tigr @("run", (Quote-Arg (Join-Path $testsDir "own_driver.tg")))
+    $run = $driver
+    if ($driver.Code -eq 0 -and (Test-Path $program)) {
+        $run = Invoke-Tigr (@("run") + $runPathArgs + @((Quote-Arg $program)))
+    }
     $seconds = $sw.Elapsed.TotalSeconds
-    [IO.File]::WriteAllText((Join-Path $scratch "own_program.log"), $run.Out + $run.Err, $utf8)
+    [IO.File]::WriteAllText((Join-Path $scratch "own_program.log"), $driver.Out + $driver.Err + "`n" + $run.Out + $run.Err, $utf8)
     $lines = @(($run.Out -split "`r?`n") | Where-Object { $_ -ne "" })
     $verdict = @{}; $drops = @{}; $passed = @{}; $done = $false
     foreach ($line in $lines) {
