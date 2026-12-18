@@ -1,11 +1,35 @@
 # Memory management of the self-hosted compiler: design (ONO-0461)
 
-Design only; no compiler file was changed. It makes ADR-0023 concrete: one object layout with a
+The original design makes ADR-0023 concrete: one object layout with a
 count word, static drops for unique values, counts for shared values, drops where Python drops.
 Paths are relative to `repos/tigr/compiler/`. A fact about today's code has `file:line`
 (main 6f69de0); "measured" means measured for this document on 2026-12-03 with `tigrc2.exe` of that
 commit and CPython 3.11.0 (`python -I -X utf8`); "not verified" means exactly that. The experiment
 programs were kept out of Git (`.scratch/memdesign/`); section 7 turns their shapes into tests.
+
+## Leak-hypothesis regression gate
+
+`tests/leak_hypothesis_probes.tg` exercises ownership shapes outside the
+MIR/M5-M9 corpus (comprehensions passed as arguments, tuple unpacking from a
+call, and a default value created by a call). `tests/check_leak_hypotheses.ps1`
+builds the same probe at N=1, 10, 100, 500 and 1000 with `--mem-stats
+--mem-debug` and rejects any increase in the final live-block count. The
+current release compiler reports `live=2` at every N; those two blocks are a
+stable runtime baseline, while alloc/free grow with the workload. This gate
+therefore detects an N-scaling leak without misclassifying a fixed runtime
+cache as an application leak.
+
+## M7 exit cleanup
+
+On normal return, `sys.exit`, and an uncaught exception, the shared exit walk
+releases counted module bindings in binding order, runs static module drops,
+then releases the binary64 scratch lists and Unicode case tables. The exception
+reporter formats the diagnostic while the exception is still available.
+
+`compiler/tests/check_exit_cleanup.ps1` checks 30 rounds with float formatting,
+Unicode case conversion and a globally owned exception with a generated message.
+It checks the return code and equal allocation and free counts on Windows SSA
+and stack, including propagation of both global and newly constructed exceptions.
 
 ## 1. Facts
 
@@ -457,6 +481,24 @@ comparisons of Tigr with itself; nothing here supports a statement about Rust.
 Each step is one worker and one merge. "Gate" always includes `check_all.ps1 -Gate round`, the fixed
 point and `SSA-SELFCOMPILE-OK`; only what is added is named.
 
+## 11. Linux native mapping trace
+
+The Linux native backend currently does not emit the Windows `--mem-stats`
+counter block. For a real Linux image, use the external diagnostic
+`tests/check_linux_allocator_trace.py`:
+
+```bash
+python3 compiler/tests/check_linux_allocator_trace.py ./daomai-agent -- --probe
+```
+
+It runs the image under `strace -f -e trace=mmap,munmap`, then reports mapping
+size classes, mapped/unmapped bytes, and mappings still outstanding at exit.
+Outstanding 1 MiB arenas are expected because the Linux allocator deliberately
+keeps its small-block arenas for the process lifetime; this tool is evidence
+for arena high-water/fragmentation, not by itself a leak verdict. The parser
+is covered by `tests/test_linux_allocator_trace.py` and does not modify the
+runtime binary.
+
 | Step | Goal | Files | Gate added; measurement | After |
 |---|---|---|---|---|
 | M0 | `--mem-stats`, allocation side only: counts and bytes per kind and per size; report "what the 360 MiB are" | `native/win_runtime.tg`, `native/win_pe.tg`, `tigrc.tg` | output of every program unchanged; the report | - |
@@ -518,21 +560,3 @@ point and `SSA-SELFCOMPILE-OK`; only what is added is named.
    objects only. Strings, tuples, closures and dicts are outside the classifier and can only be counted,
    so the compiler's speed will depend on string counts until M12; and rt code is type-erased, so it
    follows a hand-written protocol (5.3) that no inference can check, only the leak gate and `--mem-debug`.
-
-## 11. Linux native mapping trace
-
-The Linux native backend currently does not emit the Windows `--mem-stats`
-counter block. For a real Linux image, use the external diagnostic
-`tests/check_linux_allocator_trace.py`:
-
-```bash
-python3 compiler/tests/check_linux_allocator_trace.py ./daomai-agent -- --probe
-```
-
-It runs the image under `strace -f -e trace=mmap,munmap`, then reports mapping
-size classes, mapped/unmapped bytes, and mappings still outstanding at exit.
-Outstanding 1 MiB arenas are expected because the Linux allocator deliberately
-keeps its small-block arenas for the process lifetime; this tool is evidence
-for arena high-water/fragmentation, not by itself a leak verdict. The parser
-is covered by `tests/test_linux_allocator_trace.py` and does not modify the
-runtime binary.
