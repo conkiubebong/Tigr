@@ -31,6 +31,62 @@ Unicode case conversion and a globally owned exception with a generated message.
 It checks the return code and equal allocation and free counts on Windows SSA
 and stack, including propagation of both global and newly constructed exceptions.
 
+A focused follow-up keeps the eight-field safety cap for arbitrary nested
+ownership, but permits `class_refs` for a wider class only when its managed
+container field is a flat, non-array `list[int]`. Nested lists, lists of classes,
+dictionaries, sets, and other managed containers remain rejected so the destroy
+walk cannot recurse through an ownership shape that M8 does not prove safe. The
+indexed-pop path for an M8 `REFS` list now transfers the list's owner by
+releasing the removed runtime word before returning it.
+
+The `win_mem8_wide_text.tg` and `win_mem8_pop_refs.tg` fixtures pass with
+`--mem-stats --mem-debug` on the self-built Windows compiler:
+
+```text
+win_mem8_wide_text: alloc=3000 free=3000 live=0
+win_mem8_pop_refs: alloc=1003 free=1003 live=0
+```
+
+The corresponding wide-record regression, `win_mem8_wide_list_field.tg`, has
+one flat `list[int]` field and eight scalar fields.  Earlier lowering omitted
+the class reference mask because of the eight-field safety cap, leaving one
+list block per iteration.  The lowerer now emits `class_refs` for this narrow
+safe shape (but still refuses nested lists, managed classes, dictionaries, sets,
+and non-`int` containers).  One thousand iterations now report:
+
+```text
+win_mem8_wide_list_field: alloc=5000 free=5000 live=0
+```
+
+Thirty independent runs of the same native image produced the same balanced
+counter; the `live` value did not grow between runs.
+
+This is not a claim that all shared-object ownership is complete. The full VM
+manager churn shape still needs a separate ownership fix and remains a required
+gate before a long-running desktop process can be called leak-free.
+
+### Order of work
+
+1. **Reproduce and record.** Build with DaoMai and capture the existing checks for M0–M10. Separate
+   per-iteration growth, allocations that live until exit, and the effect of debug quarantine.
+   Use the current checkout to run equivalent direct checks if a legacy script still expects the
+   original repository layout. Record which gates ran and which checks were exercised directly.
+2. **Close known lifetime gaps.** Finish the M9 formatting temporaries, then check their runtime
+   scratch storage under M7. Audit the native and interpreter finalizer and exit paths in M6–M7
+   before finishing aggregate ownership in M10. Keep the M5 and M8 alias cases in the regression
+   checks throughout. Remove an exception only after its existing fixture passes with `live=0`.
+3. **Finish M10 by ownership path.** Implement and verify tuples and closures with captured
+   references, dicts with managed values, and set paths still missing cleanup. Exercise nested
+   cycle-free values and use `aggregates_native__018` to verify destructor order. Keep any remaining
+   exception tied to an executable fixture and an identified gap.
+4. **Run the release checks.** Rebuild to a deterministic fixed point with DaoMai and run the
+   affected ownership, interpreter, SSA, memory, and corpus gates. In the coordination repository,
+   compare the existing benchmarks with Rust and measure `dict[str, int]` against
+   `HashMap::get` for 30 rounds in one process at each selected size. Record execution time,
+   peak working set, allocation balance, and release executable size. Exclude build time from
+   application timings. Publish when the active performance goal and the release matrix in
+   [AGENTS.md](../AGENTS.md) are satisfied.
+
 ## 1. Facts
 
 ### 1.1 What a value is today
