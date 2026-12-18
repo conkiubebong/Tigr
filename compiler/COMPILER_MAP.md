@@ -10,7 +10,8 @@ module move with a semantic or memory-management fix.
 | --- | --- | --- | --- | --- |
 | `pipeline/pipeline_v2.tg` | feature flags and conditional source | `pipeline/pipeline_config.tg` | CLI, pipeline driver | moved |
 | `pipeline/pipeline_v2.tg` | character and shared text helpers | `pipeline/text_utils.tg` | lexer, parser | moved |
-| `pipeline/pipeline_v2.tg` | numeric literals and float conversion | `pipeline/numeric_literals.tg` | lexer, MIR | pending |
+| `pipeline/pipeline_v2.tg` | integer literal normalization | `pipeline/numeric_literals.tg` | lexer, parser | moved |
+| `pipeline/pipeline_v2.tg` | float literal conversion and operators | `pipeline/float_literals.tg` | lexer, parser, MIR | pending |
 | `pipeline/pipeline_v2.tg` | token kinds and token data | `pipeline/token_kind.tg`, `pipeline/token.tg` | lexer, parser, ownership | pending |
 | `pipeline/pipeline_v2.tg` | lexical scanning | `lexer/lexer_core.tg` | parser, tests | pending |
 | `pipeline/pipeline_v2.tg` | AST node kinds and storage | `parser/ast_kind.tg`, `parser/ast_model.tg` | parser, sema, MIR | pending |
