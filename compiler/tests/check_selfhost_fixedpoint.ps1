@@ -46,7 +46,16 @@ $repo = Split-Path $selfHosting -Parent
 $control = Split-Path (Split-Path $repo -Parent) -Parent
 if ($Tigr -eq "") { $Tigr = Join-Path $control ".scratch\bin-pe\tigr.exe" }
 if (-not (Test-Path $Tigr)) { Write-Host "FIXEDPOINT-FAIL tigr.exe not found: $Tigr"; exit 1 }
+$Tigr = (Resolve-Path -LiteralPath $Tigr).Path
 $newRepos = Join-Path $control ".scratch\new-repos"
+$peRepo = Join-Path $newRepos "tigr-pe"
+$bytesRepo = Join-Path $newRepos "tigr-bytesutil"
+$shaRepo = Join-Path $newRepos "tigr-sha256"
+$checksumsRepo = Join-Path $newRepos "tigr-checksums"
+if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "vendor\tigr_pe" }
+if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "vendor\tigr_bytesutil" }
+if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "vendor\tigr_sha256" }
+if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "vendor\tigr_checksums" }
 $work = Join-Path $repo ".scratch\win-native\fixedpoint"
 New-Item -ItemType Directory -Force $work | Out-Null
 if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }
@@ -54,20 +63,21 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 # The folders of the compiler's modules: TIGR_PATH for the interpreter, --path for tigrc itself.
 # ONO-0488: tigr-sha256 / tigr-checksums added alongside tigr-bytesutil (hexcodec/byteints/strbytes)
 # so the module search path agrees with the other self-hosted test tooling.
-$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
+$cliRepo = Join-Path $repo "cli"
+$modulePaths = @($selfHosting, $cliRepo, (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
-$source = Join-Path $selfHosting "tigrc.tg"
+$source = Join-Path $selfHosting "main.tg"
 $sourceFiles = @($source, (Join-Path $selfHosting "pipeline\pipeline_v2.tg"))
 $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "win_*.tg" | ForEach-Object { $_.FullName })
 # ONO-0431: the SSA back end (ssa_ir, ssa_build, ssa_opt, ssa_driver, x64_mir, x64_regalloc, x64_emit)
 $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "ssa_*.tg" | ForEach-Object { $_.FullName })
 $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "x64_*.tg" | ForEach-Object { $_.FullName })
 $sourceFiles += @((Join-Path $selfHosting "interp\mir_interp.tg"))  # ONO-0425: the interpreter is part of tigrc
-$sourceFiles += @((Join-Path $newRepos "tigr-pe\pe_writer.tg"), (Join-Path $newRepos "tigr-bytesutil\byteints.tg"), (Join-Path $newRepos "tigr-bytesutil\hexcodec.tg"))
+$sourceFiles += @((Join-Path $peRepo "pe_writer.tg"), (Join-Path $bytesRepo "byteints.tg"), (Join-Path $bytesRepo "hexcodec.tg"))
 $sourceBytes = 0; $sourceLines = 0
 foreach ($f in $sourceFiles) { $sourceBytes += (Get-Item $f).Length; $sourceLines += @(Get-Content $f).Count }
 
-function Quote-Arg([string]$s) { return '"' + $s + '"' }
+function Quote-Arg([string]$s) { return $s }
 
 function Invoke-Stage([string]$exe, [string[]]$prefix, [string]$output, [string]$stem) {
     # Runs one compiler (the interpreter with `run tigrc.tg --`, or a tigrc executable) on tigrc.tg.
@@ -83,10 +93,17 @@ function Invoke-Stage([string]$exe, [string[]]$prefix, [string]$output, [string]
     $arguments = @($prefix) + @((Quote-Arg $source), "-o", (Quote-Arg $output))
     foreach ($p in $modulePaths) { $arguments += @("--path", (Quote-Arg $p)) }
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $p = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $work -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$stem.out" -RedirectStandardError "$stem.err"
+    $oldLocation = Get-Location
+    try {
+        Set-Location $work
+        & $exe @arguments > "$stem.out" 2> "$stem.err"
+        $exitCode = $LASTEXITCODE
+    } finally {
+        Set-Location $oldLocation
+    }
     $seconds = $sw.Elapsed.TotalSeconds
     $text = ([IO.File]::ReadAllText("$stem.out") + [IO.File]::ReadAllText("$stem.err")).Trim()
-    return @{ Code = $p.ExitCode; Seconds = $seconds; Text = $text; Ok = ($p.ExitCode -eq 0 -and (Test-Path $output)) }
+    return @{ Code = $exitCode; Seconds = $seconds; Text = $text; Ok = ($exitCode -eq 0 -and (Test-Path $output)) }
 }
 
 function Get-FirstDifference([string]$a, [string]$b) {
@@ -116,9 +133,24 @@ if ($reuse) {
     $stage1Note = " (reused, not rebuilt)"
     Write-Host "stage 1: reusing $exe1 (newer than every source file)"
 } else {
-    Write-Host "stage 1: tigr run tigrc.tg -- tigrc.tg -o tigrc1.exe  (the interpreter; this takes minutes) ..."
-    $s1 = Invoke-Stage $Tigr @("run", (Quote-Arg $source), "--") $exe1 (Join-Path $work "stage1")
-    if (-not $s1.Ok) { Fail ("stage 1 (tigr run tigrc.tg) failed, exit=$($s1.Code): " + ($s1.Text -replace "`r?`n", " | ")) }
+    Write-Host "stage 1: tigr run main.tg -- main.tg -o tigrc1.exe  (the interpreter; this takes minutes) ..."
+    $stage1Prefix = @("run")
+    foreach ($modulePath in $modulePaths) { $stage1Prefix += @("--path", (Quote-Arg $modulePath)) }
+    $stage1Prefix += @((Quote-Arg $source), "--", (Quote-Arg $source), "-o", (Quote-Arg $exe1))
+    foreach ($modulePath in $modulePaths) { $stage1Prefix += @("--path", (Quote-Arg $modulePath)) }
+    $stage1Stem = Join-Path $work "stage1"
+    $stage1OldLocation = Get-Location
+    $stage1Watch = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        Set-Location $work
+        & $Tigr @stage1Prefix > "$stage1Stem.out" 2> "$stage1Stem.err"
+        $stage1Code = $LASTEXITCODE
+    } finally {
+        Set-Location $stage1OldLocation
+    }
+    $stage1Text = ([IO.File]::ReadAllText("$stage1Stem.out") + [IO.File]::ReadAllText("$stage1Stem.err")).Trim()
+    $s1 = @{ Code = $stage1Code; Seconds = $stage1Watch.Elapsed.TotalSeconds; Text = $stage1Text; Ok = ($stage1Code -eq 0 -and (Test-Path $exe1)) }
+    if (-not $s1.Ok) { Fail ("stage 1 (tigr run main.tg) failed, exit=$($s1.Code): " + ($s1.Text -replace "`r?`n", " | ")) }
     $stage1Seconds = $s1.Seconds
 }
 Write-Host ("stage 1: tigrc1.exe {0} bytes in {1:N1} s{2}" -f (Get-Item $exe1).Length, $stage1Seconds, $stage1Note)
