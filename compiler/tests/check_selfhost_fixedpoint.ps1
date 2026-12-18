@@ -67,7 +67,7 @@ $cliRepo = Join-Path $repo "cli"
 $modulePaths = @($selfHosting, $cliRepo, (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
 $source = Join-Path $selfHosting "main.tg"
-$sourceFiles = @($source, (Join-Path $selfHosting "pipeline\pipeline_v2.tg"))
+$sourceFiles = @($source, (Join-Path $selfHosting "pipeline\pipeline_v2.tg"), (Join-Path $selfHosting "pipeline\token.tg"))
 $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "win_*.tg" | ForEach-Object { $_.FullName })
 # ONO-0431: the SSA back end (ssa_ir, ssa_build, ssa_opt, ssa_driver, x64_mir, x64_regalloc, x64_emit)
 $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "ssa_*.tg" | ForEach-Object { $_.FullName })
