@@ -1558,9 +1558,10 @@ copy_narrow_buffer(name, buf, n)
 ```
 
 The last `iconst` is 1 for a signed element type. `rt_ffipack_pack` gives 0 for an empty list.
-The packed address stays valid until the list grows. Windows uses `rt_ffipack_win_pack` and
-`rt_ffipack_win_unpack` with the packed address and capacity in the list header. It frees the
-block with the list and copies results back only if a nested call has kept the same buffer.
+The packed address is valid only during the extern call. Windows uses `rt_ffipack_win_pack` and
+`rt_ffipack_win_unpack` with the packed address and capacity in the list header, then explicitly
+frees the block after unpacking. A C pointer returned by the call must not be retained; callers
+that need an independent lifetime use `mem.alloc` and `mem.free`.
 The other targets keep the address-keyed cache for the duration of the process.
 `s.encode_utf8z()` / `s.encode_utf16z()` are `call rt_utf_encode8z 1` / `call rt_utf_encode16z 1`;
 `buf.decode_utf8([limit])` / `buf.decode_utf16([limit])` are `call rt_utf_decode8 2` /
