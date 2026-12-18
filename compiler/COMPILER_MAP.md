@@ -12,7 +12,7 @@ the compatibility wrapper until release workflows migrate after the entry gate.
 | Current source | Target responsibility | Planned file(s) | Main consumers | Status |
 | --- | --- | --- | --- | --- |
 | `pipeline/pipeline_v2.tg` | feature flags and conditional source | `pipeline/pipeline_config.tg` | CLI, pipeline driver | moved |
-| `pipeline/pipeline_v2.tg` | source feature directives | `pipeline/source_features.tg` | lexer, parser, driver | pending |
+| `pipeline/pipeline_v2.tg` | source feature directives | `pipeline/source_features.tg` | lexer, parser, driver | moved |
 | `pipeline/pipeline_v2.tg` | character and shared text helpers | `pipeline/text_utils.tg` | lexer, parser | moved |
 | `pipeline/pipeline_v2.tg` | integer literal normalization | `pipeline/numeric_literals.tg` | lexer, parser | moved |
 | `pipeline/pipeline_v2.tg` | float literal conversion and operators | `pipeline/float_literals.tg` | lexer, parser, MIR | pending |
@@ -36,8 +36,8 @@ the compatibility wrapper until release workflows migrate after the entry gate.
 | `pipeline/pipeline_v2.tg` | drops and reachability | `pipeline/mir_drop.tg`, `pipeline/mir_reachability.tg` | native, wasm | pending |
 | `pipeline/pipeline_v2.tg` | FFI lowering | `pipeline/ffi_lowering.tg` | native, wasm | pending |
 | `pipeline/pipeline_v2.tg` | IR and compilation orchestration | `pipeline/codegen_ir.tg`, `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
-| `pipeline/pipeline_v2.tg` | compatibility exports | `pipeline/pipeline_v2.tg`, `pipeline/pipeline.tg` | all existing importers | facade |
-| `pipeline/pipeline.tg` | canonical pipeline facade | `pipeline/pipeline.tg` | new compiler code | pending migration |
+| `pipeline/pipeline_v2.tg` | compatibility exports | `pipeline/pipeline_v2.tg`, `pipeline/pipeline.tg` | all existing importers | moved |
+| `pipeline/pipeline.tg` | canonical pipeline facade | `pipeline/pipeline.tg` | new compiler code | moved |
 
 ### Pipeline metadata registry
 
@@ -57,7 +57,7 @@ the compatibility wrapper until release workflows migrate after the entry gate.
 | `ownership_bridge.tg` | ownership handoff API | type checker, MIR | ownership tests | pending |
 | `mir_model.tg` | MIR model types | lowering, interpreter, backend | MIR golden tests | pending |
 | `ffi_checker.tg` | FFI validation API | type checker | FFI invalid tests | pending |
-| `pipeline_v2.tg` | compatibility imports/re-exports | CLI and existing importers | self-host build | facade |
+| `pipeline_v2.tg` | compatibility imports/re-exports | CLI and existing importers | self-host build | moved |
 
 ## Ownership
 
