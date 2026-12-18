@@ -25,8 +25,9 @@ the compatibility wrapper until release workflows migrate after the entry gate.
 | `pipeline/pipeline_v2.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | pending |
 | `pipeline/pipeline_v2.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | pending |
 | `pipeline/pipeline_v2.tg` | recursive-descent parsing | `pipeline/parser_core.tg`, `pipeline/parser_expressions.tg`, `pipeline/parser_statements.tg`, `pipeline/parser_patterns.tg` | front end | pending |
-| `pipeline/pipeline_v2.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | pending |
-| `pipeline/pipeline_v2.tg` | module discovery and import resolution | `pipeline/module_loader.tg`, `pipeline/module_names.tg` | front end | pending |
+| `pipeline/pipeline_v2.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
+| `pipeline/pipeline_v2.tg` | module discovery and import resolution | `pipeline/module_loader.tg` | front end | pending |
+| `pipeline/pipeline_v2.tg` | pure module-name transforms | `pipeline/module_names.tg` | loader, diagnostics | moved |
 | `pipeline/pipeline_v2.tg` | type representation and type utilities | `pipeline/type_model.tg`, `pipeline/type_literals.tg` | checker, ownership | pending |
 | `pipeline/pipeline_v2.tg` | type checking | `pipeline/type_checker_core.tg`, `pipeline/type_checker_calls.tg`, `pipeline/type_checker_protocols.tg` | front end | pending |
 | `pipeline/pipeline_v2.tg` | ownership bridge | `pipeline/ownership_bridge.tg` | checker, MIR | pending |
