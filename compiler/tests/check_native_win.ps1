@@ -73,6 +73,8 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 # to the importing file" rule and need no entry here. ---
 $modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
 $env:TIGR_PATH = $modulePaths -join ";"
+$driverPrefix = @("run")
+foreach ($modulePath in $modulePaths) { $driverPrefix += @("--path", $modulePath) }
 # Library folders the test programs may import from (`--path` for the compilers; the
 # interpreter finds them through TIGR_PATH above).
 $libraryPaths = @((Join-Path $newRepos "tigr-bytesutil"))
@@ -92,7 +94,8 @@ $searchPaths = $libraryPaths + @((Join-Path $selfHosting "native"), $selfHosting
 # the same pattern this script's header documents for win_test_classes.tg-style programs.
 $goldenNames = @(
     "win_test_x64_encode", "win_test_tigr_db_readonly",
-    "win_test_tigr_db_batch_txn", "win_test_tigr_db_freelist"
+    "win_test_tigr_db_batch_txn", "win_test_tigr_db_freelist",
+    "win_test_ffi_u8u16"
 )
 # --- end ONO-0460 ---
 
@@ -114,7 +117,7 @@ try {
         foreach ($lib in $searchPaths) { $job += "--path $lib`n" }
         foreach ($n in $names) { $job += "..\..\compiler\tests\$n.tg|out\$n$driverSuffix.exe`n" }
         [IO.File]::WriteAllText((Join-Path $scratch "win_native.job"), $job)
-        $driverLog = & $Tigr run (Join-Path $testsDir "win_native_driver.tg") | Out-String
+        $driverLog = & $Tigr @($driverPrefix + (Join-Path $testsDir "win_native_driver.tg")) | Out-String
     } else {
         # The driver reads win_native.job from its current directory: one folder, one job file and one
         # interpreter process per chunk (programs dealt round-robin), logs joined in chunk order.
@@ -126,7 +129,7 @@ try {
             foreach ($lib in $searchPaths) { $job += "--path $lib`n" }
             for ($i = $k; $i -lt $names.Count; $i += $chunks) { $job += "$(Join-Path $testsDir ($names[$i] + '.tg'))|$(Join-Path $outDir ($names[$i] + $driverSuffix + '.exe'))`n" }
             [IO.File]::WriteAllText((Join-Path $dir "win_native.job"), $job)
-            $p = Start-Process -FilePath $Tigr -ArgumentList @("run", (Quote-Arg (Join-Path $testsDir "win_native_driver.tg"))) -WorkingDirectory $dir -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $dir "driver.log") -RedirectStandardError (Join-Path $dir "driver.err")
+            $p = Start-Process -FilePath $Tigr -ArgumentList ($driverPrefix + (Join-Path $testsDir "win_native_driver.tg")) -WorkingDirectory $dir -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $dir "driver.log") -RedirectStandardError (Join-Path $dir "driver.err")
             $null = $p.Handle
             $procs += @{ P = $p; Dir = $dir }
         }
