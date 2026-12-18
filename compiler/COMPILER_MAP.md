@@ -47,12 +47,15 @@ module move with a semantic or memory-management fix.
 | `interp/mir_interp.tg` | opcode dispatch and unwind | `interp/opcode_dispatch.tg`, `interp/exception_unwind.tg` | pending |
 | `interp/mir_interp.tg` | compatibility entry point | `interp/mir_interp.tg` | facade |
 
-## Native and UI follow-up
+## Native backend and DaomaiUI build integration
 
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
-- Split `daomaiui/dui_inputs.tg`, `dui_views.tg`, `dui_containers.tg`, `dui_dialogs.tg` and `dui_css.tg` by domain; keep public facades.
-- Keep DaomaiUI dependency pinned through `tigr.modules.lock`; update it through a tested PR.
+- Split native runtime/codegen only; keep Windows, Linux and Android backends separate and share ABI/model code.
+- Do not copy DaomaiUI sources into the compiler refactor.
+- GitHub Actions run `daomai install` for the pinned `tigr_daomaiui` release before build/test.
+- Keep the DaomaiUI version and SHA in `tigr.modules.lock`; update it through a tested PR.
+- DaomaiUI build failures are dependency-gate failures, not compiler module moves.
 
 ## Refactor gates
 
