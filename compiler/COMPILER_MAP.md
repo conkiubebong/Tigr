@@ -17,6 +17,7 @@ module move with a semantic or memory-management fix.
 | `pipeline/pipeline_v2.tg` | token data model | `pipeline/token.tg` | lexer, parser, type checker | moved |
 | `pipeline/pipeline_v2.tg` | portable module path primitives | `pipeline/module_paths.tg` | source map, module loader | moved |
 | `pipeline/pipeline_v2.tg` | pure module-name transformations | `pipeline/module_names.tg` | module loader, diagnostics | moved |
+| `pipeline/pipeline_v2.tg` | AST-to-source location map | `pipeline/source_map.tg` | parser, diagnostics, loader | moved |
 | `pipeline/pipeline_v2.tg` | token kinds | `pipeline/token_kind.tg` | lexer, parser, ownership | pending |
 | `pipeline/pipeline_v2.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | pending |
 | `pipeline/pipeline_v2.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | pending |
