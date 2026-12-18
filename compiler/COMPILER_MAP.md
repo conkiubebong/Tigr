@@ -31,6 +31,26 @@ module move with a semantic or memory-management fix.
 | `pipeline/pipeline_v2.tg` | IR and compilation orchestration | `pipeline/codegen_ir.tg`, `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
 | `pipeline/pipeline_v2.tg` | compatibility exports | `pipeline/pipeline_v2.tg` | all existing importers | facade |
 
+### Pipeline metadata registry
+
+| Target file | Public symbols | Importers | Tests | Status |
+| --- | --- | --- | --- | --- |
+| `pipeline_config.tg` | `PIPELINE_FEATURES`, `pipeline_set_features`, `pipeline_feature_enabled`, `pipeline_features_key` | `pipeline_v2.tg`, CLI | `check_feature_conditionals.ps1` | moved |
+| `source_features.tg` | `pipeline_conditional_source` | `pipeline_v2.tg` | `check_feature_conditionals.ps1` | moved |
+| `text_utils.tg` | `int_to_str`, character predicates, string prefix helpers | `pipeline_v2.tg` | lexer/golden tests | moved |
+| `numeric_literals.tg` | `int_literal_text` | `pipeline_v2.tg` | numeric literal tests | moved |
+| `lexer_keywords.tg` | `lexer_keywords` | `pipeline_v2.tg` | lexer tests | moved |
+| `token.tg` | `Token` | `pipeline_v2.tg` | lexer/parser tests | moved |
+| `token_kind.tg` | token-kind constants and predicates | `lexer_core.tg`, parser facade | lexer tests | pending |
+| `lexer_core.tg` | lexer scan entry points | parser facade, tests | `lexer_*.tg`, invalid-input tests | pending |
+| `parser_core.tg` | parser entry points | type checker, MIR facade | parser/golden tests | pending |
+| `module_loader.tg` | module discovery/import resolution | compiler driver | import tests | pending |
+| `type_checker_core.tg` | type-check entry points | ownership bridge, MIR | type/stdlib/invalid tests | pending |
+| `ownership_bridge.tg` | ownership handoff API | type checker, MIR | ownership tests | pending |
+| `mir_model.tg` | MIR model types | lowering, interpreter, backend | MIR golden tests | pending |
+| `ffi_checker.tg` | FFI validation API | type checker | FFI invalid tests | pending |
+| `pipeline_v2.tg` | compatibility imports/re-exports | CLI and existing importers | self-host build | facade |
+
 ## Ownership
 
 | Current source | Target responsibility | Planned file(s) | Status |
