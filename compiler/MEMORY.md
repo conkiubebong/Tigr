@@ -136,7 +136,9 @@ else is a pointer `p` to a heap block of 8-byte words:
   (`:1530-1534`). A trap writes its message and calls `ExitProcess(70)` (`:550-575`).
 - The three executors: the stack back end (`native/win_codegen.tg`); the SSA back end, which allocates
   through the same `alloc` (`native/ssa_build.tg:317-328`); the interpreter, whose values are indexes into
-  host lists `strs`, `lists`, `objs`, `fns` that only grow (`interp/mir_interp.tg:11-25`, `:79-94`).
+  host arenas `strs`, `lists`, `objs`, `fns` (`interp/mir_interp.tg`). Ownership diagnostic runs reclaim
+  destroyed runtime string/container slots and reuse them; ordinary runs retain the historical behavior
+  until the interpreter root set is complete. MIR literals remain pinned as immortal slots.
   `tigrc run --native` runs the same image in the compiler's process: its own `.bss`, the same process heap
   (`native/README_WIN.md:1113-1116`).
 

@@ -21,8 +21,10 @@
 #                slot 1.. = the class's fields in class_def order)
 #     function   index into Machine.fns         (list[list[int]]; slot 0 = function index,
 #                slot 1.. = the captures; ONO-0421)
-#   There is no garbage collector: arenas only grow (the native back end does not
-#   free either). `str_index` of a byte already seen reuses one arena entry.
+#   The native back end does not compact its arenas, but the interpreter reuses
+#   destroyed runtime string slots. Literal/MIR strings are immortal; a runtime
+#   string whose count reaches zero is cleared and its index goes on `str_free`.
+#   `str_index` of a byte already seen reuses one immortal arena entry.
 #
 # EXECUTION
 #   The MIR strings are decoded once (mi_decode) into three parallel arrays
@@ -315,8 +317,11 @@ class Machine:
     fslot: list[int]
     nfn: int
     strs: list[str]
+    str_free: list[int]  # reusable slots for destroyed, non-immortal runtime strings
     lists: list[list[int]]
+    list_free: list[int]  # reusable destroyed list slots
     objs: list[list[int]]
+    obj_free: list[int]   # reusable destroyed object slots
     dkeys: list[list[int]]
     dvals: list[list[int]]
     dkind: list[int]
@@ -336,6 +341,7 @@ class Machine:
     vtab: list[int]
     # --- ONO-0421: function values: index into fns; fns[i] = [function index, capture 0, ..] ---
     fns: list[list[int]]
+    fn_free: list[int]    # reusable destroyed closure slots
     # --- ONO-0419: exceptions ---
     # The pending exception (an object), 0 when there is none; and the class numbers
     # of all `exc_match` instructions, one run per instruction.
@@ -360,6 +366,7 @@ class Machine:
     tuples: list[list[int]]  # ONO-0495: tuples get their own arena (no longer `lists`,
                               # so `destroy` can tell a tuple from a plain list)
     tcnt: list[int]
+    tuple_free: list[int]  # reusable destroyed tuple slots
     tuples_desc_idx: list[int]     # which `tuple_desc_*` entry describes this tuple
     tuple_desc_mask: list[int]     # by descriptor: bit i = component i is a reference
     tuple_desc_kind: list[list[int]]  # by descriptor: the kind of each component
@@ -467,8 +474,11 @@ class Machine:
         self.fslot = []
         self.nfn = 0
         self.strs = []
+        self.str_free = []
         self.lists = []
+        self.list_free = []
         self.objs = []
+        self.obj_free = []
         self.dkeys = []
         self.dvals = []
         self.dkind = []
@@ -483,6 +493,7 @@ class Machine:
         self.f_inst = []
         self.vtab = []
         self.fns = []
+        self.fn_free = []
         # --- ONO-0419: exceptions ---
         self.exc = 0
         self.xm = []
@@ -495,6 +506,7 @@ class Machine:
         self.lkind = []
         self.tuples = []
         self.tcnt = []
+        self.tuple_free = []
         self.tuples_desc_idx = []
         self.tuple_desc_mask = []
         self.tuple_desc_kind = []
@@ -1550,9 +1562,8 @@ def mi_decode(m: Machine, d: Decoder, instrs: list[str], reg: dict[str, int]) ->
                     sys.exit(1)
                 mi_emit(m, reg["call_c"], idx_c, packed_c)
             else:
-                m.strs.append(name_c)
-                m.scnt.append(0)  # ONO-0495
-                mi_emit(m, reg["call_c_indirect"], len(m.strs) - 1, packed_c)
+                name_idx_c: int = mi_str_new(m, name_c, True)
+                mi_emit(m, reg["call_c_indirect"], name_idx_c, packed_c)
             continue
         if op == "callback_addr":
             # --- interp-ffi item 4: push the real address of a fixed native thunk
@@ -1620,9 +1631,8 @@ def mi_decode(m: Machine, d: Decoder, instrs: list[str], reg: dict[str, int]) ->
             mi_emit(m, reg["iconst"], 0, 0)
             mi_ks_push(d, 0)  # ONO-0495
         elif op == "sconst":
-            m.strs.append(arg)
-            m.scnt.append(0)  # ONO-0495
-            mi_emit(m, reg["iconst"], len(m.strs) - 1, 0)
+            literal_idx: int = mi_str_new(m, arg, True)
+            mi_emit(m, reg["iconst"], literal_idx, 0)
             mi_ks_push(d, 1)  # ONO-0495
         elif op == "get_attr":
             mi_ks_pop1(d)  # ONO-0495: the receiver; the field's own kind is unknown here
@@ -1965,10 +1975,8 @@ def op_call_new(m: Machine, x: int, y: int) -> None:
     while k < m.cls_nf[x]:
         items.append(0)
         k += 1
-    m.objs.append(items)
-    m.ocnt.append(0)  # ONO-0495
     m.mem_alloc += 1
-    o: int = len(m.objs) - 1
+    o: int = mi_obj_new(m, items)
     init: int = m.cls_init[x]
     if init < 0:
         m.st.append(o)
@@ -2081,10 +2089,9 @@ def op_ishr(m: Machine, x: int, y: int) -> None:
 def op_str_concat(m: Machine, x: int, y: int) -> None:
     b: int = m.st.pop()
     a: int = m.st.pop()
-    m.strs.append(m.strs[a] + m.strs[b])
-    m.scnt.append(0)  # ONO-0495
+    result: int = mi_str_new(m, m.strs[a] + m.strs[b], False)
     m.mem_alloc += 1
-    m.st.append(len(m.strs) - 1)
+    m.st.append(result)
 
 def op_str_index(m: Machine, x: int, y: int) -> None:
     i: int = m.st.pop()
@@ -2098,15 +2105,12 @@ def op_str_index(m: Machine, x: int, y: int) -> None:
             k += 1
     # ONO-0439: strings count code points; past U+00FF a fresh string each time.
     if byte >= 256:
-        m.strs.append(ch)
-        m.scnt.append(0)  # ONO-0495
+        result2: int = mi_str_new(m, ch, False)
         m.mem_alloc += 1
-        m.st.append(len(m.strs) - 1)
+        m.st.append(result2)
         return
     if m.onebyte[byte] == 0:
-        m.strs.append(ch)
-        m.scnt.append(MI_GC_IMMORTAL)
-        m.onebyte[byte] = len(m.strs) - 1
+        m.onebyte[byte] = mi_str_new(m, ch, True)
     m.st.append(m.onebyte[byte])
 
 def op_str_eq(m: Machine, x: int, y: int) -> None:
@@ -2154,35 +2158,31 @@ def op_str_ord(m: Machine, x: int, y: int) -> None:
 
 def op_str_chr(m: Machine, x: int, y: int) -> None:
     a: int = m.st.pop()
-    m.strs.append(chr(a))
-    m.scnt.append(0)  # ONO-0495
+    result3: int = mi_str_new(m, chr(a), False)
     m.mem_alloc += 1
-    m.st.append(len(m.strs) - 1)
+    m.st.append(result3)
 
 def op_str_repeat(m: Machine, x: int, y: int) -> None:
     n: int = m.st.pop()
     a: int = m.st.pop()
-    m.strs.append(mi_repeat(m.strs[a], n))
-    m.scnt.append(0)  # ONO-0495
+    result4: int = mi_str_new(m, mi_repeat(m.strs[a], n), False)
     m.mem_alloc += 1
-    m.st.append(len(m.strs) - 1)
+    m.st.append(result4)
 
 def op_str_slice(m: Machine, x: int, y: int) -> None:
     hi: int = m.st.pop()
     lo: int = m.st.pop()
     a: int = m.st.pop()
-    m.strs.append(m.strs[a][lo:hi])
-    m.scnt.append(0)  # ONO-0495
+    result5: int = mi_str_new(m, m.strs[a][lo:hi], False)
     m.mem_alloc += 1
-    m.st.append(len(m.strs) - 1)
+    m.st.append(result5)
 
 def op_str_slice_from(m: Machine, x: int, y: int) -> None:
     lo: int = m.st.pop()
     a: int = m.st.pop()
-    m.strs.append(m.strs[a][lo:])
-    m.scnt.append(0)  # ONO-0495
+    result6: int = mi_str_new(m, m.strs[a][lo:], False)
     m.mem_alloc += 1
-    m.st.append(len(m.strs) - 1)
+    m.st.append(result6)
 
 def op_print_str(m: Machine, x: int, y: int) -> None:
     a: int = m.st.pop()
@@ -2208,10 +2208,9 @@ def op_print_int(m: Machine, x: int, y: int) -> None:
 
 def op_str_of_int(m: Machine, x: int, y: int) -> None:
     a: int = m.st.pop()
-    m.strs.append(str(a))
-    m.scnt.append(0)  # ONO-0495
+    result7: int = mi_str_new(m, str(a), False)
     m.mem_alloc += 1
-    m.st.append(len(m.strs) - 1)
+    m.st.append(result7)
 
 # lists
 
@@ -2227,12 +2226,8 @@ def op_list_new(m: Machine, x: int, y: int) -> None:
     while j >= 0:
         items[j] = m.st.pop()
         j -= 1
-    m.lists.append(items)
-    m.lcnt.append(0)  # ONO-0495
-    m.lrefs.append(0)
-    m.lkind.append(y)
     m.mem_alloc += 1
-    m.st.append(len(m.lists) - 1)
+    m.st.append(mi_list_new(m, items, 0, y))
 
 def op_list_len(m: Machine, x: int, y: int) -> None:
     a: int = m.st.pop()
@@ -2276,24 +2271,16 @@ def op_list_slice(m: Machine, x: int, y: int) -> None:
     a: int = m.st.pop()
     whole: list[int] = mi_copy_list(m, a)
     part: list[int] = whole[lo:hi]
-    m.lists.append(part)
-    m.lcnt.append(0)  # ONO-0495
-    m.lrefs.append(0)
-    m.lkind.append(0)
     m.mem_alloc += 1
-    m.st.append(len(m.lists) - 1)
+    m.st.append(mi_list_new(m, part, 0, 0))
 
 def op_list_slice_from(m: Machine, x: int, y: int) -> None:
     lo: int = m.st.pop()
     a: int = m.st.pop()
     whole: list[int] = mi_copy_list(m, a)
     part: list[int] = whole[lo:]
-    m.lists.append(part)
-    m.lcnt.append(0)  # ONO-0495
-    m.lrefs.append(0)
-    m.lkind.append(0)
     m.mem_alloc += 1
-    m.st.append(len(m.lists) - 1)
+    m.st.append(mi_list_new(m, part, 0, 0))
 
 def op_list_contains(m: Machine, x: int, y: int) -> None:
     a: int = m.st.pop()
@@ -2488,9 +2475,7 @@ def op_host_cwd(m: Machine, x: int, y: int) -> None:
             text = text + chr(mem.read_u8(block + i))
             i += 1
     mem.free(block)
-    m.strs.append(text)
-    m.scnt.append(0)
-    m.st.append(len(m.strs) - 1)
+    m.st.append(mi_str_new(m, text, False))
 
 def op_host_stdout_ansi(m: Machine, x: int, y: int) -> None:
     m.st.append(0)
@@ -2502,9 +2487,7 @@ def op_host_pid(m: Machine, x: int, y: int) -> None:
     m.st.append(int(GetCurrentProcessId()))
 
 def op_host_platform(m: Machine, x: int, y: int) -> None:
-    m.strs.append("windows-x86_64")
-    m.scnt.append(0)
-    m.st.append(len(m.strs) - 1)
+    m.st.append(mi_str_new(m, "windows-x86_64", False))
 
 def interp_host_wide(text: str) -> int:
     block: int = mem.alloc(2 * (len(text) + 1))
@@ -2546,15 +2529,9 @@ def op_sys_argv(m: Machine, x: int, y: int) -> None:
     items: list[int] = []
     k: int = 0
     while k < len(m.argv):
-        m.strs.append(m.argv[k])
-        m.scnt.append(0)  # ONO-0495
-        items.append(len(m.strs) - 1)
+        items.append(mi_str_new(m, m.argv[k], False))
         k += 1
-    m.lists.append(items)
-    m.lcnt.append(0)  # ONO-0495
-    m.lrefs.append(1)
-    m.lkind.append(1)
-    m.st.append(len(m.lists) - 1)
+    m.st.append(mi_list_new(m, items, 1, 1))
 
 def op_fs_exists(m: Machine, x: int, y: int) -> None:
     p: int = m.st.pop()
@@ -2562,9 +2539,7 @@ def op_fs_exists(m: Machine, x: int, y: int) -> None:
 
 def op_fs_read_text(m: Machine, x: int, y: int) -> None:
     p: int = m.st.pop()
-    m.strs.append(fs.read_text(m.strs[p]))
-    m.scnt.append(0)  # ONO-0495
-    m.st.append(len(m.strs) - 1)
+    m.st.append(mi_str_new(m, fs.read_text(m.strs[p]), False))
 
 def op_fs_write_text(m: Machine, x: int, y: int) -> None:
     t: int = m.st.pop()
@@ -2574,11 +2549,7 @@ def op_fs_write_text(m: Machine, x: int, y: int) -> None:
 
 def op_fs_read_bytes(m: Machine, x: int, y: int) -> None:
     p: int = m.st.pop()
-    m.lists.append(fs.read_bytes(m.strs[p]))
-    m.lcnt.append(0)  # ONO-0495
-    m.lrefs.append(0)
-    m.lkind.append(0)
-    m.st.append(len(m.lists) - 1)
+    m.st.append(mi_list_new(m, fs.read_bytes(m.strs[p]), 0, 0))
 
 def op_fs_write_bytes(m: Machine, x: int, y: int) -> None:
     l: int = m.st.pop()
@@ -2621,9 +2592,8 @@ def op_str_concat_list(m: Machine, x: int, y: int) -> None:
         item: int = m.lists[l][k]
         pieces.append(m.strs[item])
         k += 1
-    m.strs.append("".join(pieces))
-    m.scnt.append(0)  # ONO-0495
-    m.st.append(len(m.strs) - 1)
+    joined: int = mi_str_new(m, "".join(pieces), False)
+    m.st.append(joined)
 
 def op_eprint_str(m: Machine, x: int, y: int) -> None:
     a: int = m.st.pop()
@@ -2708,11 +2678,8 @@ def op_tuple_new(m: Machine, x: int, y: int) -> None:
     while j >= 0:
         items[j] = m.st.pop()
         j -= 1
-    m.tuples.append(items)
-    m.tcnt.append(0)
-    m.tuples_desc_idx.append(desc)
     m.mem_alloc += 1
-    m.st.append(len(m.tuples) - 1)
+    m.st.append(mi_tuple_new(m, items, desc))
 
 def op_tuple_get(m: Machine, x: int, y: int) -> None:
     a: int = m.st.pop()
@@ -2733,11 +2700,8 @@ def op_fn_make(m: Machine, x: int, y: int) -> None:
     while j > 0:
         items[j] = m.st.pop()
         j -= 1
-    m.fns.append(items)
-    m.fcnt.append(0)
-    m.fns_desc_idx.append(desc)
     m.mem_alloc += 1
-    m.st.append(len(m.fns) - 1)
+    m.st.append(mi_fn_new(m, items, desc))
 
 def op_fn_env(m: Machine, x: int, y: int) -> None:
     f: int = m.st.pop()
@@ -3190,9 +3154,8 @@ def mi_sx_decode(m: Machine, code: int, op: str, arg: str) -> bool:
     if op == "bytes_const":
         if not mi_bytes_ok(arg):
             return False
-        m.strs.append(mi_bytes_text(arg))
-        m.scnt.append(0)  # ONO-0495
-        mi_emit(m, code, len(m.strs) - 1, 0)
+        bytes_idx: int = mi_str_new(m, mi_bytes_text(arg), True)
+        mi_emit(m, code, bytes_idx, 0)
     elif op == "buf_read" or op == "buf_write":
         mi_emit(m, code, mi_sx_flags(arg), 0)
     elif op == "fx_from":
@@ -3410,11 +3373,7 @@ def op_buf_new(m: Machine, x: int, y: int) -> None:
     while k < n:
         items.append(0)
         k += 1
-    m.lists.append(items)
-    m.lcnt.append(0)  # ONO-0495
-    m.lrefs.append(0)
-    m.lkind.append(0)
-    m.st.append(len(m.lists) - 1)
+    m.st.append(mi_list_new(m, items, 0, 0))
 
 def op_buf_read(m: Machine, x: int, y: int) -> None:
     off: int = m.st.pop()
@@ -3845,6 +3804,74 @@ def op_fcmp_ge(m: Machine, x: int, y: int) -> None:
 MI_GC_POISON: int = 0 - 559038737  # ONO-0495: --mem-debug poison, mirrors win_gc.tg's
 MI_GC_IMMORTAL: int = -1  # Cached characters can be returned again after every local releases them.
 
+def mi_str_new(m: Machine, text: str, immortal: bool) -> int:
+    """Allocate a string arena slot without retaining destroyed temporaries.
+
+    MIR literals and decoder metadata must never move or be reused because the
+    compiled instruction stream stores their indexes. Runtime results may reuse
+    a slot only after the ownership destroy walk has proved that no guest value
+    still refers to it.
+    """
+    if not immortal and len(m.str_free) > 0:
+        idx: int = m.str_free.pop()
+        m.strs[idx] = text
+        m.scnt[idx] = 0
+        return idx
+    m.strs.append(text)
+    if immortal:
+        m.scnt.append(MI_GC_IMMORTAL)
+    else:
+        m.scnt.append(0)
+    return len(m.strs) - 1
+
+def mi_list_new(m: Machine, items: list[int], refs: int, kind: int) -> int:
+    if len(m.list_free) > 0:
+        idx: int = m.list_free.pop()
+        m.lists[idx] = items
+        m.lcnt[idx] = 0
+        m.lrefs[idx] = refs
+        m.lkind[idx] = kind
+        return idx
+    m.lists.append(items)
+    m.lcnt.append(0)
+    m.lrefs.append(refs)
+    m.lkind.append(kind)
+    return len(m.lists) - 1
+
+def mi_tuple_new(m: Machine, items: list[int], desc: int) -> int:
+    if len(m.tuple_free) > 0:
+        idx: int = m.tuple_free.pop()
+        m.tuples[idx] = items
+        m.tcnt[idx] = 0
+        m.tuples_desc_idx[idx] = desc
+        return idx
+    m.tuples.append(items)
+    m.tcnt.append(0)
+    m.tuples_desc_idx.append(desc)
+    return len(m.tuples) - 1
+
+def mi_obj_new(m: Machine, items: list[int]) -> int:
+    if len(m.obj_free) > 0:
+        idx: int = m.obj_free.pop()
+        m.objs[idx] = items
+        m.ocnt[idx] = 0
+        return idx
+    m.objs.append(items)
+    m.ocnt.append(0)
+    return len(m.objs) - 1
+
+def mi_fn_new(m: Machine, items: list[int], desc: int) -> int:
+    if len(m.fn_free) > 0:
+        idx: int = m.fn_free.pop()
+        m.fns[idx] = items
+        m.fcnt[idx] = 0
+        m.fns_desc_idx[idx] = desc
+        return idx
+    m.fns.append(items)
+    m.fcnt.append(0)
+    m.fns_desc_idx.append(desc)
+    return len(m.fns) - 1
+
 def mi_gc_cnt_get(m: Machine, kind: int, p: int) -> int:
     if kind == 1:
         return m.scnt[p]
@@ -3964,6 +3991,28 @@ def mi_gc_destroy_value(m: Machine, kind0: int, p0: int) -> None:
         else:
             # no more children of this node: it is fully destroyed.
             m.mem_free += 1
+            if k == 1 and m.scnt[idx] != MI_GC_IMMORTAL:
+                # Release the host string payload now; the index itself is reused
+                # by the next runtime string allocation. Literal/one-byte slots are
+                # immortal and never enter this free list.
+                m.strs[idx] = ""
+                m.str_free.append(idx)
+            elif k == 2:
+                m.lists[idx] = []
+                m.lrefs[idx] = 0
+                m.lkind[idx] = 0
+                m.list_free.append(idx)
+            elif k == 3:
+                m.tuples[idx] = []
+                m.tuples_desc_idx[idx] = 0
+                m.tuple_free.append(idx)
+            elif k == 4:
+                m.objs[idx] = []
+                m.obj_free.append(idx)
+            elif k == 5:
+                m.fns[idx] = []
+                m.fns_desc_idx[idx] = 0
+                m.fn_free.append(idx)
             if m.mem_debug:
                 mi_gc_cnt_set(m, k, idx, MI_GC_POISON)
             wk_kind.pop()
@@ -3971,8 +4020,13 @@ def mi_gc_destroy_value(m: Machine, kind0: int, p0: int) -> None:
             wk_cur.pop()
 
 def mi_gc_on(m: Machine) -> bool:
-    """The interpreter never reclaims a value, so the counts show only in --mem-stats and
-    --mem-debug. A plain run does not touch them (nor depend on the decoded kinds)."""
+    """Enable the ownership destruction walk only for diagnostic runs.
+
+    The compiler's own interpreter corpus still contains unclassified host
+    references, so ordinary runs keep the historical non-reclaiming behavior
+    until that root set is complete. Diagnostic runs exercise slot reuse and
+    poison/UAF checks explicitly.
+    """
     return m.mem_stats or m.mem_debug
 
 def op_retain(m: Machine, x: int, y: int) -> None:
@@ -5229,7 +5283,7 @@ def interp_run_mir_mem(instrs: list[str], argv: list[str], mem_stats: bool, mem_
     m.mem_stats = mem_stats  # ONO-0506 (M7): op_sys_exit's own report needs to see this
     # entry 0 of every arena is the null entry ("" for strings)
     m.strs.append("")
-    m.scnt.append(0)  # ONO-0495
+    m.scnt.append(MI_GC_IMMORTAL)
     null_list: list[int] = []
     m.lists.append(null_list)
     m.lcnt.append(0)  # ONO-0495
