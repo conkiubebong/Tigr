@@ -54,6 +54,16 @@ if ($Tigr -eq "") { $Tigr = Join-Path $control ".scratch\bin-pe\tigr.exe" }
 if (-not (Test-Path $Tigr)) { Write-Host "check_mem: tigr.exe not found: $Tigr"; exit 99 }
 $scratch = Join-Path $repo ".scratch\mem-check"
 New-Item -ItemType Directory -Force $scratch | Out-Null
+$paths = Get-RepoPaths $testsDir
+$moduleRoots = Get-ModulePaths $paths
+$env:TIGR_PATH = $moduleRoots -join ";"
+
+function Driver-Args([string]$driverSource) {
+    $args = @("run")
+    foreach ($path in $moduleRoots) { $args += @("--path", $path) }
+    $args += $driverSource
+    return $args
+}
 
 function Quote-Arg([string]$s) { return '"' + $s + '"' }
 $modulePaths = @('compiler', 'compiler/pipeline', 'compiler/native', 'compiler/interp',
@@ -65,7 +75,7 @@ $modulePaths = @('compiler', 'compiler/pipeline', 'compiler/native', 'compiler/i
 
 $names = @(Get-ChildItem $testsDir -Filter "win_mem_test_*.mir" | Sort-Object Name | ForEach-Object { $_.BaseName })
 if ($Only.Count -gt 0) { $names = @($names | Where-Object { $Only -contains $_ }) }
-if ($names.Count -eq 0) { Write-Host "check_mem: no win_mem_test_*.mir programs found"; exit 99 }
+if ($names.Count -eq 0 -and $Only.Count -eq 0) { Write-Host "check_mem: no win_mem_test_*.mir programs found"; exit 99 }
 
 # mem_known_exceptions.txt (MEM-M9 ownership fix, sh/mem9-ownership-fix@10b775f2): a program listed
 # here, by name with a '#' reason, is allowed a non-zero `live=` count without failing the gate -
@@ -86,14 +96,16 @@ foreach ($n in $names) {
     Remove-Stale $out
     $jobLines += ("$src|$out|mem_stats,mem_debug")
 }
-[IO.File]::WriteAllLines((Join-Path $scratch "win_mir.job"), $jobLines)
-$driverArgs = @('run') + $modulePaths
-$driver = Invoke-Captured $Tigr ($driverArgs + (Quote-Arg (Join-Path $testsDir "win_mir_driver.tg"))) (Join-Path $scratch "driver") $scratch (8 * $RunTimeoutSeconds + 120)
-if ($driver.Code -ne 0 -or $driver.Text -notmatch "win-mir: DONE ") {
-    Write-Host "check_mem: the driver itself failed: exit=$($driver.Code)"
-    Write-Host (Short $driver.Text)
-    Write-Host (Short $driver.Err)
-    exit 99
+$driver = @{ Code = 0; Text = ""; Err = "" }
+if ($names.Count -gt 0) {
+    [IO.File]::WriteAllLines((Join-Path $scratch "win_mir.job"), $jobLines)
+    $driver = Invoke-Captured $Tigr (Driver-Args (Join-Path $testsDir "win_mir_driver.tg")) (Join-Path $scratch "driver") $scratch (8 * $RunTimeoutSeconds + 120)
+    if ($driver.Code -ne 0 -or $driver.Text -notmatch "win-mir: DONE ") {
+        Write-Host "check_mem: the driver itself failed: exit=$($driver.Code)"
+        Write-Host (Short $driver.Text)
+        Write-Host (Short $driver.Err)
+        exit 99
+    }
 }
 
 $memLine = '^mem: alloc=(\d+) free=(\d+) live=(-?\d+) peak=(\d+) bytes=(\d+)$'
@@ -159,7 +171,7 @@ if ($names5.Count -gt 0) {
         }
     }
     [IO.File]::WriteAllLines((Join-Path $scratch "win_mem5.job"), $jobLines5)
-    $driver5 = Invoke-Captured $Tigr ($driverArgs + (Quote-Arg (Join-Path $testsDir "win_mem5_driver.tg"))) (Join-Path $scratch "driver5") $scratch (8 * $RunTimeoutSeconds + 120)
+    $driver5 = Invoke-Captured $Tigr (Driver-Args (Join-Path $testsDir "win_mem5_driver.tg")) (Join-Path $scratch "driver5") $scratch (8 * $RunTimeoutSeconds + 120)
     if ($driver5.Code -ne 0 -or $driver5.Text -notmatch "win-mem5: DONE ") {
         Write-Host "check_mem: the M5 driver itself failed: exit=$($driver5.Code)"
         Write-Host (Short $driver5.Text)
