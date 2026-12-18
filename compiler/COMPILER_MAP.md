@@ -8,7 +8,7 @@ module move with a semantic or memory-management fix.
 
 | Current source | Target responsibility | Planned file(s) | Main consumers | Status |
 | --- | --- | --- | --- | --- |
-| `pipeline/pipeline_v2.tg` | feature flags and conditional source | `pipeline/pipeline_config.tg`, `pipeline/source_features.tg` | CLI, pipeline driver | pending |
+| `pipeline/pipeline_v2.tg` | feature flags and conditional source | `pipeline/pipeline_config.tg` | CLI, pipeline driver | moved |
 | `pipeline/pipeline_v2.tg` | character, text and numeric literal helpers | `pipeline/text_utils.tg`, `pipeline/numeric_literals.tg` | lexer, parser | pending |
 | `pipeline/pipeline_v2.tg` | token kinds and token data | `pipeline/token_kind.tg`, `pipeline/token.tg` | lexer, parser, ownership | pending |
 | `pipeline/pipeline_v2.tg` | lexical scanning | `lexer/lexer_core.tg` | parser, tests | pending |
