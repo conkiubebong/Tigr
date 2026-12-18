@@ -32,7 +32,8 @@ module move with a semantic or memory-management fix.
 | `pipeline/pipeline_v2.tg` | drops and reachability | `pipeline/mir_drop.tg`, `pipeline/mir_reachability.tg` | native, wasm | pending |
 | `pipeline/pipeline_v2.tg` | FFI lowering | `pipeline/ffi_lowering.tg` | native, wasm | pending |
 | `pipeline/pipeline_v2.tg` | IR and compilation orchestration | `pipeline/codegen_ir.tg`, `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
-| `pipeline/pipeline_v2.tg` | compatibility exports | `pipeline/pipeline_v2.tg` | all existing importers | facade |
+| `pipeline/pipeline_v2.tg` | compatibility exports | `pipeline/pipeline_v2.tg`, `pipeline/pipeline.tg` | all existing importers | facade |
+| `pipeline/pipeline.tg` | canonical pipeline facade | `pipeline/pipeline.tg` | new compiler code | pending migration |
 
 ### Pipeline metadata registry
 
