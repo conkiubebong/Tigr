@@ -57,6 +57,11 @@ from win_memstats import WIN_MK_STR, WIN_MK_BUFFER
 # --- ONO-0495: retain / release / destroy, step M2 of MEMORY.md ---
 from win_gc import WinGc, win_gc_declare, win_gc_emit
 # --- end ONO-0495 ---
+# --- Phase 1 ownership tracer: --trace-ownership (ONO-TRACE-1) ---
+from win_memstats import WIN_MEM_NEXT_KIND, WIN_MEM_NEXT_SITE
+from win_trace import WinTrace, win_trace_declare, win_trace_emit, win_trace_alloc
+from win_trace import win_trace_at_exit, win_trace_at_sys_exit, win_trace_at_fail
+# --- end ONO-TRACE-1 ---
 
 WIN_TAG_STR: int = 1
 WIN_TAG_LIST: int = 2
@@ -355,6 +360,7 @@ class TargetEnv:
     rf: WinRtFix
     ms: WinMemStats  # ONO-0467: --mem-stats
     gc: WinGc  # ONO-0495: retain / release / destroy
+    tr: WinTrace  # ONO-TRACE-1: --trace-ownership
 
     def __init__(self) -> None:
         self.posix = PosixX64()
@@ -363,6 +369,7 @@ class TargetEnv:
         self.rf = WinRtFix()  # ONO-0439
         self.ms = WinMemStats()  # ONO-0467
         self.gc = WinGc()  # ONO-0495
+        self.tr = WinTrace()  # ONO-TRACE-1
         self.sx_msgs = []
         self.sx_stubs = []
         self.sx_labels = []
@@ -578,6 +585,7 @@ def win_rt_declare(a: X64Asm, e: TargetEnv) -> None:
     win_rt_declare_0439(a, e)  # ONO-0439
     win_mem_declare(a, e.ms)  # ONO-0467
     win_gc_declare(a, e.gc)  # ONO-0495
+    win_trace_declare(a, e.tr)  # ONO-TRACE-1
 
 # ------------------------------------------------------------------ frames
 #
@@ -763,6 +771,7 @@ def win_rt_emit_io(a: X64Asm, e: TargetEnv) -> None:
     a.store_imm(X64_RSP, 32, 0)
     a.call_rip(e.iat_write)
     win_mem_at_fail(a, e.ms)  # ONO-0467: status 1 (an exception) reports, a trap does not
+    win_trace_at_fail(a, e.tr)  # ONO-TRACE-1
     a.mov_rr(X64_RCX, X64_RDI)
     a.call_rip(e.iat_exit)
     a.int3()
@@ -821,7 +830,8 @@ def win_rt_emit_io(a: X64Asm, e: TargetEnv) -> None:
 
 def win_rt_emit_alloc(a: X64Asm, e: TargetEnv, label: int, header: int) -> None:
     """The routine at `label`: HeapAlloc(heap, HEAP_ZERO_MEMORY, rcx + header) and the
-    block + header as the result (ONO-0494: header 8 for alloc_obj, 0 for alloc)."""
+    block + header as the result (ONO-0494: header 8 (+ ONO-TRACE-1's extra 8 when
+    --trace-ownership is on) for alloc_obj, 0 for alloc)."""
     ok: int = a.new_label()
     a.bind(label)
     win_rt_enter(a)
@@ -841,9 +851,16 @@ def win_rt_emit_alloc(a: X64Asm, e: TargetEnv, label: int, header: int) -> None:
     a.mov_ri(X64_RCX, 71)
     a.call_rip(e.iat_exit)
     a.bind(ok)
+    if e.tr.on and header != 0:
+        # --- ONO-TRACE-1: only the object path (header != 0) is a candidate
+        # for tracing; capture kind/site before win_mem_alloc_ok clears them.
+        a.load_rip(X64_R13, e.ms.base + WIN_MEM_NEXT_KIND)
+        a.load_rip(X64_R14, e.ms.base + WIN_MEM_NEXT_SITE)
     win_mem_alloc_ok(a, e.ms)  # ONO-0467
     if header != 0:
         a.alu_ri(X64_I_ADD, X64_RAX, header)
+    if e.tr.on and header != 0:
+        win_trace_alloc(a, e.tr, X64_R13, X64_R14)  # ONO-TRACE-2: rax = p here
     win_rt_leave(a)
 
 def win_rt_emit_heap(a: X64Asm, e: TargetEnv) -> None:
@@ -852,6 +869,17 @@ def win_rt_emit_heap(a: X64Asm, e: TargetEnv) -> None:
     # --- ONO-0494: alloc_obj(rcx = size) -> p = a zero-filled block of size + 8 bytes,
     # plus 8: the count word at p - 8 is 0 (one owner). Same registers kept as alloc;
     # --mem-stats counts the size + 8 that is requested from the heap.
+    # ONO-TRACE-1: deliberately does NOT add a header word here (an earlier version of
+    # this file did, mirroring win_mem_profile_header_extra's unused design -- found by
+    # an adversarial probe to corrupt the heap: win_gc.tg's destroy cascade frees every
+    # kind through a HARDCODED `lea rcx, [rbx - 8]` -- MEMORY.md's own count-word offset
+    # doubles as "the distance back to the real HeapAlloc block" in every existing free
+    # site, several of them, not only one place -- so widening the header without also
+    # auditing and fixing every one of those sites passes the HeapFree call a pointer
+    # that is NOT the block HeapAlloc returned. win_trace.tg uses a side hash table
+    # keyed by pointer instead: slower and occasionally wrong under a hash collision
+    # (documented there), but it cannot corrupt the heap, since it never changes an
+    # allocation's size or its free pointer.
     win_rt_emit_alloc(a, e, e.l_alloc_obj, WIN_OBJ_HEADER)
     # --- end ONO-0494 ---
 
@@ -1865,6 +1893,7 @@ def win_rt_emit_files2(a: X64Asm, e: TargetEnv) -> None:
     a.bind(e.l_sys_exit)
     a.alu_ri(X64_I_SUB, X64_RSP, 40)
     win_mem_at_sys_exit(a, e.ms)  # ONO-0467
+    win_trace_at_sys_exit(a, e.tr)  # ONO-TRACE-1
     a.call_rip(e.iat_exit)
     a.int3()
 
@@ -2074,7 +2103,8 @@ def win_rt_emit(a: X64Asm, e: TargetEnv) -> None:
     win_rt_emit_coll(a, e)
     win_rt_emit_0439(a, e)  # ONO-0439
     win_mem_emit(a, e.ms)  # ONO-0467
-    win_gc_emit(a, e.gc, e.rf.g_cache, e.l_free, e.l_free, e.l_fail, e.msg_index, e.ms, e.g_exc)  # ONO-0495, ONO-0504 (M6)
+    win_gc_emit(a, e.gc, e.rf.g_cache, e.l_free, e.l_free, e.l_fail, e.msg_index, e.ms, e.g_exc, e.tr)  # ONO-0495, ONO-0504 (M6), ONO-TRACE-1
+    win_trace_emit(a, e.tr, e.ms)  # ONO-TRACE-1
 
 def win_rt_emit_entry(a: X64Asm, e: TargetEnv, toplevel: int) -> None:
     """The process entry point: set up the runtime globals, run the
@@ -2090,6 +2120,7 @@ def win_rt_emit_entry(a: X64Asm, e: TargetEnv, toplevel: int) -> None:
     a.store_rip(e.g_stdout, X64_RAX)
     a.call(toplevel)
     win_mem_at_exit(a, e.ms)  # ONO-0467
+    win_trace_at_exit(a, e.tr)  # ONO-TRACE-1
     a.mov_ri(X64_RCX, 0)
     a.call_rip(e.iat_exit)
     a.int3()
