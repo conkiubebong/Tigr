@@ -143,17 +143,13 @@ function Invoke-WslElf([string]$winElfPath, [string[]]$progArgs, [switch]$Tigrc)
     if (-not $Tigrc) {
         $wslArgs += @('--cd', (ToWslPath $asciiDir))
     }
-    $oldErrorAction = $ErrorActionPreference
-    try {
-        # WSL forwards a guest program's stderr as a native PowerShell error
-        # stream even when it is redirected. It is valid program output here,
-        # so do not let the harness' Stop policy abort the corpus loop.
-        $ErrorActionPreference = 'Continue'
-        & wsl.exe @wslArgs -- $wslPath @progArgs > $stdoutFile 2> $stderrFile
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $oldErrorAction
-    }
+    # Start-Process owns both native handles. Calling `& wsl.exe` makes
+    # Windows PowerShell wrap guest stderr as a NativeCommandError and write
+    # the diagnostic wrapper into the capture file, which breaks exact
+    # stdout/stderr comparison for programs that intentionally use eprint().
+    $allArgs = @($wslArgs + @('--', $wslPath) + $progArgs)
+    $proc = Start-Process -FilePath 'wsl.exe' -ArgumentList $allArgs -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -NoNewWindow -Wait -PassThru
+    $code = $proc.ExitCode
     # Keep the same comparison order as the interpreter reference: stdout
     # followed by stderr. Capturing streams separately avoids PowerShell
     # converting WSL stderr into RemoteException text.
