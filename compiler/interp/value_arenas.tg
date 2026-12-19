@@ -1,0 +1,314 @@
+"""Interpreter arena slots and ownership operations over Machine state.
+
+MIR decoding supplies reference kinds and descriptors. The opcode handlers own
+stack effects and decide which allocations count toward the guest memory report.
+"""
+
+import sys
+from machine_state import Machine
+
+def mi_arenas_init(m: Machine) -> None:
+    """Install the null slot in each arena of a fresh Machine."""
+    # entry 0 of every arena is the null entry ("" for strings)
+    m.strs.append("")
+    m.scnt.append(MI_GC_IMMORTAL)
+    null_list: list[int] = []
+    m.lists.append(null_list)
+    m.lcnt.append(0)  # ONO-0495
+    m.lrefs.append(0)
+    m.lkind.append(0)
+    null_tuple: list[int] = []  # ONO-0495
+    m.tuples.append(null_tuple)
+    m.tcnt.append(0)
+    m.tuples_desc_idx.append(0)
+    null_object: list[int] = []
+    m.objs.append(null_object)
+    m.ocnt.append(0)  # ONO-0495
+    null_fn: list[int] = []
+    m.fns.append(null_fn)
+    m.fcnt.append(0)  # ONO-0495
+    m.fns_desc_idx.append(0)
+
+# --- ONO-0495 (step M3 of MEMORY.md): retain / release / destroy and the destruction
+# loop, for the interpreter (MEMORY.md section 4, 5.4's "Interpreter" row). Kind:
+# 1 str, 2 list, 3 tuple, 4 object, 5 closure; the decoder (mi_decode, mi_prepass_kinds)
+# bakes this into the `retain` / `release` / `destroy` instruction's own operand, since
+# a bare interpreter `int` does not otherwise say which arena it indexes.
+
+MI_GC_POISON: int = 0 - 559038737  # Same --mem-debug sentinel as win_gc.tg.
+MI_GC_IMMORTAL: int = -1  # Cached characters can be returned again after every local releases them.
+
+def mi_str_new(m: Machine, text: str, immortal: bool) -> int:
+    """Allocate a string arena slot without retaining destroyed temporaries.
+
+    MIR literals and decoder metadata must never move or be reused because the
+    compiled instruction stream stores their indexes. Runtime results may reuse
+    a slot only after the ownership destroy walk has proved that no guest value
+    still refers to it.
+    """
+    if not immortal and len(m.str_free) > 0:
+        idx: int = m.str_free.pop()
+        m.strs[idx] = text
+        m.scnt[idx] = 0
+        return idx
+    m.strs.append(text)
+    if immortal:
+        m.scnt.append(MI_GC_IMMORTAL)
+    else:
+        m.scnt.append(0)
+    return len(m.strs) - 1
+
+def mi_list_new(m: Machine, items: list[int], refs: int, kind: int) -> int:
+    """Allocate a list slot with its element kind and reference flag."""
+    if len(m.list_free) > 0:
+        idx: int = m.list_free.pop()
+        m.lists[idx] = items.copy()
+        m.lcnt[idx] = 0
+        m.lrefs[idx] = refs
+        m.lkind[idx] = kind
+        return idx
+    m.lists.append(items.copy())
+    m.lcnt.append(0)
+    m.lrefs.append(refs)
+    m.lkind.append(kind)
+    return len(m.lists) - 1
+
+def mi_tuple_new(m: Machine, items: list[int], desc: int) -> int:
+    """Allocate a tuple slot with its ownership descriptor."""
+    if len(m.tuple_free) > 0:
+        idx: int = m.tuple_free.pop()
+        m.tuples[idx] = items.copy()
+        m.tcnt[idx] = 0
+        m.tuples_desc_idx[idx] = desc
+        return idx
+    m.tuples.append(items.copy())
+    m.tcnt.append(0)
+    m.tuples_desc_idx.append(desc)
+    return len(m.tuples) - 1
+
+def mi_obj_new(m: Machine, items: list[int]) -> int:
+    """Allocate an object slot from its class ID and field values."""
+    if len(m.obj_free) > 0:
+        idx: int = m.obj_free.pop()
+        m.objs[idx] = items.copy()
+        m.ocnt[idx] = 0
+        return idx
+    m.objs.append(items.copy())
+    m.ocnt.append(0)
+    return len(m.objs) - 1
+
+def mi_fn_new(m: Machine, items: list[int], desc: int) -> int:
+    """Allocate a closure slot from its function ID and captured values."""
+    if len(m.fn_free) > 0:
+        idx: int = m.fn_free.pop()
+        m.fns[idx] = items.copy()
+        m.fcnt[idx] = 0
+        m.fns_desc_idx[idx] = desc
+        return idx
+    m.fns.append(items.copy())
+    m.fcnt.append(0)
+    m.fns_desc_idx.append(desc)
+    return len(m.fns) - 1
+
+def mi_gc_cnt_get(m: Machine, kind: int, p: int) -> int:
+    if kind == 1:
+        return m.scnt[p]
+    if kind == 2:
+        return m.lcnt[p]
+    if kind == 3:
+        return m.tcnt[p]
+    if kind == 4:
+        return m.ocnt[p]
+    if kind == 5:
+        return m.fcnt[p]
+    return 0  # kind 0: not a counted value; the caller already returned on `p == 0`
+
+def mi_gc_cnt_set(m: Machine, kind: int, p: int, v: int) -> None:
+    if kind == 1:
+        m.scnt[p] = v
+    elif kind == 2:
+        m.lcnt[p] = v
+    elif kind == 3:
+        m.tcnt[p] = v
+    elif kind == 4:
+        m.ocnt[p] = v
+    elif kind == 5:
+        m.fcnt[p] = v
+
+def mi_gc_uaf(m: Machine) -> None:
+    eprint("trap: use after free")
+    sys.exit(70)
+
+def mi_gc_destroy_value(m: Machine, kind0: int, p0: int) -> None:
+    """Walk owned children without recursing on the host stack.
+
+    The worklist uses arena indexes. Native code threads its worklist through
+    object headers (MEMORY.md section 4). Interpreter finalization is a no-op.
+    """
+    wk_kind: list[int] = [kind0]
+    wk_idx: list[int] = [p0]
+    wk_cur: list[int] = [0]
+    while len(wk_kind) > 0:
+        top: int = len(wk_kind) - 1
+        k: int = wk_kind[top]
+        idx: int = wk_idx[top]
+        cur: int = wk_cur[top]
+        child_kind: int = 0
+        child_idx: int = 0
+        have: bool = False
+        next_cur: int = cur
+        if k == 2 and m.lrefs[idx] == 1:
+            ln: int = len(m.lists[idx])
+            if cur < ln:
+                child_idx = m.lists[idx][ln - 1 - cur]
+                child_kind = m.lkind[idx]
+                have = child_idx != 0
+                next_cur = cur + 1
+        elif k == 3:
+            desc3: int = m.tuples_desc_idx[idx]
+            mask3: int = m.tuple_desc_mask[desc3]
+            kl3: list[int] = m.tuple_desc_kind[desc3]
+            n3: int = len(m.tuples[idx])
+            pos3: int = n3 - 1 - cur
+            while pos3 >= 0 and ((mask3 >> pos3) & 1) == 0:
+                pos3 -= 1
+            if pos3 >= 0:
+                child_idx = m.tuples[idx][pos3]
+                child_kind = kl3[pos3]
+                have = child_idx != 0
+                next_cur = n3 - pos3
+            else:
+                next_cur = n3 + 1
+        elif k == 5:
+            desc5: int = m.fns_desc_idx[idx]
+            mask5: int = m.closure_desc_mask[desc5]
+            kl5: list[int] = m.closure_desc_kind[desc5]
+            caps: list[int] = m.fns[idx]
+            nc5: int = len(caps) - 1
+            pos5: int = min(31, nc5 - 1 - cur)
+            while pos5 >= 0 and ((mask5 >> pos5) & 1) == 0:
+                pos5 -= 1
+            if pos5 >= 0:
+                child_idx = caps[pos5 + 1]
+                child_kind = kl5[pos5]
+                have = child_idx != 0
+                next_cur = nc5 - pos5
+            else:
+                next_cur = nc5 + 1
+        elif k == 4:
+            cls4: int = m.objs[idx][0]
+            refmask4: int = m.cls_refmask[cls4]
+            names4: list[int] = m.cls_fieldname[cls4]
+            nf4: int = m.cls_nf[cls4]
+            pos4: int = cur
+            while pos4 < nf4 and ((refmask4 >> pos4) & 1) == 0:
+                pos4 += 1
+            if pos4 < nf4:
+                child_idx = m.objs[idx][pos4 + 1]
+                fid4: str = str(names4[pos4])
+                if fid4 in m.fkind_by_field:
+                    child_kind = max(0, m.fkind_by_field[fid4])
+                have = child_idx != 0
+                next_cur = pos4 + 1
+            else:
+                next_cur = nf4 + 1
+        # k == 1 (str) or k == 0: no children; falls straight through to the pop below.
+        wk_cur[top] = next_cur
+        if have:
+            if m.mem_debug:
+                cc: int = mi_gc_cnt_get(m, child_kind, child_idx)
+                if cc == MI_GC_POISON:
+                    mi_gc_uaf(m)
+            cc2: int = mi_gc_cnt_get(m, child_kind, child_idx)
+            if cc2 == MI_GC_IMMORTAL:
+                continue
+            if cc2 == 0:
+                wk_kind.append(child_kind)
+                wk_idx.append(child_idx)
+                wk_cur.append(0)
+            else:
+                mi_gc_cnt_set(m, child_kind, child_idx, cc2 - 1)
+        else:
+            # no more children of this node: it is fully destroyed.
+            m.mem_free += 1
+            if k == 1 and m.scnt[idx] != MI_GC_IMMORTAL:
+                # Release the host string payload now; the index itself is reused
+                # by the next runtime string allocation. Literal/one-byte slots are
+                # immortal and never enter this free list.
+                m.strs[idx] = ""
+                m.str_free.append(idx)
+            elif k == 2:
+                m.lists[idx] = []
+                m.lrefs[idx] = 0
+                m.lkind[idx] = 0
+                m.list_free.append(idx)
+            elif k == 3:
+                m.tuples[idx] = []
+                m.tuples_desc_idx[idx] = 0
+                m.tuple_free.append(idx)
+            elif k == 4:
+                m.objs[idx] = []
+                m.obj_free.append(idx)
+            elif k == 5:
+                m.fns[idx] = []
+                m.fns_desc_idx[idx] = 0
+                m.fn_free.append(idx)
+            if m.mem_debug:
+                mi_gc_cnt_set(m, k, idx, MI_GC_POISON)
+            wk_kind.pop()
+            wk_idx.pop()
+            wk_cur.pop()
+
+def mi_gc_on(m: Machine) -> bool:
+    """Enable the ownership destruction walk only for diagnostic runs.
+
+    The compiler's own interpreter corpus still contains unclassified host
+    references, so ordinary runs keep the historical non-reclaiming behavior
+    until that root set is complete. Diagnostic runs exercise slot reuse and
+    poison/UAF checks explicitly.
+    """
+    return m.mem_stats or m.mem_debug
+
+def mi_arena_retain(m: Machine, kind: int, p: int) -> None:
+    """Add a guest owner in a diagnostic run."""
+    if p == 0 or not mi_gc_on(m):
+        return
+    cnt: int = mi_gc_cnt_get(m, kind, p)
+    if cnt == MI_GC_IMMORTAL:
+        return
+    if m.mem_debug and cnt == MI_GC_POISON:
+        mi_gc_uaf(m)
+    mi_gc_cnt_set(m, kind, p, cnt + 1)
+    m.mem_retain += 1
+
+def mi_arena_release(m: Machine, kind: int, p: int) -> None:
+    """Release a guest owner and reclaim the value after its last release."""
+    if p == 0 or not mi_gc_on(m):
+        return
+    m.mem_release += 1
+    cnt: int = mi_gc_cnt_get(m, kind, p)
+    if cnt == MI_GC_IMMORTAL:
+        return
+    if m.mem_debug and cnt == MI_GC_POISON:
+        mi_gc_uaf(m)
+    if cnt == 0:
+        m.mem_destroy += 1
+        mi_gc_destroy_value(m, kind, p)
+    else:
+        mi_gc_cnt_set(m, kind, p, cnt - 1)
+
+def mi_arena_destroy(m: Machine, kind: int, p: int) -> None:
+    """Reclaim a unique guest value and its owned references."""
+    if p == 0 or not mi_gc_on(m):
+        return
+    cnt: int = mi_gc_cnt_get(m, kind, p)
+    if cnt == MI_GC_IMMORTAL:
+        return
+    if m.mem_debug:
+        if cnt == MI_GC_POISON:
+            mi_gc_uaf(m)
+        elif cnt != 0:
+            eprint("trap: unique value has other owners")
+            sys.exit(70)
+    m.mem_destroy += 1
+    mi_gc_destroy_value(m, kind, p)
