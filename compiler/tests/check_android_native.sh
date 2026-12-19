@@ -39,6 +39,8 @@ export MSYS_NO_PATHCONV=1
 local_path() {
   if command -v cygpath >/dev/null 2>&1; then
     cygpath -w "$1"
+  elif [[ ${ADB:-} == *.exe ]] && command -v wslpath >/dev/null 2>&1; then
+    wslpath -w "$1"
   else
     printf '%s\n' "$1"
   fi
@@ -81,7 +83,15 @@ for module in tigr-pe tigr-bytesutil tigr-sha256 tigr-checksums Tigr-Graph; do
     inputs+=("$path")
   fi
 done
-tar -C "$project_root" --exclude=.git --exclude=target --exclude=__pycache__ -cf "$work/source.tar" "${inputs[@]}"
+# Build the bundle from a staged snapshot. In particular, never let tar walk
+# the live compiler checkout while another build/test process can update it.
+snapshot="$work/source-tree"
+mkdir "$snapshot"
+for path in "${inputs[@]}"; do
+  mkdir -p "$snapshot/$(dirname "$path")"
+  cp -a "$project_root/$path" "$snapshot/$path"
+done
+tar -C "$snapshot" --exclude=.git --exclude=target --exclude=__pycache__ -cf "$work/source.tar" "${inputs[@]}"
 "${adb[@]}" push "$(local_path "$seed")" "$remote/stage1"
 guest_tar=$("${adb[@]}" shell -n 'if command -v tar >/dev/null 2>&1; then echo TAR_READY; fi' | tr -d '\r')
 if [[ $guest_tar == TAR_READY ]]; then
@@ -188,6 +198,10 @@ test "$(./project/hello.$target.elf)" = 42
 test "$(./stage3 run --manifest-path project/tigr.toml --locked)" = 42
 echo TIGR_GATE_PASS
 GUEST
+# Git checkouts on Windows may materialize this file with CRLF. Normalize the
+# guest script before pushing it so Android always executes an LF script.
+tr -d '\r' < "$work/gate.sh" > "$work/gate.lf"
+mv "$work/gate.lf" "$work/gate.sh"
 "${adb[@]}" push "$(local_path "$work/gate.sh")" "$remote/gate.sh"
 "${adb[@]}" shell -n "sh '$remote/gate.sh' '$remote' '$target' '$page' '$argv_probe'" | tr -d '\r' | tee "$work/gate.log"
 grep -qx TIGR_GATE_PASS "$work/gate.log"
