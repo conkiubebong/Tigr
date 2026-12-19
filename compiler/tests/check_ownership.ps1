@@ -68,7 +68,8 @@ param(
     [switch]$NoRust,
     [switch]$SelfCheck,
     [string]$Compiler = "",      # ONO-0457: step 4
-    [switch]$UpdateShared        # ONO-0457
+    [switch]$UpdateShared,        # ONO-0457
+    [int]$Workers = 0             # classifier workers; 0 = safe capped default
 )
 
 $ErrorActionPreference = 'Stop'
@@ -276,11 +277,14 @@ function Set-SharedHeader([string]$path, [string[]]$keys) {
 }
 
 function Invoke-ClassifierChecks([object[]]$cases) {
-    $workers = [Math]::Max(2, [int]([Environment]::ProcessorCount / 2))
+    $workers = if ($Workers -gt 0) { $Workers } else { [Math]::Min(4, [Math]::Max(2, [int]([Environment]::ProcessorCount / 2))) }
     $cls = Join-Path $scratch "classifier"
     New-Item -ItemType Directory -Force $cls | Out-Null
     $own = @($cases | Where-Object { $_.DirectoryName -eq $testsDir })
-    $pathArgs = @(); foreach ($lp in $libPaths) { $pathArgs += @("--path", $lp) }
+    $pathArgs = @()
+    foreach ($lp in (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli")) + $libPaths)) {
+        $pathArgs += @("--path", $lp)
+    }
     # ONO-0460: win_test_x64_encode imports the encoder itself (native\win_x64.tg), as in check_native_win.ps1.
     $pathArgs += @("--path", (Join-Path $selfHosting "native"))
     $total = 0; $ok = 0; $bad = 0
