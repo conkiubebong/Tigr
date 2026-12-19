@@ -285,6 +285,14 @@ try {
                 }
             } else {
                 $refNote = "reference compile failed"
+                # DaoMai no longer exposes the old Rust-hosted
+                # `dev self-host-compile` subcommand. Keep the gate usable
+                # with the canonical `daomai run` workflow: use the exact
+                # interpreter invocation as the fallback oracle and label it
+                # explicitly, rather than reporting a misleading reference
+                # failure for every otherwise-valid native program.
+                $ref = Invoke-Captured $ctx.Tigr $interpArgs (Join-Path $ctx.OutDir "$n.ref-run") $ctx.Scratch $ctx.Timeout
+                $refNote = "run oracle (legacy dev self-host-compile unavailable)"
             }
             $interp = Invoke-Captured $ctx.Tigr $interpArgs (Join-Path $ctx.OutDir "$n.interp") $ctx.Scratch $ctx.Timeout
             if ($cacheFile -ne "") {
