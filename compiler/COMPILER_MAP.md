@@ -24,7 +24,7 @@ wrapper.
 | `pipeline/pipeline.tg` | source feature directives | `pipeline/source_features.tg` | lexer, parser, driver | moved |
 | `pipeline/pipeline.tg` | character and shared text helpers | `pipeline/text_utils.tg` | lexer, parser | moved |
 | `pipeline/pipeline.tg` | integer literal normalization | `pipeline/numeric_literals.tg` | lexer, parser | moved |
-| `pipeline/pipeline.tg` | float literal conversion and operators | `pipeline/float_literals.tg` | lexer, parser, MIR | pending |
+| `pipeline/pipeline.tg` | float literal conversion and operators | `pipeline/float_literals.tg` | lexer, parser, MIR | verified |
 | `pipeline/pipeline.tg` | reserved keyword table | `pipeline/lexer_keywords.tg` | lexer, parser | moved |
 | `pipeline/pipeline.tg` | token data model | `pipeline/token.tg` | lexer, parser, type checker | moved |
 | `pipeline/pipeline.tg` | portable module path primitives | `pipeline/module_paths.tg` | source map, module loader | moved |
@@ -56,6 +56,7 @@ wrapper.
 | `source_features.tg` | `pipeline_conditional_source` | `pipeline.tg` | `check_feature_conditionals.ps1` | moved |
 | `text_utils.tg` | `int_to_str`, character predicates, string prefix helpers | `pipeline.tg` | lexer/golden tests | moved |
 | `numeric_literals.tg` | `int_literal_text` | `pipeline.tg` | numeric literal tests | moved |
+| `float_literals.tg` | `float_literal_end`, `float_literal_bits`, `math_const_bits`, `float_op_instr`, `float_cmp_code`, `flit_*` | `pipeline.tg` | `compiler/tests/float_literals_split.tg`, float golden/native tests | verified |
 | `lexer_keywords.tg` | `lexer_keywords` | `pipeline.tg` | lexer tests | moved |
 | `token.tg` | `Token` | `pipeline.tg` | lexer/parser tests | moved |
 | `token_kind.tg` | token-kind constants and predicates | `lexer_core.tg`, parser facade | lexer tests | pending |
