@@ -65,7 +65,11 @@ cleanup() {
   if "$created"; then
     "${adb[@]}" shell -n "rm -rf '$remote'" >/dev/null || true
   fi
-  rm -rf -- "$work"
+  if [[ ${KEEP_ANDROID_SCRATCH:-0} != 1 ]]; then
+    rm -rf -- "$work"
+  else
+    echo "ANDROID_SCRATCH_KEPT=$work" >&2
+  fi
 }
 trap cleanup EXIT
 made=$("${adb[@]}" shell -n "mkdir '$remote' && echo TIGR_SCRATCH_READY" | tr -d '\r')
