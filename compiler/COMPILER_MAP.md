@@ -4,10 +4,19 @@ This map is the refactor index for the self-hosted compiler. Keep the current
 facades buildable while moving one responsibility at a time. Do not mix a
 module move with a semantic or memory-management fix.
 
+## Entrypoints
+
+| Current source | Role | Compatibility / consumers | Status |
+| --- | --- | --- | --- |
+| `compiler/main.tg` | canonical compiler coordinator | self-host and release bootstrap | verified |
+| `compiler/tigrc.tg` | compatibility compiler entry | older build scripts | verified |
+| `cli/daomai.tg` | user-facing DaoMai wrapper | remains compatible with the compiler entry | verified |
+
 ## Pipeline
 
-`compiler/main.tg` is the canonical coordinator entry; `cli/daomai.tg` remains
-the compatibility wrapper until release workflows migrate after the entry gate.
+`compiler/main.tg` is the canonical coordinator. `compiler/tigrc.tg` remains
+the compatibility compiler entry, while `cli/daomai.tg` remains the user-facing
+wrapper.
 
 | Current source | Target responsibility | Planned file(s) | Main consumers | Status |
 | --- | --- | --- | --- | --- |
@@ -37,7 +46,7 @@ the compatibility wrapper until release workflows migrate after the entry gate.
 | `pipeline/pipeline.tg` | FFI lowering | `pipeline/ffi_lowering.tg` | native, wasm | pending |
 | `pipeline/pipeline.tg` | IR and compilation orchestration | `pipeline/codegen_ir.tg`, `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
 | `pipeline/pipeline.tg` | canonical implementation | `pipeline/pipeline.tg` | all compiler importers | verified |
-| `pipeline/pipeline_v2.tg` | compatibility exports | `pipeline/pipeline.tg` | legacy external importers | verified |
+| `pipeline/pipeline_v2.tg` | compatibility re-export | `pipeline/pipeline_v2.tg` (shim) | legacy external importers | verified |
 
 ### Pipeline metadata registry
 
