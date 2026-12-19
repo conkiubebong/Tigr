@@ -111,6 +111,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/mir_interp.tg` | string interning and caches | `interp/string_interner.tg`, `interp/interpreter_cache.tg` | pending |
 | `interp/mir_interp.tg` | FFI libraries, callbacks and remaining interpreter execution | `interp/ffi_library_cache.tg`, `interp/ffi_callbacks.tg`, `interp/ffi_buffers.tg` | pending split |
 | `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
+| `interp/ffi_buffers.tg`, `interp/mir_interp.tg` | per-call ownership of transient FFI argument buffers; Windows callback re-entry and trap fixtures | `interp/ffi_buffers.tg` | moved |
 | `interp/mir_interp.tg` | active session stack in `interp_run_mir_mem` and `interp_cb_dispatch`; Windows repeated-run probe `check_interp_multi_run.ps1` | `interp/machine_state.tg`, `interp/ffi_callbacks.tg` | pending split |
 | `interp/mir_interp.tg` | temporary DLL and symbol names freed after lookup by `interp_ffi_load_library` and `interp_ffi_get_proc`; Windows kernel32, callback and FFI module tests | `interp/ffi_library_cache.tg` | pending split |
 | `interp/mir_interp.tg` | opcode dispatch and unwind | `interp/opcode_dispatch.tg`, `interp/exception_unwind.tg` | pending |
@@ -121,6 +122,7 @@ facade until its target files, importer list and focused tests are verified.
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
 - Split native runtime/codegen only; keep Windows, Linux and Android backends separate and share ABI/model code.
+- `native/linux_codegen.tg` → `native/linux_ffi_callback.tg`: `linux_ffi_emit_thunk`; SysV x64 callback argument mapping; Linux qsort and eight-argument ABI tests passed; full Linux self-host pending.
 - Do not copy DaomaiUI sources into the compiler refactor.
 - GitHub Actions run `daomai install` for the pinned `tigr_daomaiui` release before build/test.
 - Keep the DaomaiUI version and SHA in `tigr.modules.lock`; update it through a tested PR.
