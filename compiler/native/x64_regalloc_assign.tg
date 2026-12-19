@@ -1,0 +1,293 @@
+"""Assign x64 registers and spill slots and construct the stack frame."""
+
+from x64_mir import XmFn
+from x64_regalloc_state import XraState, XRA_FAR, XRA_OFF_SLOTS
+from x64_regalloc_liveness import xra_intervals
+
+def xra_conflict(st: XraState, r: int, s: int, e: int) -> bool:
+    """True when machine register `r` is destroyed at a position in (s, e]."""
+    if r >= 16:
+        return st.cl_all[e] - st.cl_all[s] > 0
+    if r <= 2 or (r >= 8 and r <= 10):
+        if st.cl_all[e] - st.cl_all[s] > 0:
+            return True
+        if r == 0:
+            return st.cl_rax[e] - st.cl_rax[s] > 0
+        if r == 1:
+            return st.cl_rcx[e] - st.cl_rcx[s] > 0
+        if r == 2:
+            return st.cl_rdx[e] - st.cl_rdx[s] > 0
+    return False
+
+def xra_free(st: XraState, r: int, s: int, e: int) -> bool:
+    return st.reg_v[r] < 0 and not xra_conflict(st, r, s, e)
+
+def xra_assign(m: XmFn, st: XraState, v: int) -> None:
+    """Gives virtual register `v` a machine register or a place in memory."""
+    s: int = m.v_start[v]
+    e: int = m.v_end[v]
+    r: int = 0
+    while r < 32:
+        u: int = st.reg_v[r]
+        if u >= 0 and m.v_end[u] < s:
+            st.reg_v[r] = -1
+        r += 1
+    # ONO-0441: the part of st.order that belongs to the class of `v`.
+    lo: int = 0
+    hi: int = 12
+    if m.v_cls[v] != 0:
+        lo = 12
+        hi = len(st.order)
+    pick: int = -1
+    hint: int = m.v_hint[v]
+    hint_cls: int = 0
+    if hint >= 16:
+        hint_cls = 1
+    if hint >= 0 and hint_cls == m.v_cls[v] and xra_free(st, hint, s, e):
+        pick = hint
+    if pick < 0:
+        like: int = m.v_like[v]
+        if like >= 0 and m.v_end[like] >= 0 and m.v_start[like] <= s and m.v_reg[like] >= 0 and m.v_cls[like] == m.v_cls[v]:
+            if xra_free(st, m.v_reg[like], s, e):
+                pick = m.v_reg[like]
+    k: int = lo
+    while pick < 0 and k < hi:
+        if xra_free(st, st.order[k], s, e):
+            pick = st.order[k]
+        k += 1
+    if pick >= 0:
+        st.reg_v[pick] = v
+        m.v_reg[v] = pick
+        return
+    # No register is free: the cheapest value goes to the stack.
+    best: int = -1
+    best_w: int = 0
+    k = lo
+    while k < hi:
+        r2: int = st.order[k]
+        u2: int = st.reg_v[r2]
+        if u2 >= 0 and m.v_must[u2] == 0 and not xra_conflict(st, r2, s, e):
+            if best < 0 or m.v_weight[u2] < best_w:
+                best = r2
+                best_w = m.v_weight[u2]
+        k += 1
+    if best >= 0 and (m.v_must[v] != 0 or best_w < m.v_weight[v]):
+        m.v_reg[st.reg_v[best]] = -1
+        st.reg_v[best] = v
+        m.v_reg[v] = best
+    elif m.v_must[v] != 0:
+        if m.error == "":
+            m.error = "no register for a temporary"
+    else:
+        m.v_reg[v] = -1
+
+def xra_scan(m: XmFn, st: XraState) -> None:
+    """The linear scan over the intervals of `m` (filled by xra_intervals)."""
+    nv: int = len(m.v_must)
+    npos: int = 2 * len(m.op) + 2
+    k: int = 0
+    while k < npos:
+        st.head.append(-1)
+        k += 1
+    v: int = 0
+    while v < nv:
+        st.link.append(-1)
+        m.v_reg[v] = -1
+        v += 1
+    # Bucket the intervals by start position (later registers first in a
+    # bucket: the order is fixed, which is all that matters).
+    v = 0
+    while v < nv:
+        if m.v_end[v] >= 0:
+            at: int = m.v_start[v]
+            st.link[v] = st.head[at]
+            st.head[at] = v
+        v += 1
+    k = 0
+    while k < 32:
+        st.reg_v.append(-1)
+        k += 1
+    st.order.append(0)
+    st.order.append(1)
+    st.order.append(2)
+    st.order.append(8)
+    st.order.append(9)
+    st.order.append(10)
+    st.order.append(3)
+    st.order.append(6)
+    st.order.append(7)
+    st.order.append(12)
+    st.order.append(13)
+    st.order.append(14)
+    # ONO-0441: xmm0 .. xmm4.
+    st.order.append(16)
+    st.order.append(17)
+    st.order.append(18)
+    st.order.append(19)
+    st.order.append(20)
+    if m.sysv_xmm:
+        for x in range(22, 32):
+            st.order.append(x)
+    k = 0
+    while k < npos and m.error == "":
+        v = st.head[k]
+        while v >= 0:
+            xra_assign(m, st, v)
+            v = st.link[v]
+        k += 1
+
+def xra_refill(m: XmFn, st: XraState) -> None:
+    """After the scan: a value in memory gets a register that no value holds
+    anywhere in its interval, the heaviest first (by powers of ten; inside
+    one, the lower number). The scan gives a register to the first comer and
+    may take it away later for a heavier value: the first comer is then in
+    memory for its whole life, and whatever it kept out of that register in
+    the meantime never looked at it again."""
+    nv: int = len(m.v_must)
+    r_head: list[int] = []
+    r_next: list[int] = []
+    k: int = 0
+    while k < 32:
+        r_head.append(-1)
+        k += 1
+    waiting: int = 0
+    v: int = 0
+    while v < nv:
+        r_next.append(-1)
+        if m.v_end[v] >= 0:
+            if m.v_reg[v] >= 0:
+                r_next[v] = r_head[m.v_reg[v]]
+                r_head[m.v_reg[v]] = v
+            elif m.v_must[v] == 0:
+                waiting += 1
+        v += 1
+    if waiting == 0:
+        return
+    budget: int = 200 * nv + 2000
+    lo_w: int = 1000000
+    hi_w: int = XRA_FAR
+    while hi_w > 0 and budget > 0:
+        v = 0
+        while v < nv and budget > 0:
+            if m.v_end[v] >= 0 and m.v_reg[v] < 0 and m.v_must[v] == 0 and m.v_weight[v] >= lo_w and m.v_weight[v] < hi_w:
+                s: int = m.v_start[v]
+                e: int = m.v_end[v]
+                first: int = 0
+                last: int = 12
+                if m.v_cls[v] != 0:
+                    first = 12
+                    last = len(st.order)
+                k = first
+                while k < last and m.v_reg[v] < 0:
+                    r: int = st.order[k]
+                    if not xra_conflict(st, r, s, e):
+                        unused: bool = True
+                        u: int = r_head[r]
+                        while u >= 0 and unused:
+                            if m.v_start[u] <= e and m.v_end[u] >= s:
+                                unused = False
+                            u = r_next[u]
+                            budget -= 1
+                        if unused:
+                            m.v_reg[v] = r
+                            r_next[v] = r_head[r]
+                            r_head[r] = v
+                            m.n_refill = m.n_refill + 1
+                    k += 1
+            v += 1
+        hi_w = lo_w
+        lo_w = lo_w // 10
+
+def xra_stays(m: XmFn, v: int) -> bool:
+    """True when `v` is the part of a value inside a loop (made by
+    xra_split_one), got no register, and the value outside is in memory too:
+    the part then stays in the value's slot, and the moves between the two
+    move nothing."""
+    o: int = m.v_split[v]
+    if o < 0 or m.v_end[v] < 0 or m.v_reg[v] >= 0:
+        return False
+    return m.v_end[o] >= 0 and m.v_reg[o] < 0
+
+def xra_frame(m: XmFn, st: XraState) -> None:
+    """The frame: saved registers first, then the slots of the values in
+    memory. An incoming argument that lives in memory stays in its home slot;
+    the others share a slot when their intervals do not overlap (the first
+    48 slots are searched, in the order they were made). A part of a split
+    value that is in memory like the value itself has the value's slot (the
+    slot is then busy over both intervals)."""
+    nv: int = len(m.v_must)
+    npos: int = 2 * len(m.op) + 2
+    share: bool = (m.alloc_off // XRA_OFF_SLOTS) % 2 == 0
+    lo: list[int] = []
+    hi: list[int] = []
+    w: int = 0
+    while w < nv:
+        lo.append(m.v_start[w])
+        hi.append(m.v_end[w])
+        w += 1
+    w = 0
+    while w < nv:
+        if xra_stays(m, w):
+            o: int = m.v_split[w]
+            if m.v_start[w] < lo[o]:
+                lo[o] = m.v_start[w]
+            if m.v_end[w] > hi[o]:
+                hi[o] = m.v_end[w]
+        w += 1
+    k: int = 6
+    while k < 12:
+        r: int = st.order[k]
+        used: bool = False
+        v: int = 0
+        while v < nv and not used:
+            if m.v_end[v] >= 0 and m.v_reg[v] == r:
+                used = True
+            v += 1
+        if used:
+            m.saved.append(r)
+        k += 1
+    # The values in memory in the order of their intervals' starts (without
+    # sharing: in the order of their numbers, as before ONO-0441).
+    seq: list[int] = []
+    if share:
+        k = 0
+        while k < npos:
+            v2: int = st.head[k]
+            while v2 >= 0:
+                seq.append(v2)
+                v2 = st.link[v2]
+            k += 1
+    else:
+        w = 0
+        while w < nv:
+            seq.append(w)
+            w += 1
+    slot_end: list[int] = []
+    k = 0
+    while k < len(seq):
+        v3: int = seq[k]
+        if m.v_end[v3] >= 0 and m.v_reg[v3] < 0 and not xra_stays(m, v3):
+            if m.v_home[v3] >= 0:
+                m.v_disp[v3] = 16 + 8 * m.v_home[v3]
+            else:
+                # (A slot whose last user ended before `lo` is free from
+                # there on, because the starts only grow.)
+                pick: int = -1
+                if share:
+                    q: int = 0
+                    while q < len(slot_end) and q < 48 and pick < 0:
+                        if slot_end[q] < lo[v3]:
+                            pick = q
+                        q += 1
+                if pick < 0:
+                    slot_end.append(0)
+                    pick = len(slot_end) - 1
+                slot_end[pick] = hi[v3]
+                m.v_disp[v3] = 0 - 8 * (len(m.saved) + pick + 1)
+        k += 1
+    w = 0
+    while w < nv:
+        if xra_stays(m, w):
+            m.v_disp[w] = m.v_disp[m.v_split[w]]
+        w += 1
+    m.slots = len(slot_end)

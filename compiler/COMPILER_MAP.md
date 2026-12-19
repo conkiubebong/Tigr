@@ -141,6 +141,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/win_runtime.tg` → `native/win_runtime_model.tg`: `TargetEnv`, `WinFloat`, `WinRtFix` and object layout; Windows strict self-build and Linux callback fixture passed.
 - `native/win_runtime.tg` → `native/win_runtime_abi.tg`, `win_runtime_files.tg` and `win_runtime_process.tg`: framed ABI helpers, file operations, argv and process exit; Windows argv and file fixture parity passed.
 - `native/win_runtime.tg` → `native/win_runtime_memory.tg`: `win_rt_emit_alloc`, `win_rt_emit_heap`, `win_rt_grow`, `win_rt_collection_new`; Windows strict self-build and native memory ownership fixtures passed.
+- `native/x64_regalloc.tg` → `x64_regalloc_state.tg`, `x64_regalloc_liveness.tg`, `x64_regalloc_assign.tg`: allocator state, intervals, register assignment and spill slots; Windows SSA parity and Linux inline-depth fixture passed.
 - Do not copy DaomaiUI sources into the compiler refactor.
 - GitHub Actions run `daomai install` for the pinned `tigr_daomaiui` release before build/test.
 - Keep the DaomaiUI version and SHA in `tigr.modules.lock`; update it through a tested PR.
