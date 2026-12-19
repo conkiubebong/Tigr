@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Smoke-test the exact Android release archives on a real device or an
+# ABI-matching emulator. Hosted GitHub runners do not provide this device.
+set -euo pipefail
+
+if [[ $# -lt 4 || $# -gt 6 ]]; then
+  echo 'usage: android_release_gate.sh SERIAL DIST VERSION TARGET [ANDROID_API] [SCRATCH]' >&2
+  exit 2
+fi
+serial=$1
+dist=$2
+version=$3
+target=$4
+expected_api=${5:-}
+scratch=${6:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}
+adb_bin=${ADB:-adb}
+
+fail() { echo "android release gate: $*" >&2; exit 1; }
+command -v "$adb_bin" >/dev/null 2>&1 || fail "adb not found; use a self-hosted Android runner"
+[[ -d $dist ]] || fail "asset directory does not exist: $dist"
+
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$dist" && sha256sum -c SHA256SUMS)
+else
+  (cd "$dist" && shasum -a 256 -c SHA256SUMS)
+fi
+
+adb=("$adb_bin")
+if [[ -n ${ADB_PORT:-} ]]; then adb+=( -P "$ADB_PORT" ); fi
+adb+=( -s "$serial" )
+state=$("${adb[@]}" get-state 2>/dev/null | tr -d '\r\n')
+[[ $state == device ]] || fail "device $serial is not online"
+api=$("${adb[@]}" shell getprop ro.build.version.sdk | tr -d '\r\n')
+[[ -z $expected_api || $api == "$expected_api" ]] || fail "device API $api does not match requested API $expected_api"
+abi=$("${adb[@]}" shell getprop ro.product.cpu.abi | tr -d '\r\n')
+case "$target:$abi" in
+  android-arm64:arm64-v8a|android-armv7:armeabi-v7a) ;;
+  *) fail "target $target does not match device ABI $abi; use one ABI-matching self-hosted device per target" ;;
+esac
+
+work=$(mktemp -d "$scratch/tigr-release-android.XXXXXXXX")
+remote=/data/local/tmp/tigr-release-${RANDOM}-${RANDOM}
+cleanup() { "${adb[@]}" shell rm -rf "$remote" >/dev/null 2>&1 || true; rm -rf -- "$work"; }
+trap cleanup EXIT
+"${adb[@]}" shell mkdir -p "$remote"
+
+archive="$dist/tigr-v${version}-${target}.tar.gz"
+[[ -f $archive ]] || fail "missing archive for device ABI: $archive"
+tar -xzf "$archive" -C "$work"
+home="$work/tigr-v${version}-${target}"
+[[ -x "$home/daomai" ]] || fail "$target archive has no executable daomai"
+"${adb[@]}" push "$home/daomai" "$remote/daomai" >/dev/null
+"${adb[@]}" shell mkdir -p "$remote/rt"
+"${adb[@]}" push "$home/rt/." "$remote/rt/" >/dev/null
+"${adb[@]}" shell chmod 700 "$remote/daomai"
+version_text=$("${adb[@]}" shell "$remote/daomai --version" | tr -d '\r')
+grep -Fq "$version" <<<"$version_text" || fail "$target archive reports wrong version: $version_text"
+"${adb[@]}" shell "printf 'print(42)\\n' > '$remote/hello.tg'"
+result=$("${adb[@]}" shell "cd '$remote' && ./daomai run hello.tg" | tr -d '\r')
+[[ $result == 42 ]] || fail "$target archive run probe returned: $result"
+"${adb[@]}" shell "cd '$remote' && ./daomai build hello.tg --release -o hello"
+result=$("${adb[@]}" shell "cd '$remote' && ./hello" | tr -d '\r')
+[[ $result == 42 ]] || fail "$target archive build probe returned: $result"
+echo "ANDROID-ARCHIVE-PASS target=$target serial=$serial api=$api abi=$abi"
+
+echo "ANDROID-RELEASE-GATE-PASS serial=$serial api=$api abi=$abi"

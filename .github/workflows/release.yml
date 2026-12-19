@@ -1,5 +1,8 @@
-# Pushing a tag vX.Y.Z builds every host from that revision, smoke-tests the packages and
-# publishes a pre-release. Test the Android archives on a device, then mark it latest.
+# Pushing a tag vX.Y.Z builds every host from that revision, verifies the exact asset
+# contract, smoke-tests desktop packages and publishes a pre-release. Android is a
+# separate opt-in gate on a self-hosted runner with an ABI-matching device; hosted
+# GitHub runners are never treated as if they had adb hardware. Promote to latest only
+# after that gate has been run and recorded.
 # A manual run does the same build and tests but publishes nothing. Give a manual run the tag
 # of an existing release to test its published files instead of building.
 name: release
@@ -12,6 +15,25 @@ on:
       tag:
         description: Test the published assets of this release (empty builds from the branch)
         required: false
+        type: string
+      android_gate:
+        description: Run the Android gate on self-hosted runners with real devices
+        required: false
+        type: boolean
+        default: false
+      android_arm64_serial:
+        description: adb serial for an arm64-v8a device (required when android_gate is true)
+        required: false
+        type: string
+      android_armv7_serial:
+        description: adb serial for an armeabi-v7a device (required when android_gate is true)
+        required: false
+        type: string
+      android_api:
+        description: Expected Android API level for both devices
+        required: false
+        default: "36"
+        type: string
 
 permissions:
   contents: read
@@ -21,9 +43,27 @@ jobs:
     runs-on: windows-latest
     outputs:
       version: ${{ steps.assets.outputs.version }}
+      source_sha: ${{ steps.provenance.outputs.source_sha }}
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+      - name: Resolve and verify source revision
+        id: provenance
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:TAG) {
+            $source = (gh api "repos/$env:GITHUB_REPOSITORY/commits/$env:TAG" --jq .sha).Trim()
+            if ($source -notmatch '^[0-9a-f]{40}$') { throw "could not resolve source commit for $env:TAG" }
+          } else {
+            $source = (git rev-parse HEAD).Trim()
+            if ($source -ne $env:GITHUB_SHA) { throw "checkout $source does not match GITHUB_SHA $env:GITHUB_SHA" }
+            $tagCommit = (git rev-parse "$env:GITHUB_REF_NAME^{commit}").Trim()
+            if ($env:GITHUB_REF_TYPE -eq 'tag' -and $tagCommit -ne $source) { throw "tag points to $tagCommit, checkout is $source" }
+          }
+          "source_sha=$source" >> $env:GITHUB_OUTPUT
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -70,17 +110,29 @@ jobs:
         run: |
           $setup = (Get-ChildItem dist/setup-tigr-v*.exe).Name
           "version=$($setup -replace '^setup-tigr-v|\.exe$')" >> $env:GITHUB_OUTPUT
+      - name: Verify the exact asset manifest and source archives
+        shell: bash
+        env:
+          VERSION: ${{ steps.assets.outputs.version }}
+          SOURCE_COMMIT: ${{ steps.provenance.outputs.source_sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          repo="$GITHUB_WORKSPACE"
+          if [ -n "$INPUT_TAG" ]; then repo=""; fi
+          bash compiler/packaging/verify_release_assets.sh dist "$VERSION" "$SOURCE_COMMIT" "$repo"
       - name: Smoke-test the Windows ZIP and installer
         shell: pwsh
         env:
           VERSION: ${{ steps.assets.outputs.version }}
           ASSET_TAG: ${{ inputs.tag }}
+          SOURCE_COMMIT: ${{ steps.provenance.outputs.source_sha }}
         run: |
           function Test-Compiler($exe, $dir, $extra) {
               New-Item -ItemType Directory -Force $dir | Out-Null
               Push-Location $dir
               Set-Content app.tg 'items: list[int] = [2, 3, 5]', 'print("smoke", sum(items))'
               if ((& $exe --version) -notmatch [regex]::Escape($env:VERSION)) { throw "wrong version" }
+              & "$env:GITHUB_WORKSPACE/compiler/packaging/verify_version_provenance.ps1" -Binary $exe -Version $env:VERSION -SourceCommit $env:SOURCE_COMMIT
               if ((& $exe run app.tg) -ne "smoke 10") { throw "run failed" }
               & $exe build app.tg @extra -o app.exe
               if ((& ./app.exe) -ne "smoke 10") { throw "build failed" }
@@ -158,6 +210,7 @@ jobs:
       - name: Run packaged compiler smoke tests
         env:
           VERSION: ${{ needs.build.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.source_sha }}
           TARGET: ${{ matrix.target }}
           ASSET_TAG: ${{ inputs.tag }}
         run: |
@@ -167,6 +220,7 @@ jobs:
           echo "SMOKE-START target=$TARGET version=$VERSION runner=$(uname -a)"
           tar -xzf "dist/tigr-v$VERSION-$TARGET.tar.gz" -C "$RUNNER_TEMP"
           home="$RUNNER_TEMP/tigr-v$VERSION-$TARGET"
+          bash "$GITHUB_WORKSPACE/compiler/packaging/verify_version_provenance.sh" "$home/daomai" "$VERSION" "$SOURCE_COMMIT"
           mkdir "$RUNNER_TEMP/work"
           (cd "$RUNNER_TEMP/work" && sh "$GITHUB_WORKSPACE/compiler/packaging/smoke.sh" "$home" "$VERSION")
           if [ -z "$ASSET_TAG" ]; then
@@ -208,6 +262,41 @@ jobs:
           path: ${{ runner.temp }}/smoke-${{ matrix.target }}.log
           if-no-files-found: warn
 
+  android-gate:
+    # This job is deliberately opt-in. It requires a repository self-hosted runner
+    # labelled `android` and two ABI-matching devices; GitHub-hosted runners are not
+    # silently substituted because they do not provide adb hardware.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.android_gate }}
+    needs: [build, smoke]
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [android-arm64, android-armv7]
+    runs-on: [self-hosted, android]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: assets
+          path: dist
+      - name: Run the selected Android archive gate on a real device
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.build.outputs.version }}
+          ARM64_SERIAL: ${{ inputs.android_arm64_serial }}
+          ARMV7_SERIAL: ${{ inputs.android_armv7_serial }}
+          ANDROID_API: ${{ inputs.android_api }}
+        run: |
+          set -eu
+          case "$TARGET" in
+            android-arm64) serial="$ARM64_SERIAL" ;;
+            android-armv7) serial="$ARMV7_SERIAL" ;;
+            *) echo "unknown Android target: $TARGET" >&2; exit 2 ;;
+          esac
+          test -n "$serial" || { echo "missing adb serial for $TARGET" >&2; exit 2; }
+          bash compiler/packaging/android_release_gate.sh "$serial" dist "$VERSION" "$TARGET" "$ANDROID_API"
+
   publish:
     needs: [build, smoke]
     if: github.ref_type == 'tag'
@@ -215,13 +304,23 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: assets
           path: dist
+      - name: Verify the exact manifest before publishing the pre-release
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.source_sha }}
+        run: |
+          set -eu
+          bash compiler/packaging/verify_release_assets.sh dist "$VERSION" "$SOURCE_COMMIT" "$GITHUB_WORKSPACE"
       - name: Publish the pre-release and verify the downloads
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.build.outputs.source_sha }}
         run: |
           set -eu
           version="${GITHUB_REF_NAME#v}"
@@ -250,3 +349,4 @@ jobs:
           test "$downloaded" = "$expected"
           (cd downloaded && sha256sum -c SHA256SUMS)
           test "$(ls downloaded | wc -l)" = "$(ls dist | wc -l)"
+          bash compiler/packaging/verify_release_assets.sh downloaded "$VERSION" "$SOURCE_COMMIT" "$GITHUB_WORKSPACE"

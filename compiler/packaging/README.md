@@ -2,7 +2,7 @@
 
 ## Building a release
 
-Pushing a tag `vX.Y.Z` that matches `DAOMAI_VERSION` runs the [release workflow](../../.github/workflows/release.yml): it builds every host from that revision, verifies the complete asset set and checksums, tests the Windows, Linux and macOS packages, and publishes a pre-release. Before promoting it to latest, run `smoke.sh` against both Android archives (`android-arm64` and `android-armv7`) on real devices or ABI-matching emulators, record the exact tag and device results, and verify `SHA256SUMS` again. The workflow intentionally does not promote a release automatically. Run the workflow manually for the same build and tests without publishing.
+Pushing a tag `vX.Y.Z` that matches `DAOMAI_VERSION` runs the [release workflow](../../.github/workflows/release.yml): it resolves the exact tag commit, builds every host from that revision, verifies the complete asset set and source archives, checks version provenance, tests the Windows, Linux and macOS packages, and publishes a pre-release. The workflow never promotes a release to latest automatically.
 
 To build the same assets locally on Windows:
 
@@ -13,6 +13,14 @@ build_release.exe --seed daomai.exe --output <empty-dir> --makensis makensis.exe
 
 The tool needs Git, and NSIS for the installer. `--rev` selects the revision (default `HEAD`) and `--git` the Git program. The assets are written to `<empty-dir>/out`.
 
+Before uploading or publishing, CI runs `verify_release_assets.sh`. It requires exactly
+11 files, validates all 10 entries in `SHA256SUMS`, requires both source archives to
+have the `tigr-v<VERSION>/` prefix and the expected compiler sources, and verifies the
+tag/checkout commit. The Windows and POSIX smoke jobs also require `--version` to
+contain the release version, the full source commit, and `clean` or `dirty` provenance.
+This is an intentional release gate: a compiler that only prints a bare version must
+first gain build provenance rather than being published as if it were identifiable.
+
 ## What it does
 
 | Module | Work |
@@ -22,8 +30,31 @@ The tool needs Git, and NSIS for the installer. `--rev` selects the revision (de
 | [release_icon.tg](release_icon.tg) | Attaches `compiler.ico` to the Windows compiler. |
 | [release_xz.tg](release_xz.tg) | Writes the `.tar.xz` source archive. Its output is about a tenth larger than `xz -9`. |
 | [release_host.tg](release_host.tg) | The Windows file and process calls. |
+| [verify_release_assets.sh](verify_release_assets.sh) | Enforces the exact 11-file manifest, checksums, source archive prefix/content and source revision. |
+| [verify_version_provenance.ps1](verify_version_provenance.ps1) / [`.sh`](verify_version_provenance.sh) | Requires version, full source commit and clean/dirty state in `--version`. |
+| [android_release_gate.sh](android_release_gate.sh) | Tests the exact Android archive on an ABI-matching self-hosted device. |
 
 Git writes the ZIP and `.tar.gz` archives, which records the execute bit of the POSIX command. The installer payload also holds `windows/user-path.ps1` and the NSIS notice in `LICENSES/NSIS-COPYING.txt`, and the uninstaller lists the payload files and directories explicitly.
+
+## Android gate
+
+GitHub-hosted runners do not provide adb devices, so the tag workflow does not pretend
+that Android smoke passed. To run the automatable gate, dispatch the workflow with
+`android_gate=true` on repository self-hosted runners labelled `android`, and provide
+one online ABI-matching serial in each of `android_arm64_serial` and
+`android_armv7_serial`. The matrix calls:
+
+```sh
+bash compiler/packaging/android_release_gate.sh SERIAL dist VERSION android-arm64 36
+bash compiler/packaging/android_release_gate.sh SERIAL dist VERSION android-armv7 36
+```
+
+The helper verifies the downloaded release checksums, pushes the exact archive binary
+and `rt/` tree, checks `--version`, runs a Tigr source file, builds it on-device and
+executes the result. It requires `arm64-v8a` for `android-arm64` and `armeabi-v7a` for
+`android-armv7`; use two devices or two emulator jobs when both ABIs are required.
+Record the two `ANDROID-RELEASE-GATE-PASS` lines before manually promoting the
+pre-release to latest.
 
 Each release must contain exactly these 11 files: the Windows installer and embeddable ZIP; Linux x64 executable and archive; macOS x64 and ARM64 archives; Android ARM64 and ARMv7 archives; gzip and xz source archives; and `SHA256SUMS` covering the other 10 files. The release workflow checks this set before publishing and again after downloading the GitHub Release.
 
