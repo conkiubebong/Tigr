@@ -54,7 +54,7 @@
 import sys
 import fs
 import mem  # ONO-0510: the interpreter's own C boundary (native build only; see below)
-from ffi_buffers import ffi_buffers_alloc_text, ffi_buffers_release
+from ffi_buffers import ffi_buffers_alloc_text, ffi_buffers_release, ffi_buffers_take
 from pipeline import Compilation, compile_program, int_to_str
 from build_reporting import print_run_errors
 from win_sized import win_sx_messages  # ONO-0424: the trap messages of the native runtime
@@ -414,6 +414,7 @@ class Machine:
     # released (ONO-0510 extern name buffers are a separate, permanently cached,
     # much smaller set and are unaffected). ---
     ffi_cstrs: list[int]
+    ffi_cstr_slots: list[int]  # address-word stack slots for pending buffers, in order
     # --- end interp-ffi item 2 ---
     # --- interp-ffi item 3: `rt_ffipack_pack` / `rt_ffipack_unpack` (compiler/rt/ffipack.tg,
     # ONO-0491) are intercepted by name (like `call fs.exists`) instead of letting their
@@ -534,6 +535,7 @@ class Machine:
         self.ffi_dll_handle = []
         # --- end ONO-0510 ---
         self.ffi_cstrs = []
+        self.ffi_cstr_slots = []
         self.ffipack_lst = []
         self.ffipack_block = []
         self.ffipack_bytes = []
@@ -2727,6 +2729,10 @@ def op_fn_call(m: Machine, x: int, y: int) -> None:
 # ends the process exactly as a native executable does.
 
 def mi_exc_go(m: Machine, target: int) -> None:
+    if len(m.ffi_cstr_slots) > 0 and m.ffi_cstr_slots[len(m.ffi_cstr_slots) - 1] >= m.base:
+        # Argument evaluation can throw and discard this frame's pending operands.
+        abandoned: list[int] = ffi_buffers_take(m.ffi_cstr_slots, m.ffi_cstrs, m.base)
+        ffi_buffers_release(abandoned)
     while len(m.st) > m.base:
         m.st.pop()
     m.pc = target
@@ -4537,19 +4543,21 @@ def mi_ffi_pop_args(m: Machine, argc: int) -> list[int]:
         j -= 1
     return args
 
-def interp_ffi_free_cstrs(m: Machine) -> None:
-    """interp-ffi item 2: free every buffer `op_c_str_args` allocated for the call
-    that has just returned (its address is only needed for the duration of the call
-    itself: MIR.md's own lowering never reuses it afterwards)."""
-    ffi_buffers_release(m.ffi_cstrs)
+def interp_ffi_invoke(m: Machine, code: int, args: list[int], first_arg: int) -> int:
+    """Own this call's transient arguments across native dispatch and callback re-entry."""
+    if len(m.ffi_cstr_slots) == 0 or m.ffi_cstr_slots[len(m.ffi_cstr_slots) - 1] < first_arg:
+        return interp_ffi_dispatch(code, args)
+    owned: list[int] = ffi_buffers_take(m.ffi_cstr_slots, m.ffi_cstrs, first_arg)
+    result: int = interp_ffi_dispatch(code, args)
+    ffi_buffers_release(owned)
+    return result
 
 def op_call_c(m: Machine, x: int, y: int) -> None:
     argc: int = y // 16
     retcode: int = y % 16
     args: list[int] = mi_ffi_pop_args(m, argc)
     code: int = m.ffi_ext_addr[x]
-    result: int = interp_ffi_dispatch(code, args)
-    interp_ffi_free_cstrs(m)  # interp-ffi item 2
+    result: int = interp_ffi_invoke(m, code, args, len(m.st))
     m.st.append(interp_ffi_truncate(result, retcode))
 
 def op_call_c_indirect(m: Machine, x: int, y: int) -> None:
@@ -4560,8 +4568,8 @@ def op_call_c_indirect(m: Machine, x: int, y: int) -> None:
     if code == 0:
         eprint("trap: call of '" + m.strs[x] + "' through a null code address")
         sys.exit(70)
-    result: int = interp_ffi_dispatch(code, args)
-    interp_ffi_free_cstrs(m)  # interp-ffi item 2
+    # The code pointer occupied the slot immediately below the arguments.
+    result: int = interp_ffi_invoke(m, code, args, len(m.st) + 1)
     m.st.append(interp_ffi_truncate(result, retcode))
 # --- end ONO-0510 ---
 
@@ -4577,7 +4585,9 @@ def op_c_str_args(m: Machine, x: int, y: int) -> None:
     idx: int = m.st.pop()
     s: str = m.strs[idx]
     n: int = len(s)
-    addr: int = ffi_buffers_alloc_text(s, m.ffi_cstrs)
+    addr: int = ffi_buffers_alloc_text(s)
+    m.ffi_cstr_slots.append(len(m.st))
+    m.ffi_cstrs.append(addr)
     m.st.append(addr)
     m.st.append(n)
 
