@@ -136,7 +136,9 @@ facade until its target files, importer list and focused tests are verified.
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
 - Split native runtime/codegen only; keep Windows, Linux and Android backends separate and share ABI/model code.
-- `native/linux_codegen.tg` → `native/linux_ffi_callback.tg`: `linux_ffi_emit_thunk`; SysV x64 callback argument mapping; Linux qsort and eight-argument ABI tests passed; full Linux self-host pending.
+- `native/linux_codegen.tg` → `native/linux_ffi_callback.tg`: `linux_ffi_emit_thunk`; SysV x64 callback argument mapping; Linux qsort, eight-argument ABI tests and Linux self-host passed.
+- `native/win_runtime.tg` → `native/win_runtime_model.tg`: `TargetEnv`, `WinFloat`, `WinRtFix` and object layout; Windows strict self-build and Linux callback fixture passed.
+- `native/win_runtime.tg` → `native/win_runtime_abi.tg`, `win_runtime_files.tg` and `win_runtime_process.tg`: framed ABI helpers, file operations, argv and process exit; Windows argv and file fixture parity passed.
 - Do not copy DaomaiUI sources into the compiler refactor.
 - GitHub Actions run `daomai install` for the pinned `tigr_daomaiui` release before build/test.
 - Keep the DaomaiUI version and SHA in `tigr.modules.lock`; update it through a tested PR.
