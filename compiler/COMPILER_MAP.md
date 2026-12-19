@@ -104,7 +104,8 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/mir_interp.tg` | machine state and compilation session | `interp/machine_state.tg`, `interp/compile_session.tg` | pending |
 | `interp/mir_interp.tg` | typed arenas and reset boundaries | `interp/value_arenas.tg`, `interp/arena_lifetime.tg` | pending |
 | `interp/mir_interp.tg` | string interning and caches | `interp/string_interner.tg`, `interp/interpreter_cache.tg` | pending |
-| `interp/mir_interp.tg` | FFI libraries, callbacks and buffers | `interp/ffi_library_cache.tg`, `interp/ffi_callbacks.tg`, `interp/ffi_buffers.tg` | pending |
+| `interp/mir_interp.tg` | FFI libraries, callbacks and remaining interpreter execution | `interp/ffi_library_cache.tg`, `interp/ffi_callbacks.tg`, `interp/ffi_buffers.tg` | pending split |
+| `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
 | `interp/mir_interp.tg` | opcode dispatch and unwind | `interp/opcode_dispatch.tg`, `interp/exception_unwind.tg` | pending |
 | `interp/mir_interp.tg` | compatibility entry point | `interp/mir_interp.tg` | facade |
 
