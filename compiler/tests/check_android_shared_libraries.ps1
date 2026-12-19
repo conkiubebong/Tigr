@@ -12,7 +12,7 @@ New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
 function Build-Probe([string]$target) {
     $output = Join-Path $OutputDirectory ($target + ".so")
-    & $Daomai build --manifest-path $manifest --lib --target $target -o $output --quiet
+    & $Daomai build --manifest-path $manifest --locked --lib --target $target -o $output --quiet
     if($LASTEXITCODE -ne 0) { throw "shared probe build failed for $target" }
     return $output
 }
