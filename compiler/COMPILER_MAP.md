@@ -68,6 +68,21 @@ wrapper.
 | `ffi_checker.tg` | FFI validation API | type checker | FFI invalid tests | pending |
 | `pipeline_v2.tg` | compatibility import/re-export shim | legacy external importers | focused import check | verified |
 
+### Canonical gate/import map
+
+| Source | Feature boundary | Public entry/symbols | Current importers | Verification | Status |
+| --- | --- | --- | --- | --- | --- |
+| `compiler/main.tg` | compiler CLI coordination | `tigrc_entry` | release bootstrap, canonical self-host gates | `check_version_provenance.ps1`, fixed-point gate | verified |
+| `compiler/pipeline/pipeline.tg` | front-end compilation pipeline | `compile_front`, `compile_program`, `compile_lower` | `main.tg`, ownership driver, native/SSA tests | ownership 197/197, Windows native 436/436 | verified |
+| `compiler/pipeline/pipeline_v2.tg` | compatibility facade only | re-export of `pipeline` | legacy external callers | compatibility import check | verified/facade |
+| `compiler/pipeline/ownership.tg` | ownership analysis stage | `own_compile`, `own_build_drops`, `own_build_counts` | pipeline, ownership driver | `check_ownership.ps1 -SelfCheck` | pending split |
+| `compiler/interp/mir_interp.tg` | interpreter/session runtime | interpreter entry and MIR execution | CLI, memory and self-host gates | memory/leak gates | pending split |
+| `compiler/native/win_codegen.tg` | Windows native code generation | Windows backend entrypoints | Windows native driver | `check_native_win.ps1` | pending split |
+
+The `Status` column describes the current implementation boundary, not a plan
+to delete a facade. A `pending split` row remains buildable through its current
+facade until its target files, importer list and focused tests are verified.
+
 ## Ownership
 
 | Current source | Target responsibility | Planned file(s) | Status |
