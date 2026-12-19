@@ -162,7 +162,7 @@ try {
     $nativeSeconds = $sw.Elapsed.TotalSeconds
     Write-Host $driverLog.TrimEnd()
     Write-Host ("native back end: {0} program(s) compiled under tigr run in {1:N2} s" -f $names.Count, $nativeSeconds)
-    $ctx = @{ Tests = $testsDir; OutDir = $outDir; Scratch = $scratch; Repo = $repo; Tigr = $Tigr; Compiler = $Compiler; LibraryPaths = $searchPaths; Golden = $goldenNames
+    $ctx = @{ Tests = $testsDir; OutDir = $outDir; Scratch = $scratch; Repo = $repo; Tigr = $Tigr; Compiler = $Compiler; ModulePaths = $modulePaths; LibraryPaths = $searchPaths; Golden = $goldenNames
               Timeout = $RunTimeoutSeconds; CacheDir = ""; InputsHash = ""; ImageNote = @{} }
     $commonPath = Join-Path $testsDir "check_common.ps1"
     $poolLimit = 4 * $RunTimeoutSeconds + 120
@@ -227,7 +227,7 @@ try {
         Remove-Stale $refExe
         $runArgs = @()
         $interpArgs = @("run")
-        foreach ($modulePath in $modulePaths) { $interpArgs += @("--path", (Quote-Arg $modulePath)) }
+        foreach ($modulePath in $ctx.ModulePaths) { $interpArgs += @("--path", (Quote-Arg $modulePath)) }
         $interpArgs += (Quote-Arg $src)
         $argsFile = Join-Path $ctx.Tests "win_args_$n.txt"
         $argsText = ""
