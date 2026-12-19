@@ -206,9 +206,9 @@ $libPaths = @((Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesu
 # The ownership driver starts a second `tigr run` for the concatenated checker
 # program. Pass the same module roots to that child; inheriting only the parent
 # process' working directory is not enough for `from pipeline` / `from ownership`.
-$env:TIGR_PATH = (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli")) + $libPaths) -join ";"
+$env:TIGR_PATH = (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli"), (Join-Path $selfHosting "wasm")) + $libPaths) -join ";"
 $runPathArgs = @()
-foreach ($p in (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli")) + $libPaths)) {
+foreach ($p in (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli"), (Join-Path $selfHosting "wasm")) + $libPaths)) {
     $runPathArgs += @("--path", (Quote-Arg $p))
 }
 
@@ -282,7 +282,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     New-Item -ItemType Directory -Force $cls | Out-Null
     $own = @($cases | Where-Object { $_.DirectoryName -eq $testsDir })
     $pathArgs = @()
-    foreach ($lp in (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli")) + $libPaths)) {
+    foreach ($lp in (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli"), (Join-Path $selfHosting "wasm")) + $libPaths)) {
         $pathArgs += @("--path", $lp)
     }
     # ONO-0460: win_test_x64_encode imports the encoder itself (native\win_x64.tg), as in check_native_win.ps1.
@@ -405,7 +405,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     # (findings do not turn into hard errors anywhere outside --strict's own 0-error
     # promise) and exit 0.
     $selfArgs = @("--strict", "--explain-shared")
-    foreach ($d in @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"))) { $selfArgs += @("--path", $d) }
+    foreach ($d in @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"))) { $selfArgs += @("--path", $d) }
     $selfArgs += $pathArgs + @((Join-Path $selfHosting "tigrc.tg"))
     $selfJobs = New-Object object[] 1
     $selfJobs[0] = $selfArgs
