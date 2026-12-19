@@ -20,7 +20,7 @@
 #                                                                           [-Compiler <tigrc.exe>] [-SelfHost]
 #
 # -Compiler <tigrc.exe>: the native executables are built by that compiler (the self-compiled
-#   compiler/tigrc.tg), one process per program, instead of by the interpreted driver. The
+#   compiler/main.tg), one process per program, instead of by the interpreted driver. The
 #   driver still builds every program too (as <name>.stage0.exe), and an image that is not
 #   byte-identical to the driver's is a FAIL: the native compiler must produce exactly what the
 #   interpreted compiler produces. check_selfhost_fixedpoint.ps1 uses this.
@@ -66,10 +66,10 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 # Where the modules of the compiler live: for the interpreter (TIGR_PATH) and for tigrc (--path).
 # --- TDB-2: $selfHosting itself (NOT compiler/rt) added so a win_test_*.tg program (tests/)
 # can `from rt.tigr_db_btree import ...` -- a dotted import, resolved as rt/tigr_db_btree.tg below
-# a search folder (pipeline_v2.tg mod_locate/mod_rel_file). compiler/rt is deliberately not a
+# a search folder (pipeline.tg mod_locate/mod_rel_file). compiler/rt is deliberately not a
 # search folder directly: its generically named files (random.tg, json.tg, time.tg, crypto.tg,
 # re.tg, str.tg, fs.tg, collections.tg, ...) would otherwise resolve as the matching *built-in*
-# stdlib module for every program (pipeline_v2.tg mod_resolve: a file found by mod_locate always
+# stdlib module for every program (pipeline.tg mod_resolve: a file found by mod_locate always
 # wins over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted
 # here. Cross-rt-file imports between rt/*.tg files themselves already work via the generic "next
 # to the importing file" rule and need no entry here. ---

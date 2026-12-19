@@ -140,10 +140,10 @@ for module in tigr-pe tigr-bytesutil tigr-sha256 tigr-checksums Tigr-Graph; do
 done
 chmod 700 stage1
 echo 'Stage 2'
-./stage1 "__bootstrap-$target" --host-compiler "$@" "$src/tigrc.tg" stage2
+./stage1 "__bootstrap-$target" --host-compiler "$@" "$src/main.tg" stage2
 test -x stage2
 echo 'Stage 3'
-./stage2 "__bootstrap-$target" --host-compiler "$@" "$src/tigrc.tg" stage3
+./stage2 "__bootstrap-$target" --host-compiler "$@" "$src/main.tg" stage3
 test -x stage3
 echo 'print(6 * 7)' > answer.tg
 test "$(./stage3 run answer.tg)" = 42

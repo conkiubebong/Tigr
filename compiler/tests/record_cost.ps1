@@ -1,7 +1,7 @@
 # compiler/tests/record_cost.ps1  (ONO-0434, plan layer L10)
 #
 # Records what the self-hosted compiler costs, and appends one JSON line to cost_history.jsonl:
-#   - stage-2 compile time: the native compiler compiling tigrc.tg, median of -Runs (default 5)
+#   - stage-2 compile time: the native compiler compiling main.tg, median of -Runs (default 5)
 #   - compiler size in bytes (and SHA-256)
 #   - peak working set of the compiler while it compiles itself (largest of the runs)
 # plus the commit, whether the tree was dirty, the date and the number of sources. It prints the change
@@ -29,7 +29,7 @@ $state = Get-GitState $git $paths.Repo
 $scratch = Join-Path $paths.Repo ".scratch\cost"
 New-Item -ItemType Directory -Force $scratch | Out-Null
 
-$source = Join-Path $paths.SelfHosting "tigrc.tg"
+$source = Join-Path $paths.SelfHosting "main.tg"
 $pathArgs = @()
 foreach ($m in (Get-ModulePaths $paths)) { $pathArgs += @("--path", (Quote-Arg $m)) }
 $out = Join-Path $scratch "tigrc_cost.exe"

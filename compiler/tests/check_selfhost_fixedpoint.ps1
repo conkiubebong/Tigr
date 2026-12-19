@@ -2,9 +2,9 @@
 #
 # The fixed point of the self-hosted compiler, with real files.
 #
-#   stage 1   tigr run tigrc.tg -- tigrc.tg -o tigrc1.exe     the interpreter runs the compiler
-#   stage 2   tigrc1.exe tigrc.tg -o tigrc2.exe               the compiler compiles itself
-#   stage 3   tigrc2.exe tigrc.tg -o tigrc3.exe               and once more
+#   stage 1   tigr run main.tg -- main.tg -o tigrc1.exe       the interpreter runs the compiler
+#   stage 2   tigrc1.exe main.tg -o tigrc2.exe                the compiler compiles itself
+#   stage 3   tigrc2.exe main.tg -o tigrc3.exe                and once more
 #
 # Required: tigrc2.exe and tigrc3.exe are the same file, byte for byte. Reported, and expected:
 # tigrc1.exe is that same file too (the interpreted compiler and the native compiler agree).
@@ -24,7 +24,7 @@
 #   compiler (stage 1 takes minutes: the interpreter indexes a string in time proportional to its
 #   length, so lexing a file is quadratic in its size).
 #
-# The compiler's sources: compiler\tigrc.tg, pipeline\pipeline_v2.tg, native\win_*.tg, native\ssa_*.tg, native\x64_*.tg, and
+# The compiler's sources: compiler\main.tg, pipeline\pipeline.tg, native\win_*.tg, native\ssa_*.tg, native\x64_*.tg, and
 # pe_writer.tg / byteints.tg / hexcodec.tg from .scratch\new-repos. Output:
 # repos\tigr\.scratch\win-native\fixedpoint\ (git-ignored).
 
@@ -67,7 +67,7 @@ $cliRepo = Join-Path $repo "cli"
 $modulePaths = @($selfHosting, $cliRepo, (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
 $source = Join-Path $selfHosting "main.tg"
-$sourceFiles = @($source, (Join-Path $selfHosting "pipeline\pipeline_v2.tg"), (Join-Path $selfHosting "pipeline\token.tg"))
+$sourceFiles = @($source, (Join-Path $selfHosting "pipeline\pipeline.tg"), (Join-Path $selfHosting "pipeline\token.tg"))
 $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "win_*.tg" | ForEach-Object { $_.FullName })
 # ONO-0431: the SSA back end (ssa_ir, ssa_build, ssa_opt, ssa_driver, x64_mir, x64_regalloc, x64_emit)
 $sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "ssa_*.tg" | ForEach-Object { $_.FullName })
@@ -80,7 +80,7 @@ foreach ($f in $sourceFiles) { $sourceBytes += (Get-Item $f).Length; $sourceLine
 function Quote-Arg([string]$s) { return $s }
 
 function Invoke-Stage([string]$exe, [string[]]$prefix, [string]$output, [string]$stem) {
-    # Runs one compiler (the interpreter with `run tigrc.tg --`, or a tigrc executable) on tigrc.tg.
+    # Runs one compiler (the interpreter with `run main.tg --`, or a tigrc executable) on main.tg.
     if (Test-Path $output) {
         # An executable that a dead-but-not-reaped process still maps cannot be deleted, only renamed.
         try { Remove-Item $output -Force -ErrorAction Stop }
@@ -157,10 +157,10 @@ Write-Host ("stage 1: tigrc1.exe {0} bytes in {1:N1} s{2}" -f (Get-Item $exe1).L
 
 # Stages 2 and 3: the compiler compiles itself, as native code.
 $s2 = Invoke-Stage $exe1 @() $exe2 (Join-Path $work "stage2")
-if (-not $s2.Ok) { Fail ("stage 2 (tigrc1.exe tigrc.tg) failed, exit=$($s2.Code): " + ($s2.Text -replace "`r?`n", " | ")) }
+if (-not $s2.Ok) { Fail ("stage 2 (tigrc1.exe main.tg) failed, exit=$($s2.Code): " + ($s2.Text -replace "`r?`n", " | ")) }
 Write-Host ("stage 2: tigrc2.exe {0} bytes in {1:N1} s" -f (Get-Item $exe2).Length, $s2.Seconds)
 $s3 = Invoke-Stage $exe2 @() $exe3 (Join-Path $work "stage3")
-if (-not $s3.Ok) { Fail ("stage 3 (tigrc2.exe tigrc.tg) failed, exit=$($s3.Code): " + ($s3.Text -replace "`r?`n", " | ")) }
+if (-not $s3.Ok) { Fail ("stage 3 (tigrc2.exe main.tg) failed, exit=$($s3.Code): " + ($s3.Text -replace "`r?`n", " | ")) }
 Write-Host ("stage 3: tigrc3.exe {0} bytes in {1:N1} s" -f (Get-Item $exe3).Length, $s3.Seconds)
 
 $h1 = (Get-FileHash $exe1 -Algorithm SHA256).Hash.ToLower()

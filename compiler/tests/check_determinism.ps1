@@ -1,7 +1,7 @@
 # compiler/tests/check_determinism.ps1  (ONO-0434, plan layer L9)
 #
 # The native compiler must write the same bytes for the same sources, whatever the circumstances.
-# It compiles the compiler itself (tigrc.tg) and five test programs under six variants:
+# It compiles the canonical compiler entrypoint (main.tg) and five test programs under six variants:
 #   base    the sources in place, working directory = scratch, TMP = scratch/base-tmp
 #   again   the same, a second time in a row
 #   cwd     another working directory
@@ -49,7 +49,7 @@ function Get-CompileJob([hashtable]$p, [string]$what) {
     # source file and --path arguments of one input in one source tree
     $jobArgs = @()
     if ($what -eq "tigrc") {
-        $source = Join-Path $p.SelfHosting "tigrc.tg"
+        $source = Join-Path $p.SelfHosting "main.tg"
         foreach ($m in (Get-ModulePaths $p)) { $jobArgs += @("--path", (Quote-Arg $m)) }
     } else {
         $source = Join-Path $p.Tests "$what.tg"

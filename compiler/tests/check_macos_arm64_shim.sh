@@ -34,7 +34,7 @@ for stage in stage2 stage3; do
   output="$work/$stage"
   printf 'Rebuilding %s with the ARM64 Mach-O compiler\n' "$stage"
   "${launcher[@]}" "$input" __bootstrap-macos-arm64 --host-compiler \
-    "${paths[@]}" "$source_root/tigrc.tg" "$output"
+    "${paths[@]}" "$source_root/main.tg" "$output"
   test -x "$output"
   cmp "$input" "$output"
   input=$output

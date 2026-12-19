@@ -2,7 +2,7 @@
 #
 # Acceptance check of the self-hosted ownership checker (compiler/pipeline/ownership.tg).
 #
-# 1. `tigr run own_driver.tg` builds ONE program - the front end (pipeline_v2.tg without its
+# 1. `tigr run own_driver.tg` builds ONE program - the front end (pipeline.tg without its
 #    `main()` call) + pipeline/ownership.tg + tests/own_runner.tg, by concatenation - and runs it
 #    under `tigr run`. The program checks every tests/own_test_*.tg and compares the result with
 #    the header of the test file:
@@ -23,10 +23,10 @@
 #    (DROP-DIFF; ONO-0442).
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File check_ownership.ps1 [-Tigr <tigr.exe>]
-#       [-Only <name>[,<name>]] [-FrontEnd <pipeline_v2.tg>] [-Git <git.exe>] [-NoRust] [-SelfCheck]
+#       [-Only <name>[,<name>]] [-FrontEnd <pipeline.tg>] [-Git <git.exe>] [-NoRust] [-SelfCheck]
 #
 # -FrontEnd: the front end to build with. Default (ONO-0442): the working-tree
-#   pipeline/pipeline_v2.tg, because ownership.tg is now a stage of that pipeline (it imports
+#   pipeline/pipeline.tg, because ownership.tg is now a stage of that pipeline (it imports
 #   compile_front / compile_lower and the node kinds of the merged front end). `-FrontEnd frozen`
 #   takes the old frozen copy of commit aa6d0f6 from git (it no longer builds with ownership.tg).
 # -NoRust: steps 2 and 3 are skipped.
@@ -45,7 +45,7 @@
 #       (`note` for a construct not analysed, `type` for a binding shared through its type);
 #    c. PROGRAMS: for every win_test_*.tg, `--explain-shared` prints exactly win_shared_<name>.txt
 #       (when it exists) or only `shared: 0 value(s) ...`;
-#    d. SELF (ADR-0023 decision 8): compiling tigrc.tg with --strict reports no error. (ONO-0504
+#    d. SELF (ADR-0023 decision 8): compiling main.tg with --strict reports no error. (ONO-0504
 #       follow-up: no longer requires 0 shared values - a class above the classifier's audited
 #       field-count bound now legitimately shares, see the comment above SELF-FAIL below.)
 #    e. RT (ONO-0468, step M4 of MEMORY.md): the programs of c also print `--rt-report`; together they
@@ -211,7 +211,7 @@ $newRepos = Join-Path $control ".scratch\new-repos"
 # search folder) across directories. compiler/rt is deliberately not added directly: its
 # generically named files (random.tg, json.tg, time.tg, crypto.tg, re.tg, str.tg, fs.tg,
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
-# program on this search path (pipeline_v2.tg mod_resolve: a file found by mod_locate always wins
+# program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
 $libPaths = @((Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"), $selfHosting)
 $ownershipModuleRoots = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli"), (Join-Path $selfHosting "wasm")) + $libPaths
@@ -408,7 +408,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     # d. SELF: the compiler's own sources are strict-clean (ADR-0023 decision 8).
     # ONO-0504 follow-up: decision 8's "0 shared" half is no longer the pass criterion.
     # It encoded the classifier's unsound CL_UNIQUE default for large, unaudited classes
-    # (self-compiling tigrc.tg never produced a finding for its own TypeInfo/
+    # (self-compiling main.tg never produced a finding for its own TypeInfo/
     # OwnershipChecker-sized classes, so --strict reported 0 shared even though a real
     # aliasing path exists in one of them - the ONO-0504 M6 class_refs crash). The
     # classifier now defaults such a class to CL_SHARED (compiler/pipeline/
@@ -421,7 +421,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     foreach ($d in @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), (Join-Path $repo "vendor\tigr_pe"), (Join-Path $repo "vendor\tigr_sha256"), (Join-Path $repo "vendor\tigr_bytesutil"))) { $selfArgs += @("--path", $d) }
     # The compiler self-check must not load external test dependencies from
     # $libPaths; those are inputs for ownership fixtures, not compiler sources.
-    $selfArgs += @((Join-Path $selfHosting "tigrc.tg"))
+    $selfArgs += @((Join-Path $selfHosting "main.tg"))
     $selfJobs = New-Object object[] 1
     $selfJobs[0] = $selfArgs
     $r = @(Invoke-Many $selfJobs 1)[0]
@@ -431,7 +431,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     $errors = @($r.Out -split "`n" | Where-Object { $_ -notmatch ': shared: ' -and $_ -match ': E\d{4}: ' }).Count
     $selfShared = -1; $selfUnique = -1
     if ($r.Out -match '(?m)^shared: (\d+) value\(s\) in \d+ function\(s\); unique: (\d+)$') { $selfShared = [int]$Matches[1]; $selfUnique = [int]$Matches[2] }
-    Write-Host "SELF-STRICT errors=$errors shared=$selfShared unique=$selfUnique (tigrc.tg --strict, exit=$($r.Code))"
+    Write-Host "SELF-STRICT errors=$errors shared=$selfShared unique=$selfUnique (main.tg --strict, exit=$($r.Code))"
     $total++
     if ($r.Code -eq 0 -and $errors -eq 0 -and $selfShared -ge 0) { $ok++ } else { $bad++; Write-Host "SELF-FAIL $(($r.Out -split "`n" | Select-Object -First 5) -join ' | ')" }
     return @{ Cases = $total; Pass = $ok; Fail = $bad }

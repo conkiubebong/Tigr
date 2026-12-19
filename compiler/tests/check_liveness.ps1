@@ -11,7 +11,7 @@
 # Part 2, read only. The image built with --ssa-live-check --ssa-live-dump=... must be byte-identical
 # to the image built without them.
 # Part 3, cross-check on real code. --ssa-live-check is run on every test program of the list of
-# check_ssa.ps1 (with -Programs) and on the compiler's own source tigrc.tg (always): for every function
+# check_ssa.ps1 (with -Programs) and on the compiler's own canonical source main.tg (always): for every function
 # the SSA back end compiles, the live-in / live-out sets must equal the allocator's (x64_regalloc.tg),
 # every register's hull must equal the allocator's single interval, every range must start at a
 # definition (or a block it is live into) and end at a use (or a block it is live out of), and the
@@ -109,7 +109,7 @@ if ($r1.Code -eq 0 -and $r2.Code -eq 0 -and (Test-Path $plain) -and (Test-Path $
 }
 
 # -------------------------------------------------------- part 3: cross-check on real code
-$targets = @(@{ Name = "tigrc.tg (the compiler)"; Src = (Join-Path $selfHosting "tigrc.tg") })
+$targets = @(@{ Name = "main.tg (the canonical compiler)"; Src = (Join-Path $selfHosting "main.tg") })
 if ($Programs) { foreach ($n in (Get-ProgramNames $testsDir @())) { $targets += @{ Name = $n; Src = (Join-Path $testsDir "$n.tg") } } }
 foreach ($t in $targets) {
     $stem = Join-Path $scratch ("x." + [IO.Path]::GetFileNameWithoutExtension($t.Src))
@@ -119,7 +119,7 @@ foreach ($t in $targets) {
     $c = Read-LiveCheck $r.Text
     if ($null -eq $c) {
         # A program the compiler rejects is not this check's business, unless the liveness printed nothing because it crashed.
-        if ($r.Code -ne 0 -and $t.Name -ne "tigrc.tg (the compiler)") { Write-Host "SKIP      $($t.Name)  (does not compile: exit=$($r.Code))"; continue }
+        if ($r.Code -ne 0 -and $t.Name -ne "main.tg (the canonical compiler)") { Write-Host "SKIP      $($t.Name)  (does not compile: exit=$($r.Code))"; continue }
         Report $false "$($t.Name)  (no liveness-check line; exit=$($r.Code) $(Short ($r.Text + $r.Err)))"; continue
     }
     Add-Totals $c

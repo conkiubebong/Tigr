@@ -52,9 +52,9 @@ if command -v codesign >/dev/null 2>&1; then
   codesign --verify --strict "$work/stage1"
 fi
 
-"$work/stage1" "__bootstrap-$target" --host-compiler "${paths[@]}" "$source_root/tigrc.tg" "$work/stage2"
+"$work/stage1" "__bootstrap-$target" --host-compiler "${paths[@]}" "$source_root/main.tg" "$work/stage2"
 test -x "$work/stage2"
-"$work/stage2" "__bootstrap-$target" --host-compiler "${paths[@]}" "$source_root/tigrc.tg" "$work/stage3"
+"$work/stage2" "__bootstrap-$target" --host-compiler "${paths[@]}" "$source_root/main.tg" "$work/stage3"
 test -x "$work/stage3"
 cmp "$work/stage2" "$work/stage3"
 shasum -a 256 "$work/stage3"

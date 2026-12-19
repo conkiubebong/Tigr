@@ -16,10 +16,10 @@
 # Part 2, with -SelfCompile: the compiler under its own new back end.
 #   A  = the native tigrc given with -Compiler (default: the stage-2 compiler of
 #        check_selfhost_fixedpoint.ps1), built by the stack back end
-#   S1 = A  tigrc.tg --backend=ssa      the compiler, compiled by the SSA back end
-#   S2 = S1 tigrc.tg --backend=ssa      ... which compiles the compiler
-#   S3 = S2 tigrc.tg --backend=ssa      ... and that result compiles it again
-#   D  = S1 tigrc.tg                    the SSA-built compiler using the stack back end
+#   S1 = A  main.tg --backend=ssa       the compiler, compiled by the SSA back end
+#   S2 = S1 main.tg --backend=ssa       ... which compiles the compiler
+#   S3 = S2 main.tg --backend=ssa       ... and that result compiles it again
+#   D  = S1 main.tg                     the SSA-built compiler using the stack back end
 # Required: S2 == S3 byte for byte (the fixed point under the new back end; S1 == S2 is
 # reported and expected, because A and S1 are the same compiler), D == A byte for byte, and for
 # every test program the image S1 writes equals the image A writes, with the default back end
@@ -76,7 +76,7 @@ $Compiler = (Resolve-Path $Compiler).Path
 # search folder) across directories. compiler/rt is deliberately not added directly: its
 # generically named files (random.tg, json.tg, time.tg, crypto.tg, re.tg, str.tg, fs.tg,
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
-# program on this search path (pipeline_v2.tg mod_resolve: a file found by mod_locate always wins
+# program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
 $modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
 # Prefer the staged test repos, but keep the suite runnable from a clean checkout
@@ -162,7 +162,7 @@ if (-not $NoPrograms) {
 
 # ------------------------------------------------- part 2: the compiler under the SSA back end
 if ($SelfCompile) {
-    $source = Join-Path $selfHosting "tigrc.tg"
+    $source = Join-Path $selfHosting "main.tg"
     $work = Join-Path $scratch "selfcompile"
     New-Item -ItemType Directory -Force $work | Out-Null
     $problem = ""

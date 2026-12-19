@@ -7,7 +7,7 @@
 #   functions) is run twice: compiled by the native compiler (-Compiler) and interpreted by
 #   the oracle (`tigr run`, -Tigr). Both must end in `failed=0` and print the same text.
 # Part 2, real SSA: ssa_verify_real.tg, compiled by -Compiler, takes the compiler itself
-#   (tigrc.tg) and every test program of the layers (check_common.ps1 Get-ProgramNames)
+#   (main.tg, the canonical compiler entrypoint) and every test program of the layers (check_common.ps1 Get-ProgramNames)
 #   through the SSA back end's builder and passes and verifies each body after each stage.
 #   One process per program (the driver is not meant to compile several programs in one
 #   process: the front end keeps state between compilations).
@@ -16,7 +16,7 @@
 #       [-Compiler <tigrc.exe>] [-Only <name>[,<name>]] [-NoSelf] [-RunTimeoutSeconds <n>]
 #
 # -Compiler default: <repo>\.scratch\win-native\fixedpoint\tigrc2.exe (check_selfhost_fixedpoint.ps1).
-# -NoSelf: leave out tigrc.tg (about half a minute).
+# -NoSelf: leave out the compiler entrypoint (about half a minute).
 # Last line: `SUMMARY programs=N pass=N fail=N functions=N built=N bad=N unit=PASS|FAIL`; exit code = fail
 # (+1 when the unit tests fail). Scratch output: <repo>\.scratch\ssa_verify\.
 
@@ -78,7 +78,7 @@ $realSrc = Join-Path $paths.Tests "ssa_verify_real.tg"
 $realExe = Join-Path $scratch "ssa_verify_real.exe"
 $b2 = Invoke-Captured $Compiler (@((Quote-Arg $realSrc), "-o", (Quote-Arg $realExe)) + $pathArgs) (Join-Path $scratch "real.build") $scratch $RunTimeoutSeconds
 $programs = @()
-if (-not $NoSelf -and ($Only.Count -eq 0 -or $Only -contains "tigrc")) { $programs += @{ Name = "tigrc"; Source = (Join-Path $paths.SelfHosting "tigrc.tg") } }
+if (-not $NoSelf -and ($Only.Count -eq 0 -or $Only -contains "tigrc")) { $programs += @{ Name = "tigrc"; Source = (Join-Path $paths.SelfHosting "main.tg") } }
 foreach ($n in (Get-ProgramNames $paths.Tests $Only)) { $programs += @{ Name = $n; Source = (Join-Path $paths.Tests "$n.tg") } }
 $pass = 0; $fail = 0; $fns = 0; $built = 0; $bad = 0
 if ($b2.Code -ne 0 -or -not (Test-Path $realExe)) {

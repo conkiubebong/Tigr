@@ -4,10 +4,10 @@
 # three-stage, byte-identical fixed point, but for the Linux native back end
 # (compiler/native/linux_*.tg) instead of the Windows one.
 #
-#   stage 1   tigr run tigrc.tg -- tigrc.tg --target=linux -o tigrc1.elf   the interpreter runs the
+#   stage 1   tigr run main.tg -- main.tg --target=linux -o tigrc1.elf     the interpreter runs the
 #             compiler, asking it to build a Linux ELF of itself
-#   stage 2   (runs tigrc1.elf under WSL2) tigrc.tg --target=linux -o tigrc2.elf
-#   stage 3   (runs tigrc2.elf under WSL2) tigrc.tg --target=linux -o tigrc3.elf
+#   stage 2   (runs tigrc1.elf under WSL2) main.tg --target=linux -o tigrc2.elf
+#   stage 3   (runs tigrc2.elf under WSL2) main.tg --target=linux -o tigrc3.elf
 #
 # Required, if stage 1 succeeds: tigrc2.elf and tigrc3.elf byte-identical; tigrc1.elf reported
 # the same way check_selfhost_fixedpoint.ps1 reports stage 1 (interpreter vs. native agreement).
@@ -31,7 +31,7 @@
 # compared byte-for-byte against `tigr run <program.tg>` (the Rust-hosted evaluator, the known-
 # correct reference). This is real execution-based verification of the Linux native back end
 # end to end (ELF loader, entry stub, runtime routines, SSA codegen) -- just not necessarily of
-# tigrc.tg compiling itself, which depends on stage 1 above.
+# main.tg compiling itself, which depends on stage 1 above.
 #
 # One line says how it went:
 #   FIXEDPOINT-OK        stage1 == stage2 == stage3: <bytes> bytes, sha256 <hash>; ...
@@ -48,7 +48,7 @@
 # -Wsl <distro>: the WSL2 distribution to execute ELF images with (default: the first one `wsl
 #   --list` reports, typically "Debian" on this machine). -NoWsl: skip real execution even if
 #   WSL2 is available, and only compile the corpus (a much weaker, structural-only check).
-# -NoCorpus: skip the corpus check entirely (only attempt the tigrc.tg fixed point).
+# -NoCorpus: skip the corpus check entirely (only attempt the main.tg fixed point).
 #
 # Output: repos\tigr\.scratch\linux-native\fixedpoint\ (git-ignored).
 
@@ -87,7 +87,7 @@ elseif (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:
 $cliRepo = Join-Path $repo "cli"
 $modulePaths = @($interpOverlay, $selfHosting, $cliRepo, (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
-$source = Join-Path $selfHosting "tigrc.tg"
+$source = Join-Path $selfHosting "main.tg"
 
 function Quote-Arg([string]$s) { return $s }
 
@@ -158,8 +158,8 @@ function Invoke-WslElf([string]$winElfPath, [string[]]$progArgs, [switch]$Tigrc)
     return @{ Code = $code; Text = ($stdout + $stderr) }
 }
 
-# --------------------------------------------------------------------- stage 1: tigrc.tg -> tigrc.tg, --target=linux
-Write-Host "stage 1: tigr run tigrc.tg -- tigrc.tg --target=linux -o tigrc1.elf (the interpreter; real self-compile attempt) ..."
+# --------------------------------------------------------------------- stage 1: main.tg -> main.tg, --target=linux
+Write-Host "stage 1: tigr run main.tg -- main.tg --target=linux -o tigrc1.elf (the interpreter; real self-compile attempt) ..."
 $exe1 = Join-Path $work "tigrc1.elf"
 if (Test-Path $exe1) { Remove-Item $exe1 -Force }
 $stage1Args = @("run")
