@@ -16,9 +16,10 @@ Initialize-Tmp
 
 $root = Split-Path $PSScriptRoot -Parent
 $source = Join-Path $PSScriptRoot 'leak_hypothesis_probes.tg'
-$scratch = Join-Path $root '.scratch\leak-hypotheses'
+$scratchName = 'leak-hypotheses-' + [guid]::NewGuid().ToString('N')
+$scratch = Join-Path (Join-Path $root '.scratch') $scratchName
+New-Item -ItemType Directory -Path $scratch | Out-Null
 try {
-New-Item -ItemType Directory -Force $scratch | Out-Null
 
 if (-not (Test-Path -LiteralPath $Compiler)) { throw "compiler not found: $Compiler" }
 if (-not (Test-Path -LiteralPath $source)) { throw "probe not found: $source" }
@@ -64,7 +65,9 @@ if ($delta -gt $MaxLiveDelta) { throw "ownership hypothesis grew with workload: 
 Write-Output 'LEAK-HYPOTHESES-BOUND-OK'
 }
 finally {
-    if (-not $KeepScratch -and (Test-Path -LiteralPath $scratch)) {
+    if ($KeepScratch) {
+        Write-Output "SCRATCH $scratch"
+    } elseif (Test-Path -LiteralPath $scratch) {
         Remove-Item -LiteralPath $scratch -Recurse -Force
     }
 }
