@@ -81,7 +81,7 @@ $libraryPaths = @((Join-Path $newRepos "tigr-bytesutil"))
 # --- ONO-0460: win_test_x64_encode imports the encoder (native\win_x64.tg) itself. The folder is a
 # search folder of the programs but not part of the reference-cache key (it would invalidate every
 # cached reference at each back-end change); that program is a golden program instead (see below).
-$searchPaths = $libraryPaths + @((Join-Path $selfHosting "native"), $selfHosting)
+$searchPaths = $libraryPaths + @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), $selfHosting)
 # Golden programs: their win_expected_<name>.txt is binding. The native output must equal it even
 # when it equals the Rust path's output (which compiles the same back-end sources and would agree
 # with any change of them).
