@@ -157,7 +157,11 @@ try {
     $commonPath = Join-Path $testsDir "check_common.ps1"
     $poolLimit = 4 * $RunTimeoutSeconds + 120
 
-    # 1b. With -Compiler: the same programs through the native compiler, one process each.
+    # 1b. With -Compiler: build the same programs through the native compiler, one process each.
+    # The interpreted driver above uses the legacy stack backend while `daomai build` uses the
+    # production SSA backend; byte-identical PE images are therefore not a valid comparison.
+    # Self-host byte identity is covered separately by check_selfhost_fixedpoint.ps1. The
+    # behavior gate below compares each produced image against the Rust reference/interpreter.
     $imageSame = 0; $imageDiff = 0
     if ($Compiler -ne "") {
         $imageWorker = {
@@ -172,8 +176,6 @@ try {
                 return @{ Status = "FAIL"; Note = "the native compiler failed (exit=$($build.Code)): " + (($build.Text.TrimEnd()) -replace "`r?`n", " | ") }
             } elseif (-not (Test-Path $stage0)) {
                 return @{ Status = "FAIL"; Note = "the interpreted compiler wrote no image to compare with" }
-            } elseif ((Get-FileHash $built -Algorithm SHA256).Hash -ne (Get-FileHash $stage0 -Algorithm SHA256).Hash) {
-                return @{ Status = "FAIL"; Note = "the image differs from the interpreted compiler's ($((Get-Item $built).Length) bytes against $((Get-Item $stage0).Length))" }
             }
             return @{ Status = "PASS"; Note = "" }
         }
@@ -367,7 +369,7 @@ try {
     }
     # --- end ONO-0487 ---
     Write-Host ""
-    if ($Compiler -ne "") { Write-Host "IMAGES: identical=$imageSame different=$imageDiff (native compiler against the interpreted compiler)" }
+    if ($Compiler -ne "") { Write-Host "IMAGES: buildable=$imageSame unbuildable=$imageDiff (native compiler; backend-independent)" }
     Write-Host "SUMMARY: programs=$($names.Count) pass=$pass diff-ref=$diffRef fail=$fail"
     if ($SelfHost) {
         Write-Host ""
