@@ -1,0 +1,1363 @@
+"""Load textual MIR into the interpreter's instruction and descriptor tables.
+
+The decoder owns temporary name and kind maps. Machine owns the decoded
+instructions and arena entries. Execution, callback thunks and source caching
+belong to their existing modules.
+"""
+
+import sys
+from ffi_dispatch import INTERP_FFI_MAX_ARGC, interp_ffi_find_int, interp_ffi_find_name, interp_ffi_ret_code
+from ffi_library_cache import interp_ffi_get_proc, interp_ffi_load_library
+from machine_state import Machine
+from pipeline import int_to_str
+from value_arenas import mi_str_new
+
+class Decoder:
+    fidx: dict[str, int]
+    cidx: dict[str, int]
+    fnid: dict[str, int]
+    gidx: dict[str, int]
+    lmap: dict[str, int]
+    lbl: dict[str, int]
+    fx_pc: list[int]
+    fx_key: list[str]
+    cls_ftext: list[str]
+    cls_names: list[str]
+    # --- ONO-0420: classes ---
+    cls_base: list[str]
+    cls_mtext: list[str]
+    vkey: dict[str, int]
+    # --- ONO-0495: decode-time kind tracking (MEMORY.md step M3; see mi_kind_* below) ---
+    ks: list[int]           # kinds of the values on top of the operand stack (see mi_ks_plain)
+    kv_loc: dict[str, int]  # kind of each local, keyed "function:name"
+    kv_glob: dict[str, int] # kind of each global by name
+    # --- end ONO-0495 ---
+
+    def __init__(self) -> None:
+        self.fidx = {}
+        self.cidx = {}
+        self.fnid = {}
+        self.gidx = {}
+        self.lmap = {}
+        self.lbl = {}
+        self.fx_pc = []
+        self.fx_key = []
+        self.cls_ftext = []
+        self.cls_names = []
+        self.cls_base = []
+        self.cls_mtext = []
+        self.vkey = {}
+        self.ks = []
+        self.kv_loc = {}
+        self.kv_glob = {}
+
+# ---------------------------------------------------------------- text helpers
+
+def mi_word_end(s: str, start: int) -> int:
+    i: int = start
+    n: int = len(s)
+    while i < n and ord(s[i]) != 32:
+        i += 1
+    return i
+
+def mi_op(s: str) -> str:
+    return s[:mi_word_end(s, 0)]
+
+def mi_arg(s: str) -> str:
+    e: int = mi_word_end(s, 0)
+    if e >= len(s):
+        return ""
+    return s[e + 1:]
+
+def mi_words(s: str, sep: int) -> list[str]:
+    out: list[str] = []
+    n: int = len(s)
+    start: int = 0
+    i: int = 0
+    while i <= n:
+        if i == n or ord(s[i]) == sep:
+            if i > start:
+                out.append(s[start:i])
+            start = i + 1
+        i += 1
+    return out
+
+def mi_int(s: str) -> int:
+    # decimal, optional leading '-'; accumulated downwards so that the smallest int parses
+    n: int = len(s)
+    i: int = 0
+    neg: bool = False
+    if n > 0 and ord(s[0]) == 45:
+        neg = True
+        i = 1
+    acc: int = 0
+    while i < n:
+        acc = acc * 10 - (ord(s[i]) - 48)
+        i += 1
+    if neg:
+        return acc
+    return 0 - acc
+
+# ---------------------------------------------------------------- registry
+
+def mi_registry() -> dict[str, int]:
+    reg: dict[str, int] = {}
+    reg["halt"] = 0
+    reg["iconst"] = 1
+    reg["load_local"] = 2
+    reg["store_local"] = 3
+    reg["load_global"] = 4
+    reg["store_global"] = 5
+    reg["iadd"] = 6
+    reg["isub"] = 7
+    reg["cmp_lt"] = 8
+    reg["branch_false"] = 9
+    reg["jump"] = 10
+    reg["call"] = 11
+    reg["return"] = 12
+    reg["list_index"] = 13
+    reg["get_attr"] = 14
+    reg["imul"] = 15
+    reg["cmp_eq"] = 16
+    reg["cmp_ne"] = 17
+    reg["cmp_le"] = 18
+    reg["cmp_gt"] = 19
+    reg["cmp_ge"] = 20
+    reg["branch_true"] = 21
+    reg["pop"] = 22
+    reg["bool_not"] = 23
+    reg["set_attr"] = 24
+    reg["list_len"] = 25
+    reg["list_set"] = 26
+    reg["list_append"] = 27
+    reg["str_concat"] = 28
+    reg["str_index"] = 29
+    reg["str_eq"] = 30
+    reg["str_len"] = 31
+    reg["ifloordiv"] = 32
+    reg["imod"] = 33
+    reg["ineg"] = 34
+    reg["iand"] = 35
+    reg["ior"] = 36
+    reg["ixor"] = 37
+    reg["inot"] = 38
+    reg["ishl"] = 39
+    reg["ishr"] = 40
+    reg["str_ne"] = 41
+    reg["str_lt"] = 42
+    reg["str_le"] = 43
+    reg["str_gt"] = 44
+    reg["str_ge"] = 45
+    reg["str_contains"] = 46
+    reg["str_ord"] = 47
+    reg["str_chr"] = 48
+    reg["str_repeat"] = 49
+    reg["str_slice"] = 50
+    reg["str_slice_from"] = 51
+    reg["print_str"] = 52
+    reg["print_bool"] = 53
+    reg["call print"] = 54
+    reg["call str"] = 55
+    reg["list_new"] = 56
+    reg["list_pop"] = 57
+    reg["list_clear"] = 58
+    reg["list_slice"] = 59
+    reg["list_slice_from"] = 60
+    reg["list_contains"] = 61
+    reg["list_contains_str"] = 62
+    reg["new_dict"] = 63
+    reg["dict_len"] = 64
+    reg["dict_get"] = 65
+    reg["dict_set"] = 66
+    reg["dict_contains"] = 67
+    reg["call_new"] = 68
+    reg["sys_argv"] = 69
+    reg["call fs.exists"] = 70
+    reg["call fs.read_text"] = 71
+    reg["call fs.write_text"] = 72
+    reg["call fs.read_bytes"] = 73
+    reg["call fs.write_bytes"] = 74
+    reg["call sys.exit"] = 75
+    reg["u32_from_int"] = 76
+    reg["u64_from_int"] = 77
+    reg["u64_to_int"] = 78
+    reg["u32_wshl"] = 79
+    reg["u32_wshr"] = 80
+    reg["u64_wshl"] = 81
+    reg["u64_wshr"] = 82
+    # ONO-0417: tuples (store_global NAME is decoded to store_global, number 5)
+    reg["tuple_new"] = 83
+    reg["tuple_get"] = 84
+    # --- ONO-0418: strings ---
+    reg["str_byte"] = 85
+    reg["str_concat_list"] = 86
+    reg["str_trap"] = 87
+    reg["eprint_str"] = 88
+    # --- ONO-0420: classes (ONO-0427: renumbered from 83..85) ---
+    reg["call_method"] = 89
+    reg["call_virtual"] = 90
+    reg["instance_of"] = 91
+    # --- ONO-0421: function values (ONO-0427: renumbered from 83..85) ---
+    reg["fn_make"] = 92
+    reg["fn_env"] = 93
+    reg["fn_call"] = 94
+    # --- ONO-0419: exceptions (`exc_label` is a label: no number; ONO-0429: renumbered
+    # from 83..87, `exc_new` is gone: an exception is made like any object) ---
+    reg["exc_throw"] = 95
+    reg["exc_check"] = 96
+    reg["exc_take"] = 97
+    reg["exc_match"] = 98
+    # --- end ONO-0419 ---
+    # --- ONO-0423: collections (ONO-0429: renumbered from 83..90; the branch's `trap` is
+    # main's `str_trap`) ---
+    reg["dict_get_int"] = 99
+    reg["dict_set_int"] = 100
+    reg["dict_contains_int"] = 101
+    reg["dict_del"] = 102
+    reg["dict_del_int"] = 103
+    reg["dict_key_at"] = 104
+    reg["dict_value_at"] = 105
+    reg["dict_clear"] = 106
+    # --- end ONO-0423 ---
+    # --- ONO-0424: fixed-width integers, bytes, byte buffers (ONO-0429: 107..138, in this order) ---
+    sx: list[str] = ["fx_add", "fx_sub", "fx_mul", "fx_floordiv", "fx_mod", "fx_shl", "fx_shr", "fx_neg", "fx_wadd", "fx_wsub", "fx_wmul", "fx_wneg", "fx_wshl", "fx_wshr", "fx_sadd", "fx_ssub", "fx_smul", "fx_from", "fx_wrap", "cmp_ult", "cmp_ule", "cmp_ugt", "cmp_uge", "bytes_const", "buf_new", "buf_read", "buf_write", "buf_fill", "buf_fill_range", "buf_copy", "buf_copy_range", "buf_resize"]
+    k: int = 0
+    while k < len(sx):
+        reg[sx[k]] = 107 + k
+        k += 1
+    # --- end ONO-0424 ---
+    # --- ONO-0416: floats (ONO-0429: 139..151, in this order; `fconst` is decoded as iconst,
+    # `fcall` is not interpreted) ---
+    fl: list[str] = ["fneg", "fabs", "itof", "fadd", "fmul", "fsub", "fdiv", "fcmp_eq", "fcmp_ne", "fcmp_lt", "fcmp_le", "fcmp_gt", "fcmp_ge"]
+    k = 0
+    while k < len(fl):
+        reg[fl[k]] = 139 + k
+        k += 1
+    # --- end ONO-0416 ---
+    reg["print_raw"] = 152  # ONO-0456
+    # --- ONO-0482: rotates, bit counts, byte swap, next_power_of_two (153..159) ---
+    reg["fx_rotl"] = 153
+    reg["fx_rotr"] = 154
+    reg["fx_popcnt"] = 155
+    reg["fx_clz"] = 156
+    reg["fx_ctz"] = 157
+    reg["fx_bswap"] = 158
+    reg["fx_nextpow2"] = 159
+    # --- end ONO-0482 ---
+    # --- ONO-0495: retain / release / destroy / swap_attr / list_swap / mark_refs
+    # (step M3 of MEMORY.md; MEMORY.md 5.1). `class_refs` is a scan-time declaration,
+    # like `class_def`: it has no run-time opcode. ---
+    reg["retain"] = 160
+    reg["release"] = 161
+    reg["destroy"] = 162
+    reg["swap_attr"] = 163
+    reg["list_swap"] = 164
+    reg["mark_refs"] = 165
+    # --- end ONO-0495 ---
+    # --- ONO-0510: `call_c` / `call_c_indirect`, Windows x64 only (interp-ffi item 1) ---
+    reg["call_c"] = 166
+    reg["call_c_indirect"] = 167
+    # --- end ONO-0510 ---
+    # --- interp-ffi item 2: c_str_args / c_list_addr / mem.* for real ---
+    reg["call mem.read_u8"] = 168
+    reg["call mem.read_u16"] = 169
+    reg["call mem.read_u32"] = 170
+    reg["call mem.read_u64"] = 171
+    reg["call mem.read_i8"] = 172
+    reg["call mem.read_i16"] = 173
+    reg["call mem.read_i32"] = 174
+    reg["call mem.read_i64"] = 175
+    reg["call mem.write_u8"] = 176
+    reg["call mem.write_u16"] = 177
+    reg["call mem.write_u32"] = 178
+    reg["call mem.write_u64"] = 179
+    reg["call mem.copy"] = 180
+    reg["call mem.fill"] = 181
+    reg["call mem.alloc"] = 182
+    reg["call mem.free"] = 183
+    reg["c_str_args"] = 184
+    reg["c_list_addr"] = 185
+    reg["call mem.write_i8"] = 186
+    reg["call mem.write_i16"] = 187
+    reg["call mem.write_i32"] = 188
+    reg["call mem.write_i64"] = 189
+    reg["call rt_ffipack_pack"] = 190
+    reg["call rt_ffipack_unpack"] = 191
+    reg["call mem.diff_row_u8"] = 192
+    reg["call mem.add_f64_span"] = 193
+    reg["call mem.sum_f64_span"] = 194
+    reg["call mem.threshold_u8_span"] = 195
+    reg["call mem.histogram_u8_span"] = 196
+    # A guest list is an arena index even when its MIR was lowered for Windows.
+    reg["call rt_ffipack_win_pack"] = 190
+    reg["call rt_ffipack_win_unpack"] = 191
+    reg["call rt_ffipack_win_capacity"] = 197
+    reg["call rt_ffipack_forget"] = 198
+    reg["call rt_ffipack_win_forget"] = 198
+    reg["call __rt_host_cwd"] = 214
+    reg["call __rt_host_stdout_ansi"] = 215
+    reg["call __rt_host_monotonic_ms"] = 216
+    reg["call __rt_host_pid"] = 217
+    reg["call __rt_host_platform"] = 218
+    reg["call __rt_host_replace"] = 219
+    reg["call __rt_worker_spawn"] = 220
+    reg["call __rt_worker_wait"] = 221
+    reg["call __rt_host_write_executable"] = 222
+    # --- end interp-ffi item 2 ---
+    return reg
+
+# ---------------------------------------------------------------- decoder
+
+def mi_put(d: dict[str, int], key: str, value: int) -> None:
+    """Write an entry into an interpreter name or index table."""
+    d[key] = value
+
+def mi_emit(m: Machine, op: int, a: int, b: int) -> None:
+    m.c_op.append(op)
+    m.c_a.append(a)
+    m.c_b.append(b)
+    m.c_c.append(0)  # ONO-0495: kept the same length as c_op/c_a/c_b; see Machine.c_c
+
+def mi_set_c(m: Machine, v: int) -> None:
+    """Sets the third operand of the instruction just emitted (ONO-0495:
+    `tuple_new` / `fn_make`'s descriptor index)."""
+    m.c_c[len(m.c_c) - 1] = v
+
+# ---------------------------------------------------------------- ONO-0495: decode-time
+# kind tracking (MEMORY.md step M3). `d.ks` holds the kinds (1 str, 2 list, 3 tuple,
+# 4 object, 5 closure, 0 unknown or uncounted) of the values on TOP of the operand stack,
+# for `retain` / `release` / `destroy` and the descriptors of `tuple_new` / `fn_make`.
+# A kind picks the arena a value indexes, so a wrong one is an out-of-range trap (or
+# corrupts the counts of an unrelated value) while 0 is harmless. Hence the invariant:
+# `d.ks` mirrors a suffix of the real stack. Every instruction either has its stack
+# effect modelled exactly or empties `d.ks`; so do labels and jumps, where the textual
+# order is not the order of execution. A pop of the empty stack gives 0.
+def mi_kv_get(kv: dict[str, int], name: str) -> int:
+    if name in kv and kv[name] > 0:
+        return kv[name]
+    return 0
+
+def mi_kv_note(kv: dict[str, int], name: str, kind: int) -> None:
+    """Records one store. Unknown kinds (None, a merge) do not hide a known one; two
+    different known kinds under one name make it unknown (-1) for good."""
+    if name not in kv or kv[name] == 0:
+        kv[name] = kind
+    elif kind != 0 and kv[name] != kind:
+        kv[name] = -1
+
+def mi_is_temp(name: str) -> bool:
+    """`__tstr_N` holds one unnamed temporary after another, of different kinds; each is
+    stored immediately before its uses, so the textually last store gives the kind."""
+    return len(name) > 7 and name[0:7] == "__tstr_"
+
+def mi_ks_effect(ks: list[int], pops: int, kind: int) -> None:
+    mi_ks_popn_raw(ks, pops)
+    ks.append(kind)
+
+def mi_ks_plain(ks: list[int], op: str) -> None:
+    """The effect on the kind stack of an instruction without a case of its own."""
+    if op == "class_def" or op == "class_refs" or op == "extern_c" or op == "callback_c":
+        return  # declarations
+    if op == "pop":
+        mi_ks_popn_raw(ks, 1)
+    elif op == "str_concat":
+        mi_ks_effect(ks, 2, 1)
+    elif op == "str_index":
+        mi_ks_effect(ks, 2, 1)
+    elif op == "str_slice":
+        mi_ks_effect(ks, 3, 1)
+    elif op == "str_slice_from" or op == "str_repeat":
+        mi_ks_effect(ks, 2, 1)
+    elif op == "str_chr":
+        mi_ks_effect(ks, 1, 1)
+    elif op == "str_len" or op == "str_ord" or op == "list_len" or op == "print_str" or op == "print_bool" or op == "tuple_get":
+        mi_ks_effect(ks, 1, 0)
+    elif op == "list_index" or op == "list_append" or op == "str_eq" or op == "str_contains" or op == "cmp_eq" or op == "cmp_ne" or op == "cmp_lt" or op == "cmp_le" or op == "cmp_gt" or op == "cmp_ge" or op == "iadd" or op == "isub" or op == "imul":
+        mi_ks_effect(ks, 2, 0)
+    elif op == "callback_addr":
+        ks.append(0)
+    else:
+        ks.clear()
+
+def mi_ks_push(d: Decoder, kind: int) -> None:
+    d.ks.append(kind)
+
+def mi_ks_pop1(d: Decoder) -> int:
+    if len(d.ks) > 0:
+        return d.ks.pop()
+    return 0
+
+def mi_ks_peek1(d: Decoder) -> int:
+    if len(d.ks) > 0:
+        return d.ks[len(d.ks) - 1]
+    return 0
+
+def mi_ks_popn(d: Decoder, n: int) -> list[int]:
+    """The kinds of the last `n` values pushed, oldest (lowest position) first."""
+    rev: list[int] = []
+    k: int = 0
+    while k < n:
+        rev.append(mi_ks_pop1(d))
+        k += 1
+    out: list[int] = []
+    j: int = len(rev) - 1
+    while j >= 0:
+        out.append(rev[j])
+        j -= 1
+    return out
+
+def mi_global(d: Decoder, name: str) -> int:
+    if name in d.gidx:
+        return d.gidx[name]
+    slot: int = len(d.gidx)
+    mi_put(d.gidx, name, slot)
+    return slot
+
+def mi_note_field(d: Decoder, name: str) -> None:
+    if name not in d.fnid:
+        mi_put(d.fnid, name, len(d.fnid))
+
+# --- ONO-0420: classes ---
+# `class_def C C.f1,C.f2 m1,m2 [Base]`: an object holds the fields of its base
+# first (the base's class_def comes first), then its own. A method is found by
+# walking up the base classes. `call C.m N` of an instance method becomes
+# call_method (the receiver must not be None); `call_virtual C.m N` looks the
+# function up in m.vtab by the run-time class id; `instance_of C` walks the bases.
+
+def mi_piece(s: str, k: int) -> str:
+    # the k-th piece of s between single spaces (a piece may be empty)
+    n: int = len(s)
+    i: int = 0
+    start: int = 0
+    idx: int = 0
+    while i <= n:
+        if i == n or ord(s[i]) == 32:
+            if idx == k:
+                return s[start:i]
+            idx += 1
+            start = i + 1
+        i += 1
+    return ""
+
+def mi_class_extra(m: Machine, d: Decoder, rest: str, own: str) -> None:
+    base: str = mi_piece(rest, 3)
+    full: str = own
+    parent: int = 0 - 1
+    # --- ONO-0487: `B,C,A` = the MRO after the class (more than one base) ---
+    order: list[str] = mi_words(base, 44)
+    if len(order) > 1:
+        m.cls_mi.append(len(m.mi_flat))
+        seen: dict[str, int] = {}
+        acc: list[str] = []
+        q: int = 0
+        while q < len(order):
+            if order[q] in d.cidx:
+                oc: int = d.cidx[order[q]]
+                m.mi_flat.append(oc)
+                if q == 0:
+                    parent = oc
+                inh: list[str] = mi_words(d.cls_ftext[oc], 44)
+                r: int = 0
+                while r < len(inh):
+                    if inh[r] != "" and inh[r] not in seen:
+                        mi_put(seen, inh[r], 1)
+                        acc.append(inh[r])
+                    r += 1
+            q += 1
+        m.cls_mi_n.append(len(m.mi_flat) - m.cls_mi[len(m.cls_mi) - 1])
+        mine: list[str] = mi_words(own, 44)
+        r2: int = 0
+        while r2 < len(mine):
+            if mine[r2] != "" and mine[r2] not in seen:
+                mi_put(seen, mine[r2], 1)
+                acc.append(mine[r2])
+            r2 += 1
+        full = ""
+        r3: int = 0
+        while r3 < len(acc):
+            if r3 > 0:
+                full = full + ","
+            full = full + acc[r3]
+            r3 += 1
+        d.cls_ftext.append(full)
+        d.cls_base.append(order[0])
+        d.cls_mtext.append(mi_piece(rest, 2))
+        m.cls_parent.append(parent)
+        return
+    m.cls_mi.append(0 - 1)
+    m.cls_mi_n.append(0)
+    # --- end ONO-0487 ---
+    if base != "" and base in d.cidx:
+        parent = d.cidx[base]
+        inherited: str = d.cls_ftext[parent]
+        if inherited != "" and own != "":
+            full = inherited + "," + own
+        elif inherited != "":
+            full = inherited
+    d.cls_ftext.append(full)
+    d.cls_base.append(base)
+    d.cls_mtext.append(mi_piece(rest, 2))
+    m.cls_parent.append(parent)
+
+def mi_find_method(m: Machine, d: Decoder, c: int, name: str) -> int:
+    k: int = c
+    while k >= 0:
+        key: str = d.cls_names[k] + "." + name
+        if key in d.fidx:
+            return d.fidx[key]
+        if m.cls_mi[k] >= 0:
+            # ONO-0487: the rest of the MRO
+            j: int = 0
+            while j < m.cls_mi_n[k]:
+                key2: str = d.cls_names[m.mi_flat[m.cls_mi[k] + j]] + "." + name
+                if key2 in d.fidx:
+                    return d.fidx[key2]
+                j += 1
+            return 0 - 1
+        k = m.cls_parent[k]
+    return 0 - 1
+
+def mi_is_sub(m: Machine, c: int, target: int) -> bool:
+    """Check the class ancestry recorded by the loader."""
+    k: int = c
+    while k >= 0:
+        if k == target:
+            return True
+        if m.cls_mi[k] >= 0:
+            # ONO-0487: the rest of the MRO
+            j: int = 0
+            while j < m.cls_mi_n[k]:
+                if m.mi_flat[m.cls_mi[k] + j] == target:
+                    return True
+                j += 1
+            return False
+        k = m.cls_parent[k]
+    return False
+
+def mi_mark_methods(m: Machine, d: Decoder) -> None:
+    k: int = 0
+    while k < len(m.f_entry):
+        m.f_inst.append(0)
+        k += 1
+    c: int = 0
+    while c < len(d.cls_names):
+        ms: list[str] = mi_words(d.cls_mtext[c], 44)
+        j: int = 0
+        while j < len(ms):
+            key: str = d.cls_names[c] + "." + ms[j]
+            if key in d.fidx:
+                m.f_inst[d.fidx[key]] = 1
+            j += 1
+        c += 1
+
+def mi_decode_class_op(m: Machine, d: Decoder, op: str, arg: str, reg: dict[str, int]) -> bool:
+    if op == "instance_of":
+        if arg not in d.cidx:
+            return False
+        mi_emit(m, reg[op], d.cidx[arg], 0)
+        return True
+    e: int = len(arg) - 1
+    while e > 0 and ord(arg[e]) != 32:
+        e -= 1
+    key: str = arg[:e]
+    argc: int = mi_int(arg[e + 1:])
+    dot: int = 0
+    while dot < len(key) and ord(key[dot]) != 46:
+        dot += 1
+    cname: str = key[:dot]
+    meth: str = key[dot + 1:]
+    if cname not in d.cidx:
+        return False
+    if key not in d.vkey:
+        mi_put(d.vkey, key, len(m.vtab))
+        target: int = d.cidx[cname]
+        c: int = 0
+        while c < len(d.cls_names):
+            fi: int = 0 - 1
+            if mi_is_sub(m, c, target):
+                fi = mi_find_method(m, d, c, meth)
+            m.vtab.append(fi)
+            c += 1
+    mi_emit(m, reg[op], d.vkey[key], argc)
+    return True
+
+def mi_hex_value(text: str) -> int:
+    """ONO-0495: upper-case hexadecimal digits (mirrors win_cg_hex_value,
+    native/win_codegen.tg; duplicated rather than shared, same reasoning as every other
+    small textual helper in this file)."""
+    v: int = 0
+    i: int = 0
+    while i < len(text):
+        c: int = ord(text[i])
+        if c >= 65:
+            v = v * 16 + c - 55
+        else:
+            v = v * 16 + c - 48
+        i += 1
+    return v
+
+def mi_scan(m: Machine, d: Decoder, instrs: list[str]) -> None:
+    # pass 1: functions, classes, field names
+    refmask_raw: dict[str, int] = {}  # ONO-0495: class_refs, applied once nc is known
+    i: int = 0
+    n: int = len(instrs)
+    while i < n:
+        s: str = instrs[i]
+        op: str = mi_op(s)
+        if op == "func_begin":
+            words: list[str] = mi_words(mi_arg(s), 32)
+            mi_put(d.fidx, words[0], len(m.f_entry))
+            m.f_entry.append(0 - 1)
+            m.f_nloc.append(0)
+        elif op == "class_def":
+            rest: str = mi_arg(s)
+            cname: str = mi_piece(rest, 0)
+            ftext: str = mi_piece(rest, 1)
+            mi_put(d.cidx, cname, len(d.cls_names))
+            d.cls_names.append(cname)
+            mi_class_extra(m, d, rest, ftext)
+            fields: list[str] = mi_words(ftext, 44)
+            k: int = 0
+            while k < len(fields):
+                mi_note_field(d, fields[k])
+                k += 1
+        elif op == "class_refs":  # ONO-0495 (step M3 of MEMORY.md; MEMORY.md 5.1)
+            cr_pieces: list[str] = mi_words(mi_arg(s), 32)
+            if len(cr_pieces) == 2:
+                mi_put(refmask_raw, cr_pieces[0], mi_hex_value(cr_pieces[1]))
+        elif op == "get_attr" or op == "set_attr" or op == "swap_attr":
+            mi_note_field(d, mi_arg(s))
+        i += 1
+    # field slot table: class id * number of names + name id -> slot in the object
+    m.nfn = len(d.fnid)
+    nc: int = len(d.cls_names)
+    never: int = 1000000000
+    t: int = 0
+    while t < nc * m.nfn:
+        m.fslot.append(never)
+        t += 1
+    c: int = 0
+    while c < nc:
+        cf: list[str] = mi_words(d.cls_ftext[c], 44)
+        k2: int = 0
+        fieldnames: list[int] = []  # ONO-0495: field-name id per slot, slot order
+        while k2 < len(cf):
+            m.fslot[c * m.nfn + d.fnid[cf[k2]]] = k2 + 1
+            fieldnames.append(d.fnid[cf[k2]])
+            k2 += 1
+        m.cls_nf.append(len(cf))
+        m.cls_init.append(mi_find_method(m, d, c, "__init__"))
+        # --- ONO-0495 ---
+        m.cls_fieldname.append(fieldnames)
+        rm: int = 0
+        if d.cls_names[c] in refmask_raw:
+            rm = refmask_raw[d.cls_names[c]]
+        m.cls_refmask.append(rm)
+        # --- end ONO-0495 ---
+        c += 1
+    mi_mark_methods(m, d)
+
+def mi_kind_call_push(d: Decoder, fname: str) -> int:
+    """ONO-0495: the kind a `call` instruction leaves on top, for the handful of
+    builtins that produce a counted value; every other call (user function, method,
+    virtual, other builtins) is assumed to produce an uncounted / unknown value (kind
+    0): this is a best-effort model for the step M3 test corpus
+    (`win_mem_test_*.mir`), not full interprocedural inference."""
+    if fname == "str":
+        return 1
+    return 0
+
+def mi_prepass_kinds(d: Decoder, instrs: list[str]) -> None:
+    """ONO-0495 (step M3 of MEMORY.md): a throwaway first pass that decides the FINAL
+    kind of every local / global (the kind of the last thing ever stored into it,
+    textually), written into `d.kv_loc` / `d.kv_glob` before the real decode runs.
+    Needed because a variable can be read (e.g. a `set_attr` storing the value of a
+    linked-list head into a new node's `next` field) before the SAME piece of straight
+    -line text later re-binds it to the kind that actually matters for every later
+    iteration (`win_mem_test_biglist.mir`'s `head`, 0 before the loop body first runs,
+    object-shaped from the second iteration on): a single forward pass watching only
+    local history would see the stale, pre-loop kind at that read. One pass over the
+    whole program fixes every variable to its last-written kind first; the real decode
+    then always sees that fixed point, including at the first (and, textually, only)
+    occurrence of the read that mattered. This costs nothing when it is wrong (the
+    value in question is `None` / 0 whenever the guess does not apply yet: `retain`,
+    `release`, `destroy` and the destruction loop all skip a 0 before ever consulting
+    its kind), and nothing is read back from `d.ks` here beyond this function, so an
+    imprecise guess for an instruction this pass does not model only ever costs a
+    missing / wrong entry that the real pass's own (equally defensive) `d.ks` recovers
+    from the same way."""
+    local_ks: list[int] = []
+    in_fn: bool = False
+    pfn: str = ""           # the function being scanned, the prefix of its locals' keys
+    params: list[str] = []
+    i: int = 0
+    n: int = len(instrs)
+    while i < n:
+        s: str = instrs[i]
+        i += 1
+        op: str = mi_op(s)
+        arg: str = mi_arg(s)
+        if op == "func_begin":
+            in_fn = True
+            params = mi_words(arg, 32)
+            pfn = params[0]
+            local_ks.clear()
+        elif op == "func_end":
+            in_fn = False
+            local_ks.clear()
+        elif op == "load":
+            k: int = 0
+            key: str = pfn + ":" + arg
+            if in_fn and key in d.kv_loc:
+                k = mi_kv_get(d.kv_loc, key)
+            elif not (in_fn and arg in params):
+                k = mi_kv_get(d.kv_glob, arg)
+            local_ks.append(k)
+        elif op == "store" or op == "store_global":
+            k2: int = mi_ks_pop1_raw(local_ks)
+            if op == "store" and in_fn:
+                if mi_is_temp(arg):
+                    mi_put(d.kv_loc, pfn + ":" + arg, k2)
+                else:
+                    mi_kv_note(d.kv_loc, pfn + ":" + arg, k2)
+            elif mi_is_temp(arg):
+                mi_put(d.kv_glob, arg, k2)
+            else:
+                mi_kv_note(d.kv_glob, arg, k2)
+        elif op == "iconst" or op == "bconst" or op == "none" or op == "fconst":
+            local_ks.append(0)
+        elif op == "sconst":
+            local_ks.append(1)
+        elif op == "call":
+            e4: int = len(arg) - 1
+            while e4 > 0 and ord(arg[e4]) != 32:
+                e4 -= 1
+            fname4: str = arg[:e4]
+            argc4: int = mi_int(arg[e4 + 1:])
+            mi_ks_popn_raw(local_ks, argc4)
+            if fname4 in d.cidx:
+                local_ks.append(4)
+            else:
+                local_ks.append(mi_kind_call_push(d, fname4))
+        elif op == "list_new":
+            mi_ks_popn_raw(local_ks, mi_int(arg))
+            local_ks.append(2)
+        elif op == "list_pop" and arg == "string":
+            mi_ks_popn_raw(local_ks, 1)
+            local_ks.append(1)
+        elif op == "tuple_new":
+            tn5: list[str] = mi_words(arg, 32)
+            if len(tn5) > 0 and mi_is_int_ono0495(tn5[0]):
+                mi_ks_popn_raw(local_ks, mi_int(tn5[0]))
+            local_ks.append(3)
+        elif op == "fn_make":
+            fm5: list[str] = mi_words(arg, 32)
+            if len(fm5) > 1 and mi_is_int_ono0495(fm5[1]):
+                mi_ks_popn_raw(local_ks, mi_int(fm5[1]))
+            local_ks.append(5)
+        elif op == "get_attr":
+            mi_ks_effect(local_ks, 1, 0)
+        elif op == "set_attr":
+            mi_ks_popn_raw(local_ks, 2)
+        elif op == "swap_attr":
+            mi_ks_effect(local_ks, 2, 0)
+        elif op == "list_swap":
+            mi_ks_effect(local_ks, 3, 0)
+        elif op == "fn_env":
+            mi_ks_effect(local_ks, 1, 0)
+        elif op == "fn_call":
+            mi_ks_effect(local_ks, mi_int(arg) + 1, 0)
+        elif op == "retain" or op == "mark_refs":
+            skip_ono0495: int = 0  # v -> v: no change
+        elif op == "release" or op == "destroy":
+            mi_ks_popn_raw(local_ks, 1)
+        elif op == "c_list_addr":
+            mi_ks_popn_raw(local_ks, 1)
+            local_ks.append(0)
+        elif op == "c_str_args":
+            mi_ks_popn_raw(local_ks, 1)
+            local_ks.append(0)
+            local_ks.append(0)
+        elif op == "call_c" or op == "call_c_indirect":
+            # ONO-0510: N plain words (+1 for the indirect code address) -> one plain
+            # word; every operand and the result are kind 0 (never a counted value).
+            cc_parts: list[str] = mi_words(arg, 32)
+            if len(cc_parts) == 3 and mi_is_int_ono0495(cc_parts[1]):
+                cc_n: int = mi_int(cc_parts[1])
+                if op == "call_c_indirect":
+                    cc_n += 1
+                mi_ks_popn_raw(local_ks, cc_n)
+            local_ks.append(0)
+        elif op == "list_pop":
+            local_ks.clear()  # the `list_pop string` case is above
+        else:
+            mi_ks_plain(local_ks, op)
+
+def mi_ks_has_case(op: str, arg: str) -> bool:
+    """Whether mi_decode updates the kind stack for this instruction itself."""
+    if op == "load" or op == "store" or op == "store_global" or op == "iconst" or op == "fconst" or op == "bconst" or op == "none" or op == "sconst":
+        return True
+    if op == "get_attr" or op == "set_attr" or op == "swap_attr" or op == "list_swap" or op == "list_new" or op == "tuple_new" or op == "tuple_get" or op == "mark_refs":
+        return True
+    if op == "retain" or op == "release" or op == "destroy" or op == "c_str_args" or op == "c_list_addr" or op == "callback_addr":
+        return True
+    if op == "fn_make" or op == "fn_env" or op == "fn_call" or op == "call":
+        return True
+    return op == "list_pop" and arg == "string"
+
+def mi_register_callback_c(m: Machine, d: Decoder, arg: str) -> None:
+    """Record a callback declaration before callback_addr sites are decoded."""
+    cb_parts: list[str] = mi_words(arg, 32)
+    if len(cb_parts) < 2:
+        eprint("daomai run: malformed callback_c: " + arg)
+        sys.exit(1)
+    cb_fname: str = cb_parts[0]
+    cb_ret_w: str = cb_parts[1]
+    cb_params_txt: str = ""
+    if len(cb_parts) >= 3:
+        cb_params_txt = cb_parts[2]
+    if cb_fname not in d.fidx:
+        eprint("daomai run: callback_c names an unknown function: " + cb_fname)
+        sys.exit(1)
+    cb_retcode: int = interp_ffi_ret_code(cb_ret_w)
+    if cb_retcode < 0:
+        eprint("daomai run: callback_c of an unknown result width: " + cb_ret_w)
+        sys.exit(1)
+    cb_argcodes: list[int] = []
+    if cb_params_txt != "":
+        cb_param_words: list[str] = mi_words(cb_params_txt, 44)
+        for cb_param in cb_param_words:
+            cb_code: int = interp_ffi_ret_code(cb_param)
+            if cb_code < 0:
+                eprint("daomai run: callback_c of an unknown parameter width: " + cb_param)
+                sys.exit(1)
+            cb_argcodes.append(cb_code)
+    if len(cb_argcodes) > 8:
+        eprint("daomai run: callback_c of " + cb_fname + ": daomai run supports at most 8 callback parameters today (has " + int_to_str(len(cb_argcodes)) + ")")
+        sys.exit(1)
+    cb_fi: int = d.fidx[cb_fname]
+    if interp_ffi_find_int(m.cb_decl_fn, cb_fi) < 0:
+        m.cb_decl_fn.append(cb_fi)
+        m.cb_decl_ret.append(cb_retcode)
+        m.cb_decl_argw.append(cb_argcodes)
+
+def mi_is_int_ono0495(s: str) -> bool:
+    if len(s) == 0:
+        return False
+    i: int = 0
+    if ord(s[0]) == 45:
+        i = 1
+    if i >= len(s):
+        return False
+    while i < len(s):
+        c: int = ord(s[i])
+        if c < 48 or c > 57:
+            return False
+        i += 1
+    return True
+
+def mi_ks_pop1_raw(ks: list[int]) -> int:
+    if len(ks) > 0:
+        return ks.pop()
+    return 0
+
+def mi_ks_popn_raw(ks: list[int], n: int) -> None:
+    k: int = 0
+    while k < n:
+        if len(ks) > 0:
+            ks.pop()
+        k += 1
+
+def mi_sx_type(name: str) -> int:
+    names: list[str] = ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "usize", "isize"]
+    k: int = 0
+    while k < len(names):
+        if names[k] == name:
+            return k
+        k += 1
+    return 0 - 1
+
+def mi_sx_flags(name: str) -> int:
+    # `u32_le` .. `i64_be` -> byte count + 256 * big-endian + 512 * signed (as win_sized.tg)
+    n: int = len(name)
+    if n < 6:
+        return 0 - 1
+    order: str = name[n - 3:]
+    width: str = name[:n - 3]
+    flags: int = 0
+    if order == "_be":
+        flags = 256
+    if width == "u16" or width == "i16":
+        flags += 2
+    elif width == "u32" or width == "i32":
+        flags += 4
+    else:
+        flags += 8
+    if width[0] == "i":
+        flags += 512
+    return flags
+
+def mi_hex_digit(c: str) -> int:
+    d: int = ord(c)
+    if d >= 97:
+        return d - 87
+    return d - 48
+
+def mi_hex_byte(hex: str, k: int) -> int:
+    return mi_hex_digit(hex[2 * k]) * 16 + mi_hex_digit(hex[2 * k + 1])
+
+def mi_utf8_extra(b: int) -> int:
+    # How many continuation bytes follow the lead byte `b`; -1 when `b` cannot lead.
+    if b < 128:
+        return 0
+    if b >= 194 and b < 224:
+        return 1
+    if b >= 224 and b < 240:
+        return 2
+    if b >= 240 and b < 245:
+        return 3
+    return 0 - 1
+
+def mi_bytes_ok(hex: str) -> bool:
+    # ONO-0429: a bytes constant is made into a host string with chr(), one character per
+    # UTF-8 sequence (a `\xHH` above 7F is stored as the two UTF-8 bytes of U+00HH, as
+    # `tigr run` does, so the bytes of a literal are always UTF-8). Bytes that are not
+    # UTF-8 cannot be made that way: the instruction is then not interpreted.
+    n: int = len(hex) // 2
+    k: int = 0
+    while k < n:
+        extra: int = mi_utf8_extra(mi_hex_byte(hex, k))
+        if extra < 0 or k + extra >= n:
+            return False
+        j: int = 1
+        while j <= extra:
+            c: int = mi_hex_byte(hex, k + j)
+            if c < 128 or c >= 192:
+                return False
+            j += 1
+        k += extra + 1
+    return True
+
+def mi_bytes_text(hex: str) -> str:
+    # ONO-0439: one host character per byte (chr(b), b < 256), so len, b[i] and slices
+    # count bytes now that a str of the host counts code points, as native `bytes` do.
+    out: str = ""
+    n: int = len(hex) // 2
+    k: int = 0
+    while k < n:
+        out = out + chr(mi_hex_byte(hex, k))
+        k += 1
+    return out
+
+def mi_sx_has_operand(op: str) -> bool:
+    return (len(op) > 3 and op[:3] == "fx_") or op == "buf_read" or op == "buf_write" or op == "bytes_const"
+
+def mi_sx_decode(m: Machine, code: int, op: str, arg: str) -> bool:
+    # False: the instruction cannot be interpreted (a bytes constant that is not UTF-8)
+    if op == "bytes_const":
+        if not mi_bytes_ok(arg):
+            return False
+        bytes_idx: int = mi_str_new(m, mi_bytes_text(arg), True)
+        mi_emit(m, code, bytes_idx, 0)
+    elif op == "buf_read" or op == "buf_write":
+        mi_emit(m, code, mi_sx_flags(arg), 0)
+    elif op == "fx_from":
+        e: int = mi_word_end(arg, 0)
+        source: int = 0 - 1
+        if e < len(arg):
+            source = mi_sx_type(arg[e + 1:])
+        mi_emit(m, code, mi_sx_type(arg[:e]), source)
+    else:
+        mi_emit(m, code, mi_sx_type(arg), 0)
+    return True
+
+def mi_decode(m: Machine, instrs: list[str]) -> str:
+    """Load a MIR program. Return the first unsupported instruction or an empty string."""
+    d: Decoder = Decoder()
+    reg: dict[str, int] = mi_registry()
+    mi_scan(m, d, instrs)
+    mi_prepass_kinds(d, instrs)  # ONO-0495 (step M3): before the real pass, see above
+    n: int = len(instrs)
+    # callback_c is a declaration and may be emitted after function bodies.
+    # Collect it before resolving any callback_addr instruction.
+    callback_scan: int = 0
+    while callback_scan < n:
+        callback_line: str = instrs[callback_scan]
+        if mi_op(callback_line) == "callback_c":
+            mi_register_callback_c(m, d, mi_arg(callback_line))
+        callback_scan += 1
+    i: int = 0
+    # MEM-M9 (ONO-0504/MEM-M9 interp root cause, ROOT-CAUSED AND FIXED at the checker
+    # level: own_build_counts_m9, compiler/pipeline/ownership.tg): `fkey` is a
+    # plain `str` local, reassigned inside one `elif` arm (`func_begin`) and reset in
+    # another (`func_end`), then read on every later iteration of this loop until the
+    # next `func_begin`/`func_end` - a loop-carried `str` binding, rebound only in some
+    # iterations, read in others. This USED to trip a real bug: `own_build_counts_m9`
+    # decided which local bindings are "counted" by reading `OwnershipChecker.bind_type`,
+    # which is `slot_ty` filtered by `owned()` (true only for a list or a class) - 0 for
+    # every `str`/`bytes` local, never T_STR/T_BYTES, so the M9 "every binding counts"
+    # protocol's name-based retain/release rewrite (`MirLowerer.m8_rewrite`) never even
+    # recognised `fkey` as one of its counted locals and silently did nothing to it at
+    # all. That alone was a silent leak (safe), not what was observed; the actual
+    # corruption came from `own_build_drops`'s OLDER, M5/M6 CL_UNIQUE-only "destroy"
+    # system never applying to `str` either (same `owned()` gate; its drop rows for
+    # `str` always classify CL_PLAIN) while a DIFFERENT, unrelated, now-stale codepath
+    # had at one point actually emitted a release for it - in any case, the fix is the
+    # same regardless: `own_build_counts_m9` now reads the binding's real, un-filtered
+    # declared type (`info.var_type` at its function's variable slot) instead of the
+    # owned-only `bind_type`, so a loop-carried `str` local like `fkey` is registered
+    # and gets `m8_rewrite`'s retain/release at every reassignment and at every
+    # function exit, the same loop-agnostic, lexical-instruction-based mechanism M8
+    # already uses correctly for shared lists and objects - no boxing required.
+    fkey: str = ""
+    in_func: bool = False
+    skip_pc: int = 0
+    while i < n:
+        s: str = instrs[i]
+        i += 1
+        op: str = mi_op(s)
+        arg: str = mi_arg(s)
+        if not mi_ks_has_case(op, arg):
+            mi_ks_plain(d.ks, op)
+        # --- ONO-0433: in-memory run --- tigrc itself now calls C (native/win_memrun.tg):
+        # declarations are skipped, a C call stops the run when reached (status 70).
+        # --- ONO-0510 (interp-ffi item 1): `extern_c` is now resolved for real (a real
+        # LoadLibraryA/GetProcAddress, once per DLL/symbol, cached on `m`), and `call_c` /
+        # `call_c_indirect` are now real calls (op_call_c / op_call_c_indirect below).
+        # interp-ffi item 2 makes `c_str_args`, `c_list_addr` and `mem.*` real
+        # too: `c_str_args`/`c_list_addr` get their own elif arms below (like
+        # `swap_attr`/`list_swap`); `call mem.*` needs no new arm at all, since it
+        # is an ordinary `call` whose name is now in `reg` (the existing `elif op ==
+        # "call":` arm already dispatches to anything `reg` knows). interp-ffi item 4
+        # makes `callback_c` / `callback_addr` real too (both arms below): no new
+        # runtime opcode, since the real address is already known at decode time.
+        if op == "extern_c":
+            parts_e: list[str] = mi_words(arg, 32)
+            if len(parts_e) < 2:
+                eprint("daomai run: malformed extern_c: " + arg)
+                sys.exit(1)
+            ext_name: str = parts_e[0]
+            dll_e: str = parts_e[1]
+            symbol_e: str = ext_name
+            if len(parts_e) >= 3:
+                symbol_e = parts_e[2]
+            handle_e: int = interp_ffi_load_library(m, dll_e)
+            if handle_e == 0:
+                eprint("daomai run: cannot load " + dll_e)
+                sys.exit(1)
+            addr_e: int = interp_ffi_get_proc(handle_e, symbol_e)
+            if addr_e == 0:
+                eprint("daomai run: cannot find " + symbol_e + " in " + dll_e)
+                sys.exit(1)
+            m.ffi_ext_name.append(ext_name)
+            m.ffi_ext_addr.append(addr_e)
+            continue
+        if op == "callback_c":
+            mi_register_callback_c(m, d, arg)
+            continue
+        if op == "call_c" or op == "call_c_indirect":
+            parts_c: list[str] = mi_words(arg, 32)
+            if len(parts_c) != 3:
+                eprint("daomai run: malformed " + op + ": " + arg)
+                sys.exit(1)
+            name_c: str = parts_c[0]
+            if not mi_is_int_ono0495(parts_c[1]):
+                eprint("daomai run: malformed " + op + ": " + arg)
+                sys.exit(1)
+            argc_c: int = mi_int(parts_c[1])
+            retcode_c: int = interp_ffi_ret_code(parts_c[2])
+            if retcode_c < 0:
+                eprint("daomai run: " + op + " of an unknown result width: " + parts_c[2])
+                sys.exit(1)
+            if argc_c < 0 or argc_c > INTERP_FFI_MAX_ARGC:
+                eprint("daomai run: " + op + " of " + name_c + ": daomai run supports at most " + int_to_str(INTERP_FFI_MAX_ARGC) + " C arguments today (has " + int_to_str(argc_c) + ")")
+                sys.exit(1)
+            packed_c: int = argc_c * 16 + retcode_c
+            if op == "call_c":
+                idx_c: int = interp_ffi_find_name(m.ffi_ext_name, name_c)
+                if idx_c < 0:
+                    eprint("daomai run: call_c of a function without extern_c: " + name_c)
+                    sys.exit(1)
+                mi_emit(m, reg["call_c"], idx_c, packed_c)
+            else:
+                name_idx_c: int = mi_str_new(m, name_c, True)
+                mi_emit(m, reg["call_c_indirect"], name_idx_c, packed_c)
+            continue
+        if op == "callback_addr":
+            # --- interp-ffi item 4: push the real address of a fixed native thunk
+            # (interp_cb_thunk0..15, below), one per distinct callback function, reused
+            # on every later `callback_addr` of the same function (win_test_ffi_callback.tg's
+            # own "the address of a callback is the same every time it is taken").
+            if arg not in d.fidx:
+                eprint("daomai run: callback_addr of an unknown function: " + arg)
+                sys.exit(1)
+            ca_fi: int = d.fidx[arg]
+            if interp_ffi_find_int(m.cb_decl_fn, ca_fi) < 0:
+                eprint("daomai run: callback_addr of a function without callback_c: " + arg)
+                sys.exit(1)
+            ca_slot: int = interp_ffi_find_int(m.cb_slot_fn, ca_fi)
+            if ca_slot < 0:
+                if len(m.cb_slot_fn) >= len(m.cb_thunk_addr):
+                    eprint("daomai run: daomai run supports at most " + int_to_str(len(m.cb_thunk_addr)) + " distinct callback_c functions today")
+                    sys.exit(1)
+                ca_slot = len(m.cb_slot_fn)
+                m.cb_slot_fn.append(ca_fi)
+            mi_emit(m, reg["iconst"], m.cb_thunk_addr[ca_slot], 0)
+            mi_ks_push(d, 0)  # ONO-0495: a plain int
+            continue
+        if op == "label":
+            mi_put(d.lbl, fkey + ":" + arg, len(m.c_op))
+        elif op == "jump" or op == "branch_false" or op == "branch_true":
+            d.fx_pc.append(len(m.c_op))
+            d.fx_key.append(fkey + ":" + arg)
+            mi_emit(m, reg[op], 0 - 1, 0)
+        elif op == "load" or op == "store":
+            slot: int = 0 - 1
+            local: bool = False
+            if in_func and arg in d.lmap:
+                slot = d.lmap[arg]
+                local = True
+            else:
+                slot = mi_global(d, arg)
+            if op == "load" and local:
+                mi_emit(m, reg["load_local"], slot, 0)
+                mi_ks_push(d, mi_kv_get(d.kv_loc, fkey + ":" + arg))  # ONO-0495: the pre-pass's fixed point
+            elif op == "load":
+                mi_emit(m, reg["load_global"], slot, 0)
+                mi_ks_push(d, mi_kv_get(d.kv_glob, arg))
+            elif local:
+                mi_emit(m, reg["store_local"], slot, 0)
+                stored: int = mi_ks_pop1(d)  # ONO-0495: the kind is already fixed by the pre-pass
+                if mi_is_temp(arg):
+                    mi_put(d.kv_loc, fkey + ":" + arg, stored)
+            else:
+                mi_emit(m, reg["store_global"], slot, 0)
+                stored_g: int = mi_ks_pop1(d)
+                if mi_is_temp(arg):
+                    mi_put(d.kv_glob, arg, stored_g)
+        elif op == "iconst" or op == "fconst":
+            # ONO-0416: `fconst BITS` pushes the bits of a float, which are its value here.
+            mi_emit(m, reg["iconst"], mi_int(arg), 0)
+            mi_ks_push(d, 0)  # ONO-0495
+        elif op == "bconst":
+            if arg == "true":
+                mi_emit(m, reg["iconst"], 1, 0)
+            else:
+                mi_emit(m, reg["iconst"], 0, 0)
+            mi_ks_push(d, 0)  # ONO-0495
+        elif op == "none":
+            mi_emit(m, reg["iconst"], 0, 0)
+            mi_ks_push(d, 0)  # ONO-0495
+        elif op == "sconst":
+            literal_idx: int = mi_str_new(m, arg, True)
+            mi_emit(m, reg["iconst"], literal_idx, 0)
+            mi_ks_push(d, 1)  # ONO-0495
+        elif op == "get_attr":
+            mi_ks_pop1(d)  # ONO-0495: the receiver; the field's own kind is unknown here
+            mi_emit(m, reg[op], d.fnid[arg], 0)
+            mi_ks_push(d, 0)
+        elif op == "set_attr":
+            sa_kinds: list[int] = mi_ks_popn(d, 2)  # ONO-0495: [value, receiver]
+            mi_kv_note(m.fkind_by_field, str(d.fnid[arg]), sa_kinds[0])
+            mi_emit(m, reg[op], d.fnid[arg], 0)
+        elif op == "swap_attr":  # ONO-0495 (step M3): `v obj -> old`
+            swa_kinds: list[int] = mi_ks_popn(d, 2)
+            mi_kv_note(m.fkind_by_field, str(d.fnid[arg]), swa_kinds[0])
+            mi_emit(m, reg[op], d.fnid[arg], 0)
+            mi_ks_push(d, 0)
+        elif op == "list_swap":  # ONO-0495 (step M3): `v list int -> old`
+            mi_ks_popn(d, 3)
+            mi_emit(m, reg[op], 0, 0)
+            mi_ks_push(d, 0)
+        elif op == "mark_refs":  # ONO-0495 (step M3): `list -> list`
+            mi_emit(m, reg[op], 0, 0)
+        elif op == "c_str_args":  # interp-ffi item 2: `str -> int int`
+            mi_ks_pop1(d)
+            mi_emit(m, reg[op], 0, 0)
+            mi_ks_push(d, 0)
+            mi_ks_push(d, 0)
+        elif op == "c_list_addr":  # interp-ffi item 2: `list -> int`
+            mi_ks_pop1(d)
+            mi_emit(m, reg[op], 0, 0)
+            mi_ks_push(d, 0)
+        elif op == "retain":  # ONO-0495 (step M3): `v -> v`; bake the kind into `a`
+            mi_emit(m, reg[op], mi_ks_peek1(d), 0)
+        elif op == "release":  # ONO-0495 (step M3): `v ->`
+            mi_emit(m, reg[op], mi_ks_pop1(d), 0)
+        elif op == "destroy":  # ONO-0495 (step M3): `v ->`
+            mi_emit(m, reg[op], mi_ks_pop1(d), 0)
+        elif op == "class_refs":  # ONO-0495 (step M3): a scan-time declaration, like
+            skip_cr: int = 0  # `class_def`; mi_scan already recorded it. No emission.
+        elif op == "fn_make":
+            # --- ONO-0421: `fn_make F K` -> a = function index of F, b = K.
+            # ONO-0495 (step M3): an optional 3rd token `MASK` (bit i = capture i is a
+            # reference); `c` (read back as `m.c_c[m.pc - 1]`, see Machine.c_c) is the
+            # index of a descriptor shared by every run-time instance this site makes,
+            # recording MASK and the kind of each capture (MEMORY.md 5.1, 5.2). ---
+            fm_words: list[str] = mi_words(arg, 32)
+            if len(fm_words) < 2:
+                return s
+            fname3: str = fm_words[0]
+            if fname3 not in d.fidx:
+                return s
+            k3: int = mi_int(fm_words[1])
+            mask3: int = 0
+            if len(fm_words) > 2:
+                mask3 = mi_int(fm_words[2])
+            k3_kinds: list[int] = mi_ks_popn(d, k3)  # ONO-0495
+            desc3: int = len(m.closure_desc_mask)
+            m.closure_desc_mask.append(mask3)
+            m.closure_desc_kind.append(k3_kinds)
+            mi_emit(m, reg[op], d.fidx[fname3], k3)
+            mi_set_c(m, desc3)
+            mi_ks_push(d, 5)
+        elif op == "fn_env":
+            mi_ks_pop1(d)  # ONO-0495
+            mi_emit(m, reg[op], mi_int(arg), 0)
+            mi_ks_push(d, 0)
+        elif op == "fn_call":
+            mi_ks_popn(d, mi_int(arg) + 1)  # ONO-0495: the closure and its arguments
+            mi_emit(m, reg[op], 0, mi_int(arg))
+            mi_ks_push(d, 0)
+        elif op == "list_new":
+            # ONO-0495 (step M3): `b` is the kind of the elements (MEMORY.md says
+            # `mark_refs` alone sets `REFS`; the interpreter still needs to know what the
+            # elements ARE once `REFS` is set, so `list_new` itself records it, from
+            # whichever of its own operands was pushed last -- every element of a list
+            # the lowerer would ever mark `REFS` is of the one, same, static kind).
+            ln_n: int = mi_int(arg)
+            ln_kinds: list[int] = mi_ks_popn(d, ln_n)
+            ln_elem: int = 0
+            if len(ln_kinds) > 0:
+                ln_elem = ln_kinds[len(ln_kinds) - 1]
+            mi_emit(m, reg[op], ln_n, ln_elem)
+            mi_ks_push(d, 2)
+        elif op == "list_pop" and arg == "string":
+            mi_ks_pop1(d)
+            mi_emit(m, reg[op], 1, 0)
+            mi_ks_push(d, 1)
+        elif op == "new_dict":
+            mi_emit(m, reg[op], mi_int(arg), 0)
+        elif op == "tuple_new":
+            # ONO-0495 (step M3): an optional 2nd token `MASK`; a descriptor (as
+            # `fn_make`'s) records MASK and each component's kind.
+            tn_words: list[str] = mi_words(arg, 32)
+            if len(tn_words) < 1 or not mi_is_int_ono0495(tn_words[0]):
+                return s
+            tn_n: int = mi_int(tn_words[0])
+            tn_mask: int = 0
+            if len(tn_words) > 1:
+                tn_mask = mi_int(tn_words[1])
+            tn_kinds: list[int] = mi_ks_popn(d, tn_n)
+            tn_desc: int = len(m.tuple_desc_mask)
+            m.tuple_desc_mask.append(tn_mask)
+            m.tuple_desc_kind.append(tn_kinds)
+            mi_emit(m, reg["tuple_new"], tn_n, tn_mask)
+            mi_set_c(m, tn_desc)
+            mi_ks_push(d, 3)
+        elif op == "tuple_get":
+            mi_ks_pop1(d)
+            mi_emit(m, reg[op], mi_int(arg), 0)
+            mi_ks_push(d, 0)
+        elif op == "store_global":
+            mi_emit(m, reg["store_global"], mi_global(d, arg), 0)
+            mi_ks_pop1(d)  # ONO-0495
+        elif op == "call":
+            e: int = len(arg) - 1
+            while e > 0 and ord(arg[e]) != 32:
+                e -= 1
+            fname: str = arg[:e]
+            argc: int = mi_int(arg[e + 1:])
+            if "call " + fname in reg:
+                mi_ks_popn(d, argc)  # ONO-0495
+                mi_emit(m, reg["call " + fname], 0, argc)
+                mi_ks_push(d, mi_kind_call_push(d, fname))
+            elif fname in d.fidx and m.f_inst[d.fidx[fname]] == 1:
+                mi_ks_popn(d, argc)  # ONO-0495 (the receiver is part of argc here)
+                mi_emit(m, reg["call_method"], d.fidx[fname], argc)  # ONO-0420
+                mi_ks_push(d, 0)
+            elif fname in d.fidx:
+                mi_ks_popn(d, argc)  # ONO-0495
+                mi_emit(m, reg["call"], d.fidx[fname], argc)
+                mi_ks_push(d, 0)
+            elif fname in d.cidx:
+                mi_ks_popn(d, argc)  # ONO-0495
+                mi_emit(m, reg["call_new"], d.cidx[fname], argc)
+                mi_ks_push(d, 4)
+            else:
+                return s
+        elif op == "func_begin":
+            words: list[str] = mi_words(arg, 32)
+            fname2: str = words[0]
+            fresh: dict[str, int] = {}
+            d.lmap = fresh
+            p: int = 1
+            while p < len(words):
+                mi_put(d.lmap, words[p], p - 1)
+                p += 1
+            j: int = i
+            while j < n and mi_op(instrs[j]) != "func_end":
+                if mi_op(instrs[j]) == "store":
+                    nm: str = mi_arg(instrs[j])
+                    if nm not in d.lmap:
+                        mi_put(d.lmap, nm, len(d.lmap))
+                j += 1
+            skip_pc = len(m.c_op)
+            mi_emit(m, reg["jump"], 0 - 1, 0)
+            fi: int = d.fidx[fname2]
+            m.f_entry[fi] = len(m.c_op)
+            m.f_nloc[fi] = len(d.lmap)
+            fkey = fname2
+            in_func = True
+        elif op == "func_end":
+            mi_emit(m, reg["return"], 0, 0)
+            m.c_a[skip_pc] = len(m.c_op)
+            in_func = False
+            fkey = ""
+            fresh2: dict[str, int] = {}
+            d.lmap = fresh2
+        elif op == "class_def":
+            skipped: int = 0
+        elif op == "call_virtual" or op == "instance_of":
+            if not mi_decode_class_op(m, d, op, arg, reg):  # ONO-0420
+                return s
+        # --- ONO-0419: exceptions ---
+        elif op == "exc_label":
+            # A pad is a label; the instruction that jumps to it empties the operand stack.
+            mi_put(d.lbl, fkey + ":" + arg, len(m.c_op))
+        elif op == "exc_throw" or op == "exc_check":
+            d.fx_pc.append(len(m.c_op))
+            d.fx_key.append(fkey + ":" + arg)
+            mi_emit(m, reg[op], 0 - 1, 0)
+        elif op == "exc_match":
+            matched: list[str] = mi_words(arg, 44)
+            first: int = len(m.xm)
+            q: int = 0
+            while q < len(matched):
+                if matched[q] not in d.cidx:
+                    return s
+                m.xm.append(d.cidx[matched[q]])
+                q += 1
+            mi_emit(m, reg[op], first, len(matched))
+        # --- end ONO-0419 ---
+        elif op in reg and mi_sx_has_operand(op):
+            # ONO-0424: the type / accessor / bytes operand
+            if not mi_sx_decode(m, reg[op], op, arg):
+                return s
+        elif op in reg:
+            mi_emit(m, reg[op], 0, 0)
+        else:
+            return s
+    mi_emit(m, reg["halt"], 0, 0)
+    k: int = 0
+    while k < len(d.fx_pc):
+        key: str = d.fx_key[k]
+        if key not in d.lbl:
+            return "jump to undefined label " + key
+        m.c_a[d.fx_pc[k]] = d.lbl[key]
+        k += 1
+    g: int = 0
+    while g < len(d.gidx):
+        m.glob.append(0)
+        g += 1
+    return ""
