@@ -37,11 +37,12 @@ wrapper.
 | `pipeline/pipeline.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
 | `pipeline/pipeline.tg` | module discovery and import resolution | `pipeline/module_loader.tg` | front end | pending |
 | `pipeline/pipeline.tg` | pure module-name transforms | `pipeline/module_names.tg` | loader, diagnostics | moved |
-| `pipeline/pipeline.tg` | type representation and type utilities | `pipeline/type_model.tg` | checker, ownership | pending |
+| `pipeline/pipeline.tg` | primitive type IDs and interned type tables | `pipeline/type_model.tg` | checker, ownership, MIR lowering | moved |
 | `pipeline/pipeline.tg` | byte literal decoding | `pipeline/type_literals.tg` | checker, MIR lowering | moved |
 | `pipeline/pipeline.tg` | type checking | `pipeline/type_checker_core.tg`, `pipeline/type_checker_calls.tg`, `pipeline/type_checker_protocols.tg` | front end | pending |
 | `pipeline/pipeline.tg` | ownership bridge | `pipeline/ownership_bridge.tg` | checker, MIR | pending |
-| `pipeline/pipeline.tg` | FFI and standard-module checks | `pipeline/ffi_types.tg`, `pipeline/ffi_checker.tg`, `pipeline/stdmod_registry.tg` | checker, MIR | pending |
+| `pipeline/pipeline.tg` | FFI declaration records | `pipeline/ffi_types.tg` | type model, checker, MIR | moved |
+| `pipeline/pipeline.tg` | FFI and standard-module checks | `pipeline/ffi_checker.tg`, `pipeline/stdmod_registry.tg` | checker, MIR | pending |
 | `pipeline/pipeline.tg` | MIR data and lowering | `pipeline/mir_model.tg`, `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | pending |
 | `pipeline/pipeline.tg` | drops and reachability | `pipeline/mir_drop.tg`, `pipeline/mir_reachability.tg` | native, wasm | pending |
 | `pipeline/pipeline.tg` | FFI lowering | `pipeline/ffi_lowering.tg` | native, wasm | pending |
@@ -66,6 +67,8 @@ wrapper.
 | `ast_model.tg` | `Node`, `Ast`, `AST_NODE_LIMIT`, `ast_limit_text`, `seqpat_star`, `star_count`, `pattern_capture_names`, `comp_targets` | `pipeline.tg`, parser, module resolution, type checker, ownership, MIR | `compiler/tests/ast_contract_probe.tg`, compiler strict build | verified |
 | `parser_core.tg` | `Parser`, `call_has_kwargs`, `str_list_contains` | `pipeline.tg`, parser tests, module loader | `parser_contract_probe.tg`, strict/self-built compiler build | verified |
 | `type_literals.tg` | `bytes_literal_hex`, `hex_byte_text` | `pipeline.tg` (type checker and MIR lowering) | Windows strict release build, `win_test_bytes_lit.tg`, `win_test_bytes_high.tg` | moved |
+| `type_model.tg` | `TypeInfo`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
+| `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | module discovery/import resolution | compiler driver | import tests | pending |
 | `type_checker_core.tg` | type-check entry points | ownership bridge, MIR | type/stdlib/invalid tests | pending |
 | `ownership_bridge.tg` | ownership handoff API | type checker, MIR | ownership tests | pending |
