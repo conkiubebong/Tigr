@@ -8,7 +8,7 @@ printf 'x64 test artifacts: %s\n' "$scratch"
 
 # The existing SDK builds the two tools. Only the generated Tigr tools
 # run between source input and the new ELF.
-timeout 120 "$tigr" dev self-host-compile compiler/pipeline/pipeline_v2.tg -o "$scratch/frontend"
+timeout 120 "$tigr" dev self-host-compile compiler/main.tg -o "$scratch/frontend"
 sed -n '1,$p' compiler/native/linux_elf.tg compiler/native/linux_runtime.tg compiler/native/linux_x64.tg compiler/tests/x64_backend_driver.tg |
     "$tigr" dev self-host-compile /dev/stdin -o "$scratch/backend"
 chmod +x "$scratch/frontend" "$scratch/backend"

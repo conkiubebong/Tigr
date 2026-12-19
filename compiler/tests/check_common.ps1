@@ -71,7 +71,7 @@ function Get-ModulePaths([hashtable]$paths) {
     # ONO-0488: tigr-sha256 and tigr-checksums hold modules (sha256, crc32/adler32) that some
     # library-corpus programs import alongside hexcodec/byteints/strbytes (already covered by
     # tigr-bytesutil); kept here too so every --path/TIGR_PATH list this test tooling builds agrees.
-    return @((Join-Path $paths.SelfHosting "pipeline"), (Join-Path $paths.SelfHosting "native"), (Join-Path $paths.SelfHosting "interp"), (Join-Path $paths.SelfHosting "wasm"),
+    return @((Join-Path $paths.SelfHosting "pipeline"), (Join-Path $paths.SelfHosting "native"), (Join-Path $paths.SelfHosting "interp"), (Join-Path $paths.SelfHosting "wasm"), (Join-Path $paths.Repo "cli"),
              (Join-Path $paths.NewRepos "tigr-pe"), (Join-Path $paths.NewRepos "tigr-bytesutil"),
              (Join-Path $paths.NewRepos "tigr-sha256"), (Join-Path $paths.NewRepos "tigr-checksums"))
 }
@@ -120,10 +120,11 @@ function Invoke-Proc {
 function Get-CompilerSources([hashtable]$paths) {
     # Folder-relative list used to copy the compiler's sources elsewhere: (source dir, relative dir) pairs.
     return @(
-        @{ From = $paths.SelfHosting; To = "compiler"; Files = @("tigrc.tg") },
+        @{ From = $paths.SelfHosting; To = "compiler"; Files = @("main.tg") },
         @{ From = (Join-Path $paths.SelfHosting "pipeline"); To = "compiler\pipeline"; Files = $null },
         @{ From = (Join-Path $paths.SelfHosting "native"); To = "compiler\native"; Files = $null },
         @{ From = (Join-Path $paths.SelfHosting "interp"); To = "compiler\interp"; Files = $null },
+        @{ From = (Join-Path $paths.Repo "cli"); To = "cli"; Files = $null },
         @{ From = (Join-Path $paths.NewRepos "tigr-pe"); To = "new-repos\tigr-pe"; Files = $null },
         @{ From = (Join-Path $paths.NewRepos "tigr-bytesutil"); To = "new-repos\tigr-bytesutil"; Files = $null }
     )
@@ -143,7 +144,7 @@ function Copy-CompilerSources([hashtable]$paths, [string]$dest, [string[]]$progr
     foreach ($n in $programs) { Copy-Item -LiteralPath (Join-Path $paths.Tests "$n.tg") -Destination $tests -Force }
     $sh = Join-Path $dest "compiler"
     $nr = Join-Path $dest "new-repos"
-    return @{ Tests = $tests; SelfHosting = $sh; NewRepos = $nr; Source = (Join-Path $sh "tigrc.tg") }
+    return @{ Tests = $tests; SelfHosting = $sh; NewRepos = $nr; Source = (Join-Path $sh "main.tg") }
 }
 
 # ---- ONO-0443: a bounded pool for the per-program layers (check_native_win, check_interp, check_ssa, check_memrun) ----

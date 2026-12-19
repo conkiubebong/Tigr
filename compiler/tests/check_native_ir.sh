@@ -8,7 +8,7 @@ tigr=${1:?usage: bash compiler/tests/check_native_ir.sh /path/to/tigr}
 scratch=$(mktemp -d)
 printf 'Bootstrap artifacts: %s\n' "$scratch"
 
-timeout 120 "$tigr" dev self-host-compile compiler/pipeline/pipeline_v2.tg -o "$scratch/stage1"
+timeout 120 "$tigr" dev self-host-compile compiler/main.tg -o "$scratch/stage1"
 chmod +x "$scratch/stage1"
 compiler="$scratch/stage1"
 
@@ -53,7 +53,7 @@ jq -e --argjson lines "$line_count" '
 printf 'large IR: %s instructions\n' "$((line_count * 3))"
 
 if [[ ${TIGR_CHECK_SECOND_GENERATION:-0} == 1 ]]; then
-    compiler_source=$(<compiler/pipeline/pipeline_v2.tg)
+    compiler_source=$(<compiler/main.tg)
     (ulimit -v 524288; timeout 35 "$compiler" "$compiler_source") > "$scratch/self.json"
     jq -e 'select(.error == null) | .cranelift_ir' "$scratch/self.json" > "$scratch/self.ir"
     "$tigr" dev self-host-compile --ir "$scratch/self.ir" -o "$scratch/stage2"

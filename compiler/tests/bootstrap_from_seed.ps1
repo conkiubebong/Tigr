@@ -31,7 +31,7 @@ if ($Tigr -eq "") { $Tigr = Find-Oracle $paths }
 $seedHash = Get-Sha256 $Seed
 $work = Join-Path $paths.Repo (".scratch\bootstrap\" + $seedHash.Substring(0, 12))
 New-Item -ItemType Directory -Force $work | Out-Null
-$source = Join-Path $paths.SelfHosting "tigrc.tg"
+$source = Join-Path $paths.SelfHosting "main.tg"
 $pathArgs = @()
 foreach ($m in (Get-ModulePaths $paths)) { $pathArgs += @("--path", (Quote-Arg $m)) }
 

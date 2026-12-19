@@ -94,7 +94,9 @@ $frozenCommit = "aa6d0f6"
 # The front end: the frozen copy (byte-exact from git) unless -FrontEnd names another one.
 if ($FrontEnd -eq "") {
     # --- ONO-0442: the working-tree front end by default ---
-    $FrontEnd = Join-Path $selfHosting "pipeline\pipeline_v2.tg"
+    # The ownership driver concatenates a front-end without its entrypoint call;
+    # use the canonical pipeline implementation, not compiler/main.tg.
+    $FrontEnd = Join-Path $selfHosting "pipeline\pipeline.tg"
 } elseif ($FrontEnd -eq "frozen") {
     $FrontEnd = Join-Path $scratch "pipeline_v2_$frozenCommit.tg"
     if (-not (Test-Path $FrontEnd) -or (Get-Item $FrontEnd).Length -eq 0) {
@@ -131,6 +133,10 @@ if ($SelfCheck) {
     # import lines from ownership.tg; otherwise the import removal also removes the
     # definition of own_diff_lines and the checker cannot build itself.
     $dataflowText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\own_dataflow.tg"))
+    # pipeline.tg now owns the shared str_list_contains helper.  Keep the
+    # standalone own_dataflow module self-contained, but remove its duplicate
+    # definition when constructing the concatenated self-checker program.
+    $dataflowText = $dataflowText -replace '(?ms)^def str_list_contains\(.*?\r?\n\r?\ndef candidate_locals', 'def candidate_locals'
     $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership.tg")) -replace '(?m)^from [^\r\n]*', ''
     $selfChecker = Join-Path $scratch "own_test_self_checker.tg"
     [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $dataflowText + "`n" + $checkerText, $utf8)
