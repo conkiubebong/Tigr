@@ -5151,6 +5151,11 @@ def mi_call_reentrant(m: Machine, fi: int, args: list[int]) -> int:
 # field, set once in `interp_run_mir_mem` before `mi_loop` starts, so no interpreted
 # program's own C call can reach a callback before there is a Machine to dispatch
 # it against.
+# Active interpreter sessions, from outermost to innermost.  Callback thunks
+# cannot carry a Machine through the C ABI, so they resolve the top session
+# here.  Keeping a stack (rather than retaining every completed run) preserves
+# callback/re-entry semantics while allowing each completed session to be
+# released immediately.
 g_run_machine: list[Machine] = []
 
 def interp_cb_dispatch(slot: int, a0: int, a1: int, a2: int, a3: int, a4: int, a5: int, a6: int, a7: int) -> int:
@@ -5162,7 +5167,10 @@ def interp_cb_dispatch(slot: int, a0: int, a1: int, a2: int, a3: int, a4: int, a
     masking the low bits and then sign-extending is the same step on either side
     of the C boundary (MIR.md's own widths table makes no distinction) - runs the
     interpreted function, and truncates its result to the declared RET width."""
-    m: Machine = g_run_machine[0]
+    if len(g_run_machine) == 0:
+        eprint("daomai run: callback invoked without an active interpreter session")
+        return 0
+    m: Machine = g_run_machine[len(g_run_machine) - 1]
     fi: int = m.cb_slot_fn[slot]
     di: int = interp_ffi_find_int(m.cb_decl_fn, fi)
     argw: list[int] = m.cb_decl_argw[di]
@@ -5254,24 +5262,13 @@ def interp_run_mir(instrs: list[str], argv: list[str]) -> int:
     """Run a MIR program. Returns the exit status (a trap or sys.exit ends the process itself)."""
     return interp_run_mir_mem(instrs, argv, False, False)
 
-def interp_run_mir_mem(instrs: list[str], argv: list[str], mem_stats: bool, mem_debug: bool) -> int:
-    """ONO-0495 (step M3 of MEMORY.md): as `interp_run_mir`, with `--mem-stats` /
-    `--mem-debug` (MEMORY.md section 7). On a normal return, and when `mem_stats` is
-    set, prints the one `mem: alloc=.. free=.. live=.. retain=.. release=..
-    destroy=..` line to stderr that `tests/win_mem_test_*.mir` under
-    `check_mem.ps1`'s native pipeline also prints, for the same programs run here
-    through the interpreter instead (MEMORY.md's step M3 acceptance test). A trap
-    (a `--mem-debug` poison hit) still ends the process with no report. ONO-0506
-    (M7): `sys.exit` (explicit, or `exc_die`'s path for an assert/trap at status 70
-    or an uncaught exception at status 1) ends the process directly too, from inside
-    `op_sys_exit`, which prints the same line itself for every status except 70
-    (mirroring native/win_memstats.tg's `win_mem_at_sys_exit`); this reverses the
-    plain "no report" rule ADR-0021 decision 5 gave `sys.exit` before M7 added the
-    exit walk that makes the report meaningful there."""
-    # Keep the callback root as the owner; use a borrowed view for the rest of
-    # this run so the machine is not moved into the root and then used again.
-    g_run_machine.append(Machine())  # interp-ffi item 4: reachable from interp_cb_thunk0..15
-    m: Machine = g_run_machine[0]
+def interp_run_mir_session(m: Machine, instrs: list[str], argv: list[str], mem_stats: bool, mem_debug: bool) -> int:
+    """Execute one already-rooted interpreter session.
+
+    The caller owns the active-session stack entry and keeps it reachable for
+    callback thunks.  Keeping this body in a helper makes the borrow end before
+    the caller pops the session root.
+    """
     m.mem_debug = mem_debug
     m.mem_stats = mem_stats  # ONO-0506 (M7): op_sys_exit's own report needs to see this
     # entry 0 of every arena is the null entry ("" for strings)
@@ -5308,6 +5305,30 @@ def interp_run_mir_mem(instrs: list[str], argv: list[str], mem_stats: bool, mem_
     if mem_stats:
         interp_mem_report(m)
     return 0
+
+def interp_run_mir_mem(instrs: list[str], argv: list[str], mem_stats: bool, mem_debug: bool) -> int:
+    """ONO-0495 (step M3 of MEMORY.md): as `interp_run_mir`, with `--mem-stats` /
+    `--mem-debug` (MEMORY.md section 7). On a normal return, and when `mem_stats` is
+    set, prints the one `mem: alloc=.. free=.. live=.. retain=.. release=..
+    destroy=..` line to stderr that `tests/win_mem_test_*.mir` under
+    `check_mem.ps1`'s native pipeline also prints, for the same programs run here
+    through the interpreter instead (MEMORY.md's step M3 acceptance test). A trap
+    (a `--mem-debug` poison hit) still ends the process with no report. ONO-0506
+    (M7): `sys.exit` (explicit, or `exc_die`'s path for an assert/trap at status 70
+    or an uncaught exception at status 1) ends the process directly too, from inside
+    `op_sys_exit`, which prints the same line itself for every status except 70
+    (mirroring native/win_memstats.tg's `win_mem_at_sys_exit`); this reverses the
+    plain "no report" rule ADR-0021 decision 5 gave `sys.exit` before M7 added the
+    exit walk that makes the report meaningful there."""
+    # Keep the active session reachable by callback thunks only while this run
+    # is executing.  The old implementation appended to this list and always
+    # read entry 0, retaining every completed Machine for the lifetime of the
+    # process.  A stack is required for C callback re-entry, but each completed
+    # session must be popped before returning to its caller.
+    g_run_machine.append(Machine())  # interp-ffi item 4: reachable from interp_cb_thunk0..15
+    status: int = interp_run_mir_session(g_run_machine[len(g_run_machine) - 1], instrs, argv, mem_stats, mem_debug)
+    g_run_machine.pop()
+    return status
 
 def interp_usage() -> None:
     print("usage: daomai run [--path <dir>]... <input.tg> [arguments]")
