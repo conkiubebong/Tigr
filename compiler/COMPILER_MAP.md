@@ -108,6 +108,8 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/mir_interp.tg` | string interning and caches | `interp/string_interner.tg`, `interp/interpreter_cache.tg` | pending |
 | `interp/mir_interp.tg` | FFI libraries, callbacks and remaining interpreter execution | `interp/ffi_library_cache.tg`, `interp/ffi_callbacks.tg`, `interp/ffi_buffers.tg` | pending split |
 | `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
+| `interp/mir_interp.tg` | active session stack in `interp_run_mir_mem` and `interp_cb_dispatch`; Windows repeated-run probe `check_interp_multi_run.ps1` | `interp/machine_state.tg`, `interp/ffi_callbacks.tg` | pending split |
+| `interp/mir_interp.tg` | temporary DLL and symbol names freed after lookup by `interp_ffi_load_library` and `interp_ffi_get_proc`; Windows kernel32, callback and FFI module tests | `interp/ffi_library_cache.tg` | pending split |
 | `interp/mir_interp.tg` | opcode dispatch and unwind | `interp/opcode_dispatch.tg`, `interp/exception_unwind.tg` | pending |
 | `interp/mir_interp.tg` | compatibility entry point | `interp/mir_interp.tg` | facade |
 
