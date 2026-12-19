@@ -18,7 +18,7 @@ The tool needs Git, and NSIS for the installer. `--rev` selects the revision (de
 | Module | Work |
 | --- | --- |
 | [build_release.tg](build_release.tg) | Exports the revision, self-builds it, builds the six compilers, assembles the packages, the installer, the source archives and `SHA256SUMS`. |
-| [release_stage.tg](release_stage.tg) | Generates the guarded compiler entry of each target. Release executables are named `daomai.exe` on Windows and `daomai` elsewhere; developer builds keep the main entry in `cli`. |
+| [release_stage.tg](release_stage.tg) | Generates the guarded `main.tg` compiler entry of each target. Release executables are named `daomai.exe` on Windows and `daomai` elsewhere; source builds use `compiler/main.tg` and the user-facing `cli/daomai.tg` wrapper remains compatible. |
 | [release_icon.tg](release_icon.tg) | Attaches `compiler.ico` to the Windows compiler. |
 | [release_xz.tg](release_xz.tg) | Writes the `.tar.xz` source archive. Its output is about a tenth larger than `xz -9`. |
 | [release_host.tg](release_host.tg) | The Windows file and process calls. |
