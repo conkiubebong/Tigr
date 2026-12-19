@@ -129,7 +129,8 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/ffi_buffers.tg`, `interp/mir_interp.tg` | per-call ownership of transient FFI argument buffers; Windows callback re-entry and trap fixtures | `interp/ffi_buffers.tg` | moved |
 | `interp/mir_interp.tg` | active session stack in `interp_run_mir_mem` and `interp_cb_dispatch`; Windows repeated-run probe `check_interp_multi_run.ps1` | `interp/machine_state.tg`, `interp/ffi_callbacks.tg` | pending split |
 | `interp/mir_interp.tg` | DLL lookup and per-session loader references | `interp/ffi_library_cache.tg` (`interp_ffi_load_library`, `interp_ffi_get_proc`, session release); Windows private DLL and Linux empty-cache fixtures | moved |
-| `interp/mir_interp.tg` | opcode dispatch and unwind | `interp/opcode_dispatch.tg`, `interp/exception_unwind.tg` | pending |
+| `interp/mir_interp.tg` | opcode dispatch | `interp/opcode_dispatch.tg` | pending |
+| `interp/mir_interp.tg` | exception landing-pad transfers and discarded FFI operand release | `interp/exception_unwind.tg`; Windows exception/memory and Linux smoke passed | moved |
 | `interp/mir_interp.tg` | compatibility entry point | `interp/mir_interp.tg` | facade |
 
 ## Native backend and DaomaiUI build integration
