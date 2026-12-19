@@ -66,17 +66,27 @@ $repo = Split-Path $selfHosting -Parent
 $control = Split-Path (Split-Path $repo -Parent) -Parent
 if ($Tigr -eq "") { $Tigr = Join-Path $control ".scratch\bin-pe\tigr.exe" }
 if (-not (Test-Path $Tigr)) { Write-Host "FIXEDPOINT-FAIL tigr.exe not found: $Tigr"; exit 1 }
+$Tigr = (Resolve-Path $Tigr).Path
 $newRepos = Join-Path $control ".scratch\new-repos"
+$peRepo = Join-Path $newRepos "tigr-pe"
+$bytesRepo = Join-Path $newRepos "tigr-bytesutil"
+$shaRepo = Join-Path $newRepos "tigr-sha256"
+$checksumsRepo = Join-Path $newRepos "tigr-checksums"
+if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "vendor\tigr_pe" }
+if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "vendor\tigr_bytesutil" }
+if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "vendor\tigr_sha256" }
+if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "vendor\tigr_checksums" }
 $work = Join-Path $repo ".scratch\linux-native\fixedpoint"
 New-Item -ItemType Directory -Force $work | Out-Null
 if (Test-Path "C:\tigr-target\tmp") { $env:TMP = "C:\tigr-target\tmp"; $env:TEMP = "C:\tigr-target\tmp" }
 elseif (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }
 
-$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
+$cliRepo = Join-Path $repo "cli"
+$modulePaths = @($selfHosting, $cliRepo, (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
 $source = Join-Path $selfHosting "tigrc.tg"
 
-function Quote-Arg([string]$s) { return '"' + $s + '"' }
+function Quote-Arg([string]$s) { return $s }
 
 # --------------------------------------------------------------------- WSL2 detection
 #
@@ -136,14 +146,23 @@ function Invoke-WslElf([string]$winElfPath, [string[]]$progArgs, [switch]$Tigrc)
 Write-Host "stage 1: tigr run tigrc.tg -- tigrc.tg --target=linux -o tigrc1.elf (the interpreter; real self-compile attempt) ..."
 $exe1 = Join-Path $work "tigrc1.elf"
 if (Test-Path $exe1) { Remove-Item $exe1 -Force }
-$stage1Args = @("run", (Quote-Arg $source), "--", (Quote-Arg $source), "-o", (Quote-Arg $exe1), "--target=linux")
+$stage1Args = @("run")
+foreach ($p in $modulePaths) { $stage1Args += @("--path", (Quote-Arg $p)) }
+$stage1Args += @((Quote-Arg $source), "--", (Quote-Arg $source), "-o", (Quote-Arg $exe1), "--target=linux")
 foreach ($p in $modulePaths) { $stage1Args += @("--path", (Quote-Arg $p)) }
 $sw = [Diagnostics.Stopwatch]::StartNew()
-$p1 = Start-Process -FilePath $Tigr -ArgumentList $stage1Args -WorkingDirectory $work -NoNewWindow -Wait -PassThru -RedirectStandardOutput (Join-Path $work "stage1.out") -RedirectStandardError (Join-Path $work "stage1.err")
+$oldLocation = Get-Location
+try {
+    Set-Location $work
+    & $Tigr @stage1Args > (Join-Path $work "stage1.out") 2> (Join-Path $work "stage1.err")
+    $stage1Code = $LASTEXITCODE
+} finally {
+    Set-Location $oldLocation
+}
 $stage1Seconds = $sw.Elapsed.TotalSeconds
 $stage1Text = ([IO.File]::ReadAllText((Join-Path $work "stage1.out")) + [IO.File]::ReadAllText((Join-Path $work "stage1.err"))).Trim()
-$stage1Ok = ($p1.ExitCode -eq 0 -and (Test-Path $exe1))
-Write-Host ("stage 1: exit={0} in {1:N1} s" -f $p1.ExitCode, $stage1Seconds)
+$stage1Ok = ($stage1Code -eq 0 -and (Test-Path $exe1))
+Write-Host ("stage 1: exit={0} in {1:N1} s" -f $stage1Code, $stage1Seconds)
 if (-not $stage1Ok) {
     Write-Host ("stage 1 did not produce tigrc1.elf: " + ($stage1Text -replace "`r?`n", " | "))
 }
@@ -395,9 +414,19 @@ eprint("line")
         # Compile: linux_codegen_driver.tg (LINUXSSA-06's own verification tool), through the
         # interpreter (tigr run), producing a real Linux ELF64.
         $compOut = Join-Path $corpusDir "$name.comp.out"
-        $pc = Start-Process -FilePath $Tigr -ArgumentList @("run", (Quote-Arg $driver), "--", (Quote-Arg $srcFile), (Quote-Arg $elfFile)) -WorkingDirectory $corpusDir -NoNewWindow -Wait -PassThru -RedirectStandardOutput $compOut -RedirectStandardError "$compOut.err"
+        $compArgs = @("run")
+        foreach ($p in $modulePaths) { $compArgs += @("--path", (Quote-Arg $p)) }
+        $compArgs += @((Quote-Arg $driver), "--", (Quote-Arg $srcFile), (Quote-Arg $elfFile))
+        $oldCorpusLocation = Get-Location
+        try {
+            Set-Location $corpusDir
+            & $Tigr @compArgs > $compOut 2> "$compOut.err"
+            $compCode = $LASTEXITCODE
+        } finally {
+            Set-Location $oldCorpusLocation
+        }
         $compText = ([IO.File]::ReadAllText($compOut) + [IO.File]::ReadAllText("$compOut.err")).Trim()
-        if ($pc.ExitCode -ne 0 -or -not (Test-Path $elfFile) -or $compText -notmatch "^linux-codegen: OK ") {
+        if ($compCode -ne 0 -or -not (Test-Path $elfFile) -or $compText -notmatch "^linux-codegen: OK ") {
             $verdicts += "FAIL $name  compile: $compText"
             $corpusOk = $false
             continue

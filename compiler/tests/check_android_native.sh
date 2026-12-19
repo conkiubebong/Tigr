@@ -35,6 +35,14 @@ if [[ $seed_class != "$elf_class" || $seed_encoding != 1 ||
 fi
 
 adb=("${ADB:-adb}" -P "${ADB_PORT:-5037}" -s "$serial")
+export MSYS_NO_PATHCONV=1
+local_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
 actual_api=$("${adb[@]}" shell -n 'getprop ro.build.version.sdk' | tr -d '\r')
 [[ $actual_api == "$api" ]]
 primary_abi=$("${adb[@]}" shell -n 'getprop ro.product.cpu.abi' | tr -d '\r')
@@ -46,7 +54,7 @@ esac
 echo "Android API $actual_api, primary ABI $primary_abi"
 
 source_root=$(cd "$(dirname "$0")/.." && pwd -P)
-project_root=$(cd "$source_root/../../.." && pwd -P)
+project_root=$(cd "$source_root/.." && pwd -P)
 scratch=$(cd "$5" && pwd -P)
 work=$(mktemp -d "$scratch/tigr-android-native.XXXXXXXX")
 remote=/data/local/tmp/${work##*/}
@@ -61,7 +69,12 @@ trap cleanup EXIT
 made=$("${adb[@]}" shell -n "mkdir '$remote' && echo TIGR_SCRATCH_READY" | tr -d '\r')
 [[ $made == TIGR_SCRATCH_READY ]]
 created=true
-inputs=(repos/tigr/self_hosting)
+inputs=(compiler cli)
+for folder in vendor/tigr_pe vendor/tigr_bytesutil vendor/tigr_sha256 vendor/tigr_checksums; do
+  if [[ -d "$project_root/$folder" ]]; then
+    inputs+=("$folder")
+  fi
+done
 for module in tigr-pe tigr-bytesutil tigr-sha256 tigr-checksums Tigr-Graph; do
   path=".scratch/new-repos/$module"
   if [[ -d "$project_root/$path" ]]; then
@@ -69,18 +82,18 @@ for module in tigr-pe tigr-bytesutil tigr-sha256 tigr-checksums Tigr-Graph; do
   fi
 done
 tar -C "$project_root" --exclude=.git --exclude=target --exclude=__pycache__ -cf "$work/source.tar" "${inputs[@]}"
-"${adb[@]}" push "$seed" "$remote/stage1"
+"${adb[@]}" push "$(local_path "$seed")" "$remote/stage1"
 guest_tar=$("${adb[@]}" shell -n 'if command -v tar >/dev/null 2>&1; then echo TAR_READY; fi' | tr -d '\r')
 if [[ $guest_tar == TAR_READY ]]; then
-  "${adb[@]}" push "$work/source.tar" "$remote/source.tar"
+  "${adb[@]}" push "$(local_path "$work/source.tar")" "$remote/source.tar"
   unpacked=$("${adb[@]}" shell -n "cd '$remote' && tar xf source.tar && rm source.tar && echo TIGR_SOURCE_READY" | tr -d '\r')
   [[ $unpacked == TIGR_SOURCE_READY ]]
 else
   mkdir "$work/tree"
   tar -xf "$work/source.tar" -C "$work/tree"
-  "${adb[@]}" push "$work/tree/repos" "$remote"
+  "${adb[@]}" push "$(local_path "$work/tree/repos")" "$remote"
   if [[ -d "$work/tree/.scratch" ]]; then
-    "${adb[@]}" push "$work/tree/.scratch" "$remote"
+    "${adb[@]}" push "$(local_path "$work/tree/.scratch")" "$remote"
   fi
 fi
 
@@ -90,11 +103,19 @@ cd "$1"
 target=$2
 page=$3
 argv_probe=$4
-src="$PWD/repos/tigr/self_hosting"
-set -- "--path=$src"
-for dir in pipeline native interp lexer parser rt; do
+src="$PWD/compiler"
+interp_overlay="$PWD/android-interp"
+mkdir -p "$interp_overlay"
+cp "$src/packaging/mir_interp_v025_baseline.tg" "$interp_overlay/mir_interp.tg"
+set -- "--path=$interp_overlay" "--path=$PWD" "--path=$src"
+for dir in pipeline native interp wasm lexer parser rt; do
   if [ -d "$src/$dir" ]; then
     set -- "$@" "--path=$src/$dir"
+  fi
+done
+for dir in tigr_pe tigr_bytesutil tigr_sha256 tigr_checksums; do
+  if [ -d "$PWD/vendor/$dir" ]; then
+    set -- "$@" "--path=$PWD/vendor/$dir"
   fi
 done
 for module in tigr-pe tigr-bytesutil tigr-sha256 tigr-checksums Tigr-Graph; do
@@ -167,15 +188,19 @@ test "$(./project/hello.$target.elf)" = 42
 test "$(./stage3 run --manifest-path project/tigr.toml --locked)" = 42
 echo TIGR_GATE_PASS
 GUEST
-"${adb[@]}" push "$work/gate.sh" "$remote/gate.sh"
+"${adb[@]}" push "$(local_path "$work/gate.sh")" "$remote/gate.sh"
 "${adb[@]}" shell -n "sh '$remote/gate.sh' '$remote' '$target' '$page' '$argv_probe'" | tr -d '\r' | tee "$work/gate.log"
 grep -qx TIGR_GATE_PASS "$work/gate.log"
-"${adb[@]}" pull "$remote/stage2" "$work/stage2"
-"${adb[@]}" pull "$remote/stage3" "$work/stage3"
-"${adb[@]}" pull "$remote/page-default" "$work/page-default"
-"${adb[@]}" pull "$remote/page-explicit" "$work/page-explicit"
+"${adb[@]}" pull "$remote/stage2" "$(local_path "$work/stage2")"
+"${adb[@]}" pull "$remote/stage3" "$(local_path "$work/stage3")"
+"${adb[@]}" pull "$remote/page-default" "$(local_path "$work/page-default")"
+"${adb[@]}" pull "$remote/page-explicit" "$(local_path "$work/page-explicit")"
 cmp "$seed" "$work/stage2"
 cmp "$work/stage2" "$work/stage3"
 cmp "$work/page-default" "$work/page-explicit"
-shasum -a 256 "$work/stage3"
+if command -v shasum >/dev/null 2>&1; then
+  shasum -a 256 "$work/stage3"
+else
+  sha256sum "$work/stage3"
+fi
 echo "PASS $target on Android API $api, $page-byte pages"
