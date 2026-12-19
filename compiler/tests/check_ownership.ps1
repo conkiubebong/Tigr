@@ -126,9 +126,14 @@ if ($SelfCheck) {
     [IO.File]::WriteAllText($selfFront, "# expect: accept`n" + $frontText, $utf8)
     $cut = $frontText.LastIndexOf("`nmain()")
     if ($cut -lt 0) { $cut = $frontText.Length }
+    # own_dataflow is a standalone dependency of ownership.tg.  The self-check is
+    # concatenated into one program, so include it explicitly before stripping the
+    # import lines from ownership.tg; otherwise the import removal also removes the
+    # definition of own_diff_lines and the checker cannot build itself.
+    $dataflowText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\own_dataflow.tg"))
     $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership.tg")) -replace '(?m)^from [^\r\n]*', ''
     $selfChecker = Join-Path $scratch "own_test_self_checker.tg"
-    [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $checkerText, $utf8)
+    [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $dataflowText + "`n" + $checkerText, $utf8)
     $tests += @((Get-Item $selfFront), (Get-Item $selfChecker))
 }
 
