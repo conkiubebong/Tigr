@@ -213,8 +213,9 @@ $newRepos = Join-Path $control ".scratch\new-repos"
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
 # program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
+$compilerRoots = @($selfHosting, (Join-Path $repo "cli"), (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), (Join-Path $repo "vendor\tigr_pe"), (Join-Path $repo "vendor\tigr_bytesutil"), (Join-Path $repo "vendor\tigr_sha256"), (Join-Path $repo "vendor\tigr_checksums"))
 $libPaths = @((Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"), $selfHosting)
-$ownershipModuleRoots = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli"), (Join-Path $selfHosting "wasm")) + $libPaths
+$ownershipModuleRoots = @($compilerRoots + $libPaths | Select-Object -Unique)
 # The ownership driver starts a second `tigr run` for the concatenated checker
 # program. Pass the same module roots to that child; inheriting only the parent
 # process' working directory is not enough for `from pipeline` / `from ownership`.
@@ -418,7 +419,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     # (findings do not turn into hard errors anywhere outside --strict's own 0-error
     # promise) and exit 0.
     $selfArgs = @("--strict", "--explain-shared")
-    foreach ($d in @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), (Join-Path $repo "vendor\tigr_pe"), (Join-Path $repo "vendor\tigr_sha256"), (Join-Path $repo "vendor\tigr_bytesutil"))) { $selfArgs += @("--path", $d) }
+    foreach ($d in $compilerRoots) { $selfArgs += @("--path", $d) }
     # The compiler self-check must not load external test dependencies from
     # $libPaths; those are inputs for ownership fixtures, not compiler sources.
     $selfArgs += @((Join-Path $selfHosting "main.tg"))
