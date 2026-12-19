@@ -120,7 +120,8 @@ facade until its target files, importer list and focused tests are verified.
 | --- | --- | --- | --- |
 | `interp/mir_interp.tg` | machine and interpreter session state | `interp/machine_state.tg` (`Machine`); Windows repeated-session and FFI tests | moved |
 | `interp/mir_interp.tg` | compile/run coordination | `interp/compile_session.tg` | pending |
-| `interp/mir_interp.tg` | typed arenas and reset boundaries | `interp/value_arenas.tg`, `interp/arena_lifetime.tg` | pending |
+| `interp/mir_interp.tg` | arena slot initialization, reuse and iterative reference release | `interp/value_arenas.tg` (`mi_arenas_init`, `mi_*_new`, `mi_arena_*`); Windows memory and Linux mixed-arena checks | moved |
+| `interp/mir_interp.tg` | session reset and retained-cache limits | `interp/arena_lifetime.tg` | pending |
 | `interp/mir_interp.tg` | string interning and caches | `interp/string_interner.tg`, `interp/interpreter_cache.tg` | pending |
 | `interp/mir_interp.tg` | callback dispatch and thunk entrypoints | `interp/ffi_callbacks.tg` | pending split |
 | `interp/mir_interp.tg` | C word call dispatch and result widths | `interp/ffi_dispatch.tg` (`interp_ffi_dispatch`, `interp_ffi_truncate`, `interp_ffi_ret_code`); Windows nested FFI fixture | moved |
