@@ -42,11 +42,14 @@ wrapper.
 | `pipeline/pipeline.tg` | type checking | `pipeline/type_checker_core.tg`, `pipeline/type_checker_calls.tg`, `pipeline/type_checker_protocols.tg` | front end | pending |
 | `pipeline/pipeline.tg` | ownership bridge | `pipeline/ownership_bridge.tg` | checker, MIR | pending |
 | `pipeline/pipeline.tg` | FFI declaration records | `pipeline/ffi_types.tg` | type model, checker, MIR | moved |
-| `pipeline/pipeline.tg` | FFI and standard-module checks | `pipeline/ffi_checker.tg`, `pipeline/stdmod_registry.tg` | checker, MIR | pending |
-| `pipeline/pipeline.tg` | MIR data and lowering | `pipeline/mir_model.tg`, `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | pending |
+| `pipeline/pipeline.tg` | FFI checks | `pipeline/ffi_checker.tg` | checker, MIR | pending |
+| `pipeline/module_loader.tg`, `pipeline/pipeline.tg` | standard-module imports and runtime calls | `pipeline/stdmod_registry.tg` | loader, checker, MIR | moved |
+| `pipeline/pipeline.tg` | lowered MIR data and text encoding | `pipeline/mir_model.tg` | compiler CLI, codegen | moved |
+| `pipeline/pipeline.tg` | MIR lowering | `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | pending |
 | `pipeline/pipeline.tg` | drops and reachability | `pipeline/mir_drop.tg`, `pipeline/mir_reachability.tg` | native, wasm | pending |
 | `pipeline/pipeline.tg` | FFI lowering | `pipeline/ffi_lowering.tg` | native, wasm | pending |
-| `pipeline/pipeline.tg` | IR and compilation orchestration | `pipeline/codegen_ir.tg`, `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
+| `pipeline/pipeline.tg` | Cranelift IR JSON emission | `pipeline/codegen_ir.tg` | pipeline source evaluation | moved |
+| `pipeline/pipeline.tg` | compilation orchestration | `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
 | `pipeline/pipeline.tg` | canonical implementation | `pipeline/pipeline.tg` | all compiler importers | verified |
 | `pipeline/pipeline_v2.tg` | compatibility re-export | `pipeline/pipeline_v2.tg` (shim) | legacy external importers | verified |
 
@@ -72,7 +75,9 @@ wrapper.
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
 | `type_checker_core.tg` | type-check entry points | ownership bridge, MIR | type/stdlib/invalid tests | pending |
 | `ownership_bridge.tg` | ownership handoff API | type checker, MIR | ownership tests | pending |
-| `mir_model.tg` | MIR model types | lowering, interpreter, backend | MIR golden tests | pending |
+| `stdmod_registry.tg` | `mod_is_builtin`, `mod_is_reserved`, `mod_from_ok`, `mod_builtin_provides`, `stdmod_pick` | `module_loader.tg`, `pipeline.tg` | `win_test_stdmods_import.tg`, Windows strict self-build | moved |
+| `mir_model.tg` | `Mir`, `mir_text_line` | lowering, pipeline, compiler driver | byte literal and FFI module fixtures, Windows strict self-build | moved |
+| `codegen_ir.tg` | `Codegen.emit` | pipeline source evaluation | Cranelift IR JSON smoke | moved |
 | `ffi_checker.tg` | FFI validation API | type checker | FFI invalid tests | pending |
 | `pipeline_v2.tg` | compatibility import/re-export shim | legacy external importers | focused import check | verified |
 
