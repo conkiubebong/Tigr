@@ -105,7 +105,12 @@ $searchPaths = $libraryPaths + @((Join-Path $selfHosting "pipeline"), (Join-Path
 $goldenNames = @(
     "win_test_x64_encode", "win_test_ffi_args", "win_test_float_math", "win_test_tigr_db_readonly",
     "win_test_tigr_db_batch_txn", "win_test_tigr_db_freelist",
-    "win_test_ffi_u8u16"
+    "win_test_ffi_u8u16", "win_test_ffi_bulk", "win_test_ffi_bulk_trap_null",
+    "win_test_ffi_bulk_trap_range", "win_test_floaterr_math", "win_test_floaterr_uncaught_exp",
+    "win_test_floaterr_uncaught_log", "win_test_mem_atomic_add", "win_test_mem_atomic_cas",
+    "win_test_mem_map_protect", "win_test_mem_protect_fault", "win_test_mem_rgba8_luma",
+    "win_test_mem_thread_create", "win_test_mem_thread_many", "win_test_tigr_db_write",
+    "win_test_strbuild_shadowed_str"
 )
 # --- end ONO-0460 ---
 
