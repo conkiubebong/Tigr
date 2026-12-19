@@ -78,11 +78,14 @@ if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "vendor\tigr_sha256"
 if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "vendor\tigr_checksums" }
 $work = Join-Path $repo ".scratch\linux-native\fixedpoint"
 New-Item -ItemType Directory -Force $work | Out-Null
+$interpOverlay = Join-Path $work "interp-overlay"
+New-Item -ItemType Directory -Force $interpOverlay | Out-Null
+Copy-Item -LiteralPath (Join-Path $repo "compiler\packaging\mir_interp_v025_baseline.tg") -Destination (Join-Path $interpOverlay "mir_interp.tg") -Force
 if (Test-Path "C:\tigr-target\tmp") { $env:TMP = "C:\tigr-target\tmp"; $env:TEMP = "C:\tigr-target\tmp" }
 elseif (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }
 
 $cliRepo = Join-Path $repo "cli"
-$modulePaths = @($selfHosting, $cliRepo, (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
+$modulePaths = @($interpOverlay, $selfHosting, $cliRepo, (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
 $source = Join-Path $selfHosting "tigrc.tg"
 
@@ -127,8 +130,11 @@ function Invoke-WslElf([string]$winElfPath, [string[]]$progArgs, [switch]$Tigrc)
     Copy-Item $winElfPath $asciiPath -Force
     $wslPath = ToWslPath $asciiPath
     & wsl.exe -d $wslDistro -- chmod +x $wslPath
-    $outFile = "$asciiPath.out"
-    if (Test-Path $outFile) { Remove-Item $outFile -Force }
+    $stdoutFile = "$asciiPath.stdout"
+    $stderrFile = "$asciiPath.stderr"
+    foreach ($capture in @($stdoutFile, $stderrFile)) {
+        if (Test-Path $capture) { Remove-Item $capture -Force }
+    }
     if ($Tigrc) {
         # Linux native sys.argv omits argv[0], but the compiler CLI expects it.
         $progArgs = @($wslPath) + $progArgs
@@ -137,9 +143,23 @@ function Invoke-WslElf([string]$winElfPath, [string[]]$progArgs, [switch]$Tigrc)
     if (-not $Tigrc) {
         $wslArgs += @('--cd', (ToWslPath $asciiDir))
     }
-    $stdout = & wsl.exe @wslArgs -- $wslPath @progArgs 2>&1
-    $code = $LASTEXITCODE
-    return @{ Code = $code; Text = ($stdout -join "`n") }
+    $oldErrorAction = $ErrorActionPreference
+    try {
+        # WSL forwards a guest program's stderr as a native PowerShell error
+        # stream even when it is redirected. It is valid program output here,
+        # so do not let the harness' Stop policy abort the corpus loop.
+        $ErrorActionPreference = 'Continue'
+        & wsl.exe @wslArgs -- $wslPath @progArgs > $stdoutFile 2> $stderrFile
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $oldErrorAction
+    }
+    # Keep the same comparison order as the interpreter reference: stdout
+    # followed by stderr. Capturing streams separately avoids PowerShell
+    # converting WSL stderr into RemoteException text.
+    $stdout = if (Test-Path $stdoutFile) { [IO.File]::ReadAllText($stdoutFile) } else { "" }
+    $stderr = if (Test-Path $stderrFile) { [IO.File]::ReadAllText($stderrFile) } else { "" }
+    return @{ Code = $code; Text = ($stdout + $stderr) }
 }
 
 # --------------------------------------------------------------------- stage 1: tigrc.tg -> tigrc.tg, --target=linux
