@@ -405,7 +405,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     # (findings do not turn into hard errors anywhere outside --strict's own 0-error
     # promise) and exit 0.
     $selfArgs = @("--strict", "--explain-shared")
-    foreach ($d in @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"))) { $selfArgs += @("--path", $d) }
+    foreach ($d in @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), (Join-Path $control "vendor\tigr_pe"), (Join-Path $control "vendor\tigr_sha256"))) { $selfArgs += @("--path", $d) }
     # The compiler self-check must not load external test dependencies from
     # $libPaths; those are inputs for ownership fixtures, not compiler sources.
     $selfArgs += @((Join-Path $selfHosting "tigrc.tg"))
