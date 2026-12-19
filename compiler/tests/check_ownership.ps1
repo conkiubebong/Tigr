@@ -290,8 +290,8 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     $total = 0; $ok = 0; $bad = 0
     # a. STRICT and b. CLASSES on the ownership cases.
     $jobs = @()
-    foreach ($t in $own) { $jobs += ,@($t.Name, "--strict", "--explain-shared") }
-    foreach ($t in $own) { $jobs += ,(@($t.Name, "--explain-shared", "-o", (Join-Path $cls ($t.BaseName + ".exe"))) + $pathArgs) }
+    foreach ($t in $own) { $jobs += ,(@("--strict", "--explain-shared") + $pathArgs + @($t.Name)) }
+    foreach ($t in $own) { $jobs += ,(@("--explain-shared", "-o", (Join-Path $cls ($t.BaseName + ".exe"))) + $pathArgs + @($t.Name)) }
     $res = Invoke-Many $jobs $workers
     $strictOk = 0; $classOk = 0
     for ($i = 0; $i -lt $own.Count; $i++) {
@@ -316,7 +316,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     $progs += @(Get-Item -LiteralPath (Join-Path $testsDir "linux_unix_fixture.tg"))
     if ($Only.Count -gt 0) { $progs = @() }
     # ONO-0468: with --rt-report (one `rt:` line, taken out before the comparison) for step e.
-    $jobs = @(); foreach ($p in $progs) { $jobs += ,(@($p.Name, "--explain-shared", "--rt-report") + $pathArgs) }
+    $jobs = @(); foreach ($p in $progs) { $jobs += ,(@("--explain-shared", "--rt-report") + $pathArgs + @($p.Name)) }
     $res = Invoke-Many $jobs $workers
     $progOk = 0; $sharedTotal = 0; $uniqueTotal = 0; $withShared = 0
     $rtFiles = @{}; $rtManual = @{}; $rtFindings = 0; $rtLines = 0
@@ -404,9 +404,9 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     # regression. The real invariant check_ownership.ps1 kept is still exact: no error
     # (findings do not turn into hard errors anywhere outside --strict's own 0-error
     # promise) and exit 0.
-    $selfArgs = @((Join-Path $selfHosting "tigrc.tg"), "--strict", "--explain-shared")
+    $selfArgs = @("--strict", "--explain-shared")
     foreach ($d in @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"))) { $selfArgs += @("--path", $d) }
-    $selfArgs += $pathArgs
+    $selfArgs += $pathArgs + @((Join-Path $selfHosting "tigrc.tg"))
     $selfJobs = New-Object object[] 1
     $selfJobs[0] = $selfArgs
     $r = @(Invoke-Many $selfJobs 1)[0]
