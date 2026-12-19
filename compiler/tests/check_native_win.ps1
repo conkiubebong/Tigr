@@ -57,6 +57,8 @@ if ($Compiler -ne "") {
     $Compiler = (Resolve-Path $Compiler).Path
 }
 $newRepos = Join-Path $control ".scratch\new-repos"
+$parentScratchRepos = Join-Path (Split-Path $control -Parent) ".scratch\new-repos"
+if (-not (Test-Path $newRepos) -and (Test-Path $parentScratchRepos)) { $newRepos = $parentScratchRepos }
 $scratch = Join-Path $repo ".scratch\win-native"
 $outDir = Join-Path $scratch "out"
 New-Item -ItemType Directory -Force $outDir | Out-Null
@@ -71,13 +73,21 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 # wins over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted
 # here. Cross-rt-file imports between rt/*.tg files themselves already work via the generic "next
 # to the importing file" rule and need no entry here. ---
-$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
+$peRepo = Join-Path $newRepos "tigr-pe"
+$bytesRepo = Join-Path $newRepos "tigr-bytesutil"
+$shaRepo = Join-Path $newRepos "tigr-sha256"
+$checksumsRepo = Join-Path $newRepos "tigr-checksums"
+if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "vendor\tigr_pe" }
+if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "vendor\tigr_bytesutil" }
+if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "vendor\tigr_sha256" }
+if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "vendor\tigr_checksums" }
+$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), $selfHosting, $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
 $driverPrefix = @("run")
 foreach ($modulePath in $modulePaths) { $driverPrefix += @("--path", $modulePath) }
 # Library folders the test programs may import from (`--path` for the compilers; the
 # interpreter finds them through TIGR_PATH above).
-$libraryPaths = @((Join-Path $newRepos "tigr-bytesutil"))
+$libraryPaths = @($bytesRepo)
 # --- ONO-0460: win_test_x64_encode imports the encoder (native\win_x64.tg) itself. The folder is a
 # search folder of the programs but not part of the reference-cache key (it would invalidate every
 # cached reference at each back-end change); that program is a golden program instead (see below).
@@ -216,14 +226,16 @@ try {
         $refExe = Join-Path $ctx.OutDir "$n.ref.exe"
         Remove-Stale $refExe
         $runArgs = @()
-        $interpArgs = @("run", (Quote-Arg $src))
+        $interpArgs = @("run")
+        foreach ($modulePath in $modulePaths) { $interpArgs += @("--path", (Quote-Arg $modulePath)) }
+        $interpArgs += (Quote-Arg $src)
         $argsFile = Join-Path $ctx.Tests "win_args_$n.txt"
         $argsText = ""
         if (Test-Path $argsFile) {
             $line = [IO.File]::ReadAllText($argsFile).Trim()
             $argsText = $line
             $runArgs = @($line)
-            $interpArgs = @("run", (Quote-Arg $src), "--", $line)
+            $interpArgs += @("--", $line)
         }
 
         $ref = $null
