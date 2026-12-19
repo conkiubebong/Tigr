@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory=$true)][string]$Compiler,
     [int[]]$Counts = @(1, 10, 100, 500, 1000),
     [int]$MaxLiveDelta = 0,
-    [int]$TimeoutSeconds = 120
+    [int]$TimeoutSeconds = 120,
+    [switch]$KeepScratch
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +17,7 @@ Initialize-Tmp
 $root = Split-Path $PSScriptRoot -Parent
 $source = Join-Path $PSScriptRoot 'leak_hypothesis_probes.tg'
 $scratch = Join-Path $root '.scratch\leak-hypotheses'
+try {
 New-Item -ItemType Directory -Force $scratch | Out-Null
 
 if (-not (Test-Path -LiteralPath $Compiler)) { throw "compiler not found: $Compiler" }
@@ -60,3 +62,9 @@ $rows | ForEach-Object { Write-Output ("N={0} alloc={1} free={2} live={3} peak={
 Write-Output ("LIVE-DELTA first={0} last={1} delta={2} max={3}" -f $first.Live,$last.Live,$delta,$MaxLiveDelta)
 if ($delta -gt $MaxLiveDelta) { throw "ownership hypothesis grew with workload: live delta=$delta" }
 Write-Output 'LEAK-HYPOTHESES-BOUND-OK'
+}
+finally {
+    if (-not $KeepScratch -and (Test-Path -LiteralPath $scratch)) {
+        Remove-Item -LiteralPath $scratch -Recurse -Force
+    }
+}
