@@ -326,6 +326,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
         $rtLine = @($r.Out -split "`n" | Where-Object { $_ -match '^rt: files=' }) | Select-Object -Last 1
         if ($rtLine -match '^rt: files=\d+ functions=\d+ findings=(\d+) manual=\d+ files:(\S*) manual:(\S*)') {
             $rtLines++; $rtFindings += [int]$Matches[1]
+            if ([int]$Matches[1] -gt 0) { Write-Host "RT-PROGRAM $($p.Name) findings=$($Matches[1]) files=$($Matches[2])" }
             foreach ($f in ($Matches[2] -split ',')) { if ($f -ne '') { $rtFiles[$f] = $true } }
             foreach ($m in ($Matches[3] -split ',')) { if ($m -ne '') { $rtManual[$m] = $true } }
         }
