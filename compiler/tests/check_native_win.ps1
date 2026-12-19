@@ -103,7 +103,7 @@ $searchPaths = $libraryPaths + @((Join-Path $selfHosting "pipeline"), (Join-Path
 # one this program is actually checked against). A hand-written golden file is the tie-breaker,
 # the same pattern this script's header documents for win_test_classes.tg-style programs.
 $goldenNames = @(
-    "win_test_x64_encode", "win_test_tigr_db_readonly",
+    "win_test_x64_encode", "win_test_ffi_args", "win_test_tigr_db_readonly",
     "win_test_tigr_db_batch_txn", "win_test_tigr_db_freelist",
     "win_test_ffi_u8u16"
 )
