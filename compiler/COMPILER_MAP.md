@@ -33,7 +33,7 @@ wrapper.
 | `pipeline/pipeline.tg` | token kinds | `pipeline/token_kind.tg` | lexer, parser, ownership | verified |
 | `pipeline/pipeline.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | verified |
 | `pipeline/pipeline.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | verified |
-| `pipeline/pipeline.tg` | recursive-descent parsing | `pipeline/parser_core.tg`, `pipeline/parser_expressions.tg`, `pipeline/parser_statements.tg`, `pipeline/parser_patterns.tg` | front end | pending |
+| `pipeline/pipeline.tg` | recursive-descent parsing | `pipeline/parser_core.tg` | front end, parser contract probe | verified |
 | `pipeline/pipeline.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
 | `pipeline/pipeline.tg` | module discovery and import resolution | `pipeline/module_loader.tg` | front end | pending |
 | `pipeline/pipeline.tg` | pure module-name transforms | `pipeline/module_names.tg` | loader, diagnostics | moved |
@@ -63,7 +63,7 @@ wrapper.
 | `lexer_core.tg` | `Lexer`, `lex_errors`, `lex_strip`, pure `lex_*` scanners | `pipeline.tg`, module loader, parser facade, tests | `lexer_contract_probe.tg`, invalid-input tests, strict compiler build | verified |
 | `ast_kind.tg` | `N_*`/`PARAM_*`/`IMPORT_SUBMODULE` constants, `kind_name`, `kind_name_ext`, `coll_kind_name` | `pipeline.tg`, parser, sema, MIR | `compiler/tests/ast_contract_probe.tg` | verified |
 | `ast_model.tg` | `Node`, `Ast`, `AST_NODE_LIMIT`, `ast_limit_text`, `seqpat_star`, `star_count`, `pattern_capture_names`, `comp_targets` | `pipeline.tg`, parser, module resolution, type checker, ownership, MIR | `compiler/tests/ast_contract_probe.tg`, compiler strict build | verified |
-| `parser_core.tg` | parser entry points | type checker, MIR facade | parser/golden tests | pending |
+| `parser_core.tg` | `Parser`, `call_has_kwargs`, `str_list_contains` | `pipeline.tg`, parser tests, module loader | `parser_contract_probe.tg`, strict/self-built compiler build | verified |
 | `module_loader.tg` | module discovery/import resolution | compiler driver | import tests | pending |
 | `type_checker_core.tg` | type-check entry points | ownership bridge, MIR | type/stdlib/invalid tests | pending |
 | `ownership_bridge.tg` | ownership handoff API | type checker, MIR | ownership tests | pending |

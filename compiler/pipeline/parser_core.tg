@@ -1,0 +1,2322 @@
+"""Recursive-descent parser contract for the Tigr compiler pipeline.
+
+This module owns syntax parsing only. It consumes tokens from lexer_core and emits
+Ast node handles from ast_model; module loading and type checking remain in the
+pipeline facade.
+"""
+
+import sys
+import fs
+from pipeline_config import PIPELINE_FEATURES, pipeline_set_features, pipeline_feature_enabled
+from pipeline_config import pipeline_features_key
+from source_features import pipeline_conditional_source
+from text_utils import *
+from numeric_literals import int_literal_text
+from float_literals import float_literal_bits, math_const_bits, float_op_instr, float_cmp_code
+from token import Token
+from module_paths import path_dir, path_join, path_module_name
+from module_names import mod_bare_name, mod_first_part, mod_replace_dots, mod_rel_file
+from source_map import SourceMap
+from ast_kind import *
+from ast_model import *
+from token_kind import *
+from lexer_core import *
+
+class Parser:
+    """Recursive-descent parser with INDENT/DEDENT block parsing.
+
+    Set `tokens`, call `parse()`; the tree is left in `ast` and `parse()` returns the index
+    of its N_MODULE root. Every `parse_*` method returns a node index (-1 = no node).
+    """
+
+    tokens: list[Token]
+    pos: int
+    ast: Ast
+    # ONO-0422: the N_DECOLIST of the `def` / `class` about to be parsed (-1 = none).
+    deco: int
+    # ONO-0438: strict front end: the syntax errors (`file:line: message`), the file
+    # being parsed and the line of the last error (one mistake gives one message).
+    errors: list[str]
+    file: str
+    err_line: int
+    # ONO-0438: how many `def` bodies are around the statement being parsed.
+    fn_depth: int
+    # ONO-0438: how many expressions are open around the one being parsed.
+    nest: int
+    # ONO-0485: the type parameters in scope (`def f[T]`, `class C[T]`), and the type
+    # aliases of the file (`type X[P, Q] = ...`): name, N_TYPE node, parameters ("P,Q").
+    tp_names: list[str]
+    ta_names: list[str]
+    ta_nodes: list[int]
+    ta_params: list[str]
+    # ONO-0493: the N_DELs of the targets after the first of `del a, b` (stmt_take).
+    del_more: list[int]
+    # The located "program too large" error once the arena is full ("" before; limit_check).
+    limit_message: str
+
+    def __init__(self) -> None:
+        self.tokens = []
+        self.pos = 0
+        self.ast = Ast()
+        self.deco = -1
+        self.errors = []
+        self.limit_message = ""
+        self.file = "<input>"
+        self.err_line = -1
+        self.fn_depth = 0
+        self.nest = 0
+        self.tp_names = []
+        self.ta_names = []
+        self.ta_nodes = []
+        self.ta_params = []
+        self.del_more = []
+
+    def peek_kind(self) -> str:
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos].kind
+        return "EOF"
+
+    def peek_value(self) -> str:
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos].value
+        return ""
+
+    def advance(self) -> str:
+        """Consumes the current token and returns (a copy of) its text."""
+        v: str = ""
+        if self.pos < len(self.tokens):
+            v = self.tokens[self.pos].value
+            self.pos += 1
+        return v
+
+    def eat(self, kind: str) -> None:
+        if self.peek_kind() == kind:
+            self.pos += 1
+
+    def at(self, kind: str) -> bool:
+        return self.peek_kind() == kind
+
+    def at_kw(self, kw: str) -> bool:
+        return self.peek_kind() == "KEYWORD" and self.peek_value() == kw
+
+    def skip_newlines(self) -> None:
+        while self.at("NEWLINE"):
+            self.advance()
+
+    # --- ONO-0438: strict front end: errors, expectations, recovery ---
+    # The parser accepts nothing it does not understand: a missing `:`, `)` or name, a
+    # statement that does not end where it should, a missing block, a stray token are
+    # reported here (the messages are those of the Rust-hosted parser, E0100 - E0103)
+    # instead of being skipped.
+
+    def tok_line(self) -> int:
+        """1-based line of the current token (of the last consumed one at the end)."""
+        if self.pos < len(self.tokens) and self.tokens[self.pos].kind != "EOF":
+            return self.tokens[self.pos].line + 1
+        return self.cur_line()
+
+    def error(self, message: str) -> None:
+        if self.ast.full_line > 0:
+            # The syntax-tree arena is full: the nodes the parser got since are stand-ins,
+            # so this message may be a consequence of that; the limit is reported instead.
+            self.limit_check()
+            return
+        line: int = self.tok_line()
+        if line != self.err_line:
+            self.err_line = line
+            self.errors.append(self.file + ":" + int_to_str(line) + ": " + message)
+
+    def limit_check(self) -> None:
+        """Once the syntax-tree arena has reached AST_NODE_LIMIT (Ast.add): reports it, once,
+        at the line where it happened, and skips the rest of the input, so parsing ends
+        promptly and the compilation stops on the error (fuzz finding stress_many_fields:
+        a program too large for the compiler's memory must be a located error, not a
+        `trap: out of memory`)."""
+        if self.ast.full_line == 0:
+            return
+        if self.limit_message == "":
+            self.limit_message = self.file + ":" + int_to_str(self.ast.full_line) + ": " + ast_limit_text()
+            self.errors.append(self.limit_message)
+        self.pos = len(self.tokens)
+
+    def describe_tok(self) -> str:
+        k: str = self.peek_kind()
+        if k == "NEWLINE" or k == "DEDENT" or k == "INDENT":
+            return "end of line"
+        if k == "EOF":
+            return "end of file"
+        if k == "IDENT":
+            return "identifier `" + self.peek_value() + "`"
+        if k == "KEYWORD":
+            return "keyword `" + self.peek_value() + "`"
+        if k == "INT" or k == "FLOAT":
+            return "number `" + self.peek_value() + "`"
+        if k == "STR" or k == "BYTES" or k == "BADSTR" or k == "FSTR_BEGIN":
+            return "a string literal"
+        if self.peek_value() == "":
+            return "the end of the expression"
+        return "`" + self.peek_value() + "`"
+
+    def need(self, kind: str, what: str) -> bool:
+        """Consumes a token of `kind`; reports `expected <what>` when there is none."""
+        if self.peek_kind() == kind:
+            self.pos += 1
+            return True
+        self.error("expected `" + what + "`, found " + self.describe_tok())
+        return False
+
+    def need_name(self, what: str) -> str:
+        """The identifier here (consumed); reports `expected <what>` when there is none."""
+        if self.at("IDENT"):
+            return self.advance()
+        self.error("expected " + what + ", found " + self.describe_tok())
+        return ""
+
+    def sync_line(self) -> None:
+        """After an error: skips the rest of the logical line."""
+        while not self.at("NEWLINE") and not self.at("EOF"):
+            self.pos += 1
+
+    def strict_skip_indented(self) -> None:
+        """Skips the INDENT ... DEDENT group that starts here."""
+        depth: int = 0
+        while not self.at("EOF"):
+            if self.at("INDENT"):
+                depth += 1
+            elif self.at("DEDENT"):
+                depth -= 1
+            self.pos += 1
+            if depth <= 0:
+                return
+
+    def strict_skip_block(self) -> None:
+        """After a rejected header: skips the rest of its line and its indented block."""
+        self.sync_line()
+        if self.at("NEWLINE") and self.kind_at(1) == "INDENT":
+            self.pos += 1
+            self.strict_skip_indented()
+
+    def strict_skip_to(self, close: str) -> None:
+        """Skips to the closing bracket `close` of the list being parsed (not consumed)."""
+        depth: int = 0
+        while not self.at("EOF") and not self.at("NEWLINE"):
+            k: str = self.peek_kind()
+            if depth == 0 and k == close:
+                return
+            if k == "LPAREN" or k == "LBRACK" or k == "LBRACE":
+                depth += 1
+            elif k == "RPAREN" or k == "RBRACK" or k == "RBRACE":
+                depth -= 1
+            self.pos += 1
+        # The bracket was consumed by what went wrong before: the rest of the file is
+        # given up (the error is reported), so that no list waits for it for ever.
+        self.pos = len(self.tokens) - 1
+
+    def list_sep(self, close: str, what: str) -> None:
+        """After an item of a bracketed list: a `,` (consumed) or the closing bracket."""
+        if self.at("COMMA"):
+            self.pos += 1
+        elif not self.at(close):
+            self.error("expected `" + what + "`, found " + self.describe_tok())
+            self.strict_skip_to(close)
+
+    def list_comma(self) -> None:
+        """A `,` where an item of a list is expected (`f(,)`, `[1,, 2]`)."""
+        self.error("expected an expression, found `,`")
+        self.pos += 1
+
+    def end_simple(self) -> None:
+        """A simple statement ends here: end of line, `;`, end of block or of file."""
+        if self.at("SEMI"):
+            self.pos += 1
+            if self.at("SEMI"):
+                self.error("expected a statement, found `;`")
+                self.sync_line()
+            return
+        if self.at("NEWLINE") or self.at("EOF") or self.at("DEDENT"):
+            return
+        self.error("expected the end of the statement, found " + self.describe_tok())
+        self.sync_line()
+
+    def strict_at_compound(self) -> bool:
+        if self.at("AT"):
+            return True
+        if self.peek_kind() != "KEYWORD":
+            return self.at_match()
+        v: str = self.peek_value()
+        return v == "if" or v == "while" or v == "for" or v == "def" or v == "class" or v == "try" or v == "with" or v == "async"
+
+    def strict_header_failed(self) -> bool:
+        """True when the header whose block comes next has an error on this line: the
+        rest of the line is skipped and a missing block is not reported as well."""
+        if self.err_line < 0 or self.err_line != self.tok_line():
+            return False
+        self.sync_line()
+        return True
+
+    def strict_inline_suite(self, stmts: list[int]) -> None:
+        """`header: statement; statement` on one line: simple statements only."""
+        if self.at("EOF") or self.at("DEDENT"):
+            self.error("expected an indented block")
+            return
+        while not self.at("NEWLINE") and not self.at("EOF") and not self.at("DEDENT"):
+            if self.strict_at_compound():
+                self.error("expected a simple statement after `:`, found " + self.describe_tok() + "; compound statements must start on a new line")
+                self.strict_skip_block()
+                return
+            one: int = self.parse_stmt()
+            self.stmt_take(stmts, one)  # ONO-0493
+
+    def parse_stmt(self) -> int:
+        """One statement: parse_stmt_any between the checks of the strict front end (a
+        simple statement must end at the end of the line or at a `;`)."""
+        self.skip_newlines()
+        if self.at("EOF"):
+            return -1
+        if self.at("INDENT"):
+            self.error("unexpected indent")
+            self.strict_skip_indented()
+            return -1
+        if self.at("DEDENT"):
+            self.pos += 1
+            return -1
+        if self.at("SEMI"):
+            self.error("expected a statement, found `;`")
+            self.sync_line()
+            return -1
+        if self.at_kw("else") or self.at_kw("elif") or self.at_kw("except") or self.at_kw("finally"):
+            self.error("unexpected keyword `" + self.peek_value() + "`: no matching statement")
+            self.strict_skip_block()
+            return -1
+        compound: bool = self.strict_at_compound()
+        start: int = self.pos
+        stmt: int = self.parse_stmt_any()
+        if not compound:
+            self.end_simple()
+        if self.pos == start:
+            self.pos += 1
+        return stmt
+
+    # --- ONO-0438: modules: the import forms ---
+    #   import a.b.c [as d], e [as f]    N_IMPORT text "a.b.c" (the first module), list1 = one
+    #                                    N_PARAM per module: text "a.b.c", a = N_NAME "d" or -1
+    #   from [.]a.b import x [as y], ... N_FROM_IMPORT text "a.b" (leading dots kept), list1 =
+    #   from a import (x, y)             one N_PARAM per name: text "x", a = N_NAME "y" or -1
+    #   from a import *                  one N_PARAM with text "*"
+
+    def mod_parse_dotted(self) -> str:
+        name: str = self.need_name("a module name")
+        while name != "" and self.at("DOT"):
+            self.advance()
+            part: str = self.need_name("a name after `.`")
+            if part == "":
+                return name
+            name = name + "." + part
+        return name
+
+    def mod_parse_alias(self) -> int:
+        """`as name` when it is here: the N_NAME of the alias, else -1."""
+        if not self.at_kw("as"):
+            return -1
+        self.advance()
+        alias: str = self.need_name("a name after `as`")
+        if alias == "":
+            return -1
+        return self.mk(N_NAME, alias, -1, -1, -1)
+
+    def mod_parse_import(self) -> int:
+        self.advance()  # consume 'import'
+        line: int = self.cur_line()
+        mods: list[int] = []
+        first: str = ""
+        going: bool = True
+        while going:
+            name: str = self.mod_parse_dotted()
+            alias: int = self.mod_parse_alias()
+            if len(mods) == 0:
+                first = name
+            mods.append(self.mk(N_PARAM, name, alias, -1, -1))
+            going = self.at("COMMA")
+            if going:
+                self.advance()
+        none: list[int] = []
+        return self.ast.add_lists(N_IMPORT, first, -1, -1, -1, mods, none, line)
+
+    def mod_parse_from(self) -> int:
+        self.advance()  # consume 'from'
+        line: int = self.cur_line()
+        module: str = ""
+        while self.at("DOT"):
+            self.advance()
+            module = module + "."
+        if self.at("IDENT") or module == "":
+            module = module + self.mod_parse_dotted()
+        names: list[int] = []
+        none: list[int] = []
+        if not self.at_kw("import"):
+            self.error("expected `import`, found " + self.describe_tok())
+            return self.ast.add_lists(N_FROM_IMPORT, module, -1, -1, -1, names, none, line)
+        self.advance()
+        if self.at("STAR"):
+            self.advance()
+            names.append(self.mk(N_PARAM, "*", -1, -1, -1))
+            return self.ast.add_lists(N_FROM_IMPORT, module, -1, -1, -1, names, none, line)
+        paren: bool = self.at("LPAREN")
+        if paren:
+            self.advance()
+        going: bool = True
+        while going:
+            going = False
+            imported: str = self.need_name("a name to import")
+            if imported != "":
+                alias: int = self.mod_parse_alias()
+                names.append(self.mk(N_PARAM, imported, alias, -1, -1))
+                if self.at("COMMA"):
+                    self.advance()
+                    going = not (paren and self.at("RPAREN"))
+        if paren:
+            self.need("RPAREN", ")")
+        if module == "__future__" and len(names) == 1 and self.ast.nodes[names[0]].text == "annotations" and self.ast.nodes[names[0]].a < 0:
+            # Annotations in Tigr are already compiler metadata.
+            return self.ast.add(N_PASS, "", -1, -1, -1, line)
+        return self.ast.add_lists(N_FROM_IMPORT, module, -1, -1, -1, names, none, line)
+
+    def mod_parse_dotted_rest(self, name: str) -> str:
+        """`name` and the `.part`s that follow it (a class of a module: `m.C`)."""
+        while name != "" and self.at("DOT") and self.kind_at(1) == "IDENT":
+            self.advance()
+            name = name + "." + self.advance()
+        return name
+
+    def mod_attr_chain(self, node: int) -> int:
+        """`node` and the `.name`s after it as N_ATTR nodes (`except m.Error:`)."""
+        while self.at("DOT") and self.kind_at(1) == "IDENT":
+            self.advance()
+            attr: str = self.advance()
+            node = self.mk(N_ATTR, attr, node, -1, -1)
+        return node
+
+    def strict_param_marker(self) -> None:
+        """In a parameter list, something that is not a name: the markers `*` and `/`
+        are accepted (every parameter can be passed by position or by name), `*args`
+        and `**kwargs` are not supported, anything else is a syntax error."""
+        if self.at("STAR") and self.kind_at(1) == "IDENT":
+            self.error("a '*args' parameter is not supported yet")
+        elif self.at("DSTAR"):
+            self.error("a '**kwargs' parameter is not supported yet")
+        elif self.at("STAR") or self.at("SLASH"):
+            self.advance()
+            self.list_sep("RPAREN", ")")
+            return
+        else:
+            self.error("expected a parameter name, found " + self.describe_tok())
+        self.strict_skip_to("RPAREN")
+    # --- end ONO-0438 ---
+
+    # --- ONO-0470: `*` and `/` in the parameter list of a def ---
+    def param_marker(self, params: list[int], pmark: int) -> int:
+        """Called before strict_param_marker: `/` makes the parameters before it
+        positional-only, a bare `*` the ones after it keyword-only (N_PARAM c, see
+        PARAM_KW_ONLY). Returns the mark of the parameters that follow."""
+        if self.at("SLASH"):
+            if pmark == PARAM_KW_ONLY:
+                self.error("/ must be ahead of *")
+            k: int = 0
+            while k < len(params):
+                self.ast.set_c(params[k], PARAM_POS_ONLY)
+                k += 1
+            return pmark
+        if self.at("STAR") and self.kind_at(1) != "IDENT":
+            if pmark == PARAM_KW_ONLY:
+                self.error("* argument may appear only once")
+            return PARAM_KW_ONLY
+        return pmark
+    # --- end ONO-0470 ---
+
+    # ── Node construction ────────────────────────────────────────────────
+
+    def cur_line(self) -> int:
+        """1-based source line of the most recently consumed token."""
+        p: int = self.pos - 1
+        if p < 0:
+            p = 0
+        if p < len(self.tokens):
+            return self.tokens[p].line + 1
+        return 0
+
+    def mk(self, kind: int, text: str, a: int, b: int, c: int) -> int:
+        line: int = self.cur_line()
+        return self.ast.add(kind, text, a, b, c, line)
+
+    def mk_lists(self, kind: int, text: str, a: int, b: int, c: int, items1: list[int], items2: list[int]) -> int:
+        line: int = self.cur_line()
+        return self.ast.add_lists(kind, text, a, b, c, items1, items2, line)
+
+    def mk_list1(self, kind: int, text: str, a: int, items1: list[int]) -> int:
+        none: list[int] = []
+        line: int = self.cur_line()
+        return self.ast.add_lists(kind, text, a, -1, -1, items1, none, line)
+
+    def mk_body(self, kind: int, text: str, a: int, body: list[int]) -> int:
+        none: list[int] = []
+        line: int = self.cur_line()
+        return self.ast.add_lists(kind, text, a, -1, -1, none, body, line)
+
+    # ── Entry point ──────────────────────────────────────────────────────
+
+    def parse(self) -> int:
+        self.pos = 0
+        self.ta_reset()  # ONO-0485: type aliases are per file
+        stmts: list[int] = []
+        self.skip_newlines()
+        while not self.at("EOF"):
+            stmt: int = self.parse_stmt()
+            self.stmt_take(stmts, stmt)  # ONO-0493
+            self.limit_check()  # fuzz stress_many_fields: the arena limit
+            self.skip_newlines()
+        return self.mk_body(N_MODULE, "", -1, stmts)
+
+    # ── Block parsing ────────────────────────────────────────────────────
+
+    def parse_block(self) -> list[int]:
+        """Parse an indented block after COLON + NEWLINE + INDENT."""
+        stmts: list[int] = []
+        # --- ONO-0438: strict front end: a body on the header's line (`if c: return a`),
+        # else an indented block ---
+        failed: bool = self.strict_header_failed()
+        if not failed and not self.at("NEWLINE"):
+            self.strict_inline_suite(stmts)
+            return stmts
+        self.skip_newlines()
+        if not self.at("INDENT"):
+            if not failed:
+                self.error("expected an indented block")
+            return stmts
+        # --- end ONO-0438 ---
+        self.advance()
+        self.skip_newlines()
+        while not self.at("DEDENT") and not self.at("EOF"):
+            stmt: int = self.parse_stmt()
+            self.stmt_take(stmts, stmt)  # ONO-0493
+            self.limit_check()
+            self.skip_newlines()
+        self.eat("DEDENT")
+        return stmts
+
+    # ── Statement parsing ────────────────────────────────────────────────
+
+    def parse_stmt_any(self) -> int:
+        # (ONO-0438: called by parse_stmt, which checks what comes before and after.)
+        # Skip semicolons and newlines
+        while self.at("SEMI") or self.at("NEWLINE"):
+            self.advance()
+
+        if self.at("EOF"):
+            return -1
+
+        # --- ONO-0422: `@decorator` lines before a def or class ---
+        if self.at("AT"):
+            return self.parse_decorated()
+
+        # import statement
+        if self.at_kw("import"):
+            return self.parse_import()
+
+        # from ... import ...
+        if self.at_kw("from"):
+            return self.parse_from_import()
+
+        # class definition
+        if self.at_kw("class"):
+            return self.parse_class()
+
+        # function definition
+        if self.at_kw("def"):
+            return self.parse_funcdef()
+        if self.at_kw("async"):
+            return self.parse_async_stmt()
+
+        # while loop
+        if self.at_kw("while"):
+            return self.parse_while()
+
+        # for loop
+        if self.at_kw("for"):
+            return self.parse_for()
+
+        # if statement
+        if self.at_kw("if"):
+            return self.parse_if()
+
+        # return
+        if self.at_kw("return"):
+            return self.parse_return()
+
+        # break
+        if self.at_kw("break"):
+            self.advance()
+            return self.mk(N_BREAK, "", -1, -1, -1)
+
+        # continue
+        if self.at_kw("continue"):
+            self.advance()
+            return self.mk(N_CONTINUE, "", -1, -1, -1)
+
+        # pass
+        if self.at_kw("pass"):
+            self.advance()
+            return self.mk(N_PASS, "", -1, -1, -1)
+
+        if self.at_kw("global") or self.at_kw("del"):
+            return self.parse_global_or_del()
+        # ONO-0421: `match` (a soft keyword), `nonlocal` / `global`
+        if self.at_match():
+            return self.parse_match()
+        if self.at_kw("nonlocal"):
+            return self.parse_nonlocal()
+
+        # --- ONO-0419: exceptions ---
+        if self.at_kw("try"):
+            return self.exc_parse_try()
+        if self.at_kw("raise"):
+            return self.exc_parse_raise()
+        if self.at_kw("assert"):
+            return self.exc_parse_assert()
+        if self.at_kw("with"):
+            return self.exc_parse_with()
+        # --- end ONO-0419 ---
+        if self.ta_at_type_stmt():  # ONO-0485: `type X = ...` (a soft keyword)
+            return self.ta_parse_type_stmt()
+
+
+        # Assignment or expression
+        return self.parse_assign_or_expr()
+
+    # --- ONO-0419: exceptions ---
+
+    def exc_at_stmt_end(self) -> bool:
+        return self.at("NEWLINE") or self.at("DEDENT") or self.at("EOF") or self.at("SEMI")
+
+    def exc_parse_try(self) -> int:
+        """try: block (except [C | (C, ..)] [as name]: block)* [else: block] [finally: block]"""
+        self.advance()  # consume 'try'
+        # (Each node of the statement gets the line of its keyword.)
+        try_line: int = self.cur_line()
+        none: list[int] = []
+        self.need("COLON", ":")
+        body: list[int] = self.parse_block()
+        handlers: list[int] = []
+        self.skip_newlines()
+        while self.at_kw("except"):
+            self.advance()
+            except_line: int = self.cur_line()
+            classes: list[int] = []
+            if self.at("LPAREN"):
+                self.advance()
+                while not self.at("RPAREN") and not self.at("EOF") and not self.at("NEWLINE"):
+                    if self.at("IDENT"):
+                        listed: str = self.advance()
+                        classes.append(self.mod_attr_chain(self.mk(N_NAME, listed, -1, -1, -1)))  # ONO-0438
+                    elif self.at("COMMA"):
+                        self.advance()
+                    else:
+                        bad: str = self.advance()
+                        classes.append(self.mk(N_ERROR, bad, -1, -1, -1))
+                self.eat("RPAREN")
+            elif not self.at("COLON"):
+                if self.at("IDENT"):
+                    single: str = self.advance()
+                    classes.append(self.mod_attr_chain(self.mk(N_NAME, single, -1, -1, -1)))  # ONO-0438
+                else:
+                    wrong: str = self.advance()
+                    classes.append(self.mk(N_ERROR, wrong, -1, -1, -1))
+            bound: str = ""
+            if self.at_kw("as"):
+                self.advance()
+                bound = self.need_name("a name after `as`")  # ONO-0438
+            self.need("COLON", ":")
+            handler_body: list[int] = self.parse_block()
+            handlers.append(self.ast.add_lists(N_EXCEPT, bound, -1, -1, -1, classes, handler_body, except_line))
+            self.skip_newlines()
+        else_node: int = -1
+        if self.at_kw("else"):
+            self.advance()
+            else_line: int = self.cur_line()
+            self.need("COLON", ":")
+            else_body: list[int] = self.parse_block()
+            else_node = self.ast.add_lists(N_ELSE, "", -1, -1, -1, none, else_body, else_line)
+            self.skip_newlines()
+        finally_node: int = -1
+        if self.at_kw("finally"):
+            self.advance()
+            finally_line: int = self.cur_line()
+            self.need("COLON", ":")
+            finally_body: list[int] = self.parse_block()
+            finally_node = self.ast.add_lists(N_FINALLY, "", -1, -1, -1, none, finally_body, finally_line)
+        if len(handlers) == 0 and finally_node < 0:  # ONO-0438
+            self.error("expected `except` or `finally`, found " + self.describe_tok())
+        return self.ast.add_lists(N_TRY, "", -1, else_node, finally_node, handlers, body, try_line)
+
+    def exc_parse_raise(self) -> int:
+        """raise [expr [from expr]]"""
+        self.advance()  # consume 'raise'
+        line: int = self.cur_line()
+        value: int = -1
+        cause: int = -1
+        if not self.exc_at_stmt_end():
+            value = self.parse_expr()
+            if self.at_kw("from"):
+                self.advance()
+                cause = self.parse_expr()
+        return self.ast.add(N_RAISE, "", value, cause, -1, line)
+
+    def exc_parse_assert(self) -> int:
+        """assert expr [, expr]"""
+        self.advance()  # consume 'assert'
+        line: int = self.cur_line()
+        cond: int = self.parse_expr()
+        message: int = -1
+        if self.at("COMMA"):
+            self.advance()
+            message = self.parse_expr()
+        return self.ast.add(N_ASSERT, "", cond, message, -1, line)
+
+    def exc_parse_with(self) -> int:
+        """`with` is recognised so that it gets one clear message (the type checker
+        rejects it): the header is skipped, the block parsed."""
+        self.advance()  # consume 'with'
+        line: int = self.cur_line()
+        none: list[int] = []
+        while not self.at("COLON") and not self.at("NEWLINE") and not self.at("EOF"):
+            if self.at("LPAREN") or self.at("LBRACK") or self.at("LBRACE"):
+                self.skip_balanced()
+            else:
+                self.advance()
+        self.eat("COLON")
+        body: list[int] = self.parse_block()
+        return self.ast.add_lists(N_WITH, "", -1, -1, -1, none, body, line)
+
+    # --- end ONO-0419 ---
+
+    def require_execution_feature(self, line: int, name: str, hint: str) -> None:
+        """Diagnose a recognized feature without activating syntax error recovery."""
+        self.errors.append(self.file + ":" + int_to_str(line) + ": runtime support for " + name + " is unavailable. " + hint)
+
+    def parse_async_stmt(self) -> int:
+        """Preserve an async header and body in a node that can never lower as synchronous code."""
+        line: int = self.tok_line()
+        self.advance()
+        form: str = self.peek_value()
+        if not self.at_kw("def") and not self.at_kw("for") and not self.at_kw("with"):
+            self.error("expected `def`, `for` or `with` after `async`")
+            self.sync_line()
+            return self.mk(N_ERROR, "async", -1, -1, -1)
+        self.require_execution_feature(line, "`async " + form + "`", "use the Python runtime for coroutine code")
+        body: int = -1
+        if self.at_kw("def"):
+            body = self.parse_funcdef()
+        elif self.at_kw("for"):
+            body = self.parse_for()
+        else:
+            body = self.exc_parse_with()
+        return self.ast.add(N_SUSPEND, "async " + form, -1, body, -1, line)
+
+    def parse_import(self) -> int:
+        return self.mod_parse_import()  # ONO-0438
+
+    def parse_from_import(self) -> int:
+        return self.mod_parse_from()  # ONO-0438
+
+    # --- ONO-0422: decorators ---
+
+    def take_deco(self) -> int:
+        """The decorators waiting for the definition being parsed (-1 = none)."""
+        d: int = self.deco
+        self.deco = -1
+        return d
+
+    def parse_decorated(self) -> int:
+        """One or more `@name` / `@name(arg, key=value, ...)` lines, then the `def` or
+        `class` they belong to. The decorators become one N_DECOLIST node, stored in
+        field `c` of the definition; what a decorator means is decided by the type
+        checker (an unknown one is an error there)."""
+        decos: list[int] = []
+        while self.at("AT"):
+            self.advance()
+            start_line: int = self.cur_line()
+            name: str = ""
+            if self.at("IDENT"):
+                name = self.advance()
+            elif self.at("NEWLINE") or self.at("EOF"):
+                self.error("expected an expression, found " + self.describe_tok())  # ONO-0438
+            while self.at("DOT"):
+                self.advance()
+                if self.at("IDENT"):
+                    part: str = self.advance()
+                    name = name + "." + part
+                else:
+                    self.error("expected an attribute name after `.`, found " + self.describe_tok())  # ONO-0438
+            args: list[int] = []
+            keywords: list[int] = []
+            # ONO-0427: field `a` is -2 when the decorator is written with parentheses
+            # (not a node index: the tree walkers follow every field that is >= 0).
+            called: int = -1
+            if self.at("LPAREN"):
+                called = -2
+                self.advance()
+                while not self.at("RPAREN") and not self.at("EOF"):
+                    if self.at("COMMA"):
+                        self.advance()
+                        continue
+                    is_keyword: bool = False
+                    if self.at("IDENT") and self.pos + 1 < len(self.tokens):
+                        is_keyword = self.tokens[self.pos + 1].kind == "ASSIGN"
+                    if is_keyword:
+                        key: str = self.advance()
+                        self.advance()
+                        key_value: int = self.parse_expr()
+                        keywords.append(self.mk(N_PARAM, key, -1, key_value, -1))
+                    else:
+                        arg: int = self.parse_expr()
+                        args.append(arg)
+                    self.list_sep("RPAREN", ")")  # ONO-0438
+                self.need("RPAREN", ")")
+            decos.append(self.ast.add_lists(N_DECORATOR, name, called, -1, -1, args, keywords, start_line))
+            if name != "" and not self.at("NEWLINE") and not self.at("EOF"):  # ONO-0438
+                self.error("expected end of line after the decorator, found " + self.describe_tok())
+            self.skip_newlines()
+        group: int = self.mk_list1(N_DECOLIST, "", -1, decos)
+        if self.at_kw("def"):
+            self.deco = group
+            return self.parse_funcdef()
+        if self.at_kw("async") and self.value_at(1) == "def":
+            self.deco = group
+            return self.parse_async_stmt()
+        if self.at_kw("class"):
+            self.deco = group
+            return self.parse_class()
+        # A decorator with nothing to decorate: reported as a syntax error.
+        stray: int = self.mk(N_ERROR, "@", -1, -1, -1)
+        return self.mk(N_EXPR, "", stray, -1, -1)
+
+    def parse_class(self) -> int:
+        deco: int = self.take_deco()  # ONO-0422
+        self.advance()  # consume 'class'
+        name: str = self.need_name("a class name")  # ONO-0438
+        tp_mark: int = self.ta_open_params()  # ONO-0485: `class C[T]`
+        # Optional base class
+        bases: list[int] = []
+        if self.at("LPAREN"):
+            self.advance()
+            while not self.at("RPAREN") and not self.at("EOF"):
+                if self.at("IDENT"):
+                    base: str = self.mod_parse_dotted_rest(self.advance())  # ONO-0438: `m.Base`
+                    bases.append(self.mk(N_PARAM, base, -1, -1, -1))
+                    self.list_sep("RPAREN", ")")
+                elif self.at("COMMA"):
+                    self.list_comma()
+                else:
+                    self.error("expected a class name, found " + self.describe_tok())  # ONO-0438
+                    self.strict_skip_to("RPAREN")
+            self.need("RPAREN", ")")
+        self.need("COLON", ":")
+        body: list[int] = self.parse_block()
+        self.ta_close_params(tp_mark)  # ONO-0485
+        return self.mk_lists(N_CLASSDEF, name, -1, -1, deco, bases, body)
+
+    def parse_funcdef(self) -> int:
+        deco: int = self.take_deco()  # ONO-0422
+        self.advance()  # consume 'def'
+        name: str = self.need_name("a function name")  # ONO-0438
+        tp_mark: int = self.ta_open_params()  # ONO-0485: `def f[T](...)`
+        opened: bool = self.need("LPAREN", "(")
+        params: list[int] = []
+        pmark: int = -1  # ONO-0470: PARAM_KW_ONLY after a bare `*`
+        while opened and not self.at("RPAREN") and not self.at("EOF"):
+            if self.at("IDENT"):
+                pname: str = self.advance()
+                ptype: int = -1
+                if self.at("COLON"):
+                    self.advance()
+                    ptype = self.parse_type_expr()
+                pdefault: int = -1
+                if self.at("ASSIGN"):
+                    self.advance()
+                    pdefault = self.parse_expr()
+                params.append(self.mk(N_PARAM, pname, ptype, pdefault, pmark))
+                self.list_sep("RPAREN", ")")  # ONO-0438
+            elif self.at("DSTAR") or (self.at("STAR") and self.kind_at(1) == "IDENT"):
+                kind: str = self.peek_value()
+                line: int = self.tok_line()
+                self.advance()
+                variadic: str = self.need_name("a variadic parameter name")
+                annotation: int = -1
+                if self.at("COLON"):
+                    self.advance()
+                    annotation = self.parse_type_expr()
+                params.append(self.mk(N_PARAM, variadic, annotation, -1, PARAM_VAR_POS if kind == "*" else PARAM_VAR_KW))
+                self.require_execution_feature(line, "`" + kind + variadic + "` parameters", "declare fixed parameters or pass the values as a list or dict")
+                pmark = PARAM_KW_ONLY
+                self.list_sep("RPAREN", ")")
+            elif self.at("COMMA"):
+                self.list_comma()
+            else:
+                pmark = self.param_marker(params, pmark)  # ONO-0470
+                self.strict_param_marker()  # ONO-0438: `*`, `/`, `*args`, `**kwargs`, anything else
+        if opened:
+            self.need("RPAREN", ")")
+        # Optional return type annotation
+        rtype: int = -1
+        if self.at("ARROW"):
+            self.advance()
+            rtype = self.parse_type_expr()
+        self.need("COLON", ":")
+        self.fn_depth += 1  # ONO-0438
+        body: list[int] = self.parse_block()
+        self.fn_depth -= 1
+        self.ta_close_params(tp_mark)  # ONO-0485
+        return self.mk_lists(N_FUNCDEF, name, rtype, -1, deco, params, body)
+
+    def parse_type_expr(self) -> int:
+        """Parse type annotations and their union operator, independently of value expressions."""
+        left: int = self.parse_type_atom()
+        while self.at("PIPE"):
+            self.advance()
+            right: int = self.parse_type_atom()
+            if self.ast.nodes[left].text == "None" and self.ast.nodes[left].n1 == 0:
+                left = self.mk_list1(N_TYPE, "|None", -1, [right])
+            elif self.ast.nodes[right].text == "None" and self.ast.nodes[right].n1 == 0:
+                left = self.mk_list1(N_TYPE, "|None", -1, [left])
+            else:
+                left = self.mk_list1(N_TYPE, "|", -1, [left, right])
+        return left
+
+    def parse_type_atom(self) -> int:
+        """Parse a single type name, a specialization, or a parenthesized type."""
+        name: str = ""
+        if self.at("STR"):
+            return self.parse_quoted_type()
+        if self.at("LPAREN"):
+            self.advance()
+            grouped: int = self.parse_type_expr()
+            self.need("RPAREN", ")")
+            return grouped
+        if self.at("LBRACK"):
+            # ONO-0421: the parameter list of `Callable[[A, B], R]`, an N_TYPE named "[]".
+            return self.parse_type_list()
+        if self.at("IDENT"):
+            name = self.mod_parse_dotted_rest(self.advance())  # ONO-0438: `m.C`
+        elif self.at_kw("None"):
+            self.advance()
+            name = "None"
+        elif not self.at("EOF") and not self.at("NEWLINE"):
+            self.error("expected a type, found " + self.describe_tok())  # ONO-0438
+            self.advance()
+        else:
+            self.error("expected a type, found " + self.describe_tok())  # ONO-0438
+        args: list[int] = []
+        if self.at("LBRACK"):
+            self.advance()
+            while not self.at("RBRACK") and not self.at("EOF") and not self.at("NEWLINE"):
+                if self.at("COMMA"):
+                    self.list_comma()
+                    continue
+                if self.at("INT"):
+                    # ONO-0438: a length, as in `Array[u8, 8]`: an N_TYPE without a name,
+                    # so the type checker names the type it does not support.
+                    # ONO-0472: the node carries the digits (resolve_array_type reads them).
+                    len_text: str = self.advance()
+                    no_args: list[int] = []
+                    args.append(self.mk_list1(N_TYPE, len_text, -1, no_args))
+                else:
+                    arg: int = self.parse_type_expr()
+                    args.append(arg)
+                self.list_sep("RBRACK", "]")  # ONO-0438
+            self.need("RBRACK", "]")
+        return self.ta_type(self.mk_list1(N_TYPE, name, -1, args))  # ONO-0485: type parameters, aliases
+
+    def parse_quoted_type(self) -> int:
+        """Parse a forward annotation as type syntax, with locations in the original file."""
+        line: int = self.tok_line()
+        text: str = self.advance()
+        for char in text:
+            if not is_alnum(char) and not (char in "_.[], |()"):
+                self.errors.append(self.file + ":" + int_to_str(line) + ": invalid quoted type annotation; use a static type expression")
+                return self.ast.add(N_TYPE, "", -1, -1, -1, line)
+        lexer: Lexer = Lexer()
+        quoted: list[Token] = []
+        quoted_tokens: list[Token] = lexer.tokenize(text.strip())
+        for token in quoted_tokens:
+            quoted.append(Token(token.kind, token.value, line - 1))
+        saved_tokens: list[Token] = self.tokens.copy()
+        saved_pos: int = self.pos
+        self.tokens = quoted
+        self.pos = 0
+        result: int = self.parse_type_expr()
+        self.skip_newlines()
+        if not self.at("EOF"):
+            self.error("expected the end of the quoted type annotation")
+        self.tokens = saved_tokens
+        self.pos = saved_pos
+        return result
+
+    # --- ONO-0485: type parameter lists (`def f[T]`, `class C[T]`) and the `type` statement ---
+    # A type parameter is erased: an annotation that is just its name becomes an N_TYPE
+    # named TP_ERASED, which the type checker reads as "no annotation" (the type is
+    # inferred from the uses, as for an unannotated parameter; one function or class is
+    # still one set of types: `f(1)` and `f("a")` in one program are a type error).
+    # A type alias (`type X = T`, `type X[P] = T`) is replaced, in every annotation that
+    # names it after its definition in the same file, by a copy of its value, its
+    # parameters replaced by the arguments (`X[int]`). The statement itself is a `pass`.
+
+    def ta_reset(self) -> None:
+        self.tp_names = []
+        self.ta_names = []
+        self.ta_nodes = []
+        self.ta_params = []
+
+    def ta_parse_params(self) -> list[str]:
+        """`[T, U: bound, ...]` (the current token is the `[`): the parameter names."""
+        names: list[str] = []
+        self.advance()
+        while not self.at("RBRACK") and not self.at("EOF") and not self.at("NEWLINE"):
+            if self.at("COMMA"):
+                self.list_comma()
+                continue
+            if self.at("STAR") or self.at("DSTAR"):
+                self.error("a variadic type parameter (`*Ts`, `**P`) is not supported")
+                self.strict_skip_to("RBRACK")
+                break
+            pname: str = self.need_name("a type parameter name")
+            if pname == "":
+                self.strict_skip_to("RBRACK")
+                break
+            if str_list_contains(names, pname):
+                self.error("duplicate type parameter `" + pname + "`")
+            names.append(pname)
+            if self.at("COLON"):
+                # A bound (`T: int`) or constraints (`T: (int, str)`): not checked, the
+                # parameter is erased.
+                self.advance()
+                if self.at("LPAREN"):
+                    self.advance()
+                    self.strict_skip_to("RPAREN")
+                    self.need("RPAREN", ")")
+                else:
+                    self.parse_type_expr()
+            if self.at("ASSIGN"):
+                self.error("a default value of a type parameter is not supported")
+                self.strict_skip_to("RBRACK")
+                break
+            self.list_sep("RBRACK", "]")
+        self.need("RBRACK", "]")
+        if len(names) == 0:
+            self.error("a type parameter list cannot be empty")
+        return names
+
+    def ta_open_params(self) -> int:
+        """The type parameter list after the name of a `def` / `class`, when there is
+        one: its names are in scope until ta_close_params(the returned mark)."""
+        mark: int = len(self.tp_names)
+        if self.at("LBRACK"):
+            names: list[str] = self.ta_parse_params()
+            k: int = 0
+            while k < len(names):
+                self.tp_names.append(names[k])
+                k += 1
+        return mark
+
+    def ta_close_params(self, mark: int) -> None:
+        while len(self.tp_names) > mark:
+            self.tp_names.pop()
+
+    def ta_at_type_stmt(self) -> bool:
+        """`type` starts a type alias statement when a name and `=` or `[` follow."""
+        if not self.at("IDENT") or self.peek_value() != "type":
+            return False
+        if self.kind_at(1) != "IDENT":
+            return False
+        return self.kind_at(2) == "ASSIGN" or self.kind_at(2) == "LBRACK"
+
+    def ta_parse_type_stmt(self) -> int:
+        """`type X = T` / `type X[P, ...] = T`: records the alias; the node is a `pass`."""
+        self.advance()
+        name: str = self.advance()
+        params: list[str] = []
+        if self.at("LBRACK"):
+            params = self.ta_parse_params()
+        self.need("ASSIGN", "=")
+        # The parameters stay plain names in the value (ta_copy replaces them).
+        value: int = self.parse_type_expr()
+        joined: str = ""
+        k: int = 0
+        while k < len(params):
+            if k > 0:
+                joined = joined + ","
+            joined = joined + params[k]
+            k += 1
+        self.ta_names.append(name)
+        self.ta_nodes.append(value)
+        self.ta_params.append(joined)
+        return self.mk(N_PASS, "", -1, -1, -1)
+
+    def ta_find(self, name: str) -> int:
+        """The latest alias named `name`, or -1."""
+        k: int = len(self.ta_names) - 1
+        while k >= 0:
+            if self.ta_names[k] == name:
+                return k
+            k -= 1
+        return -1
+
+    def ta_type(self, node: int) -> int:
+        """The annotation `node` after type parameters and aliases are applied."""
+        name: str = self.ast.nodes[node].text
+        argc: int = self.ast.nodes[node].n1
+        if argc == 0 and str_list_contains(self.tp_names, name):
+            self.ast.retext(node, TP_ERASED)
+            return node
+        if len(self.ta_names) == 0 or str_list_contains(self.tp_names, name):
+            return node
+        ai: int = self.ta_find(name)
+        if ai < 0:
+            return node
+        params: list[str] = []
+        if self.ta_params[ai] != "":
+            params = comp_targets(self.ta_params[ai])
+        args: list[int] = []
+        k: int = 0
+        while k < argc:
+            args.append(self.ast.kid1(node, k))
+            k += 1
+        if argc > 0 and argc != len(params):
+            self.error("type alias `" + name + "` takes " + int_to_str(len(params)) + " type argument(s), " + int_to_str(argc) + " given")
+            return node
+        return self.ta_copy(self.ta_nodes[ai], params, args)
+
+    def ta_copy(self, node: int, params: list[str], args: list[int]) -> int:
+        """A copy of the annotation `node` (on the current line), each parameter
+        `params[i]` replaced by a copy of `args[i]` (erased when there are no args)."""
+        name: str = self.ast.nodes[node].text
+        argc: int = self.ast.nodes[node].n1
+        if argc == 0:
+            k: int = 0
+            while k < len(params):
+                if params[k] == name:
+                    if len(args) == 0:
+                        none: list[int] = []
+                        return self.mk_list1(N_TYPE, TP_ERASED, -1, none)
+                    nothing: list[str] = []
+                    no_args: list[int] = []
+                    return self.ta_copy(args[k], nothing, no_args)
+                k += 1
+        kids: list[int] = []
+        j: int = 0
+        while j < argc:
+            kids.append(self.ta_copy(self.ast.kid1(node, j), params, args))
+            j += 1
+        return self.mk_list1(self.ast.nodes[node].kind, name, -1, kids)
+    # --- end ONO-0485 ---
+
+    def parse_while(self) -> int:
+        self.advance()  # consume 'while'
+        cond: int = self.parse_expr()
+        self.need("COLON", ":")
+        body: list[int] = self.parse_block()
+        while_else: int = self.parse_loop_else()
+        if while_else >= 0:
+            return self.loop_with_else(N_WHILE, "", cond, -1, while_else, body)
+        return self.mk_body(N_WHILE, "", cond, body)
+
+    def parse_for(self) -> int:
+        self.advance()  # consume 'for'
+        target: str = ""
+        pattern: int = -1
+        if self.at("IDENT") and self.kind_at(1) == "KEYWORD" and self.value_at(1) == "in":
+            target = self.advance()
+        else:
+            pattern = self.parse_for_target()
+        if self.at_kw("in"):
+            self.advance()
+        else:
+            self.error("expected `in`, found " + self.describe_tok())  # ONO-0438
+        iter_expr: int = self.parse_expr()
+        self.need("COLON", ":")
+        body: list[int] = self.parse_block()
+        for_else: int = self.parse_loop_else()
+        if pattern >= 0 or for_else >= 0:
+            return self.loop_with_else(N_FOR, target, iter_expr, pattern, for_else, body)
+        return self.mk_body(N_FOR, target, iter_expr, body)
+
+    def parse_if(self) -> int:
+        self.advance()  # consume 'if'
+        cond: int = self.parse_expr()
+        self.need("COLON", ":")
+        body: list[int] = self.parse_block()
+        elifs: list[int] = []
+        else_node: int = -1
+        self.skip_newlines()
+        while self.at_kw("elif"):
+            self.advance()
+            elif_cond: int = self.parse_expr()
+            self.need("COLON", ":")
+            elif_body: list[int] = self.parse_block()
+            elifs.append(self.mk_body(N_ELIF, "", elif_cond, elif_body))
+            self.skip_newlines()
+        if self.at_kw("else"):
+            self.advance()
+            self.need("COLON", ":")
+            else_body: list[int] = self.parse_block()
+            else_node = self.mk_body(N_ELSE, "", -1, else_body)
+        return self.mk_lists(N_IF, "", cond, -1, else_node, elifs, body)
+
+    def parse_return(self) -> int:
+        if self.fn_depth == 0:
+            self.error("`return` outside function")  # ONO-0438
+        self.advance()  # consume 'return'
+        value: int = -1
+        if not self.at("NEWLINE") and not self.at("DEDENT") and not self.at("EOF") and not self.at("SEMI"):
+            value = self.parse_tuple_expr()
+        return self.mk(N_RETURN, "", value, -1, -1)
+
+    def parse_assign_or_expr(self) -> int:
+        lhs: int = self.parse_tuple_expr()
+
+        # Augmented assignment: lhs += rhs
+        if self.at("PLUSEQ"):
+            self.advance()
+            rhs: int = self.parse_expr()
+            return self.mk(N_AUGASSIGN, "+", lhs, rhs, -1)
+        if self.at("MINUSEQ"):
+            self.advance()
+            rhs = self.parse_expr()
+            return self.mk(N_AUGASSIGN, "-", lhs, rhs, -1)
+        if self.at("AUGOP"):
+            aug_op: str = self.advance()
+            rhs = self.parse_expr()
+            return self.mk(N_AUGASSIGN, aug_op, lhs, rhs, -1)
+
+        # Simple assignment: lhs = rhs
+        if self.at("ASSIGN"):
+            self.advance()
+            rhs = self.parse_tuple_expr()
+            if self.at("ASSIGN"):
+                return self.parse_assign_chain(lhs, rhs)
+            return self.mk(N_ASSIGN, "", lhs, rhs, -1)
+
+        # Annotated assignment: lhs: type [= rhs]
+        if self.at("COLON"):
+            self.advance()
+            ann: int = self.parse_type_expr()
+            value: int = -1
+            if self.at("ASSIGN"):
+                self.advance()
+                value = self.parse_tuple_expr()
+            return self.mk(N_ANNASSIGN, "", lhs, value, ann)
+
+        return self.mk(N_EXPR, "", lhs, -1, -1)
+
+    # ── Expression parsing (precedence climbing) ─────────────────────────
+
+    def parse_expr(self) -> int:
+        """ONO-0438: an expression, at most 200 levels inside other expressions (the limit
+        of the Rust-hosted compiler: a deeper one is a diagnostic, not a stack overflow
+        of the compiler). The rest of the file is not parsed after that error."""
+        if not self.nest_in():
+            return self.mk(N_ERROR, "", -1, -1, -1)
+        node: int = self.parse_expr_any()
+        self.nest -= 1
+        return node
+
+    def nest_in(self) -> bool:
+        """ONO-0438: one level deeper (the caller takes it back with `self.nest -= 1`).
+        False past the limit: reported, and the parser is moved to the end of the file."""
+        if self.nest > 200:
+            self.error("nesting too deep: more than 200 nested levels")
+            self.pos = len(self.tokens) - 1
+            return False
+        self.nest += 1
+        return True
+
+    def parse_unary_in(self) -> int:
+        """ONO-0438: the operand of a prefix operator or the right side of `**`: one
+        level deeper, so a long chain of them is a diagnostic too."""
+        if not self.nest_in():
+            return self.mk(N_ERROR, "", -1, -1, -1)
+        node: int = self.parse_unary()
+        self.nest -= 1
+        return node
+
+    def parse_expr_any(self) -> int:
+        """Parse expression: lambda | or_expr [if or_expr else expr]"""
+        # (ONO-0454: the nesting limit is ONO-0438's `nest_in`, counted once in `parse_expr`)
+        if self.at_kw("lambda"):
+            return self.parse_lambda()
+        node: int = self.parse_or_expr()
+        if self.at_kw("if"):
+            return self.parse_ifexp(node)
+        return node
+
+    def parse_or_expr(self) -> int:
+        left: int = self.parse_and_expr()
+        while self.at_kw("or"):
+            self.advance()
+            right: int = self.parse_and_expr()
+            left = self.mk(N_BOOLOP, "or", left, right, -1)
+        return left
+
+    def parse_and_expr(self) -> int:
+        left: int = self.parse_not_expr()
+        while self.at_kw("and"):
+            self.advance()
+            right: int = self.parse_not_expr()
+            left = self.mk(N_BOOLOP, "and", left, right, -1)
+        return left
+
+    def parse_not_expr(self) -> int:
+        if self.at_kw("not"):
+            self.advance()
+            if not self.nest_in():  # ONO-0438
+                return self.mk(N_ERROR, "", -1, -1, -1)
+            operand: int = self.parse_not_expr()
+            self.nest -= 1
+            return self.mk(N_UNARYOP, "not", operand, -1, -1)
+        return self.parse_compare()
+
+    def parse_compare(self) -> int:
+        left: int = self.parse_bit_expr()
+        # Handle comparison chains: a == b, a != b, a < b, a in b, etc.
+        if self.at("EQ") or self.at("NEQ") or self.at("LT") or self.at("GT") or self.at("LE") or self.at("GE"):
+            op: str = self.advance()
+            right: int = self.parse_bit_expr()
+            first: int = self.mk(N_COMPARE, op, left, right, -1)
+            if self.at_compare_op():
+                return self.parse_chain(first, right)
+            return first
+        if self.at_kw("is"):
+            return self.parse_chain(-1, left)
+        # 'in' operator
+        if self.at_kw("in"):
+            self.advance()
+            right = self.parse_bit_expr()
+            return self.mk(N_COMPARE, "in", left, right, -1)
+        # 'not in' operator (ONO-0438: a `not` that no `in` follows is not consumed)
+        if self.at_kw("not") and self.kind_at(1) == "KEYWORD" and self.value_at(1) == "in":
+            self.advance()
+            self.advance()
+            right = self.parse_bit_expr()
+            return self.mk(N_COMPARE, "not in", left, right, -1)
+        return left
+
+    def parse_bit_expr(self) -> int:
+        """`|`, then `^`, then `&`, then `<<` / `>>`: each binds tighter than the one
+        before it, all of them tighter than a comparison and looser than `+` (as in
+        Python). Level 0 is `|`."""
+        return self.parse_bit_level(0)
+
+    def parse_bit_level(self, level: int) -> int:
+        if level == 3:
+            left: int = self.parse_add_expr()
+            while self.at("LSHIFT") or self.at("RSHIFT"):
+                op: str = self.advance()
+                right: int = self.parse_add_expr()
+                left = self.mk(N_BINOP, op, left, right, -1)
+            return left
+        kind: str = "PIPE"
+        if level == 1:
+            kind = "CARET"
+        elif level == 2:
+            kind = "AMP"
+        node: int = self.parse_bit_level(level + 1)
+        while self.at(kind):
+            bit_op: str = self.advance()
+            operand: int = self.parse_bit_level(level + 1)
+            node = self.mk(N_BINOP, bit_op, node, operand, -1)
+        return node
+
+    def parse_add_expr(self) -> int:
+        left: int = self.parse_mul_expr()
+        while self.at("PLUS") or self.at("MINUS"):
+            op: str = self.advance()
+            right: int = self.parse_mul_expr()
+            left = self.mk(N_BINOP, op, left, right, -1)
+        return left
+
+    def parse_mul_expr(self) -> int:
+        left: int = self.parse_unary()
+        while self.at("STAR") or self.at("SLASH") or self.at("DSLASH") or self.at("PERCENT"):
+            op: str = self.advance()
+            right: int = self.parse_unary()
+            left = self.mk(N_BINOP, op, left, right, -1)
+        return left
+
+    def parse_unary(self) -> int:
+        if self.at("MINUS"):
+            self.advance()
+            operand: int = self.parse_unary_in()
+            return self.mk(N_UNARYOP, "-", operand, -1, -1)
+        if self.at("TILDE"):
+            self.advance()
+            inverted: int = self.parse_unary_in()
+            return self.mk(N_UNARYOP, "~", inverted, -1, -1)
+        # --- ONO-0416: floats --- unary plus; `**` binds tighter than a unary operator
+        # on its left and looser than one on its right (-2 ** 2 = -4, 2 ** -1 = 0.5).
+        if self.at("PLUS"):
+            self.advance()
+            plain: int = self.parse_unary_in()
+            return self.mk(N_UNARYOP, "+", plain, -1, -1)
+        base: int = -1
+        if self.at_kw("await"):
+            line: int = self.tok_line()
+            self.advance()
+            waiting: int = self.parse_postfix()
+            self.require_execution_feature(line, "`await`", "use the Python runtime for coroutine code")
+            base = self.ast.add(N_SUSPEND, "await", waiting, -1, -1, line)
+        else:
+            base = self.parse_postfix()
+        if self.at("DSTAR"):
+            self.advance()
+            exponent: int = self.parse_unary_in()
+            return self.mk(N_BINOP, "**", base, exponent, -1)
+        return base
+
+    def parse_postfix(self) -> int:
+        """Parse postfix operations: call, attribute access, subscript."""
+        node: int = self.parse_primary()
+        while True:
+            if self.at("LPAREN"):
+                # Function/method call
+                self.advance()
+                args: list[int] = []
+                generator_closed: bool = False
+                while not self.at("RPAREN") and not self.at("EOF"):
+                    if self.at("COMMA"):
+                        self.list_comma()
+                        continue
+                    if self.at("DSTAR"):
+                        self.parse_keyword_spread(args)
+                    else:
+                        arg: int = self.parse_call_arg()
+                        if len(args) == 0 and self.at_kw("for") and self.ast.nodes[arg].kind != N_KWARG and self.ast.nodes[arg].kind != N_STARRED:
+                            args.append(self.parse_generator(arg))
+                            generator_closed = True
+                            break
+                        args.append(arg)
+                    self.list_sep("RPAREN", ")")  # ONO-0438
+                if not generator_closed:
+                    self.need("RPAREN", ")")
+                node = self.mk_list1(N_CALL, "", node, args)
+                node = self.print_desugar(node)  # ONO-0456
+            elif self.at("DOT"):
+                # Attribute access
+                self.advance()
+                attr: str = self.need_name("an attribute name after `.`")  # ONO-0438
+                node = self.mk(N_ATTR, attr, node, -1, -1)
+            elif self.at("LBRACK"):
+                # Subscript or slice
+                self.advance()
+                idx: int = -1
+                if not self.at("COLON"):
+                    idx = self.parse_expr()
+                if self.at("COLON"):
+                    # Slice: expr[start:end], either bound may be omitted
+                    self.advance()
+                    end_expr: int = -1
+                    if not self.at("RBRACK") and not self.at("COLON"):
+                        end_expr = self.parse_expr()
+                    step_expr: int = self.parse_slice_step()
+                    self.need("RBRACK", "]")
+                    if step_expr >= 0:
+                        steps: list[int] = [step_expr]
+                        no_kids: list[int] = []
+                        node = self.mk_lists(N_SLICE, "", node, idx, end_expr, steps, no_kids)
+                    else:
+                        node = self.mk(N_SLICE, "", node, idx, end_expr)
+                else:
+                    self.need("RBRACK", "]")
+                    node = self.mk(N_SUBSCRIPT, "", node, idx, -1)
+            else:
+                break
+        return node
+
+    def parse_primary(self) -> int:
+        t_kind: str = self.peek_kind()
+        t_value: str = self.peek_value()
+
+        # Integer literal
+        if t_kind == "INT":
+            self.advance()
+            return self.mk(N_INT, t_value, -1, -1, -1)
+
+        # --- ONO-0416: floats ---
+        if t_kind == "FLOAT":
+            self.advance()
+            return self.mk(N_FLOAT, float_literal_bits(t_value), -1, -1, -1)
+
+        # String literal
+        if t_kind == "STR":
+            self.advance()
+            if not self.at("STR") and not self.at("FSTR_BEGIN") and not self.at("BADSTR"):
+                return self.mk(N_STR, t_value, -1, -1, -1)
+            return self.parse_strings(t_value)
+        # --- ONO-0418: f-strings, adjacent literals, malformed literals ---
+        if t_kind == "FSTR_BEGIN" or t_kind == "BADSTR":
+            return self.parse_strings("")
+
+        # Bytes literal (ONO-0424)
+        if t_kind == "BYTES":
+            self.advance()
+            return self.mk(N_BYTES, t_value, -1, -1, -1)
+
+        # Identifier (simple name, not a call — postfix handles calls)
+        if t_kind == "IDENT":
+            self.advance()
+            if t_value == "__name__":
+                # ONO-0438: "__main__" in every module, as in the Rust-hosted compiler.
+                return self.mk(N_STR, "__main__", -1, -1, -1)
+            return self.mk(N_NAME, t_value, -1, -1, -1)
+
+        # Keywords: True, False, None
+        if t_kind == "KEYWORD":
+            if t_value == "True":
+                self.advance()
+                return self.mk(N_BOOL, "True", -1, -1, -1)
+            if t_value == "False":
+                self.advance()
+                return self.mk(N_BOOL, "False", -1, -1, -1)
+            if t_value == "None":
+                self.advance()
+                return self.mk(N_NONE, "", -1, -1, -1)
+            if t_value == "not":
+                return self.parse_not_expr()
+
+        # Parenthesised expression or tuple
+        if t_kind == "LPAREN":
+            return self.parse_paren()
+
+        # List literal: [a, b, c]
+        if t_kind == "LBRACK":
+            self.advance()
+            elts: list[int] = []
+            if not self.at("RBRACK") and not self.at("EOF") and not self.at("COMMA"):
+                first_elt: int = self.parse_expr()
+                if self.at_kw("for"):
+                    return self.parse_comprehension(N_LISTCOMP, "", first_elt, -1, "RBRACK")
+                elts.append(first_elt)
+                self.list_sep("RBRACK", "]")  # ONO-0438
+            while not self.at("RBRACK") and not self.at("EOF"):
+                if self.at("COMMA"):
+                    self.list_comma()
+                    continue
+                elt: int = self.parse_expr()
+                elts.append(elt)
+                self.list_sep("RBRACK", "]")  # ONO-0438
+            self.need("RBRACK", "]")
+            return self.mk_list1(N_LIST, "", -1, elts)
+
+        # Dict literal: {"k": v, ...}
+        if t_kind == "LBRACE":
+            self.advance()
+            keys: list[int] = []
+            values: list[int] = []
+            spread: bool = False
+            if not self.at("RBRACE") and not self.at("EOF") and not self.at("COMMA") and not self.at("DSTAR"):
+                first_key: int = self.parse_expr()
+                if not self.at("COLON"):
+                    # `{x, ...}` or `{x for ...}`: a set (ONO-0440: N_SET, or a set comprehension).
+                    if not self.at_kw("for"):
+                        return self.parse_set_display(first_key)
+                    return self.parse_comprehension(N_LISTCOMP, "set", first_key, -1, "RBRACE")
+                self.advance()
+                first_value: int = self.parse_expr()
+                if self.at_kw("for"):
+                    return self.parse_comprehension(N_DICTCOMP, "", first_key, first_value, "RBRACE")
+                keys.append(first_key)
+                values.append(first_value)
+                self.list_sep("RBRACE", "}")  # ONO-0438
+            while not self.at("RBRACE") and not self.at("EOF"):
+                if self.at("COMMA"):
+                    self.list_comma()
+                    continue
+                if self.at("DSTAR"):
+                    spread = True
+                    keys.append(self.ast.add(N_DICT_SPREAD, "", -1, -1, -1, self.tok_line()))
+                    self.advance()
+                else:
+                    keys.append(self.parse_expr())
+                    self.need("COLON", ":")
+                v: int = self.parse_expr()
+                values.append(v)
+                self.list_sep("RBRACE", "}")  # ONO-0438
+            self.need("RBRACE", "}")
+            return self.mk_lists(N_DICT, "spread" if spread else "", -1, -1, -1, keys, values)
+
+        # Unknown: advance and return error node
+        # ONO-0438: reported here; the end of a line is not consumed.
+        if t_kind == "STAR":
+            return self.parse_starred()  # ONO-0484
+        if t_kind == "KEYWORD" and t_value == "yield":
+            line: int = self.tok_line()
+            self.advance()
+            form: str = "yield"
+            operand: int = -1
+            if self.at_kw("from"):
+                self.advance()
+                form = "yield from"
+                operand = self.parse_expr()
+            elif not self.at_tuple_end():
+                operand = self.parse_tuple_expr()
+            self.require_execution_feature(line, "`" + form + "`", "use an explicit collection or run the generator in Python")
+            return self.ast.add(N_SUSPEND, form, operand, -1, -1, line)
+        if t_kind == "KEYWORD" and (t_value == "await" or t_value == "async"):
+            self.error("`" + t_value + "` is not supported")
+        elif t_kind == "DSTAR":
+            self.error("a starred expression or argument is not supported yet")
+        else:
+            self.error("expected an expression, found " + self.describe_tok())
+        stays: bool = t_kind == "NEWLINE" or t_kind == "DEDENT" or t_kind == "INDENT" or t_kind == "COLON" or t_kind == "COMMA"
+        if not stays and t_kind != "RPAREN" and t_kind != "RBRACK" and t_kind != "RBRACE":
+            self.advance()
+        return self.mk(N_ERROR, t_value, -1, -1, -1)
+
+    # --- ONO-0417: tuples, keyword arguments, small forms ---
+
+    def kind_at(self, off: int) -> str:
+        """Kind of the token `off` places after the current one."""
+        p: int = self.pos + off
+        if p < len(self.tokens):
+            return self.tokens[p].kind
+        return "EOF"
+
+    def value_at(self, off: int) -> str:
+        p: int = self.pos + off
+        if p < len(self.tokens):
+            return self.tokens[p].value
+        return ""
+
+    def parse_loop_else(self) -> int:
+        """The `else:` block of a `while` / `for` (an N_ELSE node), or -1. Blank
+        lines before it are skipped only when an `else` follows."""
+        off: int = 0
+        while self.kind_at(off) == "NEWLINE":
+            off += 1
+        if self.kind_at(off) != "KEYWORD" or self.value_at(off) != "else":
+            return -1
+        self.pos = self.pos + off
+        self.advance()  # consume 'else'
+        self.need("COLON", ":")
+        else_body: list[int] = self.parse_block()
+        return self.mk_body(N_ELSE, "", -1, else_body)
+
+    def loop_with_else(self, kind: int, text: str, a: int, b: int, c: int, body: list[int]) -> int:
+        none: list[int] = []
+        return self.mk_lists(kind, text, a, b, c, none, body)
+
+    def at_target_end(self) -> bool:
+        return self.at("RPAREN") or self.at_kw("in") or self.at("EOF") or self.at("NEWLINE") or self.at("COLON")
+
+    def parse_target_item(self) -> int:
+        if self.at("LPAREN"):
+            self.advance()
+            inner: int = self.parse_target_list()
+            self.eat("RPAREN")
+            return inner
+        if self.at("IDENT"):
+            name: str = self.advance()
+            return self.mk(N_NAME, name, -1, -1, -1)
+        if self.at("STAR") and self.kind_at(1) == "IDENT":
+            # ONO-0484: `for a, *rest in rows:`
+            self.advance()
+            star_name: str = self.advance()
+            star_node: int = self.mk(N_NAME, star_name, -1, -1, -1)
+            return self.mk(N_STARRED, "", star_node, -1, -1)
+        bad: str = self.advance()
+        return self.mk(N_ERROR, bad, -1, -1, -1)
+
+    def parse_target_list(self) -> int:
+        """Names and parenthesised groups separated by commas (a `for` target)."""
+        first: int = self.parse_target_item()
+        if not self.at("COMMA"):
+            return first
+        items: list[int] = [first]
+        while self.at("COMMA"):
+            self.advance()
+            if self.at_target_end():
+                break
+            items.append(self.parse_target_item())
+        return self.mk_list1(N_TUPLE, "", -1, items)
+
+    def parse_for_target(self) -> int:
+        return self.parse_target_list()
+
+    def at_tuple_end(self) -> bool:
+        """True at a token that cannot start a further element of a tuple display."""
+        k: str = self.peek_kind()
+        return k == "NEWLINE" or k == "ASSIGN" or k == "RPAREN" or k == "RBRACK" or k == "RBRACE" or k == "EOF" or k == "SEMI" or k == "COLON" or k == "DEDENT" or k == "AUGOP" or k == "PLUSEQ" or k == "MINUSEQ"
+
+    def parse_tuple_expr(self) -> int:
+        """An expression, or a tuple display without parentheses (`a, b`)."""
+        first: int = self.parse_expr()
+        if not self.at("COMMA"):
+            return first
+        items: list[int] = [first]
+        while self.at("COMMA"):
+            self.advance()
+            if self.at_tuple_end():
+                break
+            items.append(self.parse_expr())
+        return self.mk_list1(N_TUPLE, "", -1, items)
+
+    def parse_paren(self) -> int:
+        """`(` ... `)`: a parenthesised expression, `()`, `(a,)` or `(a, b, ...)`."""
+        self.advance()  # consume '('
+        if self.at("RPAREN"):
+            self.advance()
+            empty: list[int] = []
+            return self.mk_list1(N_TUPLE, "", -1, empty)
+        inner: int = self.parse_expr()
+        if self.at_kw("for"):
+            return self.parse_generator(inner)
+        if not self.at("COMMA"):
+            self.need("RPAREN", ")")
+            return inner
+        items: list[int] = [inner]
+        while self.at("COMMA"):
+            self.advance()
+            if self.at("RPAREN"):
+                break
+            items.append(self.parse_expr())
+        self.need("RPAREN", ")")
+        return self.mk_list1(N_TUPLE, "", -1, items)
+
+    def parse_assign_chain(self, lhs: int, rhs: int) -> int:
+        """`t1 = t2 = ... = value`: N_ASSIGN with the first target in `a`, the others in
+        list1 (assigned in source order after the first)."""
+        rest: list[int] = []
+        value: int = rhs
+        while self.at("ASSIGN"):
+            self.advance()
+            rest.append(value)
+            value = self.parse_tuple_expr()
+        none: list[int] = []
+        return self.mk_lists(N_ASSIGN, "", lhs, value, -1, rest, none)
+
+    def parse_ifexp(self, then: int) -> int:
+        self.advance()  # consume 'if'
+        cond: int = self.parse_or_expr()
+        if self.at_kw("else"):
+            self.advance()
+        else:
+            bad: str = self.peek_value()
+            return self.mk(N_ERROR, bad, -1, -1, -1)
+        other: int = self.parse_expr()
+        return self.mk(N_IFEXP, "", then, cond, other)
+
+    def at_compare_op(self) -> bool:
+        if self.at("EQ") or self.at("NEQ") or self.at("LT") or self.at("GT") or self.at("LE") or self.at("GE"):
+            return True
+        if self.at_kw("in") or self.at_kw("is"):
+            return True
+        return self.at_kw("not") and self.kind_at(1) == "KEYWORD" and self.value_at(1) == "in"
+
+    def take_compare_op(self) -> str:
+        if self.at_kw("is"):
+            self.advance()
+            if self.at_kw("not"):
+                self.advance()
+                return "is not"
+            return "is"
+        if self.at_kw("not"):
+            self.advance()
+            self.advance()
+            return "not in"
+        return self.advance()
+
+    def parse_chain(self, first: int, right: int) -> int:
+        """Further comparisons after `first` (-1: none yet) whose right operand is
+        `right`. One comparison is an N_COMPARE, several an N_CHAIN."""
+        compares: list[int] = []
+        if first >= 0:
+            compares.append(first)
+        left: int = right
+        while self.at_compare_op():
+            op: str = self.take_compare_op()
+            operand: int = self.parse_bit_expr()
+            compares.append(self.mk(N_COMPARE, op, left, operand, -1))
+            left = operand
+        if len(compares) == 1:
+            return compares[0]
+        return self.mk_list1(N_CHAIN, "", -1, compares)
+
+    # --- ONO-0456: print with any number of arguments ---
+    def print_desugar(self, call: int) -> int:
+        """print(a, b, sep=S, end=E) (anything but one plain argument) becomes
+        __print(__ptext(a), __ptext(b), sep=S, end=E): __ptext(x) is the text that the
+        one-argument print(x) writes (checked and lowered as that call, without the
+        newline), __print joins the texts, writes them and then the end."""
+        func: int = self.ast.nodes[call].a
+        if self.ast.nodes[func].kind != N_NAME or self.ast.nodes[func].text != "print":
+            return call
+        argc: int = self.ast.nodes[call].n1
+        if argc == 1 and not call_has_kwargs(self.ast, call):
+            return call
+        line: int = self.ast.nodes[call].line
+        none: list[int] = []
+        parts: list[int] = []
+        k: int = 0
+        while k < argc:
+            arg: int = self.ast.kid1(call, k)
+            if self.ast.nodes[arg].kind == N_KWARG:
+                parts.append(arg)
+            else:
+                one: list[int] = [arg]
+                tname: int = self.ast.add(N_NAME, "__ptext", -1, -1, -1, line)
+                parts.append(self.ast.add_lists(N_CALL, "", tname, -1, -1, one, none, line))
+            k += 1
+        pname: int = self.ast.add(N_NAME, "__print", -1, -1, -1, line)
+        return self.ast.add_lists(N_CALL, "", pname, -1, -1, parts, none, line)
+    # --- end ONO-0456 ---
+
+    def parse_call_arg(self) -> int:
+        if self.at("IDENT") and self.kind_at(1) == "ASSIGN":
+            name: str = self.advance()
+            self.advance()  # consume '='
+            value: int = self.parse_expr()
+            return self.mk(N_KWARG, name, value, -1, -1)
+        return self.parse_expr()
+
+    def parse_keyword_spread(self, args: list[int]) -> None:
+        """Lower a literal mapping with known keys to ordinary keyword arguments."""
+        line: int = self.tok_line()
+        self.advance()
+        mapping: int = self.parse_expr()
+        if self.ast.nodes[mapping].kind != N_DICT:
+            self.require_execution_feature(line, "dynamic `**kwargs` calls", "use explicit keywords or a dict with literal keys at this call")
+            return
+        keys: list[str] = []
+        for i in range(self.ast.nodes[mapping].n1):
+            key: int = self.ast.kid1(mapping, i)
+            name: str = self.ast.nodes[key].text
+            if self.ast.nodes[key].kind != N_STR or name == "" or (not is_alpha(name[0]) and name[0] != "_"):
+                self.require_execution_feature(line, "computed keyword names", "use distinct literal parameter names")
+                return
+            for char in name:
+                if not is_alnum(char) and char != "_":
+                    self.require_execution_feature(line, "computed keyword names", "use distinct literal parameter names")
+                    return
+            if str_list_contains(keys, name):
+                self.require_execution_feature(line, "duplicate dictionary keys in a keyword spread", "use distinct literal parameter names")
+                return
+            keys.append(name)
+        for i in range(len(keys)):
+            args.append(self.ast.add(N_KWARG, keys[i], self.ast.kid2(mapping, i), -1, -1, line))
+
+    def parse_global_or_del(self) -> int:
+        if self.at_kw("global"):
+            self.advance()
+            names: list[int] = []
+            # ONO-0438: names with a comma between them (one may follow the last name).
+            if not self.at("IDENT"):
+                self.error("expected a name after `global`, found " + self.describe_tok())
+            while self.at("IDENT"):
+                gname: str = self.advance()
+                names.append(self.mk(N_PARAM, gname, -1, -1, -1))
+                if not self.at("COMMA"):
+                    break
+                self.advance()
+            return self.mk_list1(N_GLOBAL, "", -1, names)
+        self.advance()  # consume 'del'
+        target: int = self.parse_expr()
+        return self.del_targets(target)
+
+    # --- ONO-0493: `del a, b` / `del (a, b)` / `del [a, b]`: one N_DEL per target, left
+    # to right. The N_DEL of the first target is the statement; those of the others wait in
+    # `del_more` until the statement list that takes the statement takes them (stmt_take). ---
+    def del_flatten(self, target: int, targets: list[int]) -> None:
+        tk: int = self.ast.nodes[target].kind
+        if (tk == N_TUPLE or tk == N_LIST) and self.ast.nodes[target].n1 > 0:
+            k: int = 0
+            while k < self.ast.nodes[target].n1:
+                self.del_flatten(self.ast.kid1(target, k), targets)
+                k += 1
+            return
+        targets.append(target)
+
+    def del_targets(self, first: int) -> int:
+        targets: list[int] = []
+        self.del_flatten(first, targets)
+        while self.at("COMMA"):
+            self.advance()
+            if self.exc_at_stmt_end():
+                break
+            self.del_flatten(self.parse_expr(), targets)
+        k: int = 1
+        while k < len(targets):
+            self.del_more.append(self.mk(N_DEL, "", targets[k], -1, -1))
+            k += 1
+        return self.mk(N_DEL, "", targets[0], -1, -1)
+
+    def stmt_take(self, stmts: list[int], stmt: int) -> None:
+        """Appends statement `stmt` (if any) and the N_DELs waiting in `del_more`."""
+        if stmt >= 0:
+            stmts.append(stmt)
+        if len(self.del_more) > 0:
+            k: int = 0
+            while k < len(self.del_more):
+                stmts.append(self.del_more[k])
+                k += 1
+            self.del_more = []
+    # --- end ONO-0493 ---
+
+    # --- end ONO-0417 ---
+    # --- ONO-0418: strings ---
+    def parse_strings(self, first: str) -> int:
+        """A run of adjacent string literals and f-strings (the text of a plain STR
+        already consumed is `first`): one N_STR when there is no field, else the `+` of
+        the literal pieces (adjacent ones merged) and N_FORMAT fields, left to right. A
+        malformed literal becomes an N_ERROR whose text is the message."""
+        pieces: list[int] = []
+        pending: str = first
+        while self.at("STR") or self.at("FSTR_BEGIN") or self.at("BADSTR"):
+            if self.at("STR"):
+                pending = pending + self.advance()
+            elif self.at("BADSTR"):
+                message: str = self.advance()
+                pieces.append(self.mk(N_ERROR, message, -1, -1, -1))
+            else:
+                self.advance()
+                while not self.at("FSTR_END") and not self.at("EOF"):
+                    if self.at("STR"):
+                        pending = pending + self.advance()
+                    elif self.at("FIELD"):
+                        spec: str = self.advance()
+                        if pending != "":
+                            pieces.append(self.mk(N_STR, pending, -1, -1, -1))
+                            pending = ""
+                        value: int = self.parse_expr()
+                        if self.at("FIELD_END"):
+                            self.advance()
+                        else:
+                            pieces.append(self.mk(N_ERROR, "malformed formatted string: invalid expression in a replacement field", -1, -1, -1))
+                            while not self.at("FIELD_END") and not self.at("FSTR_END") and not self.at("EOF"):
+                                self.advance()
+                            self.eat("FIELD_END")
+                        pieces.append(self.mk(N_FORMAT, spec, value, -1, -1))
+                    elif self.at("BADSTR"):
+                        bad: str = self.advance()
+                        pieces.append(self.mk(N_ERROR, bad, -1, -1, -1))
+                    else:
+                        self.advance()
+                self.eat("FSTR_END")
+        if pending != "" or len(pieces) == 0:
+            pieces.append(self.mk(N_STR, pending, -1, -1, -1))
+        node: int = pieces[0]
+        k: int = 1
+        while k < len(pieces):
+            node = self.mk(N_BINOP, "+", node, pieces[k], -1)
+            k += 1
+        return node
+    # --- ONO-0421: lambda, match / case, nonlocal, Callable parameter lists ---
+
+    def parse_type_list(self) -> int:
+        """`[T1, T2, ...]` inside a type annotation: an N_TYPE named "[]"."""
+        self.advance()
+        args: list[int] = []
+        while not self.at("RBRACK") and not self.at("EOF") and not self.at("NEWLINE"):
+            if self.at("COMMA"):
+                self.advance()
+                continue
+            arg: int = self.parse_type_expr()
+            args.append(arg)
+        self.eat("RBRACK")
+        return self.mk_list1(N_TYPE, "[]", -1, args)
+
+    def parse_lambda(self) -> int:
+        """`lambda p1, p2: expr`. A parameter with a default keeps it in `b`; `*` and
+        `**` become parameters named "*" that the type checker rejects."""
+        self.advance()
+        params: list[int] = []
+        while not self.at("COLON") and not self.at("EOF") and not self.at("NEWLINE"):
+            if self.at("IDENT"):
+                pname: str = self.advance()
+                pdefault: int = -1
+                if self.at("ASSIGN"):
+                    self.advance()
+                    pdefault = self.parse_or_expr()
+                params.append(self.mk(N_PARAM, pname, -1, pdefault, -1))
+            elif self.at("STAR") or self.at("DSTAR"):
+                self.advance()
+                if self.at("IDENT"):
+                    self.advance()
+                params.append(self.mk(N_PARAM, "*", -1, -1, -1))
+            else:
+                # ONO-0438: nothing else is a parameter (it used to be skipped).
+                self.error("expected a parameter name, found " + self.describe_tok())
+                while not self.at("COLON") and not self.at("EOF") and not self.at("NEWLINE"):
+                    self.advance()
+                break
+            if self.at("COMMA"):
+                self.advance()
+            else:
+                break
+        self.need("COLON", ":")
+        body: int = self.parse_expr()
+        none: list[int] = []
+        return self.mk_lists(N_LAMBDA, "", -1, body, -1, params, none)
+
+    def at_match(self) -> bool:
+        """`match` starts a match statement when its line ends with `:` and the next
+        line is an indented `case` (`match` is a soft keyword, as in Python)."""
+        if not self.at("IDENT") or self.peek_value() != "match":
+            return False
+        j: int = self.pos + 1
+        n: int = len(self.tokens)
+        while j < n and self.tokens[j].kind != "NEWLINE" and self.tokens[j].kind != "EOF":
+            j += 1
+        if j + 2 >= n or j == self.pos + 1:
+            return False
+        if self.tokens[j - 1].kind != "COLON" or self.tokens[j + 1].kind != "INDENT":
+            return False
+        return self.tokens[j + 2].kind == "IDENT" and self.tokens[j + 2].value == "case"
+
+    def parse_match(self) -> int:
+        self.advance()  # consume 'match'
+        subject: int = self.parse_expr()
+        self.need("COLON", ":")
+        cases: list[int] = []
+        self.skip_newlines()
+        if self.at("INDENT"):
+            self.advance()
+            self.skip_newlines()
+            while not self.at("DEDENT") and not self.at("EOF"):
+                if self.at("IDENT") and self.peek_value() == "case":
+                    self.advance()
+                    pat: int = self.seqpat_case()  # ONO-0484: `case a, *b:` too
+                    guard: int = -1
+                    if self.at_kw("if"):
+                        self.advance()
+                        guard = self.parse_expr()
+                    self.need("COLON", ":")
+                    body: list[int] = self.parse_block()
+                    none: list[int] = []
+                    cases.append(self.mk_lists(N_CASE, "", pat, guard, -1, none, body))
+                else:
+                    # Anything but `case` directly inside `match`.
+                    bad: int = self.parse_stmt()
+                    self.del_more = []  # ONO-0493
+                    if bad >= 0:
+                        cases.append(self.mk(N_PAT_BAD, "a statement inside `match` that is not a `case`", -1, -1, -1))
+                self.skip_newlines()
+            self.eat("DEDENT")
+        no_items: list[int] = []
+        return self.mk_lists(N_MATCH, "", subject, -1, -1, no_items, cases)
+
+    def parse_pattern(self) -> int:
+        """pattern: alternative { '|' alternative } [ 'as' NAME ]"""
+        first: int = self.parse_pattern_atom()
+        if not self.at("PIPE"):
+            if self.at_kw("as"):
+                self.advance()
+                self.eat("IDENT")
+                return self.mk(N_PAT_BAD, "`as` patterns", -1, -1, -1)
+            return first
+        alts: list[int] = [first]
+        while self.at("PIPE"):
+            self.advance()
+            more: int = self.parse_pattern_atom()
+            alts.append(more)
+        if self.at_kw("as"):
+            self.advance()
+            self.eat("IDENT")
+            return self.mk(N_PAT_BAD, "`as` patterns", -1, -1, -1)
+        return self.mk_list1(N_PAT_OR, "", -1, alts)
+
+    def skip_balanced(self) -> None:
+        """Consumes a bracketed group starting at the current `(`, `[` or `{`."""
+        depth: int = 0
+        while not self.at("EOF"):
+            k: str = self.peek_kind()
+            if k == "LPAREN" or k == "LBRACK" or k == "LBRACE":
+                depth += 1
+            elif k == "RPAREN" or k == "RBRACK" or k == "RBRACE":
+                depth -= 1
+            self.advance()
+            if depth <= 0:
+                return
+
+    def parse_pattern_atom(self) -> int:
+        t_kind: str = self.peek_kind()
+        t_value: str = self.peek_value()
+        if t_kind == "INT" or t_kind == "STR":
+            return self.parse_primary()
+        if t_kind == "MINUS":
+            self.advance()
+            if self.at("INT"):
+                lit: int = self.parse_primary()
+                return self.mk(N_UNARYOP, "-", lit, -1, -1)
+            return self.mk(N_PAT_BAD, "`-` before something that is not an integer", -1, -1, -1)
+        if t_kind == "KEYWORD" and (t_value == "True" or t_value == "False" or t_value == "None"):
+            return self.parse_primary()
+        if t_kind == "IDENT":
+            self.advance()
+            if self.at("DOT"):
+                # ONO-0438: `case m.C(...)` is a class pattern with the class of a module.
+                t_value = self.mod_parse_dotted_rest(t_value)
+                if not self.at("LPAREN"):
+                    while self.at("DOT"):
+                        self.advance()
+                        self.eat("IDENT")
+                    return self.mk(N_PAT_BAD, "value patterns (`a.b`)", -1, -1, -1)
+            if self.at("LPAREN"):
+                self.advance()
+                subs: list[int] = []
+                positional: int = 0
+                while not self.at("RPAREN") and not self.at("EOF") and not self.at("NEWLINE"):
+                    if self.at("COMMA"):
+                        self.advance()
+                        continue
+                    if self.at("IDENT") and self.kind_at(1) == "ASSIGN":
+                        field: str = self.advance()
+                        self.advance()
+                        sub: int = self.parse_pattern()
+                        subs.append(self.mk(N_PAT_KW, field, sub, -1, -1))
+                    else:
+                        pos_pat: int = self.parse_pattern()
+                        subs.append(pos_pat)
+                        positional += 1
+                self.eat("RPAREN")
+                # `a` holds -1 - (number of positional sub-patterns), so that tree
+                # walkers (which follow a >= 0) do not take it for a node.
+                return self.mk_list1(N_PAT_CLASS, t_value, -1 - positional, subs)
+            return self.mk(N_NAME, t_value, -1, -1, -1)
+        if t_kind == "LPAREN":
+            self.advance()
+            # --- ONO-0484: `()`, `(p,)`, `(p, q, *r)` are sequence patterns, `(p)` a group ---
+            none_yet: list[int] = []
+            if self.at("RPAREN") or self.at("STAR"):
+                return self.seqpat_items(none_yet, "RPAREN", "(")
+            inner: int = self.parse_pattern()
+            if self.at("COMMA"):
+                first_only: list[int] = [inner]
+                return self.seqpat_items(first_only, "RPAREN", "(")
+            self.eat("RPAREN")
+            return inner
+        if t_kind == "LBRACK":
+            self.advance()
+            items0: list[int] = []
+            return self.seqpat_items(items0, "RBRACK", "[")  # ONO-0484
+        if t_kind == "LBRACE":
+            self.skip_balanced()
+            return self.mk(N_PAT_BAD, "mapping patterns", -1, -1, -1)
+        if t_kind == "STAR":
+            self.advance()
+            self.eat("IDENT")
+            return self.mk(N_PAT_BAD, "star patterns", -1, -1, -1)
+        self.advance()
+        return self.mk(N_PAT_BAD, "this pattern (`" + t_value + "`)", -1, -1, -1)
+
+    # --- ONO-0484: sequence patterns and starred expressions ---
+    def seqpat_case(self) -> int:
+        """The pattern of a `case`: one pattern, or an open sequence `a, *b` (no brackets)."""
+        if self.at("STAR"):
+            none_yet: list[int] = []
+            return self.seqpat_items(none_yet, "", "")
+        first: int = self.parse_pattern()
+        if not self.at("COMMA"):
+            return first
+        items: list[int] = [first]
+        return self.seqpat_items(items, "", "")
+
+    def seqpat_items(self, items: list[int], close: str, text: str) -> int:
+        """The rest of a sequence pattern after `items` (already parsed; the parser is at
+        the `,` after them, or at the first item when there is none), up to the token
+        `close` ("" for an open sequence: up to `:` or `if`)."""
+        star: int = -1
+        bad: str = ""
+        commas: int = 0
+        while True:
+            if len(items) > 0:
+                if not self.at("COMMA"):
+                    break
+                self.advance()
+                commas += 1
+            if close == "":
+                if self.at("COLON") or self.at_kw("if") or self.at("NEWLINE") or self.at("EOF"):
+                    break
+            elif self.at(close) or self.at("NEWLINE") or self.at("EOF"):
+                break
+            if self.at("STAR"):
+                self.advance()
+                name: str = "_"
+                if self.at("IDENT"):
+                    name = self.advance()
+                else:
+                    bad = "`*` before something that is not a name in a sequence pattern"
+                if star >= 0:
+                    bad = "more than one starred name in a sequence pattern"
+                star = len(items)
+                items.append(self.mk(N_NAME, name, -1, -1, -1))
+            else:
+                items.append(self.parse_pattern())
+        if close != "":
+            if close == "RPAREN":
+                self.need("RPAREN", ")")
+            else:
+                self.need("RBRACK", "]")
+        elif commas == 0:
+            bad = "a starred name alone (`case *x:`); write `case [*x]:`"
+        if bad != "":
+            return self.mk(N_PAT_BAD, bad, -1, -1, -1)
+        if close == "RPAREN" and len(items) == 1 and commas == 0 and star < 0:
+            return items[0]
+        a: int = -1
+        if star >= 0:
+            a = -2 - star
+        return self.mk_list1(N_PAT_SEQ, text, a, items)
+
+    def parse_starred(self) -> int:
+        """`*x`: an N_STARRED node; the type checker accepts it in a list, tuple or set
+        display, as a call argument and as an assignment target."""
+        self.advance()  # consume '*'
+        if not self.nest_in():
+            return self.mk(N_ERROR, "", -1, -1, -1)
+        operand: int = self.parse_bit_expr()
+        self.nest -= 1
+        return self.mk(N_STARRED, "", operand, -1, -1)
+    # --- end ONO-0484 ---
+
+    def parse_nonlocal(self) -> int:
+        kw: str = self.advance()
+        while self.at("IDENT") or self.at("COMMA"):
+            self.advance()
+        return self.mk(N_NONLOCAL, kw, -1, -1, -1)
+
+    # --- end ONO-0421 ---
+
+    # --- ONO-0423: collections ---
+
+    def parse_slice_step(self) -> int:
+        """After `xs[a:b`: the optional `:step`; -1 when there is none."""
+        if not self.at("COLON"):
+            return -1
+        self.advance()
+        if self.at("RBRACK"):
+            return -1
+        return self.parse_expr()
+
+    # --- ONO-0440: a set display `{a, b, ...}` (the first element is parsed) ---
+    def parse_set_display(self, first: int) -> int:
+        elts: list[int] = [first]
+        # Strict as every other bracketed list (ONO-0438): `{"a" 1}` and `{1,, 2}` are errors.
+        self.list_sep("RBRACE", "}")
+        while not self.at("RBRACE") and not self.at("EOF"):
+            if self.at("COMMA"):
+                self.list_comma()
+                continue
+            elts.append(self.parse_expr())
+            self.list_sep("RBRACE", "}")
+        self.need("RBRACE", "}")
+        return self.mk_list1(N_SET, "", -1, elts)
+    # --- end ONO-0440 ---
+
+    def parse_generator(self, element: int) -> int:
+        """Consume a generator's clauses without substituting an eager list."""
+        line: int = self.tok_line()
+        result: int = self.parse_comprehension(N_GENERATOR, "", element, -1, "RPAREN")
+        self.require_execution_feature(line, "generator expressions", "use an explicit loop or a list comprehension when eager evaluation is intended")
+        return result
+
+    def parse_comprehension(self, kind: int, text: str, a: int, b: int, close: str) -> int:
+        """The `for target in iter` / `if cond` clauses after the element of a list or
+        dict comprehension, up to the closing bracket `close`. Also the rest of a set
+        display, whose items are dropped (the type checker rejects the node)."""
+        clauses: list[int] = []
+        while self.at_kw("for") or self.at_kw("if"):
+            if self.at_kw("for"):
+                self.advance()
+                target: str = ""
+                if self.at("IDENT"):
+                    target = self.advance()
+                    # ONO-0429: `for k, v in pairs`: the names joined by "," (the
+                    # elements are tuples, ONO-0417; see comp_targets).
+                    while self.at("COMMA") and self.kind_at(1) == "IDENT":
+                        self.advance()
+                        target = target + "," + self.advance()
+                if not self.at_kw("in"):
+                    target = ""
+                    while not self.at_kw("in") and not self.at(close) and not self.at("EOF"):
+                        self.advance()
+                self.eat("KEYWORD")
+                source: int = self.parse_or_expr()
+                clauses.append(self.mk(N_COMPFOR, target, source, -1, -1))
+            else:
+                self.advance()
+                cond: int = self.parse_or_expr()
+                clauses.append(self.mk(N_COMPIF, "", cond, -1, -1))
+        depth: int = 0
+        skipped: int = 0
+        while not self.at("EOF"):
+            if depth == 0 and self.at(close):
+                break
+            if self.at("LBRACK") or self.at("LBRACE") or self.at("LPAREN"):
+                depth += 1
+            elif self.at("RBRACK") or self.at("RBRACE") or self.at("RPAREN"):
+                depth -= 1
+            self.advance()
+            skipped += 1
+        self.eat(close)
+        mark: str = text
+        if skipped > 0 and mark == "":
+            mark = "malformed"
+        none: list[int] = []
+        return self.mk_lists(kind, mark, a, b, -1, clauses, none)
+    # --- end ONO-0423 ---
+
+
+# ---------------------------------------------------------------------------
+# Stage 1b — Modules: loading and merging (ONO-0409)
+# ---------------------------------------------------------------------------
+#
+# A program is the file given to the compiler plus every module it reaches through
+# `from <module> import <name>, ...`. `ModuleLoader` reads and parses them all into one
+# `Ast` and builds one N_MODULE node for the whole program; the type checker and the
+# lowerer then work on that node exactly as on a single file.
+#
+#   - Module `m` is the file `m.tg`, looked for in the directory of the importing file
+#     and then in the search folders (`ModuleLoader.paths`), in order.
+#   - A module is loaded once, however many files import it; a module that imports
+#     itself, directly or through others, is an error.
+#   - Order: a module comes after the modules it imports (in the order of its `from`
+#     lines), the program's own file last. The module-level statements of all of them
+#     run in that order, as they do when the interpreter imports the modules.
+#   - Names are global to the program: there is one namespace, not one per module. A
+#     name defined at the top level of two modules is an error, and so is importing a
+#     name its module does not define. (A file can therefore use a name of a loaded
+#     module without importing it; the interpreter would reject that.)
+#   - Of an imported module only what the program uses is compiled: its module-level
+#     statements, and those of its functions and classes that are referred to by name
+#     from the program's own file, from a module-level statement or from another
+#     compiled function or class. The rest is neither type-checked nor lowered. The
+#     program's own file is always compiled in full.
+#   - `import sys` / `import fs` name built-in modules and need no file.
+#
+# Messages keep the form `file:line: message`, with the file the line is in:
+# `SourceMap` records which file each AST node came from.
+# --- Shared parser/pipeline contracts kept pure so the parser has no pipeline cycle. ---
+def call_has_kwargs(ast: Ast, call: int) -> bool:
+    k: int = 0
+    while k < ast.nodes[call].n1:
+        arg: int = ast.kid1(call, k)
+        if ast.nodes[arg].kind == N_KWARG:
+            return True
+        k += 1
+    return False
+
+def str_list_contains(items: list[str], name: str) -> bool:
+    """`name in items`, spelled out for callers that hold the list in a field."""
+    i: int = 0
+    while i < len(items):
+        if items[i] == name:
+            return True
+        i += 1
+    return False
