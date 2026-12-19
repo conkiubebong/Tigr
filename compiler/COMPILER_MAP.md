@@ -12,6 +12,8 @@ module move with a semantic or memory-management fix.
 | `compiler/tigrc.tg` | compatibility compiler entry | older build scripts | verified |
 | `cli/daomai.tg` | user-facing DaoMai wrapper | remains compatible with the compiler entry | verified |
 
+The historical embedded demo at `compiler/pipeline/main.tg` was removed in `57f9b6ac`. The current pipeline source-evaluation entry is `compiler/pipeline/pipeline.tg`.
+
 ## Pipeline
 
 `compiler/main.tg` is the canonical coordinator. `compiler/tigrc.tg` remains
