@@ -406,7 +406,9 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     # promise) and exit 0.
     $selfArgs = @("--strict", "--explain-shared")
     foreach ($d in @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"))) { $selfArgs += @("--path", $d) }
-    $selfArgs += $pathArgs + @((Join-Path $selfHosting "tigrc.tg"))
+    # The compiler self-check must not load external test dependencies from
+    # $libPaths; those are inputs for ownership fixtures, not compiler sources.
+    $selfArgs += @((Join-Path $selfHosting "tigrc.tg"))
     $selfJobs = New-Object object[] 1
     $selfJobs[0] = $selfArgs
     $r = @(Invoke-Many $selfJobs 1)[0]
