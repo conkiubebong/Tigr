@@ -41,7 +41,8 @@ wrapper.
 | `pipeline/pipeline.tg` | pure module-name transforms | `pipeline/module_names.tg` | loader, diagnostics | moved |
 | `pipeline/pipeline.tg` | primitive type IDs and interned type tables | `pipeline/type_model.tg` | checker, ownership, MIR lowering | moved |
 | `pipeline/pipeline.tg` | byte literal decoding | `pipeline/type_literals.tg` | checker, MIR lowering | moved |
-| `pipeline/pipeline.tg` | type checking | `pipeline/type_checker_core.tg`, `pipeline/type_checker_protocols.tg` | front end | pending |
+| `pipeline/pipeline.tg` | checker state and semantic analysis | `pipeline/type_checker_core.tg` (`TypeChecker`); Windows strict self-build passed | front end | moved |
+| `pipeline/pipeline.tg` | built-in protocols and C struct synthesis | `pipeline/type_checker_protocols.tg`; Windows class and C struct fixtures passed | checker, MIR | moved |
 | `pipeline/pipeline.tg` | argument binding, parameter rules and defaults | `pipeline/type_checker_calls.tg` | checker, MIR | moved |
 | `pipeline/pipeline.tg` | ownership decisions consumed during lowering | `pipeline/ownership_bridge.tg` (`DropInfo`) | ownership checker, MIR | moved |
 | `pipeline/pipeline.tg` | FFI declaration records | `pipeline/ffi_types.tg` | type model, checker, MIR | moved |
@@ -123,6 +124,7 @@ facade until its target files, importer list and focused tests are verified.
 | --- | --- | --- | --- |
 | `interp/mir_interp.tg` | machine and interpreter session state | `interp/machine_state.tg` (`Machine`); Windows repeated-session and FFI tests | moved |
 | `interp/mir_interp.tg` | compile/run coordination | `interp/compile_session.tg` | pending |
+| `interp/mir_interp.tg` | MIR scanning, operand resolution and label fixups | `interp/mir_decoder.tg`; Windows and Linux decoder checks | moved |
 | `interp/mir_interp.tg` | arena slot initialization, reuse and iterative reference release | `interp/value_arenas.tg` (`mi_arenas_init`, `mi_*_new`, `mi_arena_*`); Windows memory and Linux mixed-arena checks | moved |
 | `interp/mir_interp.tg` | session reset and retained-cache limits | `interp/arena_lifetime.tg` | pending |
 | `interp/mir_interp.tg` | string interning and caches | `interp/string_interner.tg`, `interp/interpreter_cache.tg` | pending |

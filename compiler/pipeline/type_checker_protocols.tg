@@ -1,0 +1,291 @@
+"""Inspect and synthesize built-in class protocols and C struct methods."""
+
+from ast_kind import *
+from ast_model import *
+from text_utils import int_to_str
+from type_model import *
+from module_names import *
+from module_loader import decorator_of, method_fn_name
+
+def cp_binop_dunder(op: str) -> str:
+    """The special method of binary operator `op` on an object ("" when none)."""
+    if op == "+":
+        return "__add__"
+    if op == "-":
+        return "__sub__"
+    if op == "*":
+        return "__mul__"
+    if op == "/":
+        return "__truediv__"
+    if op == "//":
+        return "__floordiv__"
+    if op == "%":
+        return "__mod__"
+    return ""
+
+def cp_isinstance_builtin(name: str) -> bool:
+    """The built-in types the Rust-hosted compiler's isinstance() takes (not dict,
+    tuple or set: it rejects those)."""
+    return name == "int" or name == "str" or name == "bool" or name == "float" or name == "list"
+
+def cp_isinstance_static(info: TypeInfo, name: str, t: int) -> bool:
+    """A value of static type `t` is an instance of the built-in type `name` (a bool is
+    an int, as in Python)."""
+    if name == "int":
+        return t == T_INT or t == T_BOOL
+    if name == "bool":
+        return t == T_BOOL
+    if name == "str":
+        return t == T_STR
+    if name == "float":
+        return t >= T_FIRST_COMPOUND and t == info.t_float
+    if name == "list":
+        return t >= T_FIRST_COMPOUND and info.kind(t) == TK_LIST
+    return False
+
+def cp_type_text(info: TypeInfo, t: int) -> str:
+    """The name `type(x)` shows for a value of static type `t`, as the Rust-hosted
+    compiler gives it (`object` for the types it has no name for)."""
+    if t == T_INT:
+        return "int"
+    if t == T_STR:
+        return "str"
+    if t == T_BOOL:
+        return "bool"
+    if t == T_NONE:
+        return "NoneType"
+    if t >= T_FIRST_COMPOUND and t == info.t_float:
+        return "float"
+    if t >= T_FIRST_COMPOUND and info.kind(t) == TK_LIST:
+        return "list"
+    if t >= T_FIRST_COMPOUND and info.kind(t) == TK_CLASS:
+        ci: int = info.elem(t)
+        cname: str = info.cls_name[ci]
+        return mod_bare_name(cname)
+    return "object"
+
+def cp_is_dataclass_deco(ast: Ast, deco: int) -> bool:
+    text: str = ast.nodes[deco].text
+    return text == "dataclass" or text == "dataclass!"
+
+def cp_is_dataclass(ast: Ast, cls: int) -> bool:
+    """True when the class node `cls` is decorated with `@dataclass`."""
+    group: int = ast.nodes[cls].c
+    if group < 0:
+        return False
+    k: int = 0
+    while k < ast.nodes[group].n1:
+        if cp_is_dataclass_deco(ast, ast.kid1(group, k)):
+            return True
+        k += 1
+    return False
+
+def cp_has_member(ast: Ast, cls: int, name: str) -> bool:
+    m: int = 0
+    while m < ast.nodes[cls].n2:
+        member: int = ast.kid2(cls, m)
+        if ast.nodes[member].kind == N_FUNCDEF and ast.nodes[member].text == name:
+            return True
+        m += 1
+    return False
+
+def cp_copyable_annotation(ast: Ast, tnode: int) -> bool:
+    if tnode < 0:
+        return False
+    if ast.nodes[tnode].n1 != 0:
+        return False
+    name: str = ast.nodes[tnode].text
+    if name == "int" or name == "float" or name == "bool" or name == "str" or name == "None":
+        return True
+    return fx_type_named(name) != T_UNKNOWN
+
+def cp_dataclass_methods(ast: Ast, cls: int) -> None:
+    """Adds the generated __init__ and __eq__ to the body of class `cls`."""
+    line: int = ast.nodes[cls].line
+    cname: str = ast.nodes[cls].text
+    params: list[int] = []
+    inits: list[int] = []
+    tests: list[int] = []
+    params.append(ast.add(N_PARAM, "self", -1, -1, -1, line))
+    m: int = 0
+    while m < ast.nodes[cls].n2:
+        member: int = ast.kid2(cls, m)
+        if ast.nodes[member].kind == N_ANNASSIGN and ast.nodes[ast.nodes[member].a].kind == N_NAME:
+            fname: str = ast.nodes[ast.nodes[member].a].text
+            fline: int = ast.nodes[member].line
+            params.append(ast.add(N_PARAM, fname, ast.nodes[member].c, ast.nodes[member].b, -1, fline))
+            target: int = ast.add(N_ATTR, fname, ast.add(N_NAME, "self", -1, -1, -1, fline), -1, -1, fline)
+            inits.append(ast.add(N_ASSIGN, "", target, ast.add(N_NAME, fname, -1, -1, -1, fline), -1, fline))
+            mine: int = ast.add(N_ATTR, fname, ast.add(N_NAME, "self", -1, -1, -1, fline), -1, -1, fline)
+            theirs: int = ast.add(N_ATTR, fname, ast.add(N_NAME, "other", -1, -1, -1, fline), -1, -1, fline)
+            tests.append(ast.add(N_COMPARE, "==", mine, theirs, -1, fline))
+        m += 1
+    body: list[int] = []
+    m = 0
+    while m < ast.nodes[cls].n2:
+        body.append(ast.kid2(cls, m))
+        m += 1
+    if not cp_has_member(ast, cls, "__init__"):
+        if len(inits) == 0:
+            inits.append(ast.add(N_PASS, "", -1, -1, -1, line))
+        rnone: int = ast.add(N_TYPE, "None", -1, -1, -1, line)
+        body.append(ast.add_lists(N_FUNCDEF, "__init__", rnone, -1, -1, params, inits, line))
+    if not cp_has_member(ast, cls, "__eq__"):
+        cond: int = ast.add(N_BOOL, "True", -1, -1, -1, line)
+        if len(tests) > 0:
+            cond = tests[0]
+            t: int = 1
+            while t < len(tests):
+                cond = ast.add(N_BOOLOP, "and", cond, tests[t], -1, line)
+                t += 1
+        eq_params: list[int] = []
+        eq_params.append(ast.add(N_PARAM, "self", -1, -1, -1, line))
+        eq_params.append(ast.add(N_PARAM, "other", ast.add(N_TYPE, cname, -1, -1, -1, line), -1, -1, line))
+        eq_body: list[int] = []
+        eq_body.append(ast.add(N_RETURN, "", cond, -1, -1, line))
+        rbool: int = ast.add(N_TYPE, "bool", -1, -1, -1, line)
+        body.append(ast.add_lists(N_FUNCDEF, "__eq__", rbool, -1, -1, eq_params, eq_body, line))
+    ast.mod_set_body(cls, body)
+# --- end ONO-0458 ---
+
+# --- DAOMAIVM-PREREQ-4: `@struct("C"[, pack=1])` ---
+#
+# Decision record (docs/ffi.md "Structs" sketches `WAVEHDR.at(addr)` as a zero-copy
+# *view* type with class-static `size` / `offset_of`; that needs classes-as-values and a
+# second, non-counted runtime representation for class instances, neither of which this
+# compiler has today). This implementation instead keeps a `@struct("C")` class a normal,
+# heap-allocated Tigr class (unmodified construction, fields, refcounting) and adds, by
+# synthesizing AST the same way `@dataclass` does (cp_dataclass_pass/cp_dataclass_methods
+# above), three generated methods that read/write the *C-compatible byte layout* at an
+# address through the already-working `mem.*` primitives (pipeline.tg ffi_lower_mem_float
+# and the generic `mem.<name>` call path at ~18018-18031; no native codegen change needed):
+#   to_c(self, addr: int) -> None     # writes every field to C memory at `addr`
+#   from_c(self, addr: int) -> None   # reads every field from C memory at `addr`
+#   c_layout(self) -> str             # "field:offset:type,...;size=N;pack=0|1" (for tests)
+# Supported field types: u8/i8/u16/i16/u32/i32/u64/i64, and another `@struct("C")` class
+# embedded by value (recursed through its own to_c/from_c at `addr + offset`); the nested
+# class must be declared earlier in the file. `int`, `float`, `bool`, `str`, lists and plain
+# classes are rejected (E-DMV4). `Array[T, N]` fields are not implemented (no such generic
+# exists in this language yet).
+
+def struct_c_is_deco(ast: Ast, deco: int) -> bool:
+    return ast.nodes[deco].text == "struct"
+
+def struct_c_deco_ok(ast: Ast, deco: int) -> bool:
+    """`@struct("C")` or `@struct("C", pack=1)`."""
+    if ast.nodes[deco].n1 != 1:
+        return False
+    first: int = ast.kid1(deco, 0)
+    if ast.nodes[first].kind != N_STR or ast.nodes[first].text != "C":
+        return False
+    if ast.nodes[deco].n2 == 0:
+        return True
+    if ast.nodes[deco].n2 != 1:
+        return False
+    kw: int = ast.kid2(deco, 0)
+    if ast.nodes[kw].text != "pack":
+        return False
+    value: int = ast.nodes[kw].b
+    return ast.nodes[value].kind == N_INT and ast.nodes[value].text == "1"
+
+def struct_c_pack_of(ast: Ast, deco: int) -> int:
+    if ast.nodes[deco].n2 == 1:
+        return 1
+    return 0
+
+def struct_c_find_deco(ast: Ast, cls: int) -> int:
+    """-1, or the node of class `cls`'s `@struct(...)` decorator."""
+    group: int = ast.nodes[cls].c
+    if group < 0:
+        return -1
+    d: int = 0
+    while d < ast.nodes[group].n1:
+        deco: int = ast.kid1(group, d)
+        if struct_c_is_deco(ast, deco):
+            return deco
+        d += 1
+    return -1
+
+def struct_c_fixed_width(tname: str) -> int:
+    """Bytes of a fixed-width integer annotation name; -1 for anything else."""
+    if tname == "u8" or tname == "i8":
+        return 1
+    if tname == "u16" or tname == "i16":
+        return 2
+    if tname == "u32" or tname == "i32":
+        return 4
+    if tname == "u64" or tname == "i64":
+        return 8
+    return -1
+
+def struct_c_synth(ast: Ast, cls: int, line: int, fnames: list[str], offsets: list[int], ftypes: list[str], nested: list[int], size: int, pack: int) -> None:
+    body: list[int] = []
+    m: int = 0
+    while m < ast.nodes[cls].n2:
+        body.append(ast.kid2(cls, m))
+        m += 1
+    if not cp_has_member(ast, cls, "to_c"):
+        body.append(struct_c_method(ast, line, fnames, offsets, ftypes, nested, True))
+    if not cp_has_member(ast, cls, "from_c"):
+        body.append(struct_c_method(ast, line, fnames, offsets, ftypes, nested, False))
+    if not cp_has_member(ast, cls, "c_layout"):
+        body.append(struct_c_layout_method(ast, line, fnames, offsets, ftypes, size, pack))
+    ast.mod_set_body(cls, body)
+
+def struct_c_method(ast: Ast, line: int, fnames: list[str], offsets: list[int], ftypes: list[str], nested: list[int], writing: bool) -> int:
+    none: list[int] = []
+    params: list[int] = []
+    params.append(ast.add(N_PARAM, "self", -1, -1, -1, line))
+    params.append(ast.add(N_PARAM, "addr", ast.add(N_TYPE, "int", -1, -1, -1, line), -1, -1, line))
+    stmts: list[int] = []
+    i: int = 0
+    while i < len(fnames):
+        off: int = offsets[i]
+        addr_expr: int = ast.add(N_NAME, "addr", -1, -1, -1, line)
+        if off != 0:
+            addr_expr = ast.add(N_BINOP, "+", addr_expr, ast.add(N_INT, int_to_str(off), -1, -1, -1, line), -1, line)
+        self_attr: int = ast.add(N_ATTR, fnames[i], ast.add(N_NAME, "self", -1, -1, -1, line), -1, -1, line)
+        if nested[i] == 1:
+            method: str = "to_c"
+            if not writing:
+                method = "from_c"
+            call: int = ast.add_lists(N_CALL, "", ast.add(N_ATTR, method, self_attr, -1, -1, line), -1, -1, [addr_expr], none, line)
+            stmts.append(ast.add(N_EXPR, "", call, -1, -1, line))
+        elif writing:
+            # mem.write_* always takes a plain `int` (docs/ffi.md "Raw memory"): convert
+            # the fixed-width field value with `int(...)` first.
+            as_int: int = ast.add_lists(N_CALL, "", ast.add(N_NAME, "int", -1, -1, -1, line), -1, -1, [self_attr], none, line)
+            mem_fn: int = ast.add(N_ATTR, "write_" + ftypes[i], ast.add(N_NAME, "mem", -1, -1, -1, line), -1, -1, line)
+            call2: int = ast.add_lists(N_CALL, "", mem_fn, -1, -1, [addr_expr, as_int], none, line)
+            stmts.append(ast.add(N_EXPR, "", call2, -1, -1, line))
+        else:
+            # mem.read_* always returns a plain `int`: convert it back to the field's own
+            # fixed-width type with `<type>(...)`.
+            mem_fn2: int = ast.add(N_ATTR, "read_" + ftypes[i], ast.add(N_NAME, "mem", -1, -1, -1, line), -1, -1, line)
+            call3: int = ast.add_lists(N_CALL, "", mem_fn2, -1, -1, [addr_expr], none, line)
+            as_fixed: int = ast.add_lists(N_CALL, "", ast.add(N_NAME, ftypes[i], -1, -1, -1, line), -1, -1, [call3], none, line)
+            stmts.append(ast.add(N_ASSIGN, "", self_attr, as_fixed, -1, line))
+        i += 1
+    if len(stmts) == 0:
+        stmts.append(ast.add(N_PASS, "", -1, -1, -1, line))
+    name: str = "to_c"
+    if not writing:
+        name = "from_c"
+    rnone: int = ast.add(N_TYPE, "None", -1, -1, -1, line)
+    return ast.add_lists(N_FUNCDEF, name, rnone, -1, -1, params, stmts, line)
+
+def struct_c_layout_method(ast: Ast, line: int, fnames: list[str], offsets: list[int], ftypes: list[str], size: int, pack: int) -> int:
+    text: str = ""
+    i: int = 0
+    while i < len(fnames):
+        if i > 0:
+            text = text + ","
+        text = text + fnames[i] + ":" + int_to_str(offsets[i]) + ":" + ftypes[i]
+        i += 1
+    text = text + ";size=" + int_to_str(size) + ";pack=" + int_to_str(pack)
+    params: list[int] = []
+    params.append(ast.add(N_PARAM, "self", -1, -1, -1, line))
+    ret: int = ast.add(N_RETURN, "", ast.add(N_STR, text, -1, -1, -1, line), -1, -1, line)
+    rstr: int = ast.add(N_TYPE, "str", -1, -1, -1, line)
+    return ast.add_lists(N_FUNCDEF, "c_layout", rstr, -1, -1, params, [ret], line)
+# --- end DAOMAIVM-PREREQ-4 ---
