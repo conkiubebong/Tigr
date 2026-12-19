@@ -137,7 +137,7 @@ if ($SelfCheck) {
     # standalone own_dataflow module self-contained, but remove its duplicate
     # definition when constructing the concatenated self-checker program.
     $dataflowText = $dataflowText -replace '(?ms)^def str_list_contains\(.*?\r?\n\r?\ndef candidate_locals', 'def candidate_locals'
-    $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership.tg")) -replace '(?m)^from [^\r\n]*', ''
+    $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership.tg")) -replace '(?m)^from (pipeline|own_dataflow) import [^\r\n]*', ''
     $selfChecker = Join-Path $scratch "own_test_self_checker.tg"
     [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $dataflowText + "`n" + $checkerText, $utf8)
     $tests += @((Get-Item $selfFront), (Get-Item $selfChecker))
