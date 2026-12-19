@@ -203,12 +203,13 @@ $newRepos = Join-Path $control ".scratch\new-repos"
 # program on this search path (pipeline_v2.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
 $libPaths = @((Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"), $selfHosting)
+$ownershipModuleRoots = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli"), (Join-Path $selfHosting "wasm")) + $libPaths
 # The ownership driver starts a second `tigr run` for the concatenated checker
 # program. Pass the same module roots to that child; inheriting only the parent
 # process' working directory is not enough for `from pipeline` / `from ownership`.
-$env:TIGR_PATH = (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli"), (Join-Path $selfHosting "wasm")) + $libPaths) -join ";"
+$env:TIGR_PATH = $ownershipModuleRoots -join ";"
 $runPathArgs = @()
-foreach ($p in (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli"), (Join-Path $selfHosting "wasm")) + $libPaths)) {
+foreach ($p in $ownershipModuleRoots) {
     $runPathArgs += @("--path", (Quote-Arg $p))
 }
 
@@ -437,6 +438,7 @@ try {
     $job = "frontend=$FrontEnd`nchecker=" + (Join-Path $selfHosting "pipeline\ownership.tg") + "`nrunner=" + (Join-Path $testsDir "own_runner.tg") + "`nout=$program`n"
     [IO.File]::WriteAllText((Join-Path $scratch "own_driver.job"), $job, $utf8)
     [IO.File]::WriteAllText((Join-Path $scratch "own_cases.txt"), ((@($tests | ForEach-Object { $_.FullName }) -join "`n") + "`n"), $utf8)
+    [IO.File]::WriteAllText((Join-Path $scratch "own_paths.txt"), (($ownershipModuleRoots -join "`n") + "`n"), $utf8)
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $driver = Invoke-Tigr @("run", (Quote-Arg (Join-Path $testsDir "own_driver.tg")))
     $run = $driver
