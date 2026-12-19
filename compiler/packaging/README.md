@@ -11,7 +11,9 @@ daomai build compiler/packaging/build_release.tg --path compiler/packaging --pat
 build_release.exe --seed daomai.exe --output <empty-dir> --makensis makensis.exe
 ```
 
-The tool needs Git, and NSIS for the installer. `--rev` selects the revision (default `HEAD`) and `--git` the Git program. The assets are written to `<empty-dir>/out`.
+The tool needs Git, and NSIS for the installer. `--rev` selects the revision (default
+`HEAD`, resolved to its full commit) and `--git` selects the Git program. The assets
+are written to `<empty-dir>/out`.
 
 Before uploading or publishing, CI runs `verify_release_assets.sh`. It requires exactly
 11 files, validates all 10 entries in `SHA256SUMS`, requires both source archives to
@@ -20,6 +22,14 @@ tag/checkout commit. The Windows and POSIX smoke jobs also require `--version` t
 contain the release version, the full source commit, and `clean` or `dirty` provenance.
 This is an intentional release gate: a compiler that only prints a bare version must
 first gain build provenance rather than being published as if it were identifiable.
+
+The CLI keeps the compatibility line (`DaoMai <version>`) and adds `Build commit:`
+and `Build source: clean|dirty`. An unstamped source build reports
+`working-tree`/`dirty`; `build_release.tg` stamps the exported Git revision and
+`clean` state before its self-build, so every packaged executable is traceable to
+the source archive it came from. Run `compiler/tests/check_version_provenance.ps1`
+for the source wiring, or pass a binary with `-Tigr` and its expected version and
+commit for a runtime check.
 
 ## What it does
 
