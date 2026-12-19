@@ -128,16 +128,16 @@ if ($SelfCheck) {
     [IO.File]::WriteAllText($selfFront, "# expect: accept`n" + $frontText, $utf8)
     $cut = $frontText.LastIndexOf("`nmain()")
     if ($cut -lt 0) { $cut = $frontText.Length }
-    # own_dataflow is a standalone dependency of ownership.tg.  The self-check is
+    # ownership_dataflow is a standalone dependency of ownership.tg. The self-check is
     # concatenated into one program, so include it explicitly before stripping the
     # import lines from ownership.tg; otherwise the import removal also removes the
     # definition of own_diff_lines and the checker cannot build itself.
-    $dataflowText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\own_dataflow.tg"))
+    $dataflowText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_dataflow.tg"))
     # pipeline.tg now owns the shared str_list_contains helper.  Keep the
-    # standalone own_dataflow module self-contained, but remove its duplicate
+    # standalone ownership_dataflow module self-contained, but remove its duplicate
     # definition when constructing the concatenated self-checker program.
     $dataflowText = $dataflowText -replace '(?ms)^def str_list_contains\(.*?\r?\n\r?\ndef candidate_locals', 'def candidate_locals'
-    $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership.tg")) -replace '(?m)^from (pipeline|own_dataflow) import [^\r\n]*', ''
+    $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership.tg")) -replace '(?m)^from (pipeline|ownership_dataflow) import [^\r\n]*', ''
     $selfChecker = Join-Path $scratch "own_test_self_checker.tg"
     [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $dataflowText + "`n" + $checkerText, $utf8)
     $tests += @((Get-Item $selfFront), (Get-Item $selfChecker))

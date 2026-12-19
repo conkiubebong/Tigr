@@ -95,6 +95,7 @@ wrapper.
 | `compiler/pipeline/ownership_paths.tg` | effect sets, links and runtime source paths | `STEP_*`, `fx_has`, `fx_add`, `fx_hits`, `fx_first_hit`, `own_runtime_file` | ownership checker | ownership 197/197 | moved |
 | `compiler/pipeline/ownership_diagnostics.tg` | diagnostic labels and ordering | `own_class_name`, `own_reason_code`, `own_kind_name`, `own_sort*` | ownership checker and harnesses via facade | ownership 197/197 | moved |
 | `compiler/pipeline/ownership_ffi.tg` | FFI packed-list ownership rule | `own_is_ffi_packed` | ownership checker | Windows packed-list lifetime and interpreter FFI width fixtures | moved |
+| `compiler/pipeline/ownership_dataflow.tg` | post-MIR control flow and ownership observer | `build_cfg`, `find_leak_candidates`, `own_diff_lines` | ownership checker, `--own-diff` | standalone CFG 9/9 and multi-module build | moved |
 | `compiler/interp/mir_interp.tg` | interpreter/session runtime | interpreter entry and MIR execution | CLI, memory and self-host gates | memory/leak gates | pending split |
 | `compiler/native/win_codegen.tg` | Windows native code generation | Windows backend entrypoints | Windows native driver | `check_native_win.ps1` | pending split |
 
