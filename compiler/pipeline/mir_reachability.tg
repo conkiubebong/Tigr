@@ -1,0 +1,345 @@
+"""Find reachable MIR functions and trim unused class metadata."""
+
+from type_model import mro_split
+
+def mir_op_of(line: str) -> str:
+    """The opcode of a MIR instruction (the text before the first space)."""
+    n: int = len(line)
+    i: int = 0
+    while i < n:
+        if line[i] == " ":
+            return line[0:i]
+        i += 1
+    return line
+
+def mir_arg_of(line: str) -> str:
+    """The operand text of a MIR instruction (after the first space)."""
+    n: int = len(line)
+    i: int = 0
+    while i < n:
+        if line[i] == " ":
+            return line[i + 1:n]
+        i += 1
+    return ""
+
+# ONO-0427: the pass knows the instructions that reach a function without a plain `call`
+# (`callback_addr`, ONO-0422; `call_virtual`, ONO-0420; `fn_make`, ONO-0421) and the
+# class hierarchy (`class_def C fields methods [Base]`, ONO-0420). A branch that adds
+# another way to name a function or a class in the MIR must add it to mir_reach.
+
+def mir_before_dot(name: str) -> str:
+    """The text before the first `.` (the class of `C.m` or `C.f`); the whole name
+    when it has no dot."""
+    i: int = 0
+    while i < len(name):
+        if name[i] == ".":
+            return name[0:i]
+        i += 1
+    return name
+
+def mir_after_dot(name: str) -> str:
+    """The text after the first `.` (the method of `C.m`); "" when there is no dot."""
+    i: int = 0
+    while i < len(name):
+        if name[i] == ".":
+            return name[i + 1:len(name)]
+        i += 1
+    return ""
+
+def mir_mark(name: str, fn_index: dict[str, int], reach: list[int], work: list[int]) -> bool:
+    """Marks function `name` as reached; False when the MIR has no such function."""
+    if not (name in fn_index):
+        return False
+    f: int = fn_index[name]
+    if reach[f] == 0:
+        reach[f] = 1
+        work.append(f)
+    return True
+
+def mir_reach(instrs: list[str], first: int, last: int, fn_index: dict[str, int], fn_names: list[str], parents: dict[str, str], reach: list[int], used_classes: dict[str, int], work: list[int]) -> None:
+    """Marks what instrs[first:last] reach: the function called, the constructor of a
+    class called (its own `__init__` or the nearest inherited one), every method a
+    `call_virtual` can dispatch to, the function of a `callback_addr` / `fn_make`, and
+    the classes that are named. Newly reached functions are queued in `work`."""
+    i: int = first
+    while i < last:
+        line: str = instrs[i]
+        op: str = mir_op_of(line)
+        if op == "call":
+            callee: str = mir_op_of(mir_arg_of(line))
+            mir_mark(callee, fn_index, reach, work)
+            c: str = callee
+            steps: int = 0
+            while c != "" and steps < 10000:
+                if mir_mark(c + ".__init__", fn_index, reach, work):
+                    c = ""
+                elif c in parents and mir_has_comma(parents[c]):
+                    # ONO-0487: the whole MRO after the class
+                    order: list[str] = mro_split(parents[c])
+                    q: int = 0
+                    while q < len(order) and not mir_mark(order[q] + ".__init__", fn_index, reach, work):
+                        q += 1
+                    c = ""
+                elif c in parents:
+                    c = parents[c]
+                else:
+                    c = ""
+                steps += 1
+            used_classes[mir_before_dot(callee)] = 1
+        elif op == "call_virtual":
+            target: str = mir_op_of(mir_arg_of(line))
+            method: str = mir_after_dot(target)
+            # ONO-0471: the functions of a method name are marked once (marking is
+            # idempotent; the scan of every function per call made this quadratic).
+            if not (("." + method) in used_classes):
+                used_classes["." + method] = 1
+                g: int = 0
+                while g < len(fn_names):
+                    if mir_after_dot(fn_names[g]) == method:
+                        mir_mark(fn_names[g], fn_index, reach, work)
+                    g += 1
+            used_classes[mir_before_dot(target)] = 1
+        elif op == "instance_of" or op == "get_attr" or op == "set_attr":
+            used_classes[mir_before_dot(mir_arg_of(line))] = 1
+        elif op == "callback_addr" or op == "fn_make":
+            mir_mark(mir_op_of(mir_arg_of(line)), fn_index, reach, work)
+        elif op == "exc_match":
+            # ONO-0429: `exc_match A,B,...` names classes.
+            listed: str = mir_arg_of(line)
+            start: int = 0
+            j: int = 0
+            while j <= len(listed):
+                if j == len(listed) or listed[j] == ",":
+                    if j > start:
+                        used_classes[listed[start:j]] = 1
+                    start = j + 1
+                j += 1
+        i += 1
+
+def class_def_base(line: str) -> str:
+    """The base class named by `class_def C fields methods [Base]`, or "".
+    (ONO-0487: for a class with more than one base, the whole MRO after the class,
+    comma-separated, the first base first.)"""
+    after: str = mir_arg_of(mir_arg_of(line))
+    return mir_arg_of(mir_arg_of(after))
+
+# --- ONO-0487: multiple inheritance ---
+def mir_has_comma(s: str) -> bool:
+    i: int = 0
+    while i < len(s):
+        if s[i] == ",":
+            return True
+        i += 1
+    return False
+
+def mro_join(xs: list[str], sep: str) -> str:
+    out: str = ""
+    i: int = 0
+    while i < len(xs):
+        if i > 0:
+            out = out + sep
+        out = out + xs[i]
+        i += 1
+    return out
+# --- end ONO-0487 ---
+
+def prune_unreachable(instrs: list[str], library: bool, entry_symbol: str = "") -> list[str]:
+    """The MIR without the functions that the module-level code cannot reach through
+    calls (user functions and rt functions alike), and without the `class_def` of a
+    class that is never named, has no reachable method and no kept subclass; the method
+    list of a kept `class_def` names only the methods kept. Everything else is unchanged."""
+    n: int = len(instrs)
+    fn_index: dict[str, int] = {}
+    fn_names: list[str] = []
+    fn_first: list[int] = []
+    fn_last: list[int] = []
+    owner: list[int] = []
+    parents: dict[str, str] = {}
+    cur: int = -1
+    i: int = 0
+    while i < n:
+        op: str = mir_op_of(instrs[i])
+        if op == "func_begin":
+            cur = len(fn_first)
+            fn_index[mir_op_of(mir_arg_of(instrs[i]))] = cur
+            fn_names.append(mir_op_of(mir_arg_of(instrs[i])))
+            fn_first.append(i)
+            fn_last.append(i)
+            owner.append(cur)
+        elif op == "func_end":
+            owner.append(cur)
+            if cur >= 0:
+                fn_last[cur] = i
+            cur = -1
+        else:
+            if op == "class_def" and cur < 0:
+                base: str = class_def_base(instrs[i])
+                if base != "":
+                    parents[mir_op_of(mir_arg_of(instrs[i]))] = base
+            owner.append(cur)
+        i += 1
+    reach: list[int] = []
+    f: int = 0
+    while f < len(fn_first):
+        reach.append(0)
+        f += 1
+    used_classes: dict[str, int] = {}
+    work: list[int] = []
+    if entry_symbol != "":
+        mir_mark(entry_symbol, fn_index, reach, work)
+    if library:
+        mir_mark("__library_detach", fn_index, reach, work)
+        for instruction in instrs:
+            if mir_op_of(instruction) == "callback_c":
+                name: str = mir_op_of(mir_arg_of(instruction))
+                if "." not in name:
+                    mir_mark(name, fn_index, reach, work)
+    # ONO-0504 (M6): a class's own `__del__`, if it declares one, is a root exactly like
+    # the module-level code - the runtime's `finalize` (win_gc.tg) calls it without any
+    # MIR `call`/`call_virtual` of it ever appearing, so the ordinary call-graph walk
+    # below would never mark it reached and `prune_class_def` would drop it (and, since
+    # that was its class's only reachable method, often the whole `class_def` too),
+    # leaving `win_resolve`'s lookup (win_pe.tg, win_gc_prepare) find nothing and
+    # `g_class_del` store 0 for a class that does have a `__del__` in the source.
+    i = 0
+    while i < n:
+        if owner[i] < 0 and mir_op_of(instrs[i]) == "class_def":
+            cname: str = mir_op_of(mir_arg_of(instrs[i]))
+            mir_mark(cname + ".__del__", fn_index, reach, work)
+        i += 1
+    # The module-level code: every instruction outside the functions.
+    i = 0
+    while i < n:
+        start: int = i
+        while i < n and owner[i] < 0:
+            i += 1
+        mir_reach(instrs, start, i, fn_index, fn_names, parents, reach, used_classes, work)
+        while i < n and owner[i] >= 0:
+            i += 1
+    while len(work) > 0:
+        g: int = work.pop()
+        mir_reach(instrs, fn_first[g], fn_last[g], fn_index, fn_names, parents, reach, used_classes, work)
+    # A kept class keeps its base classes. (Bases come first, so one pass backwards
+    # does it; the pass is repeated all the same until nothing changes.)
+    growing: bool = True
+    while growing:
+        growing = False
+        i = n - 1
+        while i >= 0:
+            if owner[i] < 0 and mir_op_of(instrs[i]) == "class_def":
+                if prune_class_def(instrs[i], fn_index, reach, used_classes) != "":
+                    kept_base: str = class_def_base(instrs[i])
+                    if mir_has_comma(kept_base):
+                        # ONO-0487: every class of the MRO is kept
+                        kept_all: list[str] = mro_split(kept_base)
+                        q2: int = 0
+                        while q2 < len(kept_all):
+                            if not (kept_all[q2] in used_classes):
+                                used_classes[kept_all[q2]] = 1
+                                growing = True
+                            q2 += 1
+                    elif kept_base != "" and not (kept_base in used_classes):
+                        used_classes[kept_base] = 1
+                        growing = True
+            i -= 1
+    # ONO-0504 (M6): `class_refs C HEX` (and, in the future, `mark_refs`'s sibling
+    # per-class declarations) must disappear along with its `class_def` when the class
+    # itself is pruned - an orphaned `class_refs` naming a class win_scan never sees a
+    # `class_def` for is a scan-time error (native/win_codegen.tg: "class_refs of an
+    # unknown class"), not merely a wasted byte like most other unreached declarations.
+    kept_class: dict[str, int] = {}
+    i = 0
+    while i < n:
+        if owner[i] < 0 and mir_op_of(instrs[i]) == "class_def":
+            kept_class[mir_op_of(mir_arg_of(instrs[i]))] = class_def_kept(instrs[i], fn_index, reach, used_classes)
+        i += 1
+    kept: list[str] = []
+    i = 0
+    while i < n:
+        line: str = instrs[i]
+        o: int = owner[i]
+        if o >= 0:
+            if reach[o] == 1:
+                kept.append(line)
+        elif mir_op_of(line) == "class_def":
+            pruned: str = prune_class_def(line, fn_index, reach, used_classes)
+            if pruned != "":
+                kept.append(pruned)
+        elif mir_op_of(line) == "class_refs":
+            cr_name: str = mir_op_of(mir_arg_of(line))
+            if cr_name in kept_class and kept_class[cr_name] == 1:
+                kept.append(line)
+        # The declaration `callback_c F ..` (ONO-0422) goes with its function.
+        elif mir_op_of(line) == "callback_c":
+            cb_name: str = mir_op_of(mir_arg_of(line))
+            if cb_name in fn_index:
+                if reach[fn_index[cb_name]] == 1:
+                    kept.append(line)
+            else:
+                kept.append(line)
+        else:
+            kept.append(line)
+        i += 1
+    return kept
+
+def class_def_kept(line: str, fn_index: dict[str, int], reach: list[int], used_classes: dict[str, int]) -> int:
+    """ONO-0504 (M6): 1 when `prune_class_def` would keep this `class_def` line (some
+    method of it is reachable, or it is itself in `used_classes`), else 0 - the same
+    decision, computed without building the kept method/field text, so a sibling
+    per-class declaration line (`class_refs`) can be pruned in step with its class_def
+    without duplicating `prune_class_def`'s string-splicing."""
+    rest: str = mir_arg_of(line)
+    cname: str = mir_op_of(rest)
+    after: str = mir_arg_of(rest)
+    tail: str = mir_arg_of(after)
+    methods: str = mir_op_of(tail)
+    n: int = len(methods)
+    start: int = 0
+    i: int = 0
+    while i <= n:
+        if i == n or methods[i] == ",":
+            m: str = methods[start:i]
+            if m != "":
+                q: str = cname + "." + m
+                if q in fn_index and reach[fn_index[q]] == 1:
+                    return 1
+            start = i + 1
+        i += 1
+    if cname in used_classes:
+        return 1
+    return 0
+
+def prune_class_def(line: str, fn_index: dict[str, int], reach: list[int], used_classes: dict[str, int]) -> str:
+    """`class_def C FIELDS METHODS [BASE]` with only the reachable methods, or "" when
+    class C is never named and none of its methods is reachable."""
+    rest: str = mir_arg_of(line)
+    cname: str = mir_op_of(rest)
+    after: str = mir_arg_of(rest)
+    fields: str = mir_op_of(after)
+    tail: str = mir_arg_of(after)
+    methods: str = mir_op_of(tail)
+    base: str = mir_arg_of(tail)
+    kept: str = ""
+    any_kept: bool = False
+    n: int = len(methods)
+    start: int = 0
+    i: int = 0
+    while i <= n:
+        if i == n or methods[i] == ",":
+            m: str = methods[start:i]
+            if m != "":
+                q: str = cname + "." + m
+                if q in fn_index:
+                    if reach[fn_index[q]] == 1:
+                        if any_kept:
+                            kept = kept + ","
+                        kept = kept + m
+                        any_kept = True
+            start = i + 1
+        i += 1
+    if not any_kept and not (cname in used_classes):
+        return ""
+    out: str = "class_def " + cname + " " + fields + " " + kept
+    if base != "":
+        out = out + " " + base
+    return out
