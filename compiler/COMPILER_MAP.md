@@ -125,7 +125,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
 | `interp/ffi_buffers.tg`, `interp/mir_interp.tg` | per-call ownership of transient FFI argument buffers; Windows callback re-entry and trap fixtures | `interp/ffi_buffers.tg` | moved |
 | `interp/mir_interp.tg` | active session stack in `interp_run_mir_mem` and `interp_cb_dispatch`; Windows repeated-run probe `check_interp_multi_run.ps1` | `interp/machine_state.tg`, `interp/ffi_callbacks.tg` | pending split |
-| `interp/mir_interp.tg` | temporary DLL and symbol names scoped to lookup | `interp/ffi_library_cache.tg` (`interp_ffi_load_library`, `interp_ffi_get_proc`); Windows FFI fixtures | moved |
+| `interp/mir_interp.tg` | DLL lookup and per-session loader references | `interp/ffi_library_cache.tg` (`interp_ffi_load_library`, `interp_ffi_get_proc`, session release); Windows private DLL and Linux empty-cache fixtures | moved |
 | `interp/mir_interp.tg` | opcode dispatch and unwind | `interp/opcode_dispatch.tg`, `interp/exception_unwind.tg` | pending |
 | `interp/mir_interp.tg` | compatibility entry point | `interp/mir_interp.tg` | facade |
 
