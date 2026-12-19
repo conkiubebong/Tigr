@@ -412,7 +412,10 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     $selfJobs = New-Object object[] 1
     $selfJobs[0] = $selfArgs
     $r = @(Invoke-Many $selfJobs 1)[0]
-    $errors = @($r.Out -split "`n" | Where-Object { $_ -match ': E\d{4}: ' }).Count
+    # `--explain-shared` repeats a finding inside `shared:` lines. Those are
+    # classifier explanations, not additional compiler diagnostics; count only
+    # the actual diagnostic lines, as the strict fixture parser does above.
+    $errors = @($r.Out -split "`n" | Where-Object { $_ -notmatch ': shared: ' -and $_ -match ': E\d{4}: ' }).Count
     $selfShared = -1; $selfUnique = -1
     if ($r.Out -match '(?m)^shared: (\d+) value\(s\) in \d+ function\(s\); unique: (\d+)$') { $selfShared = [int]$Matches[1]; $selfUnique = [int]$Matches[2] }
     Write-Host "SELF-STRICT errors=$errors shared=$selfShared unique=$selfUnique (tigrc.tg --strict, exit=$($r.Code))"
