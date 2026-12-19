@@ -1,0 +1,256 @@
+"""Mutable state owned by one MIR interpreter session."""
+
+class Machine:
+    # ONO-perf-2 (tried and reverted): packing c_op/c_b into one array, c_ob, to save one
+    # list[int] read per instruction fetch in mi_loop, measured WORSE (sieve N=5,000,000,
+    # --backend=ssa: 4.2s -> 6.8s; bench_arith: 29.8s -> 48.8s) -- the two packed-field
+    # accessor calls (mi_ob_op / mi_ob_b) plus the checked-arithmetic cost of the shift/mask
+    # ops cost more than the one list read they replaced. See
+    # docs/development/compiler-changes.jsonl for the full note; not kept.
+    c_op: list[int]
+    c_a: list[int]
+    c_b: list[int]
+    pc: int
+    st: list[int]
+    loc: list[int]
+    fp: int
+    nloc: int
+    base: int
+    glob: list[int]
+    fr_pc: list[int]
+    fr_fp: list[int]
+    fr_nloc: list[int]
+    fr_base: list[int]
+    fr_ctor: list[int]
+    f_entry: list[int]
+    f_nloc: list[int]
+    cls_nf: list[int]
+    cls_init: list[int]
+    fslot: list[int]
+    nfn: int
+    strs: list[str]
+    str_free: list[int]  # reusable slots for destroyed, non-immortal runtime strings
+    lists: list[list[int]]
+    list_free: list[int]  # reusable destroyed list slots
+    objs: list[list[int]]
+    obj_free: list[int]   # reusable destroyed object slots
+    dkeys: list[list[int]]
+    dvals: list[list[int]]
+    dkind: list[int]
+    dpre: list[str]
+    dindex: dict[str, int]
+    onebyte: list[int]
+    argv: list[str]
+    # --- ONO-0420: classes ---
+    cls_parent: list[int]
+    # ONO-0487: a class with more than one base: its MRO after itself is
+    # mi_flat[cls_mi[c] .. cls_mi[c] + cls_mi_n[c] - 1] (cls_mi[c] = -1 otherwise: the
+    # MRO is then the class and the MRO of cls_parent).
+    cls_mi: list[int]
+    cls_mi_n: list[int]
+    mi_flat: list[int]
+    f_inst: list[int]
+    vtab: list[int]
+    # --- ONO-0421: function values: index into fns; fns[i] = [function index, capture 0, ..] ---
+    fns: list[list[int]]
+    fn_free: list[int]    # reusable destroyed closure slots
+    # --- ONO-0419: exceptions ---
+    # The pending exception (an object), 0 when there is none; and the class numbers
+    # of all `exc_match` instructions, one run per instruction.
+    exc: int
+    xm: list[int]
+    # --- end ONO-0419 ---
+    # --- ONO-0495 (step M3 of MEMORY.md): retain/release/destroy, the destruction
+    # loop, and the counters, for the interpreter. The decoder (mi_kind*, below) bakes
+    # the kind of every `retain`/`release`/`destroy` operand (1 str, 2 list, 3 tuple,
+    # 4 object, 5 closure; 0 = not a counted value, a no-op) into the instruction's own
+    # `a` operand at decode time, since a bare interpreter `int` cannot otherwise tell
+    # a plain number from a reference into one of these four arenas. A third operand
+    # (`c_c`, parallel to `c_a` / `c_b`) carries the tuple/closure descriptor index for
+    # `tuple_new` / `fn_make` (read as `m.c_c[m.pc - 1]` by their own op_ function, since
+    # `mi_loop` has already advanced `m.pc` past the current instruction by then: this
+    # avoids adding a third parameter to every op_ function and dispatch site).
+    c_c: list[int]
+    scnt: list[int]          # count word per `strs` entry (parallel array)
+    lcnt: list[int]          # count word per `lists` entry
+    lrefs: list[int]         # 1 = the list's slots are references (`mark_refs`)
+    lkind: list[int]         # the kind of a REFS list's elements (set by `list_new`)
+    tuples: list[list[int]]  # ONO-0495: tuples get their own arena (no longer `lists`,
+                              # so `destroy` can tell a tuple from a plain list)
+    tcnt: list[int]
+    tuple_free: list[int]  # reusable destroyed tuple slots
+    tuples_desc_idx: list[int]     # which `tuple_desc_*` entry describes this tuple
+    tuple_desc_mask: list[int]     # by descriptor: bit i = component i is a reference
+    tuple_desc_kind: list[list[int]]  # by descriptor: the kind of each component
+    ocnt: list[int]           # count word per `objs` entry
+    cls_refmask: list[int]    # by class id: bit i = field i (0-based) is a reference
+    cls_fieldname: list[list[int]]  # by class id: the field-name id of each slot
+    fcnt: list[int]            # count word per `fns` (closure) entry
+    fns_desc_idx: list[int]    # which `closure_desc_*` entry describes this closure
+    closure_desc_mask: list[int]
+    closure_desc_kind: list[list[int]]
+    fkind_by_field: dict[str, int]  # str(field-name id) -> the kind last stored into it
+                                     # (`set_attr` / `swap_attr`; MEMORY.md's class
+                                     # descriptor only says WHICH slots are references,
+                                     # not what kind they hold, which native does not
+                                     # need since every heap value is self-describing
+                                     # there; the interpreter's arenas are not, so this
+                                     # fills the gap, by field name rather than by exact
+                                     # (class, slot): good enough while the only classes
+                                     # in play have one declared type per field name.
+                                     # Keyed by the TEXT of the id: this build's dict
+                                     # only supports `str` keys.)
+    mem_debug: bool
+    mem_stats: bool  # ONO-0506 (M7): op_sys_exit's own report, mirroring win_mem_at_sys_exit
+    mem_alloc: int
+    mem_free: int
+    mem_retain: int
+    mem_release: int
+    mem_destroy: int
+    # --- end ONO-0495 ---
+    # --- ONO-0510 (interp-ffi item 1): `call_c` / `call_c_indirect`, scalar/pointer
+    # arguments and results, Windows x64 only. `ffi_ext_name[i]` / `ffi_ext_addr[i]`
+    # are the `extern_c` declarations seen so far (the function's real C address,
+    # resolved once via LoadLibraryW/GetProcAddress at decode time, see
+    # interp_ffi_load_library / interp_ffi_get_proc below); `ffi_dll_name` /
+    # `ffi_dll_handle` cache one HMODULE per DLL text seen. ---
+    ffi_ext_name: list[str]
+    ffi_ext_addr: list[int]
+    ffi_dll_name: list[str]
+    ffi_dll_handle: list[int]
+    # --- end ONO-0510 ---
+    # --- interp-ffi item 2: `c_str_args` allocates a real buffer per call through
+    # interp/ffi_buffers.tg; its address is handed to the C callee, so it must stay
+    # alive until the matching `call_c` / `call_c_indirect` has run, then it is
+    # released. DLL and symbol name buffers are scoped to lookup. ---
+    ffi_cstrs: list[int]
+    ffi_cstr_slots: list[int]  # address-word stack slots for pending buffers, in order
+    # --- end interp-ffi item 2 ---
+    # --- interp-ffi item 3: `rt_ffipack_pack` / `rt_ffipack_unpack` (compiler/rt/ffipack.tg,
+    # ONO-0491) are intercepted by name (like `call fs.exists`) instead of letting their
+    # real Tigr body run: that body treats its `lst: int` parameter as the ADDRESS of a
+    # native list's header ([8] length, [24] element pointer; README_WIN "list header"),
+    # which is how a `list` value is represented in a NATIVE build, but a `list` value
+    # here is an INDEX into `Machine.lists` (see the file's own value-representation
+    # comment at the top) -- running the real body on that index as if it were a real
+    # address is a wild pointer dereference (confirmed: an access violation on the first
+    # `list[u16]` / `list[u8]` / `list[i32]` `@extern` argument exercised, e.g.
+    # `win_test_ffi_u8u16.tg`'s `lstrlenW`). These three parallel arrays are this
+    # interpreter's OWN cache of one packed block per list index, mirroring
+    # RT_FFIPACK_KEYS/BLOCKS/BYTES in ffipack.tg itself (same reuse-until-the-list-grows
+    # contract, just keyed by list index instead of list header address). ---
+    ffipack_lst: list[int]
+    ffipack_block: list[int]
+    ffipack_bytes: list[int]
+    # --- end interp-ffi item 3 ---
+    # --- interp-ffi item 4 (ONO-0422): `callback_c` / `callback_addr` for real. C
+    # calls back into the interpreted program through one of a fixed set of real
+    # native thunks compiled into THIS interpreter binary (`interp_cb_thunk0..15`,
+    # defined below, each `@callback("C")` so the native back end that builds this
+    # very interpreter gives each of them a real, fixed machine address - the same
+    # mechanism an ordinary Tigr program uses for its own `@callback`, just one
+    # level down). `callback_c` records a declared function's RET / parameter
+    # widths by function index (`cb_decl_fn[i]` / `cb_decl_ret[i]` / `cb_decl_argw[i]`);
+    # `callback_addr` binds that function to the next free thunk slot
+    # (`cb_slot_fn[k]`, reused on every later `callback_addr` of the same
+    # function, mirroring the native back end's one thunk per callback declared,
+    # not per `callback_addr` site). `cb_thunk_addr[k]` is `interp_cb_thunk<k>`'s
+    # own real C entry address, fixed once per process in Machine.__init__.
+    cb_decl_fn: list[int]
+    cb_decl_ret: list[int]
+    cb_decl_argw: list[list[int]]
+    cb_slot_fn: list[int]
+    cb_thunk_addr: list[int]
+    # --- end interp-ffi item 4 ---
+
+    def __init__(self, callback_thunks: list[int]) -> None:
+        self.c_op = []
+        self.c_a = []
+        self.c_b = []
+        self.pc = 0
+        self.st = []
+        self.loc = []
+        self.fp = 0
+        self.nloc = 0
+        self.base = 0
+        self.glob = []
+        self.fr_pc = []
+        self.fr_fp = []
+        self.fr_nloc = []
+        self.fr_base = []
+        self.fr_ctor = []
+        self.f_entry = []
+        self.f_nloc = []
+        self.cls_nf = []
+        self.cls_init = []
+        self.fslot = []
+        self.nfn = 0
+        self.strs = []
+        self.str_free = []
+        self.lists = []
+        self.list_free = []
+        self.objs = []
+        self.obj_free = []
+        self.dkeys = []
+        self.dvals = []
+        self.dkind = []
+        self.dpre = []
+        self.dindex = {}
+        self.onebyte = []
+        self.argv = []
+        self.cls_parent = []
+        self.cls_mi = []  # ONO-0487
+        self.cls_mi_n = []
+        self.mi_flat = []
+        self.f_inst = []
+        self.vtab = []
+        self.fns = []
+        self.fn_free = []
+        # --- ONO-0419: exceptions ---
+        self.exc = 0
+        self.xm = []
+        # --- end ONO-0419 ---
+        # --- ONO-0495 ---
+        self.c_c = []
+        self.scnt = []
+        self.lcnt = []
+        self.lrefs = []
+        self.lkind = []
+        self.tuples = []
+        self.tcnt = []
+        self.tuple_free = []
+        self.tuples_desc_idx = []
+        self.tuple_desc_mask = []
+        self.tuple_desc_kind = []
+        self.ocnt = []
+        self.cls_refmask = []
+        self.cls_fieldname = []
+        self.fcnt = []
+        self.fns_desc_idx = []
+        self.closure_desc_mask = []
+        self.closure_desc_kind = []
+        self.fkind_by_field = {}
+        self.mem_debug = False
+        self.mem_stats = False
+        self.mem_alloc = 0
+        self.mem_free = 0
+        self.mem_retain = 0
+        self.mem_release = 0
+        self.mem_destroy = 0
+        # --- end ONO-0495 ---
+        # --- ONO-0510 ---
+        self.ffi_ext_name = []
+        self.ffi_ext_addr = []
+        self.ffi_dll_name = []
+        self.ffi_dll_handle = []
+        # --- end ONO-0510 ---
+        self.ffi_cstrs = []
+        self.ffi_cstr_slots = []
+        self.ffipack_lst = []
+        self.ffipack_block = []
+        self.ffipack_bytes = []
+        self.cb_decl_fn = []
+        self.cb_decl_ret = []
+        self.cb_decl_argw = []
+        self.cb_slot_fn = []
+        self.cb_thunk_addr = callback_thunks

@@ -113,14 +113,16 @@ facade until its target files, importer list and focused tests are verified.
 
 | Current source | Target responsibility | Planned file(s) | Status |
 | --- | --- | --- | --- |
-| `interp/mir_interp.tg` | machine state and compilation session | `interp/machine_state.tg`, `interp/compile_session.tg` | pending |
+| `interp/mir_interp.tg` | machine and interpreter session state | `interp/machine_state.tg` (`Machine`); Windows repeated-session and FFI tests | moved |
+| `interp/mir_interp.tg` | compile/run coordination | `interp/compile_session.tg` | pending |
 | `interp/mir_interp.tg` | typed arenas and reset boundaries | `interp/value_arenas.tg`, `interp/arena_lifetime.tg` | pending |
 | `interp/mir_interp.tg` | string interning and caches | `interp/string_interner.tg`, `interp/interpreter_cache.tg` | pending |
-| `interp/mir_interp.tg` | FFI libraries, callbacks and remaining interpreter execution | `interp/ffi_library_cache.tg`, `interp/ffi_callbacks.tg`, `interp/ffi_buffers.tg` | pending split |
+| `interp/mir_interp.tg` | callback dispatch and thunk entrypoints | `interp/ffi_callbacks.tg` | pending split |
+| `interp/mir_interp.tg` | C word call dispatch and result widths | `interp/ffi_dispatch.tg` (`interp_ffi_dispatch`, `interp_ffi_truncate`, `interp_ffi_ret_code`); Windows nested FFI fixture | moved |
 | `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
 | `interp/ffi_buffers.tg`, `interp/mir_interp.tg` | per-call ownership of transient FFI argument buffers; Windows callback re-entry and trap fixtures | `interp/ffi_buffers.tg` | moved |
 | `interp/mir_interp.tg` | active session stack in `interp_run_mir_mem` and `interp_cb_dispatch`; Windows repeated-run probe `check_interp_multi_run.ps1` | `interp/machine_state.tg`, `interp/ffi_callbacks.tg` | pending split |
-| `interp/mir_interp.tg` | temporary DLL and symbol names freed after lookup by `interp_ffi_load_library` and `interp_ffi_get_proc`; Windows kernel32, callback and FFI module tests | `interp/ffi_library_cache.tg` | pending split |
+| `interp/mir_interp.tg` | temporary DLL and symbol names scoped to lookup | `interp/ffi_library_cache.tg` (`interp_ffi_load_library`, `interp_ffi_get_proc`); Windows FFI fixtures | moved |
 | `interp/mir_interp.tg` | opcode dispatch and unwind | `interp/opcode_dispatch.tg`, `interp/exception_unwind.tg` | pending |
 | `interp/mir_interp.tg` | compatibility entry point | `interp/mir_interp.tg` | facade |
 
