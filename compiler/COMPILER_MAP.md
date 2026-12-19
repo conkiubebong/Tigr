@@ -11,44 +11,44 @@ the compatibility wrapper until release workflows migrate after the entry gate.
 
 | Current source | Target responsibility | Planned file(s) | Main consumers | Status |
 | --- | --- | --- | --- | --- |
-| `pipeline/pipeline_v2.tg` | feature flags and conditional source | `pipeline/pipeline_config.tg` | CLI, pipeline driver | moved |
-| `pipeline/pipeline_v2.tg` | source feature directives | `pipeline/source_features.tg` | lexer, parser, driver | moved |
-| `pipeline/pipeline_v2.tg` | character and shared text helpers | `pipeline/text_utils.tg` | lexer, parser | moved |
-| `pipeline/pipeline_v2.tg` | integer literal normalization | `pipeline/numeric_literals.tg` | lexer, parser | moved |
-| `pipeline/pipeline_v2.tg` | float literal conversion and operators | `pipeline/float_literals.tg` | lexer, parser, MIR | pending |
-| `pipeline/pipeline_v2.tg` | reserved keyword table | `pipeline/lexer_keywords.tg` | lexer, parser | moved |
-| `pipeline/pipeline_v2.tg` | token data model | `pipeline/token.tg` | lexer, parser, type checker | moved |
-| `pipeline/pipeline_v2.tg` | portable module path primitives | `pipeline/module_paths.tg` | source map, module loader | moved |
-| `pipeline/pipeline_v2.tg` | pure module-name transformations | `pipeline/module_names.tg` | module loader, diagnostics | moved |
-| `pipeline/pipeline_v2.tg` | AST-to-source location map | `pipeline/source_map.tg` | parser, diagnostics, loader | moved |
-| `pipeline/pipeline_v2.tg` | token kinds | `pipeline/token_kind.tg` | lexer, parser, ownership | pending |
-| `pipeline/pipeline_v2.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | pending |
-| `pipeline/pipeline_v2.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | pending |
-| `pipeline/pipeline_v2.tg` | recursive-descent parsing | `pipeline/parser_core.tg`, `pipeline/parser_expressions.tg`, `pipeline/parser_statements.tg`, `pipeline/parser_patterns.tg` | front end | pending |
-| `pipeline/pipeline_v2.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
-| `pipeline/pipeline_v2.tg` | module discovery and import resolution | `pipeline/module_loader.tg` | front end | pending |
-| `pipeline/pipeline_v2.tg` | pure module-name transforms | `pipeline/module_names.tg` | loader, diagnostics | moved |
-| `pipeline/pipeline_v2.tg` | type representation and type utilities | `pipeline/type_model.tg`, `pipeline/type_literals.tg` | checker, ownership | pending |
-| `pipeline/pipeline_v2.tg` | type checking | `pipeline/type_checker_core.tg`, `pipeline/type_checker_calls.tg`, `pipeline/type_checker_protocols.tg` | front end | pending |
-| `pipeline/pipeline_v2.tg` | ownership bridge | `pipeline/ownership_bridge.tg` | checker, MIR | pending |
-| `pipeline/pipeline_v2.tg` | FFI and standard-module checks | `pipeline/ffi_types.tg`, `pipeline/ffi_checker.tg`, `pipeline/stdmod_registry.tg` | checker, MIR | pending |
-| `pipeline/pipeline_v2.tg` | MIR data and lowering | `pipeline/mir_model.tg`, `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | pending |
-| `pipeline/pipeline_v2.tg` | drops and reachability | `pipeline/mir_drop.tg`, `pipeline/mir_reachability.tg` | native, wasm | pending |
-| `pipeline/pipeline_v2.tg` | FFI lowering | `pipeline/ffi_lowering.tg` | native, wasm | pending |
-| `pipeline/pipeline_v2.tg` | IR and compilation orchestration | `pipeline/codegen_ir.tg`, `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
-| `pipeline/pipeline_v2.tg` | compatibility exports | `pipeline/pipeline_v2.tg`, `pipeline/pipeline.tg` | all existing importers | moved |
-| `pipeline/pipeline.tg` | canonical pipeline facade | `pipeline/pipeline.tg` | new compiler code | moved |
+| `pipeline/pipeline.tg` | feature flags and conditional source | `pipeline/pipeline_config.tg` | CLI, pipeline driver | moved |
+| `pipeline/pipeline.tg` | source feature directives | `pipeline/source_features.tg` | lexer, parser, driver | moved |
+| `pipeline/pipeline.tg` | character and shared text helpers | `pipeline/text_utils.tg` | lexer, parser | moved |
+| `pipeline/pipeline.tg` | integer literal normalization | `pipeline/numeric_literals.tg` | lexer, parser | moved |
+| `pipeline/pipeline.tg` | float literal conversion and operators | `pipeline/float_literals.tg` | lexer, parser, MIR | pending |
+| `pipeline/pipeline.tg` | reserved keyword table | `pipeline/lexer_keywords.tg` | lexer, parser | moved |
+| `pipeline/pipeline.tg` | token data model | `pipeline/token.tg` | lexer, parser, type checker | moved |
+| `pipeline/pipeline.tg` | portable module path primitives | `pipeline/module_paths.tg` | source map, module loader | moved |
+| `pipeline/pipeline.tg` | pure module-name transformations | `pipeline/module_names.tg` | module loader, diagnostics | moved |
+| `pipeline/pipeline.tg` | AST-to-source location map | `pipeline/source_map.tg` | parser, diagnostics, loader | moved |
+| `pipeline/pipeline.tg` | token kinds | `pipeline/token_kind.tg` | lexer, parser, ownership | pending |
+| `pipeline/pipeline.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | pending |
+| `pipeline/pipeline.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | pending |
+| `pipeline/pipeline.tg` | recursive-descent parsing | `pipeline/parser_core.tg`, `pipeline/parser_expressions.tg`, `pipeline/parser_statements.tg`, `pipeline/parser_patterns.tg` | front end | pending |
+| `pipeline/pipeline.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
+| `pipeline/pipeline.tg` | module discovery and import resolution | `pipeline/module_loader.tg` | front end | pending |
+| `pipeline/pipeline.tg` | pure module-name transforms | `pipeline/module_names.tg` | loader, diagnostics | moved |
+| `pipeline/pipeline.tg` | type representation and type utilities | `pipeline/type_model.tg`, `pipeline/type_literals.tg` | checker, ownership | pending |
+| `pipeline/pipeline.tg` | type checking | `pipeline/type_checker_core.tg`, `pipeline/type_checker_calls.tg`, `pipeline/type_checker_protocols.tg` | front end | pending |
+| `pipeline/pipeline.tg` | ownership bridge | `pipeline/ownership_bridge.tg` | checker, MIR | pending |
+| `pipeline/pipeline.tg` | FFI and standard-module checks | `pipeline/ffi_types.tg`, `pipeline/ffi_checker.tg`, `pipeline/stdmod_registry.tg` | checker, MIR | pending |
+| `pipeline/pipeline.tg` | MIR data and lowering | `pipeline/mir_model.tg`, `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | pending |
+| `pipeline/pipeline.tg` | drops and reachability | `pipeline/mir_drop.tg`, `pipeline/mir_reachability.tg` | native, wasm | pending |
+| `pipeline/pipeline.tg` | FFI lowering | `pipeline/ffi_lowering.tg` | native, wasm | pending |
+| `pipeline/pipeline.tg` | IR and compilation orchestration | `pipeline/codegen_ir.tg`, `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
+| `pipeline/pipeline.tg` | canonical implementation | `pipeline/pipeline.tg` | all compiler importers | verified |
+| `pipeline/pipeline_v2.tg` | compatibility exports | `pipeline/pipeline.tg` | legacy external importers | verified |
 
 ### Pipeline metadata registry
 
 | Target file | Public symbols | Importers | Tests | Status |
 | --- | --- | --- | --- | --- |
-| `pipeline_config.tg` | `PIPELINE_FEATURES`, `pipeline_set_features`, `pipeline_feature_enabled`, `pipeline_features_key` | `pipeline_v2.tg`, CLI | `check_feature_conditionals.ps1` | moved |
-| `source_features.tg` | `pipeline_conditional_source` | `pipeline_v2.tg` | `check_feature_conditionals.ps1` | moved |
-| `text_utils.tg` | `int_to_str`, character predicates, string prefix helpers | `pipeline_v2.tg` | lexer/golden tests | moved |
-| `numeric_literals.tg` | `int_literal_text` | `pipeline_v2.tg` | numeric literal tests | moved |
-| `lexer_keywords.tg` | `lexer_keywords` | `pipeline_v2.tg` | lexer tests | moved |
-| `token.tg` | `Token` | `pipeline_v2.tg` | lexer/parser tests | moved |
+| `pipeline_config.tg` | `PIPELINE_FEATURES`, `pipeline_set_features`, `pipeline_feature_enabled`, `pipeline_features_key` | `pipeline.tg`, CLI | `check_feature_conditionals.ps1` | moved |
+| `source_features.tg` | `pipeline_conditional_source` | `pipeline.tg` | `check_feature_conditionals.ps1` | moved |
+| `text_utils.tg` | `int_to_str`, character predicates, string prefix helpers | `pipeline.tg` | lexer/golden tests | moved |
+| `numeric_literals.tg` | `int_literal_text` | `pipeline.tg` | numeric literal tests | moved |
+| `lexer_keywords.tg` | `lexer_keywords` | `pipeline.tg` | lexer tests | moved |
+| `token.tg` | `Token` | `pipeline.tg` | lexer/parser tests | moved |
 | `token_kind.tg` | token-kind constants and predicates | `lexer_core.tg`, parser facade | lexer tests | pending |
 | `lexer_core.tg` | lexer scan entry points | parser facade, tests | `lexer_*.tg`, invalid-input tests | pending |
 | `parser_core.tg` | parser entry points | type checker, MIR facade | parser/golden tests | pending |
@@ -57,7 +57,7 @@ the compatibility wrapper until release workflows migrate after the entry gate.
 | `ownership_bridge.tg` | ownership handoff API | type checker, MIR | ownership tests | pending |
 | `mir_model.tg` | MIR model types | lowering, interpreter, backend | MIR golden tests | pending |
 | `ffi_checker.tg` | FFI validation API | type checker | FFI invalid tests | pending |
-| `pipeline_v2.tg` | compatibility imports/re-exports | CLI and existing importers | self-host build | moved |
+| `pipeline_v2.tg` | compatibility import/re-export shim | legacy external importers | focused import check | verified |
 
 ## Ownership
 
