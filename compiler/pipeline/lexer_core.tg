@@ -1,0 +1,911 @@
+"""Lexer implementation and token-boundary helpers.
+
+This module owns source scanning only. It depends on text/numeric utilities and the
+Token value object, but deliberately does not import parser, AST, or module-loader code.
+The parser consumes the returned token stream through the facade in pipeline.tg.
+"""
+
+import sys
+from text_utils import *
+from numeric_literals import int_literal_text
+from float_literals import float_literal_end
+from lexer_keywords import lexer_keywords
+from token import Token
+from token_kind import *
+
+def lex_bytes_literal(source: str, start: int, line: int, tokens: list[Token]) -> int:
+    """ONO-0424: the `b"..."` literal whose opening quote is at `start`; appends a
+    BYTES token holding the characters between the quotes as written (a backslash
+    and the character after it are kept together). Returns the index after it."""
+    n: int = len(source)
+    q: str = source[start]
+    j: int = start + 1
+    while j < n and source[j] != q and source[j] != "\n":
+        if source[j] == "\\" and j + 1 < n:
+            j += 2
+        else:
+            j += 1
+    tokens.append(Token(TK_BYTES, source[start + 1:j], line))
+    if j < n and source[j] == q:
+        j += 1
+    else:
+        tokens.append(Token(TK_LEXERR, "unterminated string literal", line))  # ONO-0438
+    return j
+
+# --- ONO-0438: strict front end: the lexer skips nothing silently ---
+# What the lexer cannot accept becomes a token of kind "LEXERR" whose value is the
+# message. `lex_errors` turns them into `file:line: message` lines (the first one of each
+# line) and `lex_strip` removes them before the parser sees the tokens. The messages are
+# those of the Rust-hosted lexer (E0002 - E0010).
+
+def lex_char_message(c: str) -> str:
+    """The message for a character that starts no token."""
+    if c == chr(127) or c < " ":
+        hex_digits: str = "0123456789ABCDEF"
+        v: int = ord(c)
+        return "unexpected control character U+00" + hex_digits[v // 16] + hex_digits[v % 16]
+    if c > "~":
+        return "unexpected non-ASCII character outside string literals and comments"
+    return "unexpected character '" + c + "'"
+
+def lex_skip_bom(source: str) -> int:
+    """The index after a byte order mark at the start of `source` (0 without one)."""
+    bom: str = chr(65279)
+    k: int = len(bom)
+    if len(source) >= k and source[0:k] == bom:
+        return k
+    return 0
+
+def lex_utf8_error(source: str) -> int:
+    """The line (from 0) of the first byte of `source` that is not UTF-8, or -1. Looked
+    for only where a str is a byte string (native code); under the interpreter the text
+    was decoded when the file was read."""
+    if not strings_are_bytes():
+        return -1
+    n: int = len(source)
+    i: int = 0
+    line: int = 0
+    while i < n:
+        c: str = source[i]
+        if c <= "~":
+            if c == "\n":
+                line += 1
+            i += 1
+            continue
+        b: int = ord(c)
+        need: int = 0
+        lo: int = 128
+        hi: int = 191
+        if b >= 194 and b <= 223:
+            need = 1
+        elif b >= 224 and b <= 239:
+            need = 2
+            if b == 224:
+                lo = 160
+            elif b == 237:
+                hi = 159
+        elif b >= 240 and b <= 244:
+            need = 3
+            if b == 240:
+                lo = 144
+            elif b == 244:
+                hi = 143
+        else:
+            return line
+        if i + need >= n:
+            return line
+        k: int = 1
+        while k <= need:
+            t: int = ord(source[i + k])
+            if t < lo or t > hi:
+                return line
+            lo = 128
+            hi = 191
+            k += 1
+        i += need + 1
+    return -1
+
+# --- ONO-0454: the UTF-8 check of a source file where a str counts code points ---
+# With the ONO-0439 runtime a native str counts code points, so `strings_are_bytes()` is
+# False and `lex_utf8_error` no longer looks. `fs.read_text` of the native runtime still
+# copies the file's bytes unchanged, and a str only splits them into characters at the
+# bytes that are not continuation bytes: a continuation byte after an ASCII character is
+# invisible to `s[i]` and `ord` (it is kept by slices, so it would reach a string
+# constant). The check therefore reads the bytes of the file (`fs.read_bytes`) when the
+# file is loaded. The interpreter (`tigr run`, where the compiler is a `.tg` file) decodes
+# the file in `fs.read_text` and stops on invalid UTF-8 itself, so the check is skipped
+# there (it would cost about 0.5 s of interpretation per 700 KB of source).
+
+def utf8_check_needed() -> bool:
+    """False when the compiler runs interpreted (its argv[0] is the `.tg` file)."""
+    args: list[str] = sys.argv
+    if len(args) == 0:
+        return True
+    return not args[0].endswith(".tg")
+
+def utf8_bad_line(data: list[int]) -> int:
+    """The line (from 1) of the first byte of `data` that is not part of a well-formed
+    UTF-8 sequence (RFC 3629: no overlong forms, surrogates or code points above
+    U+10FFFF), or 0 when there is none."""
+    n: int = len(data)
+    i: int = 0
+    line: int = 1
+    while i < n:
+        b: int = data[i]
+        if b < 128:
+            if b == 10:
+                line += 1
+            i += 1
+            continue
+        need: int = 0
+        lo: int = 128
+        hi: int = 191
+        if b >= 194 and b <= 223:
+            need = 1
+        elif b >= 224 and b <= 239:
+            need = 2
+            if b == 224:
+                lo = 160
+            elif b == 237:
+                hi = 159
+        elif b >= 240 and b <= 244:
+            need = 3
+            if b == 240:
+                lo = 144
+            elif b == 244:
+                hi = 143
+        else:
+            return line
+        if i + need >= n:
+            return line
+        k: int = 1
+        while k <= need:
+            t: int = data[i + k]
+            if t < lo or t > hi:
+                return line
+            lo = 128
+            hi = 191
+            k += 1
+        i += need + 1
+    return 0
+# --- end ONO-0454 ---
+
+def lex_tab_indent(source: str, i: int, n: int, tokens: list[Token], line: int) -> int:
+    """A tab at `i` in the indentation of a line: skips the rest of the indentation and
+    reports the tab unless the line is blank or a comment. Returns the next index."""
+    while i < n and (source[i] == " " or source[i] == "\t"):
+        i += 1
+    if i < n and source[i] != "\n" and source[i] != "\r" and source[i] != "#":
+        tokens.append(Token(TK_LEXERR, "tab character in indentation", line))
+    return i
+
+def lex_continuation(source: str, i: int, n: int) -> int:
+    """The index after the line break that follows the backslash at `i`; `i` itself when
+    the backslash is not directly followed by a line break."""
+    if i + 1 < n and source[i + 1] == "\n":
+        return i + 2
+    if i + 2 < n and source[i + 1] == "\r" and source[i + 2] == "\n":
+        return i + 3
+    return i
+
+def lex_number_end(source: str, start: int, j: int, n: int, tokens: list[Token], line: int) -> int:
+    """After the number source[start:j]: reports a radix prefix without digits and
+    letters glued to the digits (`0x`, `12abc`). Returns the index after the literal."""
+    if j == start + 2 and source[start] == "0" and is_alpha(source[start + 1]):
+        tokens.append(Token(TK_LEXERR, "malformed numeric literal: missing digits after the radix prefix", line))
+    elif j < n and (source[j] == "_" or is_alpha(source[j])):
+        tokens.append(Token(TK_LEXERR, "malformed numeric literal: invalid character in numeric literal", line))
+    while j < n and (source[j] == "_" or is_alnum(source[j])):
+        j += 1
+    return j
+
+def lex_closer_of(opener: str) -> str:
+    if opener == "(":
+        return ")"
+    if opener == "[":
+        return "]"
+    return "}"
+
+def lex_close(opens: list[str], open_lines: list[int], c: str, tokens: list[Token], line: int) -> None:
+    """The closing bracket `c`: it must close the innermost open one."""
+    if len(opens) == 0:
+        tokens.append(Token(TK_LEXERR, "unmatched closing delimiter `" + c + "`", line))
+        return
+    opener: str = opens.pop()
+    open_lines.pop()
+    if lex_closer_of(opener) != c:
+        tokens.append(Token(TK_LEXERR, "mismatched closing delimiter `" + c + "`: the innermost open delimiter is `" + opener + "`", line))
+
+def lex_unclosed(opens: list[str], open_lines: list[int], tokens: list[Token]) -> None:
+    """At the end of the text: every bracket still open, at the line it was opened on."""
+    k: int = 0
+    while k < len(opens):
+        tokens.append(Token(TK_LEXERR, "unclosed delimiter `" + opens[k] + "`", open_lines[k]))
+        k += 1
+
+def lex_errors(tokens: list[Token], file: str) -> list[str]:
+    """`file:line: message` for the LEXERR tokens of `tokens`: the first of each line."""
+    out: list[str] = []
+    last: int = -1
+    k: int = 0
+    while k < len(tokens):
+        if token_kind_is_error(tokens[k].kind):
+            at: int = tokens[k].line + 1
+            if at != last:
+                last = at
+                out.append(file + ":" + int_to_str(at) + ": " + tokens[k].value)
+        k += 1
+    return out
+
+def lex_strip(tokens: list[Token]) -> list[Token]:
+    """`tokens` without the LEXERR ones."""
+    out: list[Token] = []
+    k: int = 0
+    while k < len(tokens):
+        if not token_kind_is_error(tokens[k].kind):
+            out.append(Token(tokens[k].kind, tokens[k].value, tokens[k].line))
+        k += 1
+    return out
+# --- end ONO-0438 ---
+
+# ---------------------------------------------------------------------------
+# Stage 0 — Lexer (with INDENT/DEDENT)
+# ---------------------------------------------------------------------------
+
+class Lexer:
+    """Full tokenizer with indentation tracking for Python-style blocks."""
+
+    # --- ONO-0418: strings ---
+    # Set by scan_string: the number of line breaks inside the literal just scanned.
+    newlines: int
+    # Set by decode_escape: the text of the escape sequence, or why it is invalid.
+    esc_text: str
+    esc_error: str
+
+    def __init__(self) -> None:
+        self.newlines = 0
+        self.esc_text = ""
+        self.esc_error = ""
+
+    def decode_escape(self, source: str, j: int, n: int) -> int:
+        """The escape sequence whose backslash is at `j`: sets `esc_text` (its value) or
+        `esc_error`, returns how many characters it takes. The escapes of the Rust-hosted
+        lexer: \\\\ \\' \\" \\n \\r \\t \\a \\b \\f \\v \\0, \\xHH, \\uHHHH, \\UHHHHHHHH and a
+        backslash before a line break (nothing). Octal and unknown escapes are errors."""
+        self.esc_error = ""
+        self.esc_text = ""
+        if j + 1 >= n:
+            self.esc_text = "\\"
+            return 1
+        nc: str = source[j + 1]
+        if nc == "n":
+            self.esc_text = "\n"
+        elif nc == "t":
+            self.esc_text = "\t"
+        elif nc == "r":
+            self.esc_text = "\r"
+        elif nc == "\\" or nc == "'" or nc == '"':
+            self.esc_text = nc
+        elif nc == "a":
+            self.esc_text = chr(7)
+        elif nc == "b":
+            self.esc_text = chr(8)
+        elif nc == "f":
+            self.esc_text = chr(12)
+        elif nc == "v":
+            self.esc_text = chr(11)
+        elif nc == "\n":
+            self.esc_text = ""
+        elif nc == "\r":
+            if j + 2 < n and source[j + 2] == "\n":
+                return 3
+            self.esc_error = "invalid escape sequence `\\` followed by U+000D"
+        elif nc == "0":
+            if j + 2 < n and is_digit(source[j + 2]):
+                self.esc_error = "octal escape sequences are not supported; only `\\0` is allowed"
+            else:
+                self.esc_text = chr(0)
+        elif nc == "x" or nc == "u" or nc == "U":
+            count: int = 2
+            if nc == "u":
+                count = 4
+            elif nc == "U":
+                count = 8
+            value: int = 0
+            k: int = 0
+            while k < count:
+                if j + 2 + k >= n or not is_hex_digit(source[j + 2 + k]):
+                    self.esc_error = "invalid escape sequence: `\\" + nc + "` needs exactly " + int_to_str(count) + " hex digits"
+                    return 2
+                value = value * 16 + hex_value("0x" + source[j + 2 + k])
+                k += 1
+            if value > 1114111 or (value >= 55296 and value <= 57343):
+                self.esc_error = "invalid escape sequence: `\\" + nc + "` is not a Unicode scalar value"
+            else:
+                self.esc_text = chr(value)
+            return 2 + count
+        elif nc >= "1" and nc <= "7":
+            self.esc_error = "octal escape sequences are not supported; only `\\0` is allowed"
+        else:
+            self.esc_error = "invalid escape sequence `\\" + nc + "`"
+        return 2
+
+    def scan_string(self, source: str, i: int, n: int, raw: bool, fmt: bool, tokens: list[Token], line: int) -> int:
+        """Scans the string literal whose opening quote is at `i` (prefix already read)
+        and appends its token(s); returns the index after it and leaves the number of
+        line breaks it contains in `newlines`.
+
+        - plain: one STR token with the escapes decoded; `raw`: no escapes are decoded
+          (a backslash still keeps the next character inside the literal);
+        - triple-quoted ('''...''' or \"\"\"...\"\"\"): may span lines; a CR LF inside is one LF;
+        - `fmt` (an f-string): see scan_fstring;
+        - a malformed escape gives a BADSTR token whose text is the message."""
+        q: str = source[i]
+        triple: bool = i + 2 < n and source[i + 1] == q and source[i + 2] == q
+        j: int = i + 1
+        if triple:
+            j = i + 3
+        self.newlines = 0
+        # The value is built from whole runs between escapes, and in pieces of a few KB,
+        # so that a very long literal does not cost one string copy per character.
+        val: str = ""
+        piece: str = ""
+        run: int = j
+        bad: str = ""
+        closed: bool = False
+        by_quote: bool = False
+        while j < n and not closed:
+            c: str = source[j]
+            if c == q and (not triple or (j + 2 < n and source[j + 1] == q and source[j + 2] == q)):
+                closed = True
+                by_quote = True
+            elif c == "\n" and not triple:
+                closed = True
+            elif fmt and c == "{":
+                if j + 1 < n and source[j + 1] == "{":
+                    j += 2
+                else:
+                    # The surrounding quote is active again after the field's
+                    # closing brace. A string in the field may use the same quote.
+                    field_end: int = self.scan_field(source, j, n, tokens, line, False)
+                    if field_end < 0:
+                        j += 1
+                    else:
+                        while j < field_end:
+                            if source[j] == "\n":
+                                self.newlines += 1
+                            j += 1
+            elif c == "\\" and j + 1 < n:
+                if raw or fmt:
+                    if source[j + 1] == "\n":
+                        self.newlines += 1
+                    j += 2
+                else:
+                    used: int = self.decode_escape(source, j, n)
+                    if self.esc_error != "" and bad == "":
+                        bad = self.esc_error
+                    if source[j + 1] == "\n" or source[j + 1] == "\r":
+                        self.newlines += 1
+                    piece = piece + source[run:j] + self.esc_text
+                    j += used
+                    run = j
+                    if len(piece) > 4096:
+                        val = val + piece
+                        piece = ""
+            elif c == "\r" and triple:
+                # A line break inside a triple-quoted literal is one LF.
+                piece = piece + source[run:j] + "\n"
+                j += 1
+                if j < n and source[j] == "\n":
+                    j += 1
+                self.newlines += 1
+                run = j
+            else:
+                if c == "\n":
+                    self.newlines += 1
+                j += 1
+        body_end: int = j
+        if by_quote:
+            j += 1
+            if triple:
+                j += 2
+        elif triple:  # ONO-0438
+            tokens.append(Token(TK_LEXERR, "unterminated triple-quoted string literal", line))
+        else:
+            tokens.append(Token(TK_LEXERR, "unterminated string literal", line))
+        val = val + piece + source[run:body_end]
+        at: int = line + self.newlines
+        if bad != "":
+            tokens.append(Token(TK_BADSTR, "malformed string literal: " + bad, at))
+        elif fmt:
+            self.scan_fstring(val, tokens, at)
+        else:
+            tokens.append(Token(TK_STR, val, at))
+        return j
+
+    def scan_fstring(self, body: str, tokens: list[Token], line: int) -> None:
+        """The tokens of an f-string whose body (escapes not decoded) is `body`:
+        FSTR_BEGIN, then for each piece either STR (literal text, escapes and `{{` `}}`
+        decoded) or FIELD (text: the conversion letter or "-", then the format spec)
+        followed by the tokens of the field's expression and FIELD_END, then FSTR_END.
+        A raw prefix does not change how this lexer decodes f-string literals."""
+        tokens.append(Token(TK_FSTR_BEGIN, "", line))
+        n: int = len(body)
+        i: int = 0
+        run: int = 0
+        lit: str = ""
+        while i < n:
+            c: str = body[i]
+            if c == "\\":
+                used: int = self.decode_escape(body, i, n)
+                if self.esc_error != "":
+                    tokens.append(Token(TK_BADSTR, "malformed string literal: " + self.esc_error, line))
+                lit = lit + body[run:i] + self.esc_text
+                i += used
+                run = i
+            elif c == "{" and i + 1 < n and body[i + 1] == "{":
+                lit = lit + body[run:i] + "{"
+                i += 2
+                run = i
+            elif c == "}" and i + 1 < n and body[i + 1] == "}":
+                lit = lit + body[run:i] + "}"
+                i += 2
+                run = i
+            elif c == "}":
+                tokens.append(Token(TK_BADSTR, "malformed formatted string: single `}` is not allowed in literal text", line))
+                i += 1
+                run = i
+            elif c == "{":
+                lit = lit + body[run:i]
+                if lit != "":
+                    tokens.append(Token(TK_STR, lit, line))
+                lit = ""
+                i = self.scan_field(body, i, n, tokens, line)
+                run = i
+            else:
+                i += 1
+        lit = lit + body[run:n]
+        if lit != "":
+            tokens.append(Token(TK_STR, lit, line))
+        tokens.append(Token(TK_FSTR_END, "", line))
+
+    def scan_field(self, body: str, open: int, n: int, tokens: list[Token], line: int, emit: bool = True) -> int:
+        """One replacement field `{expr[!conv][:spec]}` whose `{` is at `open`; returns
+        the index after its `}`. Boundary scans return -1 for an unfinished field."""
+        at: int = open + 1
+        depth: int = 0
+        problem: str = ""
+        ended: bool = False
+        debug: bool = False
+        while at < n and not ended:
+            c: str = body[at]
+            nxt: str = ""
+            if at + 1 < n:
+                nxt = body[at + 1]
+            if c == "\\" and problem == "":
+                problem = "backslash in a replacement field"
+            elif c == "#" and problem == "":
+                problem = "`#` in a replacement field"
+            if c == "'" or c == '"':
+                at = self.field_string_end(body, at, n)
+            elif c == "(" or c == "[" or c == "{":
+                depth += 1
+                at += 1
+            elif (c == ")" or c == "]") and depth > 0:
+                depth -= 1
+                at += 1
+            elif c == "}":
+                if depth == 0:
+                    ended = True
+                else:
+                    depth -= 1
+                    at += 1
+            elif c == "!" and nxt == "=":
+                at += 2
+            elif (c == "<" or c == ">" or c == "=") and nxt == "=":
+                at += 2
+            elif (c == "!" or c == ":") and depth == 0:
+                ended = True
+            elif c == "=" and depth == 0:
+                look: int = at + 1
+                while look < n and (body[look] == " " or body[look] == "\t"):
+                    look += 1
+                if look < n and (body[look] == "}" or body[look] == ":" or body[look] == "!"):
+                    debug = True
+                    ended = True
+                else:
+                    at += 1
+            else:
+                at += 1
+        if not ended:
+            if not emit:
+                return -1
+            tokens.append(Token(TK_BADSTR, "malformed formatted string: unterminated replacement field: expected `}`", line))
+            return n
+        expr_end: int = at
+        if debug:
+            at += 1
+            while at < n and (body[at] == " " or body[at] == "\t"):
+                at += 1
+        conv: str = "-"
+        if at < n and body[at] == "!":
+            if at + 2 < n and (body[at + 1] == "r" or body[at + 1] == "s" or body[at + 1] == "a") and (body[at + 2] == ":" or body[at + 2] == "}"):
+                conv = body[at + 1]
+                at += 2
+            else:
+                if problem == "":
+                    problem = "invalid conversion: expected `!r`, `!s` or `!a`"
+                while at < n and body[at] != ":" and body[at] != "}":
+                    at += 1
+        spec: str = ""
+        if at < n and body[at] == ":":
+            spec_start: int = at + 1
+            at = spec_start
+            while at < n and body[at] != "}":
+                if body[at] == "{" and problem == "":
+                    problem = "a replacement field inside a format spec is not supported yet"
+                at += 1
+            spec = body[spec_start:at]
+        if at >= n:
+            if not emit:
+                return -1
+            tokens.append(Token(TK_BADSTR, "malformed formatted string: unterminated replacement field: expected `}`", line))
+            return n
+        at += 1
+        if not emit:
+            return at
+        stripped: str = strip_blanks(body[open + 1:expr_end])
+        if stripped == "" and problem == "":
+            problem = "empty expression in a replacement field"
+        if debug and problem == "":
+            problem = "the '=' debug specifier is not supported yet (planned for G2)"
+        if problem != "":
+            tokens.append(Token(TK_BADSTR, "malformed formatted string: " + problem, line))
+            return at
+        tokens.append(Token(TK_FIELD, conv + spec, line))
+        sub: Lexer = Lexer()
+        inner: list[Token] = sub.tokenize(stripped)
+        k: int = 0
+        while k < len(inner):
+            kind: str = inner[k].kind
+            if kind != "NEWLINE" and kind != "EOF" and kind != "INDENT" and kind != "DEDENT":
+                tokens.append(Token(kind, inner[k].value, line))
+            k += 1
+        tokens.append(Token(TK_FIELD_END, "", line))
+        return at
+
+    def field_string_end(self, body: str, start: int, n: int) -> int:
+        """Skip a quoted literal in a replacement field, including escaped quotes."""
+        quote: str = body[start]
+        triple: bool = start + 2 < n and body[start + 1] == quote and body[start + 2] == quote
+        i: int = start + (3 if triple else 1)
+        while i < n:
+            ch: str = body[i]
+            if ch == quote:
+                if not triple:
+                    return i + 1
+                if i + 2 < n and body[i + 1] == quote and body[i + 2] == quote:
+                    return i + 3
+            elif ch == "\\":
+                i += 1
+            elif ch == "\n" and not triple:
+                return n
+            i += 1
+        return n
+
+    def tokenize(self, source: str) -> list[Token]:
+        keywords: list[str] = lexer_keywords()
+        tokens: list[Token] = []
+        bad_utf8: int = lex_utf8_error(source)  # ONO-0438
+        if bad_utf8 >= 0:
+            tokens.append(Token(TK_LEXERR, "source is not valid UTF-8", bad_utf8))
+            return tokens
+        i: int = lex_skip_bom(source)  # ONO-0438
+        n: int = len(source)
+        line: int = 0
+        indent_stack: list[int] = [0]
+        at_line_start: bool = True
+        paren_depth: int = 0
+        # ONO-0438: the open brackets and the lines they are on (lex_close, lex_unclosed).
+        opens: list[str] = []
+        open_lines: list[int] = []
+
+        while i < n:
+            # At start of a logical line, handle indentation
+            if at_line_start and paren_depth == 0:
+                # Count leading spaces
+                spaces: int = 0
+                while i < n and source[i] == " ":
+                    spaces += 1
+                    i += 1
+                if i < n and source[i] == "\t":
+                    i = lex_tab_indent(source, i, n, tokens, line)  # ONO-0438
+                # Skip blank lines and comment-only lines
+                if i < n and (source[i] == "\n" or source[i] == "\r"):
+                    # ONO-0422: a blank line that ends in "\r\n" is one line, not two
+                    # (the line numbers of the messages drifted in CRLF files).
+                    if source[i] == "\r" and i + 1 < n and source[i + 1] == "\n":
+                        i += 1
+                    elif source[i] == "\r":  # ONO-0438
+                        tokens.append(Token(TK_LEXERR, "unexpected lone carriage return: line terminators are LF or CRLF", line))
+                    i += 1
+                    line += 1
+                    continue
+                if i < n and source[i] == "#":
+                    while i < n and source[i] != "\n":
+                        i += 1
+                    if i < n:
+                        i += 1
+                        line += 1
+                    continue
+                if i >= n:
+                    break
+
+                # Compare with indent stack
+                top: int = indent_stack[len(indent_stack) - 1]
+                if spaces > top:
+                    indent_stack.append(spaces)
+                    tokens.append(Token(TK_INDENT, "", line))
+                while spaces < indent_stack[len(indent_stack) - 1]:
+                    indent_stack.pop()
+                    tokens.append(Token(TK_DEDENT, "", line))
+                if spaces != indent_stack[len(indent_stack) - 1]:  # ONO-0438
+                    tokens.append(Token(TK_LEXERR, "inconsistent dedent: unindent does not match any outer indentation level", line))
+                at_line_start = False
+
+            if i >= n:
+                break
+            c: str = source[i]
+
+            # Newline
+            if c == "\n" or c == "\r":
+                if paren_depth == 0:
+                    tokens.append(Token(TK_NEWLINE, "", line))
+                i += 1
+                if c == "\r" and i < n and source[i] == "\n":
+                    i += 1
+                elif c == "\r":  # ONO-0438
+                    tokens.append(Token(TK_LEXERR, "unexpected lone carriage return: line terminators are LF or CRLF", line))
+                line += 1
+                # ONO-0438: inside brackets a line break does not start a line (the text
+                # after a closing bracket used to be taken for the start of one).
+                at_line_start = paren_depth == 0
+                continue
+
+            # Skip spaces/tabs (not at line start)
+            if c == " " or c == "\t":
+                i += 1
+                continue
+
+            # Line comment
+            if c == "#":
+                while i < n and source[i] != "\n":
+                    i += 1
+                continue
+
+            # --- ONO-0438: strict lexer: a backslash joins the next line to this one ---
+            if c == "\\":
+                joined: int = lex_continuation(source, i, n)
+                if joined > i:
+                    i = joined
+                    line += 1
+                else:
+                    tokens.append(Token(TK_LEXERR, "stray line-continuation backslash: `\\` must be immediately followed by a line terminator", line))
+                    i += 1
+                continue
+
+            # String literals, plain / triple-quoted / prefixed (ONO-0418): scan_string.
+            if c == "'" or c == '"':
+                i = self.scan_string(source, i, n, False, False, tokens, line)
+                line += self.newlines
+                continue
+
+            # --- ONO-0416: floats ---
+            if is_digit(c) or (c == "." and i + 1 < n and is_digit(source[i + 1])):
+                float_end: int = float_literal_end(source, i, n)
+                if float_end > i:
+                    tokens.append(Token(TK_FLOAT, source[i:float_end], line))
+                    i = lex_number_end(source, float_end, float_end, n, tokens, line)  # ONO-0438
+                    continue
+
+            # Integer literal
+            if is_digit(c):
+                j = i
+                radix: str = ""
+                if c == "0" and i + 1 < n:
+                    radix = source[i + 1]
+                if radix == "x" or radix == "X" or radix == "b" or radix == "B" or radix == "o" or radix == "O":
+                    # Hexadecimal, binary or octal literal; the token keeps its spelling
+                    # (see int_literal_text).
+                    j = i + 2
+                    while j < n and (is_hex_digit(source[j]) or source[j] == "_"):
+                        j += 1
+                else:
+                    while j < n and (is_digit(source[j]) or source[j] == "_"):
+                        j += 1
+                tokens.append(Token(TK_INT, source[i:j], line))
+                i = lex_number_end(source, i, j, n, tokens, line)  # ONO-0438
+                continue
+
+            # Identifier or keyword
+            if c == "_" or is_alpha(c):
+                j = i
+                while j < n and (source[j] == "_" or is_alnum(source[j])):
+                    j += 1
+                word: str = source[i:j]
+                if (word == "b" or word == "B") and j < n and (source[j] == '"' or source[j] == "'"):
+                    # --- ONO-0424: a bytes literal; escapes are decoded by the type checker ---
+                    i = lex_bytes_literal(source, j, line, tokens)
+                    continue
+                # --- ONO-0418: string prefixes r / f / rf (any case, any order) ---
+                if j < n and len(word) <= 2 and (source[j] == "'" or source[j] == '"'):
+                    prefix: int = string_prefix_kind(word)
+                    if prefix > 0:
+                        i = self.scan_string(source, j, n, prefix == 1, prefix == 2, tokens, line)
+                        line += self.newlines
+                        continue
+                if word in keywords:
+                    tokens.append(Token(TK_KEYWORD, word, line))
+                else:
+                    tokens.append(Token(TK_IDENT, word, line))
+                i = j
+                continue
+
+            # Multi-character operators
+            if i + 1 < n:
+                two: str = source[i:i + 2]
+                if two == "==":
+                    tokens.append(Token(TK_EQ, "==", line))
+                    i += 2
+                    continue
+                if two == "!=":
+                    tokens.append(Token(TK_NEQ, "!=", line))
+                    i += 2
+                    continue
+                if two == "<=":
+                    tokens.append(Token(TK_LE, "<=", line))
+                    i += 2
+                    continue
+                if two == ">=":
+                    tokens.append(Token(TK_GE, ">=", line))
+                    i += 2
+                    continue
+                if two == "->":
+                    tokens.append(Token(TK_ARROW, "->", line))
+                    i += 2
+                    continue
+                if two == "+=":
+                    tokens.append(Token(TK_PLUSEQ, "+=", line))
+                    i += 2
+                    continue
+                if two == "-=":
+                    tokens.append(Token(TK_MINUSEQ, "-=", line))
+                    i += 2
+                    continue
+                # --- ONO-0416: floats --- `**`, `**=`, `/=`
+                if two == "**":
+                    if i + 2 < n and source[i + 2] == "=":
+                        tokens.append(Token(TK_AUGOP, two, line))
+                        i += 3
+                        continue
+                    tokens.append(Token(TK_DSTAR, two, line))
+                    i += 2
+                    continue
+                if two == "/=":
+                    tokens.append(Token(TK_AUGOP, c, line))
+                    i += 2
+                    continue
+                if two == "//" or two == "<<" or two == ">>":
+                    if i + 2 < n and source[i + 2] == "=":
+                        # `//=`, `<<=`, `>>=`: the token's text is the operator.
+                        tokens.append(Token(TK_AUGOP, two, line))
+                        i += 3
+                        continue
+                    if two == "//":
+                        tokens.append(Token(TK_DSLASH, "//", line))
+                    elif two == "<<":
+                        tokens.append(Token(TK_LSHIFT, "<<", line))
+                    else:
+                        tokens.append(Token(TK_RSHIFT, ">>", line))
+                    i += 2
+                    continue
+                if two == "*=" or two == "%=" or two == "&=" or two == "|=" or two == "^=":
+                    tokens.append(Token(TK_AUGOP, c, line))
+                    i += 2
+                    continue
+
+            # Single-character operators and punctuation
+            if c == "=":
+                tokens.append(Token(TK_ASSIGN, "=", line))
+            elif c == "+":
+                tokens.append(Token(TK_PLUS, "+", line))
+            elif c == "-":
+                tokens.append(Token(TK_MINUS, "-", line))
+            elif c == "*":
+                tokens.append(Token(TK_STAR, "*", line))
+            elif c == "/":
+                tokens.append(Token(TK_SLASH, "/", line))
+            elif c == "%":
+                tokens.append(Token(TK_PERCENT, "%", line))
+            elif c == "(":
+                tokens.append(Token(TK_LPAREN, "(", line))
+                paren_depth += 1
+                opens.append(c)  # ONO-0438
+                open_lines.append(line)
+            elif c == ")":
+                tokens.append(Token(TK_RPAREN, ")", line))
+                if paren_depth > 0:
+                    paren_depth -= 1
+                lex_close(opens, open_lines, c, tokens, line)  # ONO-0438
+            elif c == "[":
+                tokens.append(Token(TK_LBRACK, "[", line))
+                paren_depth += 1
+                opens.append(c)  # ONO-0438
+                open_lines.append(line)
+            elif c == "]":
+                tokens.append(Token(TK_RBRACK, "]", line))
+                if paren_depth > 0:
+                    paren_depth -= 1
+                lex_close(opens, open_lines, c, tokens, line)  # ONO-0438
+            elif c == "{":
+                tokens.append(Token(TK_LBRACE, "{", line))
+                paren_depth += 1
+                opens.append(c)  # ONO-0438
+                open_lines.append(line)
+            elif c == "}":
+                tokens.append(Token(TK_RBRACE, "}", line))
+                if paren_depth > 0:
+                    paren_depth -= 1
+                lex_close(opens, open_lines, c, tokens, line)  # ONO-0438
+            elif c == ":":
+                tokens.append(Token(TK_COLON, ":", line))
+            elif c == ",":
+                tokens.append(Token(TK_COMMA, ",", line))
+            elif c == ";":
+                tokens.append(Token(TK_SEMI, ";", line))
+            elif c == ".":
+                tokens.append(Token(TK_DOT, ".", line))
+            elif c == "<":
+                tokens.append(Token(TK_LT, "<", line))
+            elif c == ">":
+                tokens.append(Token(TK_GT, ">", line))
+            elif c == "&":
+                tokens.append(Token(TK_AMP, "&", line))
+            elif c == "|":
+                tokens.append(Token(TK_PIPE, "|", line))
+            elif c == "^":
+                tokens.append(Token(TK_CARET, "^", line))
+            elif c == "~":
+                tokens.append(Token(TK_TILDE, "~", line))
+            elif c == "@":
+                # --- ONO-0422: decorators (Parser.parse_decorated) ---
+                tokens.append(Token(TK_AT, "@", line))
+            else:
+                tokens.append(Token(TK_LEXERR, lex_char_message(c), line))  # ONO-0438
+            i += 1
+
+        lex_unclosed(opens, open_lines, tokens)  # ONO-0438
+        # Emit final NEWLINE if needed
+        if len(tokens) > 0:
+            last_kind: str = tokens[len(tokens) - 1].kind
+            if last_kind != TK_NEWLINE:
+                tokens.append(Token(TK_NEWLINE, "", line))
+        # Close remaining indents
+        while len(indent_stack) > 1:
+            indent_stack.pop()
+            tokens.append(Token(TK_DEDENT, "", line))
+
+        tokens.append(Token(TK_EOF, "", line))
+        return tokens
+
+def emit_all(instrs: list[str], out: list[str]) -> None:
+    for ins in instrs:
+        out.append(ins)
+
+def seqpat_with(loads: list[str], more: str) -> list[str]:
+    """A copy of `loads` with the instruction `more` after it."""
+    res: list[str] = []
+    for ins in loads:
+        res.append(ins)
+
+

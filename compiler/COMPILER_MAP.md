@@ -30,8 +30,8 @@ wrapper.
 | `pipeline/pipeline.tg` | portable module path primitives | `pipeline/module_paths.tg` | source map, module loader | moved |
 | `pipeline/pipeline.tg` | pure module-name transformations | `pipeline/module_names.tg` | module loader, diagnostics | moved |
 | `pipeline/pipeline.tg` | AST-to-source location map | `pipeline/source_map.tg` | parser, diagnostics, loader | moved |
-| `pipeline/pipeline.tg` | token kinds | `pipeline/token_kind.tg` | lexer, parser, ownership | pending |
-| `pipeline/pipeline.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | pending |
+| `pipeline/pipeline.tg` | token kinds | `pipeline/token_kind.tg` | lexer, parser, ownership | verified |
+| `pipeline/pipeline.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | verified |
 | `pipeline/pipeline.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | verified |
 | `pipeline/pipeline.tg` | recursive-descent parsing | `pipeline/parser_core.tg`, `pipeline/parser_expressions.tg`, `pipeline/parser_statements.tg`, `pipeline/parser_patterns.tg` | front end | pending |
 | `pipeline/pipeline.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
@@ -59,8 +59,8 @@ wrapper.
 | `float_literals.tg` | `float_literal_end`, `float_literal_bits`, `math_const_bits`, `float_op_instr`, `float_cmp_code`, `flit_*` | `pipeline.tg` | `compiler/tests/float_literals_split.tg`, float golden/native tests | verified |
 | `lexer_keywords.tg` | `lexer_keywords` | `pipeline.tg` | lexer tests | moved |
 | `token.tg` | `Token` | `pipeline.tg` | lexer/parser tests | moved |
-| `token_kind.tg` | token-kind constants and predicates | `lexer_core.tg`, parser facade | lexer tests | pending |
-| `lexer_core.tg` | lexer scan entry points | parser facade, tests | `lexer_*.tg`, invalid-input tests | pending |
+| `token_kind.tg` | `TK_*`, `token_kind_is_error`, `token_kind_is_layout`, `token_kind_is_literal`, `token_kind_is_name`, `token_kind_is_delimiter` | `lexer_core.tg`, `pipeline.tg` parser facade | `lexer_contract_probe.tg`, lexer/golden tests | verified |
+| `lexer_core.tg` | `Lexer`, `lex_errors`, `lex_strip`, pure `lex_*` scanners | `pipeline.tg`, module loader, parser facade, tests | `lexer_contract_probe.tg`, invalid-input tests, strict compiler build | verified |
 | `ast_kind.tg` | `N_*`/`PARAM_*`/`IMPORT_SUBMODULE` constants, `kind_name`, `kind_name_ext`, `coll_kind_name` | `pipeline.tg`, parser, sema, MIR | `compiler/tests/ast_contract_probe.tg` | verified |
 | `ast_model.tg` | `Node`, `Ast`, `AST_NODE_LIMIT`, `ast_limit_text`, `seqpat_star`, `star_count`, `pattern_capture_names`, `comp_targets` | `pipeline.tg`, parser, module resolution, type checker, ownership, MIR | `compiler/tests/ast_contract_probe.tg`, compiler strict build | verified |
 | `parser_core.tg` | parser entry points | type checker, MIR facade | parser/golden tests | pending |
