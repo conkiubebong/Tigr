@@ -4,10 +4,11 @@
 (lexing, parsing, type checking, MIR lowering) on every invocation, even
 when nothing changed since the last one. For a short script that cost is
 negligible; for a large one (the compiler's own front end,
-`compiler/pipeline/pipeline_v2.tg`, about 25,500 lines, takes roughly
+`compiler/pipeline/pipeline.tg` (the canonical implementation; `pipeline_v2.tg`
+is only a compatibility shim), about 25,500 lines, takes roughly
 1.9-2.0 seconds every time) it is paid again and again for no reason.
 `compiler/native/mir_cache.tg` adds a transparent on-disk cache of the result of that
-front end - the lowered MIR text (`compiler/pipeline/pipeline_v2.tg`'s
+front end - the lowered MIR text (`compiler/pipeline/pipeline.tg`'s
 `Mir.instrs`, the `compiler/MIR.md` on-disk form) - so a second `run`/`build`
 of an unchanged program skips straight to interpretation or native code
 generation.

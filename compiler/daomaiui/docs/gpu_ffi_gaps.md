@@ -12,7 +12,7 @@ is this short.
 - `repos/tigr/compiler/native/win_ffi.tg`
 - `native/README_WIN.md`, section "ONO-0422"
 - `compiler/MIR.md`, "Added by ONO-0422" and "ONO-0416"
-- `pipeline/pipeline_v2.tg` `ffi_abi_of`
+- `pipeline/pipeline.tg` `ffi_abi_of` (`pipeline_v2.tg` is only the compatibility shim)
 - `interp/mir_interp.tg`
 - the tests `compiler/tests/win_test_ffi_*.tg`
 
@@ -82,7 +82,7 @@ phase of `gpu_renderer_design.md` 7.2 wants it.
 
 - **Needed for:** nice to have for D3D11 (`i32` HRESULT and `BOOL`); required to port
   `dui_win32.tg` to `tigrc` (99 `i32` annotations, README_WIN 751–758).
-- **Change:** one line per type in `ffi_abi_of` (`pipeline_v2.tg` ~18350) for `i32 u16 i16 u8 i8`.
+- **Change:** one line per type in `ffi_abi_of` (`pipeline.tg` ~18350) for `i32 u16 i16 u8 i8`.
   The back end already has these widths for results and callback parameters (`win_ffi_extend`).
   Arguments need nothing: the callee reads only the low bits.
 - **Depends on:** nothing.

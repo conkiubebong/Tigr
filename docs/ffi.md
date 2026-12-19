@@ -793,7 +793,7 @@ below for comparison). That shape needs two things this compiler does not have: 
 usable as values (`WAVEHDR.at(...)`, `WAVEHDR.size`) and a second, non-counted runtime
 representation for a class instance. Building either is its own compiler project; this
 decision record trades the zero-copy property for landing on what exists today
-(`compiler/pipeline/pipeline_v2.tg`'s `struct_c_*` functions, next to `cp_dataclass_*`,
+(`compiler/pipeline/pipeline.tg`'s `struct_c_*` functions, next to `cp_dataclass_*`,
 which they follow for precedent: AST synthesis before `size_nodes`, not a second pass).
 
 ```python
@@ -839,7 +839,7 @@ class PackedHdr:
   below, remain future work.
 
 Because `to_c`/`from_c` compile to the already-working `mem.read_*`/`mem.write_*` calls
-(ffi_lower_mem_float and the generic `mem.<name>` call path in `pipeline_v2.tg`), this needed
+(ffi_lower_mem_float and the generic `mem.<name>` call path in `pipeline.tg`), this needed
 no native-codegen change on any platform: it works everywhere `mem.*` already does.
 
 <details>

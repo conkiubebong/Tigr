@@ -1,6 +1,10 @@
 # Ownership in the self-hosted compiler (ONO-0415)
 
-The self-hosted pipeline (`pipeline_v2.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
+**Pipeline naming:** the current implementation is `pipeline.tg`; `pipeline_v2.tg`
+is only the compatibility import/re-export shim. Historical commit notes below
+retain the filename used when those changes were recorded.
+
+The self-hosted pipeline (`pipeline.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
 `MirLowerer`) allocates and never frees. This document describes the stage that makes
 freeing possible: `pipeline/ownership.tg`, a port of the Rust-hosted ownership checker
 (`crates/tigr_sema/src/ownership.rs`, read at commit `b84c50f`) to the arena AST and the type
@@ -422,7 +426,7 @@ end 6.
 **B. New / own files (3)**
 
 ONO-0442 did B1, B2 (the per-file line mapping; not `OwnershipInfo`) and C1 differently:
-`compile_program` is split into `compile_front` / `compile_lower` (a hook in `pipeline_v2.tg`)
+`compile_program` is split into `compile_front` / `compile_lower` (a hook in `pipeline.tg`)
 and `ownership.tg` has `own_compile` (front, check, lower); `tigrc.tg` calls it (section 11.1).
 A1-A14 (the lowerer), B3, C2-C5, D and E are still open.
 
@@ -438,7 +442,7 @@ A1-A14 (the lowerer), B3, C2-C5, D and E are still open.
 **C. Callers of the front end (5)**
 
 - [ ] C1 `tigrc.tg` and C2 `tests/win_native_driver.tg`: import `Compilation`,
-      `compile_program` from `compile` instead of `pipeline_v2`.
+      `compile_program` from `compile` instead of the compatibility shim.
 - [ ] C3 `tests/win_selfhost_compiler.tg`, C4 `tests/win_selfhost_main.tg`,
       C5 `tests/wasm_driver.tg`: each sequences `TypeChecker` -> `MirLowerer` itself; add
       the checker between them.
@@ -478,7 +482,7 @@ path.
 
 1. `tests/own_driver.tg` concatenates the front end (frozen `aa6d0f6` by default, or
    `-FrontEnd <file>`), `ownership.tg` and `tests/own_runner.tg` into one program and runs it
-   under `tigr run`. No edit of `pipeline_v2.tg` is involved.
+   under `tigr run`. No edit of the compatibility shim is involved.
 2. The program checks every `tests/own_test_*.tg` against its header: `# expect: accept` or
    `# expect: reject <code@line>...`, and for accepted cases `# drops:` (every drop point,
    in order, as `function:kind@line:variable`) and `# temps:` (number of temporaries).
@@ -511,7 +515,7 @@ ONO-0415 ones.
 Measured on 2026-12-02 (front end `aa6d0f6`, Rust-hosted `tigr.exe` of `.scratch\bin-own`):
 `RUST agree=126 documented=4 undocumented=0`, `DROPS same=66 different=0`,
 `SUMMARY cases=130 pass=130 fail=0`. The same 130 pass with the working-tree front end
-(`-FrontEnd pipeline\pipeline_v2.tg -NoRust`).
+(`-FrontEnd pipeline\pipeline.tg -NoRust`).
 
 **Self-application** (`-SelfCheck`, minutes under the interpreter). The compiler's own
 sources are two more cases: the front end at `aa6d0f6` (3,079 lines), and the front end
@@ -607,7 +611,7 @@ Deferred (not in the self-hosted subset today, or a decision is open):
 
 ### 11.1 Wiring
 
-`pipeline_v2.tg` keeps `compile_program(path, paths)` (used by the other callers) but splits
+`pipeline.tg` keeps `compile_program(path, paths)` (used by the other callers) but splits
 it into `compile_front` (module loader, parser, type checker; the `Compilation` keeps `root`,
 `loader`, `checker`) and `compile_lower` (MIR lowering, unreachable-code pruning).
 `ownership.tg` defines `OwnOptions` and `own_compile(path, paths, opts)`: front end, then
@@ -866,7 +870,7 @@ not excused:
 | `rt_coll_set_eq` | E0406: views bound to owning locals | passes `__rt_as_hd(a)` / `__rt_as_hd(b)` to the borrowing `rt_coll_set_same` |
 | `rt_coll_pyrepr` | E0406: same | passes the view to `rt_coll_pyrepr_list` / `rt_coll_pyrepr_hd` |
 
-The lowerer (`pipeline_v2.tg`, `lower_stmt` N_AUGASSIGN, marked ONO-0468) no longer stores the
+The lowerer (`pipeline.tg`, `lower_stmt` N_AUGASSIGN, marked ONO-0468) no longer stores the
 result of an in-place list or set operator back into its target; it does so only where the store
 runs user code (a property setter, `__setitem__`), with the target's own value. Over the 237
 `win_test_*.tg` and the compiler's own build no other rt function has a finding.
@@ -944,5 +948,5 @@ loads, or on a manual name without its comment line. Tests: `own_test_x468_*` (6
   (`choice`) is never dropped.
 - `rt_erased` assumes the whole rt code of the program is clean; a future rt finding makes its rows
   follow 12.2 again (and the gate fails first).
-- The in-place operators call routines that return None; the lowerer block is in `pipeline_v2.tg`
+- The in-place operators call routines that return None; the lowerer block is in `pipeline.tg`
   (`lower_aug_inplace`, `aug_store_runs_code`, `set_op_call`).

@@ -1,7 +1,7 @@
 # The typed MIR of the self-hosted pipeline (ONO-0391)
 
 This is the contract between the front end written in Tigr
-(`pipeline/pipeline_v2.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
+(`pipeline/pipeline.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
 `MirLowerer`) and its consumers:
 
 - `native/win_codegen.tg`, the Windows x64 back end written in Tigr. It
@@ -1167,7 +1167,7 @@ ONO-0429, says why. Each branch had numbered its node kinds, type kinds and
 interpreter opcodes from the same free numbers; main's numbers were kept and the
 incoming branch was renumbered. The tables below are the numbering now.
 
-### Node kinds (`N_*` of `pipeline_v2.tg`)
+### Node kinds (`N_*` of `pipeline.tg`)
 
 1 `N_INT`, 2 `N_STR`, 3 `N_BOOL`, 4 `N_NONE`, 5 `N_NAME`, 6 `N_ERROR`,
 7 `N_BINOP`, 8 `N_BOOLOP`, 9 `N_COMPARE`, 10 `N_UNARYOP`, 11 `N_CALL`, 12 `N_ATTR`,
@@ -1231,7 +1231,7 @@ they all are now. `float` is not a fixed id: it is the compound type
   `float`, `float_pow`, `float_round`, `float_divmod`. The lowerer only writes
   `call rt_<...> N`: every checker path whose lowering calls a routine must
   call `require_rt` (a missing one shows as `call of an unknown function`).
-  `pipeline_v2.tg` imports no source module; the copies of rt code that
+  `pipeline.tg` imports no source module; the copies of rt code that
   branches had embedded in it, their own loaders and pruning passes
   (`coll_link_runtime`, `rt_load`, `rt_prune`) are gone. An rt file may import
   other files of the `rt` folder and may have module-level statements (they run
@@ -1277,7 +1277,7 @@ and ONO-0429 ("Exceptions and traps") say about them.
 | `range(a, b, 0)` (`rt_coll_range_check`, a `raise` in `rt/collections.tg`) | `ValueError` | `range() arg 3 must not be zero` |
 
 They follow the scheme of ONO-0419: where the error can be caught
-(`exc_mir_raises`, `exc_expand` of `pipeline_v2.tg`) the front end tests the
+(`exc_mir_raises`, `exc_expand` of `pipeline.tg`) the front end tests the
 operand before the instruction and raises; elsewhere the instruction's own
 test writes `<Class>: <message>` to standard error and ends the process with
 status 1 (messages 6, 7 and 25 of `win_sized.tg`, `win_sx_is_exception`; the
@@ -1300,7 +1300,7 @@ effects. What changed is what a dict is at run time in a program compiled by
 back ends): an object of the class `RtCollDict` of `rt/collections.tg`, an
 insertion-ordered hash table (index table of 2^k slots with linear probing,
 dense key / value / hash columns, tombstones removed by a rebuild). After
-lowering, `hd_rewrite` (in `pipeline_v2.tg`) replaces every dict instruction by
+lowering, `hd_rewrite` (in `pipeline.tg`) replaces every dict instruction by
 the call of the routine with the same operands in the same order:
 
 | Instruction | Becomes |
@@ -1381,7 +1381,7 @@ Rules a reader of MIR can rely on:
   after the last `::`.
 - A name is opaque: instructions, the function table, the class table and
   the global table compare whole names. Nothing splits a name at `::` except
-  the two display helpers of `pipeline_v2.tg`: `mod_display` (compile-time
+  the two display helpers of `pipeline.tg`: `mod_display` (compile-time
   messages: `m::x` is shown as `m.x`) and `mod_bare_name` (the text of a
   class name at run time: `sconst GeoError` for the report of an uncaught
   `win_mod::geo::GeoError`, `<Point object>`).

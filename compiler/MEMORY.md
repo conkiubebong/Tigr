@@ -100,7 +100,7 @@ else is a pointer `p` to a heap block of 8-byte words:
 | `str` | `[tag][byte length][UTF-8 bytes]`. Tag word: bits 0..7 kind 1, bit 8 ASCII, bit 9 COUNTED, bits 32..63 number of code points; a str built at run time from non-ASCII parts has neither flag until the first `len` / index scans it and **writes the tag** | 1 | `native/win_runtime.tg:1877-1886`, `:47-54`, `:2125-2132`; e.g. `:665-668`, `:681-684` |
 | `bytes` | the shape of `str`, flagged ASCII (= "indexed by byte") | 1 | `MIR.md:984-987`, `native/win_sized.tg:142-151` |
 | `list[T]`, `bytearray` | `[2][length][capacity][pointer to slots]` and a separate slot block of 8-byte words; capacity at least 4, doubled when full, the old slot block is freed | 2 | `native/win_runtime.tg:524-546`, `:499-522`, `:1049-1093` |
-| `dict`, `set` | an object of class `RtCollDict`: fields `live mask keys vals hashes index strk`; the four columns are `list[int]`, keys and values are raw words whatever their type; a deleted entry has 0 in `keys` / `vals` | 1 + 4 lists = 9 | `rt/collections.tg:706-722`, `:914-917`, `MIR.md:1287-1320`, `pipeline/pipeline_v2.tg:17815` |
+| `dict`, `set` | an object of class `RtCollDict`: fields `live mask keys vals hashes index strk`; the four columns are `list[int]`, keys and values are raw words whatever their type; a deleted entry has 0 in `keys` / `vals` | 1 + 4 lists = 9 | `rt/collections.tg:706-722`, `:914-917`, `MIR.md:1287-1320`, `pipeline/pipeline.tg:17815` |
 | object | `[4][class id][one slot per field]`, 16 + 8 * slots bytes | 1 | `native/win_codegen.tg:952-955` |
 | tuple | `[5][n][v1 .. vn]`, never written after `tuple_new` | 1 | `native/win_codegen.tg:1500-1503`, `MIR.md:434-441` |
 | function value, closure, bound method | `[6][code address][K][capture 0 ..]`; captures are copied in by value at `fn_make` (there are no cell objects); a bound method is a closure whose capture 0 is the receiver | 1 | `native/win_codegen.tg:1550-1576`, `MIR.md:625-639` |
@@ -110,7 +110,7 @@ else is a pointer `p` to a heap block of 8-byte words:
   read by nobody (not re-verified routine by routine). The class id of an object is read (`exc_match`,
   `native/win_codegen.tg:1031-1042`; virtual calls).
 - Generators do not exist: `yield`, `await`, `async` are rejected by the parser
-  (`pipeline/pipeline_v2.tg:3089-3090`). `for` walks a list by index (`MIR.md:228-233`); there is no
+  (`pipeline/pipeline.tg:3089-3090`). `for` walks a list by index (`MIR.md:228-233`); there is no
   iterator object.
 
 ### 1.2 Where memory comes from, and what never moves
@@ -450,7 +450,7 @@ time catches what it raises.
 | `rt.exit_walk()` | 3.3; called by the entry point after the module-level code and by `sys.exit` |
 | `rt.mem_report()` | section 7; only in images built with `--mem-stats` |
 
-Primitives for rt files (resolved by `rt_primitive`, `pipeline/pipeline_v2.tg:10299`): `__rt_retain(w)`,
+Primitives for rt files (resolved by `rt_primitive`, `pipeline/pipeline.tg:10299`): `__rt_retain(w)`,
 `__rt_release(w)`, `__rt_refs(xs) -> bool` (the `REFS` flag), `__rt_mark_refs(xs)`.
 
 ### 5.3 The run-time library in Tigr is type-erased
@@ -474,7 +474,7 @@ and checked by the leak counter on a test program per routine.
 | Interpreter | a count per arena entry (parallel host lists for `strs`, `lists`, `objs`, `fns`), the same loop with a host list as the stack, `FINALIZED` / `REFS` / masks as host lists, free lists of arena indexes so that entries are reused, the exit walk, the counters. How tuples are stored there: not verified | `interp/mir_interp.tg` |
 | `tigrc run --native` | nothing of its own: it runs the stack back end's image. Its counters are in the image's `.bss`, so the compiler's own allocations do not appear in them | `native/win_memrun.tg` (not verified that no change is needed) |
 
-Front end: `pipeline/pipeline_v2.tg` (`MirLowerer`: the checklist A1-A14 of `OWNERSHIP.md:385-420` with
+Front end: `pipeline/pipeline.tg` (`MirLowerer`: the checklist A1-A14 of `OWNERSHIP.md:385-420` with
 the instructions of 5.1 instead of the proposed ones; `exc_finish`, `:14889`, for the pads),
 `pipeline/ownership.tg` (exports), `tigrc.tg` (`--mem-stats`, `--mem-debug`; `tigrc run` must run the
 analysis, which it skips today).
@@ -560,11 +560,11 @@ runtime binary.
 | Step | Goal | Files | Gate added; measurement | After |
 |---|---|---|---|---|
 | M0 | `--mem-stats`, allocation side only: counts and bytes per kind and per size; report "what the 360 MiB are" | `native/win_runtime.tg`, `native/win_pe.tg`, `tigrc.tg` | output of every program unchanged; the report | - |
-| M1 | Layout: count word, immortal statics, `REFS`, masks, descriptors, `rt.alloc_obj`, `class_refs`; nothing is freed | `native/win_runtime.tg`, `win_codegen.tg`, `win_pe.tg`, `win_sized.tg`, one function of `ssa_build.tg`, `pipeline_v2.tg` (masks), `MIR.md` | corpus `regressions=0`; peak and image size before / after | M0 |
+| M1 | Layout: count word, immortal statics, `REFS`, masks, descriptors, `rt.alloc_obj`, `class_refs`; nothing is freed | `native/win_runtime.tg`, `win_codegen.tg`, `win_pe.tg`, `win_sized.tg`, one function of `ssa_build.tg`, `pipeline.tg` (masks), `MIR.md` | corpus `regressions=0`; peak and image size before / after | M0 |
 | M2 | Run time: `retain` / `release` / `destroy`, the destruction loop, cache invalidation, `--mem-debug`; the instructions of 5.1 in the stack back end; `check_mem.ps1` | `native/win_runtime.tg`, `win_codegen.tg`, `tests/` | hand-written `.mir` programs: every kind freed, `live=0`, the 10,000,000-node list | M1 |
 | M3 | Interpreter: the same instructions and counters | `interp/mir_interp.tg` | the `.mir` programs of M2 give the same output and counters | M1 (parallel with M2) |
 | M4 | `rt/*.tg` strict-clean and analysed (the five findings; ADR-0023 decision 8) | `rt/collections.tg`, `pipeline/ownership.tg`, `tests/check_strict.ps1` | `--strict` over rt has no finding; the compiler's build still has 0 shared | - (parallel with M0-M3) |
-| M5 | **Unique, non-observable lists and objects are freed** at the classifier's rows; `tigrc run` runs the analysis. Shared values and uncounted kinds leak as today | `pipeline/pipeline_v2.tg` (lowerer), `pipeline/ownership.tg` | whole suite and self-compile under `--mem-debug` with no trap; self-compile seconds and peak: the first report | M2, M4 |
+| M5 | **Unique, non-observable lists and objects are freed** at the classifier's rows; `tigrc run` runs the analysis. Shared values and uncounted kinds leak as today | `pipeline/pipeline.tg` (lowerer), `pipeline/ownership.tg` | whole suite and self-compile under `--mem-debug` with no trap; self-compile seconds and peak: the first report | M2, M4 |
 | M6 | **`__del__`** for unique objects: Python points for observable drops, `finalize`, `swap_attr` / `list_swap`, drops at exception pads | lowerer, `native/win_runtime.tg` | `mem_del_*` for unique values against CPython; `native_loop_globals__004` and `process_io__015` become SAME | M5 |
 | M7 | The end of the program: exit walk, `global_refs`, `sys.exit`, uncaught exceptions; the leak line after the walk | lowerer, `native/win_runtime.tg`, `interp/mir_interp.tg` | `lists_native__012` gives CPython's output (the oracle's differs: a hand-reviewed expected file); exit programs against CPython | M6 |
 | M8 | **Counts for shared lists and objects**: binding protocol, `retain` at stores, protected borrows, list routines of rt honour `REFS` | lowerer, `rt/collections.tg`, `native/win_runtime.tg` (`list_slice` ..) | `win_test_shared_*` and the 30 programs with shared values: `live=0`, no trap under `--mem-debug`; count operations per object | M5 (parallel with M6, M7: other functions of the lowerer) |

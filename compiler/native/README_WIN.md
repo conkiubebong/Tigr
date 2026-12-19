@@ -1,11 +1,15 @@
 # Windows x64 back end in Tigr (ONO-0389, ONO-0391, ONO-0409)
 
+**Pipeline naming:** `compiler/pipeline/pipeline.tg` is the canonical
+implementation. `pipeline_v2.tg` is retained only as a compatibility re-export
+for legacy importers. Older design notes below may use the historical filename.
+
 The zero-Rust code path on Windows: a `.tg` source file becomes a
 runnable PE32+ `.exe` using only code written in Tigr.
 
 ```
 source.tg and the modules it imports (from M import a, b)
-  -> front end in Tigr      compiler/pipeline/pipeline_v2.tg
+  -> front end in Tigr      compiler/pipeline/pipeline.tg
                             ModuleLoader -> Lexer -> Parser -> TypeChecker -> MirLowerer
   -> typed MIR              one text line per stack-machine instruction (compiler/MIR.md)
   -> win_codegen.tg         x86-64 code, Windows x64 ABI          (this directory)
@@ -89,7 +93,7 @@ interpreted and native.
 |---|---|
 | `../MIR.md` | the instruction set, its types and the rules a consumer may rely on: the contract between the front end and the back ends |
 | `tigrc.tg` | the compiler's entry program: command line, `compile_program`, `win_build_image`, `fs.write_bytes` |
-| `pipeline/pipeline_v2.tg` | the front end. `compile_program(path, paths) -> Compilation` (MIR, errors, number of files) is the entry for programs in files; `ModuleLoader` loads and merges the modules. The file can be imported: its own `main()` (the JSON demo the Rust bridge uses) only acts when the file itself is the program |
+| `pipeline/pipeline.tg` | the canonical front end. `compile_program(path, paths) -> Compilation` (MIR, errors, number of files) is the entry for programs in files; `ModuleLoader` loads and merges the modules. `pipeline_v2.tg` is only a compatibility re-export shim |
 | `native/win_x64.tg` | `X64Asm`: encoder methods for the ~40 instruction forms used, integer labels, rel32 fixups, RIP-relative operands |
 | `native/win_runtime.tg` | `TargetEnv` (RVAs + routine labels, renamed from `WinEnv` in LINUXSSA-02 so a Linux instance can share the same class/signatures) and the runtime: fail, write, print_int, print_str, print_bool, int_to_str, alloc, free; str concat/index/slice/eq/cmp/repeat/ord/chr/contains; list new/append/get/set/pop/slice/contains; dict new/find/get/set/contains; files (open, read_text, read_bytes, write_text, write_bytes, exists), `sys.exit`, the command line; the process entry point |
 | `native/win_codegen.tg` | `win_scan` (first pass over the MIR) and `win_cg_program` (code for the module level and every function) |
@@ -142,7 +146,7 @@ The back end consumes the **MIR instruction list** (`Mir.instrs`, a
 wrapper around the same strings. `compile_program` runs `ModuleLoader`,
 `TypeChecker` and `MirLowerer` and skips `Codegen` and `format_result`.
 
-`pipeline_v2.tg` now has a type-inference pass between parser and lowerer
+`pipeline.tg` now has a type-inference pass between parser and lowerer
 (`TypeInfo`, `TypeChecker`), and the lowerer selects every instruction from
 the inferred types. `../MIR.md` describes the type system and the
 instruction set; in short:
@@ -392,7 +396,7 @@ FIXEDPOINT-OK stage1 == stage2 == stage3: 291328 bytes, sha256 3a746e26772c96add
 ```
 
 - The program: `tigrc.tg` and the eight files it imports from
-  (`pipeline_v2.tg`, `win_codegen.tg`, `win_runtime.tg`, `win_x64.tg`,
+  (`pipeline.tg`, `win_codegen.tg`, `win_runtime.tg`, `win_x64.tg`,
   `win_pe.tg`, `pe_writer.tg`, `byteints.tg`, `hexcodec.tg`): 8,034 lines,
   300 KB of source, found through `from ... import` and four `--path`
   folders. Its MIR is 32,575 instructions in 312 functions and 21 classes.
@@ -526,11 +530,11 @@ integers.
 | A default value on a method parameter is rejected (E0390 "planned for G2"); functions and `__init__` accept defaults | `tests/repro_win_method_default.tg` | the self-hosted compiler accepts it; the compiler's own sources do not use it |
 | `print` / `str` of a fixed-width value is rejected (E0390 "planned for G2") | (message only) | `print(int(x))` |
 | The ownership checker only looks at functions that the program reaches, so `tigr dev eval file.tg` passing does not show that every function of the file is accepted: an E0390 in `module_defines` appeared only once `tigrc.tg` imported and called it | (pattern) | run the real entry program, not only `dev eval` of the module |
-| `__name__` is `"__main__"` in every module, also in an imported one | (observed) | `pipeline_v2.tg`'s `main()` looks at `sys.argv[0]` to tell whether the file is the program |
-| Importing a module runs its module-level code, and `pipeline_v2.tg` ends with `main()` | (by design; see `win_prepare_frontend.tg`) | import a generated copy without the last call |
+| `__name__` is `"__main__"` in every module, also in an imported one | (observed) | `pipeline.tg`'s `main()` looks at `sys.argv[0]` to tell whether the file is the program |
+| Importing a module runs its module-level code, and `pipeline.tg` ends with `main()` | (by design; see `win_prepare_frontend.tg`) | import a generated copy without the last call |
 | No byte-exact file write in the interpreter this was developed with (`fs.write_bytes`: E0390 "not supported yet") | `.scratch/new-repos/tigr-pe/repro/gap_no_binary_write.tg` | was: hex text and `certutil -decodehex`. The stage-0 interpreter used now has `fs.write_bytes`, and the driver uses it |
 | Internal compiler error on a store through two field accesses whose middle object comes from a list element | `tests/repro_win_nested_field_store.tg` | bind the inner object to a local first (not possible for class-typed list elements, see next row) |
-| Ownership rules reject forms the native path handles: binding or moving a class-typed list element (E0650), `for` over a list of objects (E0390), a list slice used as a temporary (E0406), `str * int` (E0390) | `tests/win_test_beyond.tg` (the whole file; expected output in `win_expected_win_test_beyond.txt`) | index-based access (`xs[i].field`) in code that must also run under `tigr run`, e.g. `pipeline_v2.tg` itself |
+| Ownership rules reject forms the native path handles: binding or moving a class-typed list element (E0650), `for` over a list of objects (E0390), a list slice used as a temporary (E0406), `str * int` (E0390) | `tests/win_test_beyond.tg` (the whole file; expected output in `win_expected_win_test_beyond.txt`) | index-based access (`xs[i].field`) in code that must also run under `tigr run`, e.g. `pipeline.tg` itself |
 | "An owned field is borrowed here while code that could free it runs" (E0390) for a call on a field nested in the arguments of another call on the same field (`self.info.f(self.info.g(x))`) | (pattern; 14 occurrences while writing the type checker) | bind the inner result to a local |
 | Interpreter cost model: `s[i]` takes time proportional to the length of `s`, wherever `i` is (2.4 ms per index on a 524 KB string in the debug build), so a lexer is quadratic in the file size; and building a text one character at a time with `+` drove the working set to 6 GB while lexing a 245 KB string literal (the intermediate strings are not released) | (measured: 20,000 x `s[i]` on a 524,288-character string takes 48 s at position 0, 150,000 and 300,000 alike) | the lexer collects literal text in runs; the driver builds the MIR text and the hex text in blocks; the self-compilation check simply takes minutes. Native code does not have the problem (`str_index` is O(1)) |
 
@@ -619,7 +623,7 @@ stderr and the exit status are those of the native executable of the same progra
 The language of `docs/ffi.md`, for the types this compiler has. Code:
 `native/win_ffi.tg` (new: imports, the call sequence, `mem`, callback entry
 thunks), marked hooks in `win_codegen.tg` / `win_pe.tg`, and two marked blocks
-in `pipeline_v2.tg` (decorator syntax; checks and lowering, the `ffi_*`
+in `pipeline.tg` (decorator syntax; checks and lowering, the `ffi_*`
 functions). MIR: `MIR.md`, "Added by ONO-0422".
 
 ### What is accepted
@@ -1676,7 +1680,7 @@ IndexError` / `KeyError` / `ValueError` does not catch them.
 
 Run-time routines live in `../rt/collections.tg`, loaded on demand like `../rt/str.tg`
 (`TypeChecker.require_rt("collections")`; see "How to add an rt file"). ONO-0429 removed
-the copy of that file inside `pipeline_v2.tg` and `rt/embed_rt.ps1`. How one routine serves
+the copy of that file inside `pipeline.tg` and `rt/embed_rt.ps1`. How one routine serves
 every element type: `../MIR.md`, section ONO-0423.
 
 Disagreements with `tigr run` (the Rust-hosted evaluator) met while writing the
@@ -1759,7 +1763,7 @@ and the key kind (str or int/bool) is fixed by the first typed operation.
 (Merged by ONO-0429; what changed in the merge is marked.)
 
 `float` is an IEEE-754 binary64; a value is its 64 bits in an ordinary value
-slot. Code: marked blocks `ONO-0416` in `pipeline/pipeline_v2.tg` (lexer,
+slot. Code: marked blocks `ONO-0416` in `pipeline/pipeline.tg` (lexer,
 parser, loader, checker `float_*`, lowerer `float_*`, `flit_*`), in
 `native/win_x64.tg` (SSE2 encodings), `win_codegen.tg` (`win_cg_float`),
 `win_runtime.tg` / `win_pe.tg` (`WinFloat`: the message and the imports), in
@@ -1823,7 +1827,7 @@ Everything else is Tigr code compiled with the program (`rt/float*.tg`, about
 bignums, `**` as a port of musl's `pow` (its tables as hex text, built on
 first use), exact `fmod`, `round`, `int / int`. The compiler itself uses no
 floats: literals are converted by `flit_*`, a generated copy of
-`rt/float_big.tg` + `rt/float_parse.tg` inside `pipeline_v2.tg` (that file may
+`rt/float_big.tg` + `rt/float_parse.tg` inside `pipeline.tg` (that file may
 not import other source files: `tigr dev self-host-compile` evaluates it
 alone). Keep the copy in step when the two modules change.
 
@@ -1913,7 +1917,7 @@ and marked where the merge changed them.
   the classes of rt files are placed before the program's.
 - **Collections.** Node kinds 51..54 (`del` is the `N_DEL` of ONO-0417),
   opcodes 99..106. The routines are `rt/collections.tg`, loaded with
-  `require_rt`; the copy embedded in `pipeline_v2.tg`, `coll_link_runtime`,
+  `require_rt`; the copy embedded in `pipeline.tg`, `coll_link_runtime`,
   `rt/embed_rt.ps1`, the instruction `trap` and `__rt_fail` are gone.
   `d.items()` is a list of tuples, comprehensions unpack (`for k, v in ...`),
   `key=` of `sorted` / `sort` / `min` / `max` takes any function value (def,
@@ -2209,7 +2213,7 @@ s.
 
 Every dict of a program compiled by `compile_program` (`tigrc <file> -o`, `tigrc run`,
 `tigrc run --native`, both back ends) is now an insertion-ordered hash table written in
-Tigr: `RtCollDict` in `../rt/collections.tg`. `hd_rewrite` (`pipeline_v2.tg`) turns the
+Tigr: `RtCollDict` in `../rt/collections.tg`. `hd_rewrite` (`pipeline.tg`) turns the
 dict instructions into calls of `rt_coll_hd_*`; the instruction table is in `../MIR.md`,
 section ONO-0440. The WebAssembly driver keeps the old instructions and its own dict.
 
@@ -2345,7 +2349,7 @@ an object show the bare class name (`mod_bare_name`: `GeoError: ...`,
 `name~<index>::`. `@extern` functions keep their names (two modules may
 declare the same one).
 
-How it is built (`pipeline_v2.tg`, blocks marked `ONO-0438`): the rt-aware
+How it is built (`pipeline.tg`, blocks marked `ONO-0438`): the rt-aware
 `ModuleLoader` is unchanged in what it does for rt files, `require_rt` and
 reachability. `mod_scan` loads what the import statements of a user file
 name; `mod_resolve_names` (class `ModNames`) then runs once over all parsed
@@ -2354,7 +2358,7 @@ the imports in loading order and rewrites the trees in place (names,
 `m.x` on a module alias, type names, bases, patterns, `global`), with the
 scopes of functions, lambdas, comprehensions and `except ... as`. A
 single-file program whose only imports are plain built-in ones skips it.
-The compiler's own imports (`from pipeline_v2 import ...`) go through the
+The compiler's own imports (`from pipeline import ...`) go through the
 same pass.
 
 ### Strict lexer and parser
@@ -2536,7 +2540,7 @@ executables (access violation, runaway recursion), 0.
 
 - The back ends' `undefined name: x (in function f)` and `wrong number of arguments in a
   call of C.m (in module level)` (code the front end let through) are printed as
-  `file:line: ...` (`compile_locate`, pipeline_v2.tg: the first use of the name in that
+  `file:line: ...` (`compile_locate`, pipeline.tg: the first use of the name in that
   function or in the module-level statements, else the definition of the callee).
 - More than 200 nested expression levels is an error with a location instead of a stack
   overflow of the compiler (before: at about 1,300 parentheses). Since the merge with
@@ -2722,7 +2726,7 @@ are errors with file and line.
 
 The members below are functions of `rt/json.tg`, `json_float.tg`, `random.tg`, `time.tg`,
 `fs.tg`, `re.tg` (all top-level names `rt_<module>_...`). The checker picks the function
-from the argument types (`stdmod_pick` in `pipeline_v2.tg`) and the lowerer emits a direct
+from the argument types (`stdmod_pick` in `pipeline.tg`) and the lowerer emits a direct
 `call`; the rt file is loaded only when the program uses it. No new MIR instruction, no
 machine code: the operating system is reached through `@extern` kernel32 declarations in
 the rt files (`QueryPerformanceCounter`, `GetSystemTimePreciseAsFileTime`, `Sleep`,
