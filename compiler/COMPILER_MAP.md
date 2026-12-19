@@ -32,7 +32,7 @@ wrapper.
 | `pipeline/pipeline.tg` | AST-to-source location map | `pipeline/source_map.tg` | parser, diagnostics, loader | moved |
 | `pipeline/pipeline.tg` | token kinds | `pipeline/token_kind.tg` | lexer, parser, ownership | pending |
 | `pipeline/pipeline.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | pending |
-| `pipeline/pipeline.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | pending |
+| `pipeline/pipeline.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | verified |
 | `pipeline/pipeline.tg` | recursive-descent parsing | `pipeline/parser_core.tg`, `pipeline/parser_expressions.tg`, `pipeline/parser_statements.tg`, `pipeline/parser_patterns.tg` | front end | pending |
 | `pipeline/pipeline.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
 | `pipeline/pipeline.tg` | module discovery and import resolution | `pipeline/module_loader.tg` | front end | pending |
@@ -61,6 +61,8 @@ wrapper.
 | `token.tg` | `Token` | `pipeline.tg` | lexer/parser tests | moved |
 | `token_kind.tg` | token-kind constants and predicates | `lexer_core.tg`, parser facade | lexer tests | pending |
 | `lexer_core.tg` | lexer scan entry points | parser facade, tests | `lexer_*.tg`, invalid-input tests | pending |
+| `ast_kind.tg` | `N_*`/`PARAM_*`/`IMPORT_SUBMODULE` constants, `kind_name`, `kind_name_ext`, `coll_kind_name` | `pipeline.tg`, parser, sema, MIR | `compiler/tests/ast_contract_probe.tg` | verified |
+| `ast_model.tg` | `Node`, `Ast`, `AST_NODE_LIMIT`, `ast_limit_text`, `seqpat_star`, `star_count`, `pattern_capture_names`, `comp_targets` | `pipeline.tg`, parser, module resolution, type checker, ownership, MIR | `compiler/tests/ast_contract_probe.tg`, compiler strict build | verified |
 | `parser_core.tg` | parser entry points | type checker, MIR facade | parser/golden tests | pending |
 | `module_loader.tg` | module discovery/import resolution | compiler driver | import tests | pending |
 | `type_checker_core.tg` | type-check entry points | ownership bridge, MIR | type/stdlib/invalid tests | pending |
