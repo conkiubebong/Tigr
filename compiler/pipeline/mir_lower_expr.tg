@@ -1,0 +1,175 @@
+"""Emit MIR for scalar numeric literals, conversions and operations.
+
+These functions borrow AST and type metadata. They append the operations
+that consume existing stack operands or push a numeric value.
+"""
+
+from ast_kind import N_INT, N_UNARYOP
+from ast_model import Ast
+from float_literals import float_literal_bits, float_op_instr
+from numeric_literals import int_literal_text
+from text_utils import int_to_str
+from type_checker_core import int_binop_instr
+from type_model import T_BYTES, T_INT, T_U32, T_U64, TypeInfo, fx_contains, fx_literal_instrs, fx_name, fx_op_instr, fx_type_named, is_fixed_width, is_int_min_literal, is_wide, wide_binop_fn, wide_literal_limbs, wide_negate_limbs, wide_s
+
+
+def mir_float_node(info: TypeInfo, node: int) -> bool:
+    """True when the code of `node` leaves a float: its type, or a conversion."""
+    return info.node_type[node] == info.t_float or info.node_cast[node] == 1
+
+
+def mir_float_cast(ast: Ast, node: int, out: list[str]) -> None:
+    """The int just pushed by the code of `node` becomes a float. A literal is
+    converted here, exactly (every int literal fits the 800 digits read)."""
+    if ast.nodes[node].kind == N_INT:
+        digits: str = int_literal_text(ast.nodes[node].text)
+        out.pop()
+        out.append("fconst " + float_literal_bits(digits))
+    else:
+        out.append("itof")
+
+
+def mir_float_binop_instr(op: str, floats: bool) -> str:
+    """The instruction of the binary operator `op`: on two floats when `floats`,
+    else on two ints (`/` and `**` included); "" when there is none."""
+    if floats:
+        return float_op_instr(op)
+    if op == "/":
+        return "call rt_float_idiv 2"
+    if op == "**":
+        return "call rt_float_ipow 2"
+    return int_binop_instr(op)
+
+
+def mir_float_unary(ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> bool:
+    """The unary `+` (no code) and the `-` of a float; False for anything else."""
+    op: str = ast.nodes[expr].text
+    if op == "+":
+        return True
+    if op == "-" and info.node_type[expr] == info.t_float:
+        out.append("fneg")
+        return True
+    return False
+
+
+def mir_fx_lower_literal(ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> bool:
+    """An integer literal (or a negated one) that took a fixed-width type: its bit
+    pattern as an `iconst`. False for anything else."""
+    t: int = info.node_type[expr]
+    if not is_fixed_width(t):
+        return False
+    kind: int = ast.nodes[expr].kind
+    if kind == N_INT:
+        fx_literal_instrs(ast.nodes[expr].text, False, out)
+        return True
+    child: int = ast.nodes[expr].a
+    if ast.nodes[expr].text == "-" and ast.nodes[child].kind == N_INT and is_fixed_width(info.node_type[child]):
+        fx_literal_instrs(ast.nodes[child].text, True, out)
+        return True
+    return False
+
+
+def mir_fx_binop_code(op: str, t: int, out: list[str]) -> None:
+    """The instruction of `op` on two `bytes` or two fixed-width values of type `t`
+    (operands already pushed)."""
+    if t == T_BYTES:
+        out.append("str_concat")
+        return
+    checked: str = fx_op_instr(op)
+    if checked != "":
+        out.append(checked + " " + fx_name(t))
+    else:
+        out.append(int_binop_instr(op))
+
+
+def mir_fx_lower_ctor(name: str, at: int, out: list[str]) -> None:
+    """`W(x)` (operand pushed) and `bytearray(n)`."""
+    if name == "bytearray":
+        out.append("buf_new")
+        return
+    t: int = fx_type_named(name)
+    old_source: bool = at == T_INT or at == T_U32 or at == T_U64
+    if t == T_U32 and old_source:
+        # As ONO-0409 lowered it.
+        if at != T_U32:
+            out.append("u32_from_int")
+        return
+    if t == T_U64 and old_source:
+        if at == T_INT:
+            out.append("u64_from_int")
+        return
+    if fx_contains(t, at):
+        return
+    source: str = "int"
+    if is_fixed_width(at):
+        source = fx_name(at)
+    out.append("fx_from " + name + " " + source)
+
+
+def mir_wide_emit_limbs(limbs: list[int], out: list[str]) -> None:
+    k: int = 0
+    while k < 4:
+        out.append("iconst " + int_to_str(limbs[k]))
+        k += 1
+    out.append("call rt_wide_make 4")
+
+
+def mir_wide_lower_literal(ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> bool:
+    """A literal of u128 / i128 (or its negation): rt_wide_make of its limbs; and the
+    int literal -9223372036854775808. False for anything else."""
+    t: int = info.node_type[expr]
+    kind: int = ast.nodes[expr].kind
+    if kind == N_UNARYOP and ast.nodes[expr].text == "-" and t == T_INT:
+        child: int = ast.nodes[expr].a
+        if ast.nodes[child].kind == N_INT and is_int_min_literal(ast.nodes[child].text):
+            out.append("iconst -9223372036854775807")
+            out.append("iconst 1")
+            out.append("isub")
+            return True
+        return False
+    if not is_wide(t):
+        return False
+    if kind == N_INT:
+        mir_wide_emit_limbs(wide_literal_limbs(ast.nodes[expr].text), out)
+        return True
+    lit: int = ast.nodes[expr].a
+    if ast.nodes[expr].text == "-" and ast.nodes[lit].kind == N_INT and is_wide(info.node_type[lit]):
+        mir_wide_emit_limbs(wide_negate_limbs(wide_literal_limbs(ast.nodes[lit].text)), out)
+        return True
+    return False
+
+
+def mir_wide_binop_code(op: str, t: int, out: list[str]) -> None:
+    """`op` on the two operands pushed (a 128-bit left operand)."""
+    fn: str = wide_binop_fn(op)
+    if op == "&" or op == "|" or op == "^":
+        out.append("call " + fn + " 2")
+        return
+    out.append("iconst " + wide_s(t))
+    out.append("call " + fn + " 3")
+
+
+def mir_wide_unary_code(op: str, out: list[str]) -> None:
+    if op == "-":
+        out.append("call rt_wide_neg 1")
+    else:
+        out.append("call rt_wide_not 1")
+
+
+def mir_wide_compare_code(op: str, t: int, out: list[str]) -> None:
+    if op == "==" or op == "!=":
+        out.append("call rt_wide_eq 2")
+        if op == "!=":
+            out.append("bool_not")
+        return
+    out.append("iconst " + wide_s(t))
+    out.append("call rt_wide_cmp 3")
+    out.append("iconst 0")
+    if op == "<":
+        out.append("cmp_lt")
+    elif op == "<=":
+        out.append("cmp_le")
+    elif op == ">":
+        out.append("cmp_gt")
+    else:
+        out.append("cmp_ge")
