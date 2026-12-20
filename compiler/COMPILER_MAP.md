@@ -37,7 +37,7 @@ wrapper.
 | `pipeline/pipeline.tg` | float literal conversion and operators | `pipeline/float_literals.tg` | lexer, parser, MIR | verified |
 | `pipeline/pipeline.tg` | reserved keyword table | `pipeline/lexer_keywords.tg` | lexer, parser | moved |
 | `pipeline/pipeline.tg` | token data model | `pipeline/token.tg` | lexer, parser, type checker | moved |
-| `pipeline/pipeline.tg` | portable module path primitives | `pipeline/module_paths.tg` | source map, module loader | moved |
+| `pipeline/pipeline.tg`, `pipeline/module_loader.tg` | path spelling, search-root lookup, file identity and parent directory | `pipeline/module_paths.tg` (`mod_file_in`, `mod_same_file`, `mod_parent_dir`) | source map, module loader; import resolution and token lifetime probes | moved |
 | `pipeline/pipeline.tg` | pure module-name transformations | `pipeline/module_names.tg` | module loader, diagnostics | moved |
 | `pipeline/pipeline.tg` | AST-to-source location map | `pipeline/source_map.tg` | parser, diagnostics, loader | moved |
 | `pipeline/pipeline.tg` | token kinds | `pipeline/token_kind.tg` | lexer, parser, ownership | verified |
