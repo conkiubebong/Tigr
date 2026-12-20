@@ -107,6 +107,7 @@ wrapper.
 | `pipeline_frontend.tg` | `compile_front`, `compile_front_failure`, `front_too_large`, `check_program` | `pipeline_driver.tg` and pipeline facade | `compilation_session_probe.tg` through both facades, strict Windows/Linux stage2/stage3, native parity and front-end rejects | verified |
 | `type_model.tg` | `TypeInfo`, `ClassHierarchy`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `type_model.tg` | `ClassDeclarationTables` owns AST-backed class metadata | `TypeChecker`, `MirLowerer`, and front-end cleanup | MRO, reflection, inference, compilation session and Windows/Linux strict self-host | verified |
+| `type_model.tg` | `TypeIndexes`, `TypeInfo.retire_ast`, `TypeInfo.prepare_indexes` | compile-session cleanup and late signature/hierarchy consumers | declaration and runtime probes, MRO rebuild, strict Windows/Linux self-host | verified |
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `pipeline/module_loader.tg` → `pipeline/runtime_contract.tg` | `RT_CONTRACT`, `rt_folder_matches`; inspect `str.tg` in a candidate runtime directory | module loader and both pipeline facades | `win_test_rt_contract.tg`; direct imports and compatibility exports on Windows/Linux | verified |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
@@ -187,6 +188,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/value_arenas.tg` | string slots, interning, recycling and indexed-character caching | `interp/string_interner.tg` (`mi_str_new`, `mi_str_recycle`, `mi_str_index`); strict arena probe, Windows parity and WSL smoke | moved |
 | `interp/mir_interp.tg` | C word call dispatch and result widths | `interp/ffi_dispatch.tg` (`interp_ffi_dispatch`, `interp_ffi_truncate`, `interp_ffi_ret_code`); Windows nested FFI fixture | moved |
 | `interp/machine_state.tg`, `interp/opcode_handlers.tg` | native C-string address and stack-slot tables | `MachineNativeCallRows`; native calls and exception unwind; 1/10/50/100 sessions, raw buffer accounting and callbacks | verified |
+| `interp/machine_state.tg`, `interp/arena_lifetime.tg` | release operand, global and argv backing storage at session return | `MachineExecutionStorage`; decoder, dispatch, unwind and callback cleanup; exception, callback and 1/10/50/100-session Windows/WSL checks | verified |
 | `interp/machine_state.tg`, `interp/arena_lifetime.tg` | retire dictionary backing rows and callback thunk address storage with the session | `MachineDictArena` and `MachineNativeCallRows`; interpreter, DLL detach and callback dispatch; success and failure workloads at 1/10/50/100 sessions | verified |
 | `interp/ffi_callbacks.tg`, `interp/ffi_library_cache.tg`, `interp/arena_lifetime.tg` | `interp_session_reset`, `interp_ffi_release_all`, `mi_arena_reset` | active callback session; DLL detach, pending raw buffer release and disposal of arena owners | verified |
 | `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
@@ -201,6 +203,7 @@ facade until its target files, importer list and focused tests are verified.
 
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
+- `native/x64_regalloc_frame.tg` → `native/x64_regalloc_spill_slots.tg`. `xra_spill_slots` assigns stack displacements and reuses spill slots. Windows SSA passed 0/3/5/13-slot cases with identical PE bytes and allocation dumps.
 - Split native runtime/codegen only; keep Windows, Linux and Android backends separate and share ABI/model code.
 - `native/armv7_host.tg`: discovers and emits host services, including Bionic imports and SSA label registration. Host-service and shared-object byte parity passed.
 - `native/armv7_string.tg` → `native/armv7_string_index.tg`. `armv7_emit_string_index`, `armv7_emit_string_slice`, `armv7_emit_string_ord` and scalar UTF-8 emission. Fourteen ELF images matched and Bionic QEMU output and errors matched in default and release modes.
