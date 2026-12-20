@@ -1,4 +1,4 @@
-"""MIR loop state, range tests, and control transfers.
+"""MIR loop state, range tests, control transfers, and string accumulation.
 
 The lowerer supplies evaluated arguments, labels, and ownership decisions.
 These emitters append instructions and record the loop's step code.
@@ -7,9 +7,12 @@ These emitters append instructions and record the loop's step code.
 from ast_kind import N_BOOL, N_CALL, N_FLOAT, N_INT, N_KWARG, N_LIST, N_NAME, N_STARRED, N_STR, N_UNARYOP
 from ast_model import Ast
 from mir_drop import mir_emit_destroy_names
+from mir_reachability import mir_arg_of, mir_op_of
 from numeric_literals import int_literal_text
 from ownership_bridge import DropInfo
-from type_model import T_STR, TK_DICT, TypeInfo
+from parser_core import str_list_contains
+from text_utils import int_to_str
+from type_model import T_INT, T_STR, TK_DICT, TypeInfo
 
 
 class CollLoop:
@@ -178,3 +181,143 @@ def mir_emit_iterator_unwind(slot: str, cleanup_pad: str, resume: str, pending: 
     out.append("load " + pending)
     out.append("@reraise " + pending)
     out.append("label " + resume)
+
+
+def mir_rewrite_strbuild_loop(info: TypeInfo, fi: int, out: list[str], start: int, body: int, done: str, label_counter: int) -> int:
+    """Collect immutable pieces in a geometrically growing private list and join once.
+    Only straight-line loops qualify. A call, early exit, or observation of the
+    accumulator would require publishing an intermediate string, so keep its MIR.
+    Return the updated label counter."""
+    if body + 4 >= len(out):
+        return label_counter
+    if mir_op_of(out[body]) != "load":
+        return label_counter
+    name: str = mir_arg_of(out[body])
+    vi: int = info.find_var(fi, name)
+    if vi < 0 or info.var_type[vi] != T_STR or info.is_global_in(fi, name):
+        return label_counter
+    # A guard made of scalar loads, constants and a comparison can be duplicated
+    # at the latch. The first guard still runs before even reading the accumulator.
+    if body != start + 5 or out[body - 1] != "branch_false " + done:
+        return label_counter
+    if not str_list_contains(["cmp_lt", "cmp_le", "cmp_gt", "cmp_ge", "cmp_eq", "cmp_ne"], out[body - 2]):
+        return label_counter
+    k: int = start + 1
+    while k < body - 2:
+        if not _strbuild_int(info, fi, out[k]):
+            return label_counter
+        k += 1
+    # One or more flat append operands: a literal, a borrowed local str, or a
+    # freshly formatted integer. No effectful expression may see partial results.
+    # The list built below owns its pieces, so the temporaries of the plain
+    # concatenation are left out of the code that is matched.
+    code: list[str] = _strbuild_plain(out, body)
+    pieces: list[str] = []
+    k = 1
+    while k + 1 < len(code):
+        op: str = mir_op_of(code[k])
+        if _strbuild_int(info, fi, code[k]) and code[k + 1] == "call str 1":
+            pieces.append(code[k])
+            pieces.append(code[k + 1])
+            k += 2
+        elif op == "sconst":
+            pieces.append(code[k])
+            k += 1
+        elif op == "load" and code[k] != code[0]:
+            src: int = info.find_var(fi, mir_arg_of(code[k]))
+            if src < 0 or info.var_type[src] != T_STR:
+                return label_counter
+            pieces.append(code[k])
+            pieces.append("retain")
+            k += 1
+        else:
+            break
+        if code[k] != "str_concat":
+            return label_counter
+        pieces.append("list_append")
+        pieces.append("pop")
+        k += 1
+    if len(pieces) == 0 or code[k] != "m8_owned" or code[k + 1] != "store " + name:
+        return label_counter
+    k += 2
+    tail: list[str] = []
+    while k < len(code) - 2:
+        instr: str = code[k]
+        if mir_op_of(instr) == "store":
+            dst: int = info.find_var(fi, mir_arg_of(instr))
+            if dst < 0 or info.var_type[dst] != T_INT:
+                return label_counter
+        elif instr != "iadd" and instr != "isub" and not _strbuild_int(info, fi, instr):
+            return label_counter
+        tail.append(instr)
+        k += 1
+    guard: list[str] = out[start + 1:body - 1]
+    while len(out) > body:
+        out.pop()
+    # The temporary uses the current counter. Labels use the incremented counter.
+    parts: str = "__str_parts_" + int_to_str(label_counter)
+    label_counter += 1
+    while info.find_var(fi, parts) >= 0:
+        parts = "__str_parts_" + int_to_str(label_counter)
+        label_counter += 1
+    label_counter += 1
+    build: str = "strbuild_" + int_to_str(label_counter)
+    out.append("load " + name)
+    out.append("retain")
+    out.append("list_new 1")
+    out.append("mark_refs")
+    out.append("store " + parts)
+    out.append("label " + build)
+    out.append("load " + parts)
+    k = 0
+    while k < len(pieces):
+        out.append(pieces[k])
+        if pieces[k] == "pop" and k + 1 < len(pieces):
+            out.append("load " + parts)
+        k += 1
+    k = 0
+    while k < len(tail):
+        out.append(tail[k])
+        k += 1
+    k = 0
+    while k < len(guard):
+        out.append(guard[k])
+        k += 1
+    out.append("branch_true " + build)
+    out.append("load " + parts)
+    out.append("str_concat_list")
+    out.append("m8_owned")
+    out.append("store " + name)
+    out.append("load " + parts)
+    out.append("release")
+    out.append("label " + done)
+    return label_counter
+
+
+def _strbuild_plain(lines: list[str], first: int) -> list[str]:
+    """`lines[first:]` without the instructions that hold and release unnamed
+    temporaries."""
+    plain: list[str] = []
+    k: int = first
+    while k < len(lines):
+        line: str = lines[k]
+        op: str = mir_op_of(line)
+        held: bool = (op == "store" or op == "load") and len(mir_arg_of(line)) > 7 and mir_arg_of(line)[0:7] == "__tstr_"
+        if held and op == "store":
+            k += 2  # `store t` and the `load t` that follows it
+        elif held and k + 1 < len(lines) and lines[k + 1] == "release":
+            k += 2
+        else:
+            plain.append(line)
+            k += 1
+    return plain
+
+
+def _strbuild_int(info: TypeInfo, fi: int, instr: str) -> bool:
+    """Whether this MIR instruction reads a plain local integer or integer literal."""
+    if mir_op_of(instr) == "iconst":
+        return True
+    if mir_op_of(instr) != "load":
+        return False
+    slot: int = info.find_var(fi, mir_arg_of(instr))
+    return slot >= 0 and info.var_type[slot] == T_INT

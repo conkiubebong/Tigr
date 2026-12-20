@@ -17,7 +17,7 @@ from mir_lower_expr import mir_wide_emit_limbs, mir_wide_lower_literal, mir_wide
 from mir_lower_expr import mir_rt_call, mir_collection_minmax_helper, mir_dict_key_op, mir_collection_kind_code
 from mir_lower_expr import mir_emit_collection_truth, mir_emit_collection_compare, mir_collection_repr_code, mir_collection_str_flag
 from mir_lower_stmt import CollLoop, coll_range_call, mir_emit_loop_close, mir_emit_loop_jump, mir_emit_range_loop, mir_range_step_literal, mir_release_loop_iterators
-from mir_lower_stmt import mir_emit_iterator_unwind, mir_enumerate_literal, mir_iterable_index_op, mir_iterable_len_op, mir_release_cut_iterators
+from mir_lower_stmt import mir_emit_iterator_unwind, mir_enumerate_literal, mir_iterable_index_op, mir_iterable_len_op, mir_release_cut_iterators, mir_rewrite_strbuild_loop
 from mir_reachability import *
 from module_loader import *
 from module_names import *
@@ -2224,7 +2224,8 @@ class MirLowerer:
             self.break_labels.pop()
             out.append("jump " + loop_label)
             out.append("label " + end_wlabel)
-            self.strbuild_loop(info, out, loop_start, body_start, end_wlabel)
+            if self.cur_fi > 0 and self.exc_open == 0 and self.drops.m8_on:
+                self.label_counter = mir_rewrite_strbuild_loop(info, self.cur_fi, out, loop_start, body_start, end_wlabel, self.label_counter)
 
         elif kind == N_FOR:
             # ONO-0423: lists, str, dicts and range(...) share CollLoop.
@@ -2254,137 +2255,6 @@ class MirLowerer:
                 self.fail(ast, stmt, "`continue` outside a loop")
 
         # N_IMPORT, N_FROM_IMPORT, N_PASS: no code.
-
-    def strbuild_loop(self, info: TypeInfo, out: list[str], start: int, body: int, done: str) -> None:
-        """Collect immutable pieces in a geometrically growing private list and join once.
-        Only straight-line loops qualify. A call, early exit, or observation of the
-        accumulator would require publishing an intermediate string, so keep its MIR."""
-        if self.cur_fi <= 0 or self.exc_open != 0 or not self.drops.m8_on or body + 4 >= len(out):
-            return
-        if mir_op_of(out[body]) != "load":
-            return
-        name: str = mir_arg_of(out[body])
-        vi: int = info.find_var(self.cur_fi, name)
-        if vi < 0 or info.var_type[vi] != T_STR or info.is_global_in(self.cur_fi, name):
-            return
-        # A guard made of scalar loads, constants and a comparison can be duplicated
-        # at the latch. The first guard still runs before even reading the accumulator.
-        if body != start + 5 or out[body - 1] != "branch_false " + done:
-            return
-        if not str_list_contains(["cmp_lt", "cmp_le", "cmp_gt", "cmp_ge", "cmp_eq", "cmp_ne"], out[body - 2]):
-            return
-        k: int = start + 1
-        while k < body - 2:
-            if not self.strbuild_int(info, out[k]):
-                return
-            k += 1
-        # One or more flat append operands: a literal, a borrowed local str, or a
-        # freshly formatted integer. No effectful expression may see partial results.
-        # The list built below owns its pieces, so the temporaries of the plain
-        # concatenation are left out of the code that is matched.
-        code: list[str] = self.strbuild_plain(out, body)
-        pieces: list[str] = []
-        k = 1
-        while k + 1 < len(code):
-            op: str = mir_op_of(code[k])
-            if self.strbuild_int(info, code[k]) and code[k + 1] == "call str 1":
-                pieces.append(code[k])
-                pieces.append(code[k + 1])
-                k += 2
-            elif op == "sconst":
-                pieces.append(code[k])
-                k += 1
-            elif op == "load" and code[k] != code[0]:
-                src: int = info.find_var(self.cur_fi, mir_arg_of(code[k]))
-                if src < 0 or info.var_type[src] != T_STR:
-                    return
-                pieces.append(code[k])
-                pieces.append("retain")
-                k += 1
-            else:
-                break
-            if code[k] != "str_concat":
-                return
-            pieces.append("list_append")
-            pieces.append("pop")
-            k += 1
-        if len(pieces) == 0 or code[k] != "m8_owned" or code[k + 1] != "store " + name:
-            return
-        k += 2
-        tail: list[str] = []
-        while k < len(code) - 2:
-            instr: str = code[k]
-            if mir_op_of(instr) == "store":
-                dst: int = info.find_var(self.cur_fi, mir_arg_of(instr))
-                if dst < 0 or info.var_type[dst] != T_INT:
-                    return
-            elif instr != "iadd" and instr != "isub" and not self.strbuild_int(info, instr):
-                return
-            tail.append(instr)
-            k += 1
-        guard: list[str] = out[start + 1:body - 1]
-        while len(out) > body:
-            out.pop()
-        parts: str = self.coll_tmp("str_parts")
-        while info.find_var(self.cur_fi, parts) >= 0:
-            parts = self.coll_tmp("str_parts")
-        build: str = self.fresh_label("strbuild")
-        out.append("load " + name)
-        out.append("retain")
-        out.append("list_new 1")
-        out.append("mark_refs")
-        out.append("store " + parts)
-        out.append("label " + build)
-        out.append("load " + parts)
-        k = 0
-        while k < len(pieces):
-            out.append(pieces[k])
-            if pieces[k] == "pop" and k + 1 < len(pieces):
-                out.append("load " + parts)
-            k += 1
-        k = 0
-        while k < len(tail):
-            out.append(tail[k])
-            k += 1
-        k = 0
-        while k < len(guard):
-            out.append(guard[k])
-            k += 1
-        out.append("branch_true " + build)
-        out.append("load " + parts)
-        out.append("str_concat_list")
-        out.append("m8_owned")
-        out.append("store " + name)
-        out.append("load " + parts)
-        out.append("release")
-        out.append("label " + done)
-
-    def strbuild_plain(self, lines: list[str], first: int) -> list[str]:
-        """`lines[first:]` without the instructions that hold and release unnamed
-        temporaries."""
-        plain: list[str] = []
-        k: int = first
-        while k < len(lines):
-            line: str = lines[k]
-            op: str = mir_op_of(line)
-            held: bool = (op == "store" or op == "load") and len(mir_arg_of(line)) > 7 and mir_arg_of(line)[0:7] == "__tstr_"
-            if held and op == "store":
-                k += 2  # `store t` and the `load t` that follows it
-            elif held and k + 1 < len(lines) and lines[k + 1] == "release":
-                k += 2
-            else:
-                plain.append(line)
-                k += 1
-        return plain
-
-    def strbuild_int(self, info: TypeInfo, instr: str) -> bool:
-        """Whether this MIR instruction reads a plain local integer or integer literal."""
-        if mir_op_of(instr) == "iconst":
-            return True
-        if mir_op_of(instr) != "load":
-            return False
-        slot: int = info.find_var(self.cur_fi, mir_arg_of(instr))
-        return slot >= 0 and info.var_type[slot] == T_INT
 
     def lower_branch(self, ast: Ast, info: TypeInfo, cond: int, target: str, when: bool, out: list[str], imports: list[str]) -> None:
         """Code that jumps to `target` when the bool expression `cond` equals `when`
