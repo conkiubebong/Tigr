@@ -159,7 +159,7 @@ facade until its target files, importer list and focused tests are verified.
 | `pipeline/ownership.tg` | expression/use traversal and transfer orchestration | `pipeline/ownership_state_dataflow.tg`, `pipeline/ownership_checker.tg` | transfer primitives moved, stateful traversal in checker |
 | `pipeline/ownership.tg` | path, branch and loop analysis | `pipeline/ownership_paths.tg` | fallthrough and handler-entry joins moved, drop scheduling stays in the checker |
 | `pipeline/ownership.tg` | drop/count generation | `pipeline/ownership_drops.tg`, `pipeline/ownership_compile.tg` | unique drop emission and count planning moved |
-| `pipeline/ownership.tg` | FFI and manual ownership rules | `pipeline/ownership_ffi.tg` | packed FFI rules moved, manual rules pending |
+| `pipeline/ownership.tg` | FFI and manual ownership rules | `pipeline/ownership_ffi.tg` | `own_is_ffi_packed`, `own_manual_names`, `own_manual_kind`, `own_manual_from`; strict self-host, ownership acceptance and runtime contract parity; verified |
 | `pipeline/ownership.tg` | diagnostics and public entry point | `pipeline/ownership_diagnostics.tg`, `pipeline/ownership.tg` | facade |
 
 ## Interpreter and memory
