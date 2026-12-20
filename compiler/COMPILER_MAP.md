@@ -45,6 +45,7 @@ wrapper.
 | `pipeline/pipeline.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | verified |
 | `pipeline/pipeline.tg` | recursive-descent parsing | `pipeline/parser_core.tg` | front end, parser contract probe | verified |
 | `pipeline/parser_core.tg` | token position, diagnostics and import statements | `pipeline/parser_cursor.tg`, `pipeline/parser_statements.tg` | parser, module loader | moved |
+| `pipeline/parser_core.tg` | declaration parameter grammar and bracket-list recovery | `pipeline/parser_declarations.tg` (`declaration_parameters`) and `pipeline/parser_cursor.tg` | `Parser` and `parser_contract_probe.tg`; strict Windows/Linux self-host and 104 rejection fixtures | verified |
 | `pipeline/parser_core.tg` | match-case patterns and comprehension clauses | `pipeline/parser_patterns.tg`, `pipeline/parser_expressions.tg` | parser | moved |
 | `pipeline/pipeline.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
 | `pipeline/pipeline.tg` | source discovery, import resolution and namespace binding | `pipeline/module_loader.tg` | front end | moved |
@@ -104,6 +105,7 @@ wrapper.
 | `pipeline_source_ir.tg` | `CompileResult`, `Pipeline`, `escape_str`, `format_result` | `pipeline_driver.tg`, `pipeline.tg` and `pipeline_v2.tg` | exact JSON parity, compatibility import and strict Windows/Linux self-build | moved |
 | `pipeline_frontend.tg` | `compile_front`, `compile_front_failure`, `front_too_large`, `check_program` | `pipeline_driver.tg` and pipeline facade | `compilation_session_probe.tg` through both facades, strict Windows/Linux stage2/stage3, native parity and front-end rejects | verified |
 | `type_model.tg` | `TypeInfo`, `ClassHierarchy`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
+| `type_model.tg` | `ClassDeclarationTables` owns AST-backed class metadata | `TypeChecker`, `MirLowerer`, and front-end cleanup | MRO, reflection, inference, compilation session and Windows/Linux strict self-host | verified |
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
 | `parser_statements.tg` | `ParserImportStatements`, `statement_global`, `statement_nonlocal`, `statement_for`, `statement_while`, `statement_if`, `statement_try`, `statement_raise`, `statement_assert` | `parser_core.tg` | parser import and scope declaration probes, loader token lifetime probe | moved |
@@ -183,6 +185,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/value_arenas.tg` | string slots, interning, recycling and indexed-character caching | `interp/string_interner.tg` (`mi_str_new`, `mi_str_recycle`, `mi_str_index`); strict arena probe, Windows parity and WSL smoke | moved |
 | `interp/mir_interp.tg` | C word call dispatch and result widths | `interp/ffi_dispatch.tg` (`interp_ffi_dispatch`, `interp_ffi_truncate`, `interp_ffi_ret_code`); Windows nested FFI fixture | moved |
 | `interp/machine_state.tg`, `interp/opcode_handlers.tg` | native C-string address and stack-slot tables | `MachineNativeCallRows`; native calls and exception unwind; 1/10/50/100 sessions, raw buffer accounting and callbacks | verified |
+| `interp/machine_state.tg`, `interp/arena_lifetime.tg` | retire dictionary backing rows and callback thunk address storage with the session | `MachineDictArena` and `MachineNativeCallRows`; interpreter, DLL detach and callback dispatch; success and failure workloads at 1/10/50/100 sessions | verified |
 | `interp/ffi_callbacks.tg`, `interp/ffi_library_cache.tg`, `interp/arena_lifetime.tg` | `interp_session_reset`, `interp_ffi_release_all`, `mi_arena_reset` | active callback session; DLL detach, pending raw buffer release and disposal of arena owners | verified |
 | `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
 | `interp/ffi_buffers.tg`, `interp/mir_interp.tg` | per-call ownership of transient FFI argument buffers; Windows callback re-entry and trap fixtures | `interp/ffi_buffers.tg` | moved |
@@ -198,6 +201,7 @@ facade until its target files, importer list and focused tests are verified.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
 - Split native runtime/codegen only; keep Windows, Linux and Android backends separate and share ABI/model code.
 - `native/armv7_host.tg`: discovers and emits host services, including Bionic imports and SSA label registration. Host-service and shared-object byte parity passed.
+- `native/armv7_string.tg` → `native/armv7_string_index.tg`. `armv7_emit_string_index`, `armv7_emit_string_slice`, `armv7_emit_string_ord` and scalar UTF-8 emission. Fourteen ELF images matched and Bionic QEMU output and errors matched in default and release modes.
 - `native/armv7_ffi.tg`: owns C export validation, address recording and AAPCS32 argument normalization. ARMv7 shared-object and loader parity passed.
 - `native/arm64_ssa.tg`: `arm64_c_export_needs_adapter` and `arm64_emit_c_export_adapter` share the AAPCS64 emitter with outbound calls. Default and release .so parity and API 21/33 Bionic loader checks passed.
 - `native/linux_codegen.tg` → `native/linux_ffi_callback.tg`: `linux_ffi_emit_thunk`; SysV x64 callback argument mapping; Linux qsort, eight-argument ABI tests and Linux self-host passed.
@@ -213,6 +217,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/win_rt_emit_io.tg`: Windows stdout and fatal stderr/exit emission. The shared decimal formatter lives in `native/win_runtime_abi.tg`, beside its frame layout.
 - `native/win_runtime.tg` → `native/win_runtime_memory.tg`: `win_rt_emit_alloc`, `win_rt_emit_heap`, `win_rt_grow`, `win_rt_collection_new`; Windows strict self-build and native memory ownership fixtures passed.
 - `native/win_memstats.tg`, `native/win_runtime_memory.tg`: common-heap allocation sites by caller RVA and physical frees. `check_win_alloc_profile.ps1` covers thread concurrency, debug quarantine, table exhaustion, trap behavior and plain memstats.
+- `native/win_ffi.tg` → `native/win_ffi_abi.tg`. `win_ffi_emit_call` and `win_ffi_emit_thunk` emit Win64 calls and callbacks with C-width normalization. Windows PE, Linux ELF, MIR, runtime output and error fixtures matched.
 - `native/win_ffi.tg` → `native/win_ffi_thread.tg`: Windows native thread creation and join emission. The SSA and stack fixtures matched the previous compiler.
 - `native/win_codegen.tg` → `native/win_codegen_calls.tg`: Windows x64 argument register selection and register/stack call emission (`win_arg_reg`, `win_emit_stack_call`, `win_emit_register_call`, `win_emit_stack_closure_call`).
 - `native/win_codegen.tg` → `native/win_codegen_model.tg`: `WinProgram`, program indexes and scanner input functions. Seven class fixtures passed in both stack and SSA backends with identical executables.
