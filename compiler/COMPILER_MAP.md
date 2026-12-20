@@ -66,6 +66,7 @@ wrapper.
 | `pipeline/pipeline.tg` | stateful typed MIR lowering | `pipeline/mir_lowering.tg` (`MirLowerer`) | codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | expression, statement and call lowering | `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | further split pending |
 | `pipeline/mir_lowering.tg` | function-value adapters and class method dispatch | `pipeline/mir_lower_calls.tg` | MIR lowerer, codegen, interpreter | moved |
+| `pipeline/mir_lowering.tg` | closure and bound-method classification, name loads and closure prologues | `pipeline/mir_lower_calls.tg` (`mir_is_closure_node`, `mir_is_bound_method`, `mir_is_field_call`, `mir_emit_name_value`, `mir_emit_closure_prologue`) | MIR lowerer and ownership expression checks through the lowerer; eight closure and callable fixtures on Windows and WSL Linux | verified |
 | `pipeline/mir_lowering.tg` | exception propagation targets for direct, virtual and function-value calls | `pipeline/mir_lower_calls.tg` (`mir_exception_call_targets`) | MIR exception analysis; six exception fixtures with MIR, binary and runtime parity on Windows and WSL Linux | verified |
 | `pipeline/mir_lowering.tg` | float, fixed-width, and 128-bit scalar numeric MIR emission | `pipeline/mir_lower_expr.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | range step emission and loop control transfers | `pipeline/mir_lower_stmt.tg` | MIR lowerer, codegen, interpreter | moved |
