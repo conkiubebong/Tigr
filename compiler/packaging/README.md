@@ -42,7 +42,7 @@ commit for a runtime check.
 | [release_host.tg](release_host.tg) | The Windows file and process calls. |
 | [verify_release_assets.sh](verify_release_assets.sh) | Enforces the exact 11-file manifest, checksums, source archive prefix/content and source revision. |
 | [verify_version_provenance.ps1](verify_version_provenance.ps1) / [`.sh`](verify_version_provenance.sh) | Requires version, full source commit and clean/dirty state in `--version`. |
-| [verify_macos_package.sh](verify_macos_package.sh) | Checks native architecture, the exact `Build commit` line, and the packaged `rt/` file set and bytes against `compiler/rt` exported from the selected revision. |
+| [verify_posix_package.sh](verify_posix_package.sh) | Checks Linux and macOS native architecture, the exact `Build commit` line, and the packaged `rt/` file set and bytes against `compiler/rt` exported from the selected revision. |
 | [android_release_gate.sh](android_release_gate.sh) | Tests the exact Android archive on an ABI-matching self-hosted device. |
 
 Git writes the ZIP and `.tar.gz` archives, which records the execute bit of the POSIX command. The installer payload also holds `windows/user-path.ps1` and the NSIS notice in `LICENSES/NSIS-COPYING.txt`, and the uninstaller lists the payload files and directories explicitly.
@@ -77,3 +77,8 @@ file, build it and run the result. A renamed compiler must report the
 expected name and exit with status 2. On Windows, exercise installation,
 optional user PATH registration, upgrade and uninstall. Verify the
 published assets against the release SHA-256 list.
+
+Linux smoke requires matching checksum entries for the standalone executable
+and portable archive. Before executing the compiler, it compares the standalone
+bytes with the archive's `daomai`, then runs smoke with the extracted executable
+and its verified sibling `rt/` directory.
