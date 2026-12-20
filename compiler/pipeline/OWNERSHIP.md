@@ -656,6 +656,7 @@ file.
 | tuples | copied values; a tuple with an owned component (a list or class instance): E0390, as the reference |
 | closures (`lambda`, nested `def`) | a capture of an owned variable: E0390 at the use; a lambda body is checked as an expression |
 | built-in calls (`sorted`, `s.split()`, `list(...)`, `d.keys()`, ...) | a fresh owned value: unbound in a borrowing position E0406 (as the reference), except `sorted(xs)` / `reversed(xs)` as a call argument or `len` operand, which are bound to a temporary (the reference leaks them there); a container of owned values passed to a built-in that returns one: a note |
+| `list(d.keys())` / `list(d.values())` | In a moving position, the built-in `list` forwards the fresh dictionary projection directly to its owner. The receiver is still checked. This rule excludes projections of move-only elements and leaves an unbound outer list subject to E0406. |
 | `for x in <built-in>` | `range` / `enumerate` / `zip` / `reversed` / `d.keys()` / `d.values()` / `d.items()` are read lazily; another owned built-in result: E0406 |
 | list slices | of a list whose elements are owned: **E0390** (the reference accepts it and frees the elements twice: 10.4) |
 | fixed-width integers, `float`, `bytes` literals | copy values, never tracked |
