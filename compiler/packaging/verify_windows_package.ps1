@@ -18,7 +18,7 @@ $files = @(Get-ChildItem -LiteralPath $runtime.FullName -Force)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archivePath = [IO.Path]::GetTempFileName()
 try {
-    git -C $SourceRepo archive --format=zip "--output=$archivePath" $SourceCommit compiler/rt
+    git -c core.autocrlf=false -C $SourceRepo archive --format=zip "--output=$archivePath" $SourceCommit compiler/rt
     if ($LASTEXITCODE -ne 0) { throw "Could not export the runtime from $SourceCommit" }
     $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
     try {

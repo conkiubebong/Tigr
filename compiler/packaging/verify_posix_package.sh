@@ -39,7 +39,7 @@ grep -Exq 'Build source: (clean|dirty)' <<<"$output" || fail "missing build sour
 [[ -d "$home/rt" && ! -L "$home/rt" ]] || fail 'missing packaged runtime directory'
 work=$(mktemp -d "${TMPDIR:-/tmp}/tigr-posix-runtime.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-git -C "$repo" archive "$source_commit" compiler/rt | tar -xf - -C "$work"
+git -c core.autocrlf=false -C "$repo" archive "$source_commit" compiler/rt | tar -xf - -C "$work"
 shopt -s dotglob nullglob
 expected=("$work/compiler/rt/"*.tg)
 packaged=("$home/rt/"*)
