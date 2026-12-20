@@ -37,7 +37,8 @@ install_sources() {
 
 expect_rejected() {
   local reason=$1
-  if bash "$verifier" "$dist" "$version" "$commit" "$repo" >"$work/verifier.log" 2>&1; then
+  local checkout=${2:-$repo}
+  if bash "$verifier" "$dist" "$version" "$commit" "$checkout" >"$work/verifier.log" 2>&1; then
     echo "expected failure: $reason" >&2
     exit 1
   fi
@@ -46,6 +47,12 @@ expect_rejected() {
 
 install_sources "$work/source.tar" "$work/source.tar"
 bash "$verifier" "$dist" "$version" "$commit" "$repo"
+linked=$work/linked
+git -C "$repo" worktree add -q --detach "$linked" "$commit"
+[[ -f $linked/.git ]]
+bash "$verifier" "$dist" "$version" "$commit" "$linked"
+git -C "$linked" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -qm unrelated --allow-empty
+expect_rejected 'does not match source commit' "$linked"
 
 git -C "$repo" archive --prefix="$root-other/" HEAD >"$work/wrong-root.tar"
 install_sources "$work/wrong-root.tar" "$work/source.tar"

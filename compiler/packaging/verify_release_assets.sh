@@ -105,8 +105,13 @@ cmp -s "$gz_tar" "$xz_tar" || fail 'gzip and xz source archives differ after dec
 
 if [[ -n $expected_commit ]]; then
   if [[ -n $repository ]]; then
-    [[ -d $repository/.git ]] || fail "repository is not a Git checkout: $repository"
-    actual_commit=$(git -C "$repository" rev-parse HEAD)
+    # Git reports "true" with an empty prefix at the root of either checkout layout.
+    if ! checkout=$(git -C "$repository" rev-parse --is-inside-work-tree --show-prefix 2>/dev/null) ||
+       [[ $checkout != true ]]; then
+      fail "repository is not a Git checkout: $repository"
+    fi
+    actual_commit=$(git -C "$repository" rev-parse --verify 'HEAD^{commit}') ||
+      fail "cannot resolve the checkout commit: $repository"
     [[ $actual_commit == "$expected_commit" ]] || fail "checkout $actual_commit does not match source commit $expected_commit"
     if [[ -n ${GITHUB_REF_NAME:-} && ${GITHUB_REF_TYPE:-} == tag ]]; then
       tag_commit=$(git -C "$repository" rev-parse "${GITHUB_REF_NAME}^{commit}")
