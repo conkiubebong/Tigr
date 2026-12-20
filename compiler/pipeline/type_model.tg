@@ -538,6 +538,43 @@ class ClassDeclarationTables:
         self.cls_init_own = []
 
 
+def type_index_key(kind: int, a: int, b: int) -> str:
+    """Encode a compound type's identity for interning."""
+    return int_to_str(kind) + "," + int_to_str(a) + "," + int_to_str(b)
+
+
+def capture_index_key(fi: int, name: str) -> str:
+    """Identify a captured name within its closure."""
+    return int_to_str(fi) + " " + name
+
+
+class TypeIndexes:
+    """Own the checker's lookup dictionaries. Only unpack_src depends on live syntax."""
+
+    cls_index: dict[str, int]
+    fn_index: dict[str, int]
+    type_index: dict[str, int]
+    cap_index: dict[str, int]
+    unpack_src: dict[str, int]
+
+    def __init__(self) -> None:
+        self.cls_index = {}
+        self.fn_index = {}
+        self.type_index = {}
+        self.cap_index = {}
+        self.unpack_src = {}
+
+    def note_class(self, name: str, ci: int) -> None:
+        """Keep the first declaration of a class name."""
+        if not (name in self.cls_index):
+            dict_put_int(self.cls_index, name, ci)
+
+    def note_fn(self, name: str, fi: int) -> None:
+        """Keep the first declaration of a function name."""
+        if not (name in self.fn_index):
+            dict_put_int(self.fn_index, name, fi)
+
+
 class TypeInfo:
     """What the type checker knows about one module. Filled by `TypeChecker`, read by
     `MirLowerer`. Everything is a flat table addressed by integer index.
@@ -636,12 +673,10 @@ class TypeInfo:
     # depends on key" (per key a linked list: inf_head -> inf_next, reader inf_to;
     # inf_last drops a repeat of the same reader), and set_var / set_ret / set_field
     # log the key whose type changed (inf_log). var_fn: the function of each variable.
-    # fn_index: function name -> first index (find_fn). t_depth: nesting depth of every
-    # type; a slot never takes a type deeper than inf_depth_max (such a type contains
-    # itself, `x = [x]`): the slot keeps its type and inf_deep_at is the statement.
+    # t_depth: nesting depth of every type. A slot never takes a type deeper than
+    # inf_depth_max (such a type contains itself, `x = [x]`). The slot keeps its
+    # type and inf_deep_at is the statement.
     var_fn: list[int]
-    fn_index: dict[str, int]
-    cap_index: dict[str, int]
     inf_reader: int
     inf_logging: bool
     inference_tables: InferenceTables | None
@@ -655,21 +690,16 @@ class TypeInfo:
     inf_dead_nodes: list[int]
     # --- end ONO-0464 ---
     # --- ONO-0471: compile-time scaling ---
-    # cls_index: class name -> first class index (find_class). The class hierarchy,
-    # rebuilt when a class is added or the bases change (hier_n is the number of classes
-    # it was built for, -1: stale): hier_parent[ci] (parent_of), hier_pre[ci] the
-    # position of ci in a depth-first walk from the roots and hier_end[ci] the position
+    # Rebuild the hierarchy when a class is added or the bases change. hier_n is
+    # the number of classes it was built for (-1: stale). hier_parent[ci] is the
+    # parent (parent_of), hier_pre[ci] the position of ci in a depth-first walk
+    # from the roots and hier_end[ci] the position
     # after its last descendant (-1: on a cycle, not reached), hier_order the classes in
     # that order. Then `d` derives from `c` when hier_pre[c] <= hier_pre[d] < hier_end[c].
-    cls_index: dict[str, int]
     hier_n: int
     hierarchy: ClassHierarchy | None
-    # type_index: "kind,a,b" of every compound type -> its id (intern).
-    type_index: dict[str, int]
+    indexes: TypeIndexes | None
     # --- end ONO-0471 ---
-    # ONO-0484: the type of the value each tuple assignment target (an N_TUPLE node) takes
-    # apart: a tuple, a list or an array.
-    unpack_src: dict[str, int]
     # --- ONO-0487: multiple inheritance ---
     # class_mi: for a class with more than one base, its C3 method resolution order
     # without itself (comma-separated class names, the first base first); class_parent
@@ -681,31 +711,63 @@ class TypeInfo:
     class_mi: dict[str, str]
     # --- end ONO-0487 ---
 
+    def prepare_indexes(self) -> None:
+        """Build lookup indexes on first use, including queries after AST retirement."""
+        if self.indexes is not None:
+            return
+        self.indexes = TypeIndexes()
+        indexes: TypeIndexes | None = self.indexes
+        assert indexes is not None
+        for ci in range(len(self.cls_name)):
+            indexes.note_class(self.cls_name[ci], ci)
+        for fi in range(len(self.fn_name)):
+            indexes.note_fn(self.fn_name[fi], fi)
+        for t in range(T_FIRST_COMPOUND, len(self.t_kind)):
+            key: str = type_index_key(self.t_kind[t], self.t_a[t], self.t_b[t])
+            dict_put_int(indexes.type_index, key, t)
+        for i in range(len(self.cap_fn)):
+            dict_put_int(indexes.cap_index, capture_index_key(self.cap_fn[i], self.cap_name[i]), i)
+
+    def retire_ast(self) -> None:
+        """Discard syntax data and derived indexes while preserving signatures and type IDs."""
+        self.retire_declarations()
+        self.retire_hierarchy()
+        self.indexes = None
+        if len(self.node_type) > 0:
+            self.node_type = []
+        if len(self.node_cast) > 0:
+            self.node_cast = []
+
+    def note_unpack(self, node: int, vt: int) -> None:
+        """Record the source type of a tuple assignment target for lowering."""
+        self.prepare_indexes()
+        indexes: TypeIndexes | None = self.indexes
+        assert indexes is not None
+        dict_put_int(indexes.unpack_src, int_to_str(node), vt)
+
     def unpack_type(self, node: int) -> int:
-        """ONO-0484: the type unpack_src records for the tuple target
-ode, or -1."""
+        """Return the type unpacked at this syntax node, or -1 without a record."""
+        indexes: TypeIndexes | None = self.indexes
+        if indexes is None:
+            return -1
         key: str = int_to_str(node)
-        if key in self.unpack_src:
-            vt: int = self.unpack_src[key]
+        if key in indexes.unpack_src:
+            vt: int = indexes.unpack_src[key]
             return vt
         return -1
 
     def __init__(self) -> None:
-        self.unpack_src = {}  # ONO-0484
+        self.indexes = None
         # --- ONO-0487 ---
         self.class_mi = {}
         # --- end ONO-0487 ---
         self.declarations = None
         # --- ONO-0471 ---
-        self.cls_index = {}
         self.hier_n = -1
         self.hierarchy = None
-        self.type_index = {}
         # --- end ONO-0471 ---
         # --- ONO-0464 ---
         self.var_fn = []
-        self.fn_index = {}
-        self.cap_index = {}
         self.inf_reader = -1
         self.inf_logging = False
         self.inference_tables = None
@@ -768,12 +830,15 @@ ode, or -1."""
     def intern(self, kind: int, a: int, b: int) -> int:
         """Id of the compound type (kind, a, b), added on first use."""
         # ONO-0471: through the index (was a scan of every type)
-        key: str = int_to_str(kind) + "," + int_to_str(a) + "," + int_to_str(b)
-        if key in self.type_index:
-            known: int = self.type_index[key]
+        self.prepare_indexes()
+        indexes: TypeIndexes | None = self.indexes
+        assert indexes is not None
+        key: str = type_index_key(kind, a, b)
+        if key in indexes.type_index:
+            known: int = indexes.type_index[key]
             return known
         n: int = len(self.t_kind)
-        dict_put_int(self.type_index, key, n)
+        dict_put_int(indexes.type_index, key, n)
         self.t_kind.append(kind)
         self.t_a.append(a)
         self.t_b.append(b)
@@ -1390,14 +1455,19 @@ ode, or -1."""
 
     def find_class(self, name: str) -> int:
         # ONO-0471: through the index (was a scan of cls_name)
-        if name in self.cls_index:
-            ci: int = self.cls_index[name]
+        self.prepare_indexes()
+        indexes: TypeIndexes | None = self.indexes
+        assert indexes is not None
+        if name in indexes.cls_index:
+            ci: int = indexes.cls_index[name]
             return ci
         return -1
 
     def add_class(self, name: str) -> int:
-        if not (name in self.cls_index):  # ONO-0471
-            dict_put_int(self.cls_index, name, len(self.cls_name))
+        self.prepare_indexes()
+        indexes: TypeIndexes | None = self.indexes
+        assert indexes is not None
+        indexes.note_class(name, len(self.cls_name))
         self.hier_n = -1
         self.cls_name.append(name)
         self.cls_field_start.append(0)
@@ -1513,16 +1583,21 @@ ode, or -1."""
 
     def find_fn(self, name: str) -> int:
         # ONO-0464: through the index (was a scan of fn_name), and a dependency.
-        if name in self.fn_index:
-            fi: int = self.fn_index[name]
+        self.prepare_indexes()
+        indexes: TypeIndexes | None = self.indexes
+        assert indexes is not None
+        if name in indexes.fn_index:
+            fi: int = indexes.fn_index[name]
             self.inf_read(fi * 2)
             return fi
         return -1
 
     def add_fn(self, name: str, node: int, ci: int, ret: int) -> int:
         """Adds a function; the variables added next (add_var) belong to it."""
-        if not (name in self.fn_index):
-            dict_put_int(self.fn_index, name, len(self.fn_name))  # ONO-0464
+        self.prepare_indexes()
+        indexes: TypeIndexes | None = self.indexes
+        assert indexes is not None
+        indexes.note_fn(name, len(self.fn_name))
         self.fn_name.append(name)
         self.fn_node.append(node)
         self.fn_class.append(ci)
@@ -1803,10 +1878,13 @@ ode, or -1."""
 
     def add_capture(self, fi: int, name: str) -> None:
         # ONO-0464: through an index (a scan of every capture made deep nesting slow).
-        key: str = int_to_str(fi) + " " + name
-        if key in self.cap_index:
+        self.prepare_indexes()
+        indexes: TypeIndexes | None = self.indexes
+        assert indexes is not None
+        key: str = capture_index_key(fi, name)
+        if key in indexes.cap_index:
             return
-        dict_put_int(self.cap_index, key, len(self.cap_fn))
+        dict_put_int(indexes.cap_index, key, len(self.cap_fn))
         self.cap_fn.append(fi)
         self.cap_name.append(name)
 
