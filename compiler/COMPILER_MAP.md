@@ -69,7 +69,8 @@ wrapper.
 | `pipeline/mir_lowering.tg` | float, fixed-width, and 128-bit scalar numeric MIR emission | `pipeline/mir_lower_expr.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | range step emission and loop control transfers | `pipeline/mir_lower_stmt.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | iterator opcode selection, literal enumerate ownership and exception cleanup emission | `pipeline/mir_lower_stmt.tg` | MIR lowerer, ownership checker | verified |
-| `pipeline/pipeline_driver.tg` | hash-table runtime selection and dictionary MIR rewriting | `pipeline/mir_dict_lowering.tg` | front end and MIR pipeline | moved |
+| `pipeline/pipeline_driver.tg` | hash-table runtime selection and dictionary MIR rewriting | `mir_lowering.tg` → `mir_lower_stmt.tg` | `mir_rewrite_strbuild_loop`; rewrites straight-line string accumulation into retained list pieces and one final join | `MirLowerer` | strict self-host, shadowed conversions and label-collision probes, unchanged MIR/native output on Windows and Linux | verified |
+| `pipeline/mir_dict_lowering.tg` | front end and MIR pipeline | moved |
 | `pipeline/pipeline_driver.tg` | AST inspection output and backend source diagnostic attribution | `pipeline/ast_dump.tg`, `pipeline/source_diagnostics.tg` | pipeline facade and native build driver | moved |
 | `pipeline/pipeline_driver.tg` | scalar-list field lifetime and scoped loop storage reuse | `pipeline/mir_list_storage.tg` | compiler driver and pipeline facade | moved |
 | `pipeline/pipeline_driver.tg` | source-text compilation and JSON result formatting | `pipeline/pipeline_source_ir.tg` | canonical pipeline entry and compatibility facade | moved |
