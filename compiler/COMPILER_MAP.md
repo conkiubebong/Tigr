@@ -189,7 +189,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/linux_codegen.tg` → `native/linux_ffi_calls.tg`: discover native FFI call metadata for the Linux x64 backend.
 - `native/linux_codegen.tg` → `native/linux_codegen_rodata.tg`: encode read-only strings and byte constants. Linux ELF parity and the three locked Android shared-library outputs matched.
 - `native/x64_sysv_abi.tg`: share the SysV x64 integer argument register order between Linux outgoing calls, callback thunks and ELF exports. Native Linux arity fixtures, an eight-argument ELF export and Android shared-library parity passed.
-- `native/x64_depth_guard.tg`: centralize x64 depth operations for inlining, SSA and native emission. Windows depth tests passed. Linux per-thread depth enforcement is pending.
+- `native/x64_depth_guard.tg`: share depth operations between inlining, SSA and native emission. Windows x64 depth tests and Linux x64 per-thread shared-library tests pass. The Linux release smoke runs `check_linux_depth_library.sh` with the packaged compiler.
 - `native/linux_ffi_call.tg` → `native/linux_ffi_call_frame.tg`: prepare and restore x64 foreign call frames. Linux ELF byte parity covers up to eight arguments, stack alignment, and preservation of older operands.
 - `native/win_runtime.tg` → `native/win_runtime_model.tg`: `TargetEnv`, `WinFloat`, `WinRtFix` and object layout; Windows strict self-build and Linux callback fixture passed.
 - `native/win_runtime.tg` → `native/win_runtime_abi.tg`, `win_runtime_files.tg` and `win_runtime_process.tg`: framed ABI helpers, file operations, argv and process exit; Windows argv and file fixture parity passed.
