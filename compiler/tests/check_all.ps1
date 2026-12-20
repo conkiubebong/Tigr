@@ -69,6 +69,8 @@ $layers += @{ Id = "L2s"; Name = "ssa"; Script = "check_ssa.ps1"; Needs = @("L0"
 $layers += @{ Id = "L2m"; Name = "memrun"; Script = "check_memrun.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
 # ONO-0480: `--mem-stats` (ONO-0467, MEMORY.md step M0): the plan's L4 "allocations and frees counted".
 $layers += @{ Id = "L4m"; Name = "memstats"; Script = "check_memstats.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
+$layers += @{ Id = "L4t"; Name = "ownership-trace"; Script = "check_win_ownership_trace.ps1"; Needs = @("L0"); Gates = "merge round full"
+              Args = @("-Compiler", $compiler) }
 # ONO-0495 (MEMORY.md step M2): retain / release / destroy, hand-written MIR programs.
 $layers += @{ Id = "L4g"; Name = "mem"; Script = "check_mem.ps1"; Needs = @(); Gates = "round full"
               Args = @("-Tigr", $Tigr) }
