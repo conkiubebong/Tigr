@@ -103,10 +103,10 @@ wrapper.
 | `mir_list_storage.tg` | `mir_close_scalar_list_fields`, `mir_closed_list_use`, `mir_empty_list_store`, `mir_reuse_loop_body`, `mir_reuse_scalar_loops` | `pipeline_driver.tg` and facade exports | strict Windows and Linux self-build, loop lifetime and field storage parity | moved |
 | `pipeline_source_ir.tg` | `CompileResult`, `Pipeline`, `escape_str`, `format_result` | `pipeline_driver.tg`, `pipeline.tg` and `pipeline_v2.tg` | exact JSON parity, compatibility import and strict Windows/Linux self-build | moved |
 | `pipeline_frontend.tg` | `compile_front`, `compile_front_failure`, `front_too_large`, `check_program` | `pipeline_driver.tg` and pipeline facade | `compilation_session_probe.tg` through both facades, strict Windows/Linux stage2/stage3, native parity and front-end rejects | verified |
-| `type_model.tg` | `TypeInfo`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
+| `type_model.tg` | `TypeInfo`, `ClassHierarchy`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
-| `parser_statements.tg` | `ParserImportStatements`, `statement_global`, `statement_nonlocal`, `statement_for`, `statement_while`, `statement_try`, `statement_raise`, `statement_assert` | `parser_core.tg` | parser import and scope declaration probes, loader token lifetime probe | moved |
+| `parser_statements.tg` | `ParserImportStatements`, `statement_global`, `statement_nonlocal`, `statement_for`, `statement_while`, `statement_if`, `statement_try`, `statement_raise`, `statement_assert` | `parser_core.tg` | parser import and scope declaration probes, loader token lifetime probe | moved |
 | `parser_patterns.tg` | `pattern_case`, `pattern_at_match`, `pattern_case_clause` | `parser_core.tg` | parser contract, sequence and match pattern fixtures, strict Windows and Linux self-host | moved |
 | `parser_expressions.tg` | `expression_comprehension`, `expression_at_compare`, `expression_compare`, `expression_at_infix`, `expression_infix` | `parser_core.tg` | comprehension and comparison contract probes, strict Windows and Linux self-host | moved |
 | `type_checker_core.tg` | `TypeChecker` | pipeline facade, MIR lowerer | strict Windows self-build, kwargs and class protocol fixtures | moved |
@@ -221,6 +221,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/win_pe.tg`: PE construction retires its private read-only data buffer after use. EXE and DLL parity checks passed.
 - `native/x64_regalloc.tg` → `x64_regalloc_state.tg`, `x64_regalloc_liveness.tg`, `x64_regalloc_assign.tg`: allocator state, intervals, register assignment and spill slots; Windows SSA parity and Linux inline-depth fixture passed.
 - `native/x64_regalloc_assign.tg` → `native/x64_regalloc_frame.tg`: spill-frame layout separated from register assignment.
+- `native/win_runtime_files.tg` → `native/win_runtime_file_transfer.tg`: `win_rt_emit_file_transfer` handles whole-file text and byte-list transfers. Windows SSA/stack PE parity and Linux shared helper parity passed.
 - `native/x64_emit.tg` → `native/x64_emit_frame.tg`: shared SSA frame sizing, stack probing, register save/restore and depth-guard entry/exit; Windows PE and WSL ELF parity.
 - The Web capability workflow builds DaoMai from checkout, then runs `daomai install` for the pinned `tigr_daomaiui` release before Web tests.
 - The Windows release runs `daomai install` in its source export and builds the Web MCP bridge from the installed DaoMaiUI example.
