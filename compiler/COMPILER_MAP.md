@@ -176,6 +176,7 @@ The Resource Inspector checkout still uses the historical module name. Keep
 | `pipeline/ownership.tg` | expression/use traversal and transfer orchestration | `pipeline/ownership_state_dataflow.tg`, `pipeline/ownership_checker.tg` | transfer primitives moved, stateful traversal in checker |
 | `pipeline/ownership.tg` | path, branch and loop analysis | `pipeline/ownership_paths.tg` | fallthrough and handler-entry joins moved, drop scheduling stays in the checker |
 | `pipeline/ownership.tg` | drop/count generation | `pipeline/ownership_drops.tg`, `pipeline/ownership_compile.tg` | unique drop emission and count planning moved |
+| `pipeline/ownership_bridge.tg` | compilation-owned drop plans and independent MIR copies | `DropInfo` owns `DropStores`, `DropTransfers`, and `CountedBindings`; producers pass populated rows to MIR lowering | verified with clone lifetime, strict ownership fixtures and repeated builds |
 | `pipeline/ownership.tg`, `pipeline/ownership_checker.tg` | FFI list storage and runtime adapter ownership rules | `pipeline/ownership_ffi.tg` (`own_is_ffi_packed`, `own_manual_names`, `own_manual_kind`, `own_manual_from`); ownership checker; strict self-host, ownership acceptance and runtime contract parity | verified |
 | `pipeline/ownership.tg` | diagnostics and public entry point | `pipeline/ownership_diagnostics.tg`, `pipeline/ownership.tg` | facade |
 
