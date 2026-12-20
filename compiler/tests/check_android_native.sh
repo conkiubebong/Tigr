@@ -118,10 +118,7 @@ target=$2
 page=$3
 argv_probe=$4
 src="$PWD/compiler"
-interp_overlay="$PWD/android-interp"
-mkdir -p "$interp_overlay"
-cp "$src/packaging/mir_interp_v025_baseline.tg" "$interp_overlay/mir_interp.tg"
-set -- "--path=$interp_overlay" "--path=$PWD" "--path=$src"
+set -- "--path=$PWD" "--path=$src"
 for dir in pipeline native interp wasm lexer parser rt; do
   if [ -d "$src/$dir" ]; then
     set -- "$@" "--path=$src/$dir"
@@ -163,6 +160,13 @@ expect_status() {
     exit 1
   fi
 }
+
+test "$(./stage3 run --no-cache --mem-stats --mem-debug "$src/tests/mir_interp_pop_nested_list.tg" 2>nested-pop.err)" = 'pop ownership: PASS'
+grep -E '^mem: alloc=[0-9]+ free=[0-9]+ live=[0-9]+ ' nested-pop.err
+expect_status 1 ./stage3 run --no-cache --timings "$src/tests/arm64_bionic_probe.tg" >guest-ffi.out 2>guest-ffi.err
+test ! -s guest-ffi.out
+grep -Fx 'daomai run: native FFI is unavailable on this Android interpreter' guest-ffi.err
+grep -E '^interp timing phase=reset elapsed_ms=([0-9]+|unavailable)$' guest-ffi.err
 
 ./stage3 build "$src/tests/android_page_size_probe.tg" --path "$src" --release -o page-default
 ./stage3 build "$src/tests/android_page_size_probe.tg" --path "$src" --release --target "$target" -o page-explicit
