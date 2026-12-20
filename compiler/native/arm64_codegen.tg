@@ -1,6 +1,6 @@
 """Internal AArch64 executable pipeline for the supported scalar SSA subset."""
 
-from arm64_asm import Arm64Asm, ARM64_EQ, ARM64_XZR
+from arm64_asm import Arm64Asm, ARM64_EQ, ARM64_NE, ARM64_LR, ARM64_XZR
 from arm_virtual import ArmVirtualPlan, arm_virtual_plan, arm_virtual_sites
 from arm64_output import Arm64Output, arm64_emit_output
 from arm64_mem import arm64_mem_alloc, arm64_mem_free, arm64_mem_copy, arm64_mem_span, arm64_mem_fail_number
@@ -20,7 +20,7 @@ from arm64_files import Arm64Files, arm64_emit_files
 from arm64_list import arm64_emit_list_contains, arm64_emit_list_slice, arm64_emit_lists
 from arm64_list import arm64_emit_buf_copy, arm64_emit_buf_resize
 from win_sized import WIN_SX_COPY_RANGE_ERROR, WIN_SX_NEW_LENGTH_ERROR, WIN_SX_RESIZE_LENGTH_ERROR
-from arm64_ssa import Arm64Call, Arm64Traps, arm64_lower_ssa
+from arm64_ssa import Arm64Call, Arm64Traps, arm64_lower_ssa, arm64_frame_adjust, ARM64_ARG_REGS
 from linux_elf import elf_put_uint, elf_append
 from linux_elf2 import ElfImage, elf_new, elf_add_rdata, elf_add_bss, elf_layout, elf_emit
 from linux_dyn import ElfImports, elf_dyn_import, elf_dyn_prepare, elf_dyn_finish, elf_dyn_slot
@@ -35,7 +35,7 @@ from win_codegen import WinProgram, win_scan, win_op, win_arg
 from win_ffi import win_ffi_find, win_ffi_split
 from win_ffi import win_ffi_msg_alloc_neg, win_ffi_msg_alloc_oom, win_ffi_msg_copy_neg, win_ffi_msg_null, win_ffi_msg_rva
 from win_ffi import win_ffi_bulk_width, win_ffi_msg_bulk_neg
-from win_sized import win_sx_type_names
+from win_sized import win_sx_type_names, win_sx_bits, win_sx_signed
 from win_pe import win_append_utf8
 from win_runtime import TargetEnv, WIN_OBJ_HEADER, win_obj_append_immortal, win_str_chars_table, win_str_tag_of
 
@@ -788,7 +788,14 @@ def arm64_build_image(lines: list[str], target: str, result: Arm64Build) -> list
             if index < 0:
                 result.error = "ELF export has no generated function: " + name
                 return []
-            imports.export_values.append(base + a.labels[labels[index]] * 4)
+            callback: int = win_ffi_find(p.ffi.cb_names, name)
+            if callback < 0:
+                result.error = "ELF export has no callback declaration: " + name
+                return []
+            widths: list[str] = []
+            if p.ffi.cb_params[callback] != "":
+                win_ffi_split(p.ffi.cb_params[callback], ",", widths)
+            imports.export_values.append(base + _arm64_library_export(a, labels[index], widths))
         elf_dyn_finish(elf, imports)
         if elf.error != "":
             result.error = elf.error
@@ -837,6 +844,52 @@ def _arm64_library_lifecycle(a: Arm64Asm, label: int, target: int) -> None:
     a.branch(target, True)
     arm64_restore_frame(a, 16)
     a.ret()
+
+
+def _arm64_extend_c_arg(a: Arm64Asm, reg: int, width: str) -> None:
+    """Convert the low bits supplied by C to the internal scalar representation."""
+    if width == "bool":
+        a.extend(reg, 8, False)
+        a.alu_imm(ARM64_XZR, reg, 0, True, True)
+        a.cset(reg, ARM64_NE)
+    else:
+        bits: int = win_sx_bits(width)
+        if bits < 64:
+            a.extend(reg, bits, win_sx_signed(width))
+
+
+def _arm64_library_export(a: Arm64Asm, target: int, widths: list[str]) -> int:
+    """Emit an AAPCS64 entry adapter when C leaves upper argument bits unspecified."""
+    narrow: bool = False
+    for width in widths:
+        if width == "bool" or win_sx_bits(width) < 64:
+            narrow = True
+            break
+    if not narrow:
+        return a.labels[target] * 4
+    entry: int = len(a.words) * 4
+    for i in range(min(len(widths), ARM64_ARG_REGS)):
+        _arm64_extend_c_arg(a, i, widths[i])
+    stack_args: int = len(widths) - ARM64_ARG_REGS
+    if stack_args <= 0:
+        a.branch(target)
+        return entry
+
+    # Copy stack arguments into a new outgoing area so caller slots stay intact.
+    arg_bytes: int = stack_args * 8
+    frame: int = ((arg_bytes + 8 + 15) // 16) * 16
+    arm64_frame_adjust(a, frame, True)
+    a.stack64(ARM64_LR, arg_bytes, True)
+    for i in range(stack_args):
+        offset: int = i * 8
+        a.stack64(9, frame + offset, False)
+        _arm64_extend_c_arg(a, 9, widths[ARM64_ARG_REGS + i])
+        a.stack64(9, offset, True)
+    a.branch(target, True)
+    a.stack64(ARM64_LR, arg_bytes, False)
+    arm64_frame_adjust(a, frame, False)
+    a.ret()
+    return entry
 
 
 def _emit_trap(a: Arm64Asm, env: TargetEnv, base: int, message: int, size: int, status: int) -> None:

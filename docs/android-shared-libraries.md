@@ -42,10 +42,11 @@ digest is written to the adjacent `.sha256` file for release attachment.
 
 For a device smoke test, build the NDK loader
 `compiler/tests/android_shared_load_probe.c` for the device ABI, push it and
-the `.so` with `adb`, then invoke the loader. The checked probe loads with
-`dlopen`, resolves `sum_six` and `adjust` with `dlsym`, calls both functions,
-and verifies their results. The repository has completed this runtime smoke
-test for `arm64-v8a` and `armeabi-v7a` on a physical Android device, and for
+the `.so` with `adb`, then invoke the loader. The probe resolves `sum_six`,
+`adjust`, and `adjust16` with `dlsym` and checks signed i8 and i16 endpoints.
+Pass `i8-overflow` or `i16-overflow` after the library path to test the
+corresponding range trap, which exits with status 70. The repository has
+completed this runtime smoke test for `arm64-v8a` and `armeabi-v7a` on a physical Android device, and for
 `x86_64` on an Android API 35 x86_64 emulator. The repeatable device step is
 `compiler/tests/check_android_shared_device.ps1`, which pushes the NDK loader
 and library and checks the `dlopen`/`dlsym` result.
