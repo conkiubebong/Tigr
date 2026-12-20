@@ -140,7 +140,7 @@ if ($Only.Count -gt 0) { $names5 = @($names5 | Where-Object { $Only -contains $_
 $jobs5 = @(foreach ($n in $names5) {
     @{ Name = $n; Source = "$n.tg"; Release = $false }
     if ($n -in @('win_mem8_named_exception', 'win_mem9_list_binary_ownership', 'win_mem9_nullable_source',
-        'win_mem9_keyword_spread', 'win_mem9_dict_spread')) {
+        'win_mem9_keyword_spread', 'win_mem9_dict_spread', 'win_mem9_dict_bool_values')) {
         # Test release code generation with heap reuse as well as the diagnostic allocator.
         @{ Name = "$n-heap-reuse"; Source = "$n.tg"; Release = $true }
     }
