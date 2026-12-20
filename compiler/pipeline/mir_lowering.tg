@@ -126,6 +126,30 @@ def mir_join_sorted_set_source(ast: Ast, info: TypeInfo, expr: int, fi: int) -> 
     return source
 
 
+def mir_enumerate_literal(ast: Ast, info: TypeInfo, it: int, fi: int) -> int:
+    """The inline list read by builtin enumerate when each element survives its list."""
+    if ast.nodes[it].kind != N_CALL or ast.nodes[it].n1 < 1 or ast.nodes[it].n1 > 2:
+        return -1
+    callee: int = ast.nodes[it].a
+    if ast.nodes[callee].kind != N_NAME or ast.nodes[callee].text != "enumerate":
+        return -1
+    if info.find_fn("enumerate") >= 0 or info.find_class("enumerate") >= 0 or info.resolve_name(fi, "enumerate") != -1:
+        return -1
+    source: int = ast.kid1(it, 0)
+    if ast.nodes[source].kind != N_LIST or info.is_array(info.node_type[source]):
+        return -1
+    if ast.nodes[it].n1 == 2:
+        start: int = ast.kid1(it, 1)
+        if ast.nodes[start].kind == N_STARRED or ast.nodes[start].kind == N_KWARG:
+            return -1
+    for k in range(ast.nodes[source].n1):
+        item: int = ast.kid1(source, k)
+        kind: int = ast.nodes[item].kind
+        if kind != N_INT and kind != N_BOOL and kind != N_FLOAT and kind != N_STR:
+            return -1
+    return source
+
+
 class MirLowerer:
     """Lowers a type-checked module to typed MIR. Every operation whose meaning depends
     on a type is chosen from `TypeInfo.node_type`; there is no untyped fallback."""
@@ -155,6 +179,7 @@ class MirLowerer:
     # Owned list iterator slots of active `for` statements, innermost last.
     # A closure's return ignores slots below its function's base.
     m8_iterators: list[str]
+    m8_iter_unwind_depth: list[int]
     m8_iter_base: int
     # ONO-0420: the function being lowered (index into TypeInfo.fn_*, 0 = module level)
     # and the name of its receiver parameter ("" when it has none).
@@ -255,6 +280,7 @@ class MirLowerer:
         self.range_arg = -1
         self.break_labels = []
         self.m8_iterators = []
+        self.m8_iter_unwind_depth = []
         self.m8_iter_base = 0
         self.cur_fn = 0
         self.cur_recv = ""
@@ -2245,12 +2271,14 @@ class MirLowerer:
             self.break_labels.append(loop.end)
             if loop.m8_iter != "":
                 self.m8_iterators.append(loop.m8_iter)
+                self.m8_iter_unwind_depth.append(0)
             trk_snap_f: list[str] = self.trk_snapshot()  # ONO-0490
             self.lower_body(ast, info, stmt, out, imports)
             self.trk_check_no_growth(ast, stmt, trk_snap_f)
             self.emit_destroy_end(stmt, out)  # ONO-0504 (M5): DK_END, end of every iteration
             if loop.m8_iter != "":
                 self.m8_iterators.pop()
+                self.m8_iter_unwind_depth.pop()
             self.continue_labels.pop()
             self.break_labels.pop()
             self.lower_loop_close(loop, out)
@@ -4240,6 +4268,18 @@ class MirLowerer:
         """A return skips the loop end labels that normally release these slots."""
         mir_release_loop_iterators(self.m8_iterators, self.m8_iter_base, out)
 
+    def m8_clear_cut_iterators(self, open_depth: int, out: list[str]) -> None:
+        """Release iterators whose cleanup pads cannot run inside an enclosing finally."""
+        i: int = len(self.m8_iterators)
+        while i > self.m8_iter_base:
+            i -= 1
+            if self.m8_iter_unwind_depth[i] > open_depth:
+                slot: str = self.m8_iterators[i]
+                out.append("load " + slot)
+                out.append("release")
+                out.append("none")
+                out.append("store " + slot)
+
     def lower_comp(self, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
         """A list or dict comprehension: the result is built in a temporary."""
         res: str = self.coll_tmp("comp")
@@ -5382,6 +5422,7 @@ class MirLowerer:
             curs.append(fcur)
             while len(self.exc_cur) > fcur:
                 held.append(self.exc_cur.pop())
+            self.m8_clear_cut_iterators(fopen, out)
             out.append("@cut " + int_to_str(fopen))
             self.exc_open = fopen
             if fnode < 0:
@@ -7202,6 +7243,15 @@ class MirLowerer:
             out.append("store " + iter_var)
             iters.append(iter_var)
             k += 1
+        owned_iter: str = ""
+        cleanup_pad: str = ""
+        if src == 1 and self.drops.m8_on and mir_enumerate_literal(ast, info, it_node, self.cur_fi) >= 0:
+            owned_iter = iters[0]
+            if info.exc_on:
+                self.exc_used = True
+                cleanup_pad = self.fresh_label("exc_for_iter")
+                out.append("@try " + cleanup_pad)
+                self.exc_open += 1
         start_var: str = ""
         if src == 1 and ast.nodes[it_node].n1 == 2:
             self.lower_expr(ast, info, ast.kid1(it_node, 1), out, imports)
@@ -7259,7 +7309,13 @@ class MirLowerer:
         self.continue_labels.append(for_step)
         self.break_labels.append(for_end)
         trk_snap_fe: list[str] = self.trk_snapshot()  # ONO-0490
+        if owned_iter != "":
+            self.m8_iterators.append(owned_iter)
+            self.m8_iter_unwind_depth.append(self.exc_open if cleanup_pad != "" else 0)
         self.lower_body(ast, info, stmt, out, imports)
+        if owned_iter != "":
+            self.m8_iterators.pop()
+            self.m8_iter_unwind_depth.pop()
         self.trk_check_no_growth(ast, stmt, trk_snap_fe)
         self.continue_labels.pop()
         self.break_labels.pop()
@@ -7269,10 +7325,35 @@ class MirLowerer:
         out.append("iadd")
         out.append("store " + idx_var)
         out.append("jump " + for_loop)
+        if cleanup_pad != "":
+            out.append("@endtry")
+            self.exc_open -= 1
         out.append("label " + for_exit)
+        if owned_iter != "":
+            out.append("load " + owned_iter)
+            out.append("release")
         if ast.nodes[stmt].c >= 0:
             self.lower_body(ast, info, ast.nodes[stmt].c, out, imports)
-            out.append("label " + for_end)
+            if owned_iter == "":
+                out.append("label " + for_end)
+            else:
+                after_else: str = self.fresh_label("for_after_else")
+                out.append("jump " + after_else)
+                out.append("label " + for_end)
+                out.append("load " + owned_iter)
+                out.append("release")
+                out.append("label " + after_else)
+        if cleanup_pad != "":
+            resume: str = self.fresh_label("for_after_cleanup")
+            pending: str = self.fresh_temp("__for_exc")
+            out.append("jump " + resume)
+            out.append("exc_label " + cleanup_pad)
+            out.append("@exc_take " + pending)
+            out.append("load " + owned_iter)
+            out.append("release")
+            out.append("load " + pending)
+            out.append("@reraise " + pending)
+            out.append("label " + resume)
 
     def lower_for_target(self, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
         """Stores the element on top of the stack into the target of the `for`."""
