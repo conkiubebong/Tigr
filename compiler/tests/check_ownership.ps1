@@ -2,9 +2,9 @@
 #
 # Acceptance check of the self-hosted ownership checker (compiler/pipeline/ownership.tg).
 #
-# 1. `tigr run own_driver.tg` builds ONE program - the front end (pipeline.tg without its
-#    `main()` call) + pipeline/ownership.tg + tests/own_runner.tg, by concatenation - and runs it
-#    under `tigr run`. The program checks every tests/own_test_*.tg and compares the result with
+# 1. `tigr run own_runner.tg` runs the production pipeline and checker modules.
+#    Explicit front-end overrides retain the concatenated runner.
+#    The runner checks every tests/own_test_*.tg and compares the result with
 #    the header of the test file:
 #        # expect: accept | reject <code@line>...     the verdict and the diagnostics (a set)
 #        # drops: <function:kind@line:variable>...    the drop points, in order (accepted cases)
@@ -25,10 +25,8 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File check_ownership.ps1 [-Tigr <tigr.exe>]
 #       [-Only <name>[,<name>]] [-FrontEnd <pipeline.tg>] [-Git <git.exe>] [-NoRust] [-SelfCheck]
 #
-# -FrontEnd: the front end to build with. Default (ONO-0442): the working-tree
-#   pipeline/pipeline.tg, because ownership.tg is now a stage of that pipeline (it imports
-#   compile_front / compile_lower and the node kinds of the merged front end). `-FrontEnd frozen`
-#   takes the old frozen copy of commit aa6d0f6 from git (it no longer builds with ownership.tg).
+# -FrontEnd: an explicit front end to concatenate for a historical comparison.
+#   The default imports the working-tree pipeline. `-FrontEnd frozen` selects commit aa6d0f6.
 # -NoRust: steps 2 and 3 are skipped.
 # -SelfCheck: two more cases, the compiler's own sources - the front end, and the front end
 #   with ownership.tg appended - which must be accepted with the same drops as the Rust-hosted
@@ -91,7 +89,8 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 $frozenCommit = "aa6d0f6"
 
-# The front end: the frozen copy (byte-exact from git) unless -FrontEnd names another one.
+# Use the production imports unless an explicit front end or the historical self-check needs concatenation.
+$useImportedPipeline = $FrontEnd -eq "" -and -not $SelfCheck
 if ($FrontEnd -eq "") {
     # --- ONO-0442: the working-tree front end by default ---
     # The ownership driver concatenates a front-end without its entrypoint call;
@@ -451,24 +450,29 @@ function Invoke-ClassifierChecks([object[]]$cases) {
 $fail = 0
 Push-Location $scratch
 try {
-    # 1. One interpreter run builds the program and checks every test file.
-    $program = Join-Path $scratch "own_program.tg"
-    if (Test-Path $program) { Remove-Item $program -Force }
-    # own_driver only concatenates the checker. Execute the generated program
-    # here in PowerShell; the Tigr `subprocess` stdmod is not part of the
-    # self-hosted compiler contract and cannot reliably spawn this child.
-    $job = "frontend=$FrontEnd`nchecker=" + (Join-Path $selfHosting "pipeline\ownership.tg") + "`nrunner=" + (Join-Path $testsDir "own_runner.tg") + "`nout=$program`n"
-    [IO.File]::WriteAllText((Join-Path $scratch "own_driver.job"), $job, $utf8)
+    # 1. One interpreter run checks every test file.
+    $runner = Join-Path $testsDir "own_runner.tg"
     [IO.File]::WriteAllText((Join-Path $scratch "own_cases.txt"), ((@($tests | ForEach-Object { $_.FullName }) -join "`n") + "`n"), $utf8)
     [IO.File]::WriteAllText((Join-Path $scratch "own_paths.txt"), (($ownershipModuleRoots -join "`n") + "`n"), $utf8)
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $driver = Invoke-Tigr @("run", (Quote-Arg (Join-Path $testsDir "own_driver.tg")))
-    $run = $driver
-    if ($driver.Code -eq 0 -and (Test-Path $program)) {
-        $run = Invoke-Tigr (@("run") + $runPathArgs + @((Quote-Arg $program)))
+    $driverLog = ""
+    if ($useImportedPipeline) {
+        $run = Invoke-Tigr (@("run") + $runPathArgs + @((Quote-Arg $runner)))
+    } else {
+        $program = Join-Path $scratch "own_program.tg"
+        if (Test-Path -LiteralPath $program) { Remove-Item -LiteralPath $program -Force }
+        $checker = Join-Path $selfHosting "pipeline\ownership.tg"
+        $job = "frontend=$FrontEnd`nchecker=$checker`nrunner=$runner`nout=$program`n"
+        [IO.File]::WriteAllText((Join-Path $scratch "own_driver.job"), $job, $utf8)
+        $driver = Invoke-Tigr @("run", (Quote-Arg (Join-Path $testsDir "own_driver.tg")))
+        $run = $driver
+        if ($driver.Code -eq 0 -and (Test-Path -LiteralPath $program)) {
+            $driverLog = $driver.Out + $driver.Err + "`n"
+            $run = Invoke-Tigr (@("run") + $runPathArgs + @((Quote-Arg $program)))
+        }
     }
     $seconds = $sw.Elapsed.TotalSeconds
-    [IO.File]::WriteAllText((Join-Path $scratch "own_program.log"), $driver.Out + $driver.Err + "`n" + $run.Out + $run.Err, $utf8)
+    [IO.File]::WriteAllText((Join-Path $scratch "own_program.log"), $driverLog + $run.Out + $run.Err, $utf8)
     $lines = @(($run.Out -split "`r?`n") | Where-Object { $_ -ne "" })
     $verdict = @{}; $drops = @{}; $passed = @{}; $done = $false
     foreach ($line in $lines) {
