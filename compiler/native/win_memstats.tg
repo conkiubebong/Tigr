@@ -86,12 +86,17 @@ WIN_MEM_CLASSES: int = 6024
 # freed requested bytes, return RVA), a sticky error, a report flag, then the
 # live pointer map.
 # The map stores full raw heap pointers, site row addresses and request sizes.
-# Each four-slot set is scanned in full, so deletion needs no tombstone.
+# Linear probing shares the capacity across all addresses. Deletion closes
+# probe gaps so repeated allocation and free do not accumulate tombstones.
+# Both scans stop after one circuit. An insertion with no free slot makes
+# the entire site report incomplete.
 WIN_MEM_SITE_COUNT: int = 1024
 WIN_MEM_SITE_SIZE: int = 40
-WIN_MEM_PROFILE_SETS: int = 16384
-WIN_MEM_PROFILE_SET_SIZE: int = 128
-WIN_MEM_PROFILE_SLOT_SIZE: int = 32
+WIN_MEM_PROFILE_INDEX_BITS: int = 16
+WIN_MEM_PROFILE_SLOT_SHIFT: int = 5
+WIN_MEM_PROFILE_SLOTS: int = 1 << WIN_MEM_PROFILE_INDEX_BITS
+WIN_MEM_PROFILE_SLOT_SIZE: int = 1 << WIN_MEM_PROFILE_SLOT_SHIFT
+WIN_MEM_PROFILE_TABLE_SIZE: int = WIN_MEM_PROFILE_SLOTS * WIN_MEM_PROFILE_SLOT_SIZE
 WIN_MEM_PROFILE_POINTER_LIMIT: int = 1
 WIN_MEM_PROFILE_SITE_LIMIT: int = 2
 WIN_MEM_PROFILE_DUPLICATE: int = 3
@@ -154,7 +159,7 @@ def win_mem_sites_offset(ms: WinMemStats) -> int:
 
 def win_mem_bss_size(ms: WinMemStats) -> int:
     if ms.profile_alloc:
-        return win_mem_profile_error_offset(ms) + 16 + WIN_MEM_PROFILE_SETS * WIN_MEM_PROFILE_SET_SIZE
+        return win_mem_profile_error_offset(ms) + 16 + WIN_MEM_PROFILE_TABLE_SIZE
     return win_mem_sites_offset(ms)
 
 def win_mem_profile_error_offset(ms: WinMemStats) -> int:
@@ -328,7 +333,8 @@ def win_mem_site_free_end(a: X64Asm, ms: WinMemStats) -> None:
     a.load(X64_R11, X64_R9, 16)
     a.alu_mi(X64_I_ADD, X64_R10, 8, 1)
     a.op_mr(X64_ADD, X64_R10, 24, X64_R11)
-    a.store_imm(X64_R9, 0, 0)
+    a.mov_rr(X64_RCX, X64_R9)
+    win_mem_emit_profile_remove(a, ms)
     a.jmp(finish)
     a.bind(failed)
     win_mem_store_imm_rip(a, error, WIN_MEM_PROFILE_HEAP_FREE)
@@ -459,40 +465,97 @@ def win_mem_emit(a: X64Asm, ms: WinMemStats) -> None:
         win_mem_emit_profile_find(a, ms)
 
 
+def win_mem_profile_home(a: X64Asm, offset: int, scratch: int) -> None:
+    """Compute the home slot of the raw address in RCX as a table byte offset."""
+    a.mov_rr(offset, X64_RCX)
+    a.shift_ri(X64_S_SHR, offset, 4)
+    # Use the high bits of a 64-bit multiplicative hash for aligned addresses.
+    a.mov_ri(scratch, -7046029254386353131)
+    a.imul_rr(offset, scratch)
+    a.shift_ri(X64_S_SHR, offset, 64 - WIN_MEM_PROFILE_INDEX_BITS)
+    a.shift_ri(X64_S_SHL, offset, WIN_MEM_PROFILE_SLOT_SHIFT)
+
+
+def win_mem_profile_next(a: X64Asm, offset: int) -> None:
+    """Advance a table byte offset by one slot, wrapping at the end."""
+    a.alu_ri(X64_I_ADD, offset, WIN_MEM_PROFILE_SLOT_SIZE)
+    a.alu_ri(X64_I_AND, offset, WIN_MEM_PROFILE_TABLE_SIZE - 1)
+
+
 def win_mem_emit_profile_find(a: X64Asm, ms: WinMemStats) -> None:
-    """With the profile locked, look up RCX. Return the match in R9 and an empty slot in R8."""
+    """With the profile locked, look up RCX. Return the match in R9 or an empty slot in R8."""
     scan: int = a.new_label()
-    next_slot: int = a.new_label()
+    empty: int = a.new_label()
+    missing: int = a.new_label()
     done: int = a.new_label()
     a.bind(ms.l_profile_find)
     a.mov_ri(X64_R8, 0)
-    a.mov_ri(X64_R9, 0)
     a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
-    a.jcc(X64_CC_E, done)
-    a.mov_rr(X64_R10, X64_RCX)
-    a.shift_ri(X64_S_SHR, X64_R10, 4)
-    a.mov_rr(X64_R11, X64_R10)
-    a.shift_ri(X64_S_SHR, X64_R11, 16)
-    a.alu_rr(X64_XOR, X64_R10, X64_R11)
-    a.alu_ri(X64_I_AND, X64_R10, WIN_MEM_PROFILE_SETS - 1)
-    a.shift_ri(X64_S_SHL, X64_R10, 7)  # 128 bytes per set
-    a.lea_rip(X64_R9, ms.base + win_mem_profile_error_offset(ms) + 16)
-    a.alu_rr(X64_ADD, X64_R9, X64_R10)
-    a.lea(X64_RDX, X64_R9, WIN_MEM_PROFILE_SET_SIZE)
+    a.jcc(X64_CC_E, missing)
+    win_mem_profile_home(a, X64_R10, X64_R11)
+    a.mov_rr(X64_RDX, X64_R10)
+    a.lea_rip(X64_R11, ms.base + win_mem_profile_error_offset(ms) + 16)
     a.bind(scan)
+    a.leax(X64_R9, X64_R11, X64_R10, 0, 0)
     a.load(X64_RAX, X64_R9, 0)
     a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
     a.jcc(X64_CC_E, done)
     a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
-    a.jcc(X64_CC_NE, next_slot)
+    a.jcc(X64_CC_E, empty)
+    win_mem_profile_next(a, X64_R10)
+    a.alu_rr(X64_CMP, X64_R10, X64_RDX)
+    a.jcc(X64_CC_NE, scan)
+    a.jmp(missing)
+    a.bind(empty)
     a.mov_rr(X64_R8, X64_R9)
-    a.bind(next_slot)
-    a.alu_ri(X64_I_ADD, X64_R9, WIN_MEM_PROFILE_SLOT_SIZE)
-    a.alu_rr(X64_CMP, X64_R9, X64_RDX)
-    a.jcc(X64_CC_B, scan)
+    a.bind(missing)
     a.mov_ri(X64_R9, 0)
     a.bind(done)
     a.ret()
+
+
+def win_mem_emit_profile_remove(a: X64Asm, ms: WinMemStats) -> None:
+    """Inline removal of the slot at RCX under the lock, closing the probe gap."""
+    scan: int = a.new_label()
+    clear: int = a.new_label()
+    a.push(X64_R12)
+    a.push(X64_R13)
+    a.lea_rip(X64_R12, ms.base + win_mem_profile_error_offset(ms) + 16)
+    a.mov_rr(X64_R13, X64_RCX)
+    a.alu_rr(X64_SUB, X64_R13, X64_R12)
+    a.mov_rr(X64_R8, X64_R13)  # gap offset
+    a.mov_rr(X64_R9, X64_R13)  # scan offset
+    a.bind(scan)
+    win_mem_profile_next(a, X64_R9)
+    a.alu_rr(X64_CMP, X64_R9, X64_R13)
+    a.jcc(X64_CC_E, clear)  # a full table still gets at most one circuit
+    a.leax(X64_R10, X64_R12, X64_R9, 0, 0)
+    a.load(X64_RCX, X64_R10, 0)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, clear)
+    win_mem_profile_home(a, X64_R11, X64_RDX)
+    # Move this entry only when the gap lies on its path from home.
+    a.mov_rr(X64_RAX, X64_R9)
+    a.alu_rr(X64_SUB, X64_RAX, X64_R11)
+    a.alu_ri(X64_I_AND, X64_RAX, WIN_MEM_PROFILE_TABLE_SIZE - 1)
+    a.mov_rr(X64_RDX, X64_R9)
+    a.alu_rr(X64_SUB, X64_RDX, X64_R8)
+    a.alu_ri(X64_I_AND, X64_RDX, WIN_MEM_PROFILE_TABLE_SIZE - 1)
+    a.alu_rr(X64_CMP, X64_RAX, X64_RDX)
+    a.jcc(X64_CC_B, scan)
+    a.leax(X64_R11, X64_R12, X64_R8, 0, 0)
+    a.store(X64_R11, 0, X64_RCX)
+    a.load(X64_RAX, X64_R10, 8)
+    a.store(X64_R11, 8, X64_RAX)
+    a.load(X64_RAX, X64_R10, 16)
+    a.store(X64_R11, 16, X64_RAX)
+    a.mov_rr(X64_R8, X64_R9)
+    a.jmp(scan)
+    a.bind(clear)
+    a.leax(X64_R11, X64_R12, X64_R8, 0, 0)
+    a.store_imm(X64_R11, 0, 0)
+    a.pop(X64_R13)
+    a.pop(X64_R12)
 
 def win_mem_emit_note(a: X64Asm, ms: WinMemStats) -> None:
     # note(rcx = size, rdx = code). Leaf; clobbers rax, rcx?, rdx, r8-r11 (rcx kept).
