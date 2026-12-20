@@ -228,6 +228,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/win_runtime_process.tg`: Windows EXE and DLL entry emission and stack guarantee setup.
 - `native/win_rt_emit_io.tg`: Windows stdout and fatal stderr/exit emission. The shared decimal formatter lives in `native/win_runtime_abi.tg`, beside its frame layout.
 - `native/win_runtime.tg` → `native/win_runtime_memory.tg`: `win_rt_emit_alloc`, `win_rt_emit_heap`, `win_rt_grow`, `win_rt_collection_new`; Windows strict self-build and native memory ownership fixtures passed.
+- `native/win_runtime.tg` → `native/win_runtime_dict.tg`: `win_rt_emit_dict` and `win_rt_emit_coll` emit dictionary lookup, mutation and iteration. The runtime retains the original call order and uses shared `win_rt_index_check` from `win_runtime_abi.tg`. Windows SSA and stack images and Linux ELF images matched; dictionary ownership and missing-key fixtures passed. Verified.
 - `native/win_memstats.tg`, `native/win_runtime_memory.tg`: common-heap allocation sites by caller RVA and physical frees. `check_win_alloc_profile.ps1` covers thread concurrency, debug quarantine, table exhaustion, trap behavior and plain memstats.
 - `native/win_ffi.tg` → `native/win_ffi_abi.tg`. `win_ffi_emit_call` and `win_ffi_emit_thunk` emit Win64 calls and callbacks with C-width normalization. Windows PE, Linux ELF, MIR, runtime output and error fixtures matched.
 - `native/win_ffi.tg` → `native/win_ffi_thread.tg`: Windows native thread creation and join emission. The SSA and stack fixtures matched the previous compiler.
