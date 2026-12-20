@@ -15,6 +15,7 @@ source_commit=$5
 expected_api=${6:-}
 scratch=${7:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}
 adb_bin=${ADB:-adb}
+tests=$(cd "$(dirname "$0")/../tests" && pwd)
 
 fail() { echo "android release gate: $*" >&2; exit 1; }
 [[ $source_commit =~ ^[0-9a-f]{40}$ ]] || fail 'SOURCE_COMMIT must be a full lowercase Git SHA'
@@ -81,6 +82,24 @@ result=$("${adb[@]}" shell "cd '$remote' && ./daomai run hello.tg" | tr -d '\r')
 "${adb[@]}" shell "cd '$remote' && ./daomai build hello.tg --release -o hello"
 result=$("${adb[@]}" shell "cd '$remote' && ./hello" | tr -d '\r')
 [[ $result == 42 ]] || fail "$target archive build probe returned: $result"
+
+"${adb[@]}" push "$tests/mir_interp_pop_nested_list.tg" "$remote/nested.tg" >/dev/null
+result=$("${adb[@]}" shell "cd '$remote' && ./daomai run --no-cache --timings --mem-stats --mem-debug nested.tg" 2>"$work/nested.err" | tr -d '\r')
+[[ $result == 'pop ownership: PASS' ]] || fail "$target nested-list interpreter probe returned: $result"
+tr -d '\r' <"$work/nested.err" >"$work/nested.normalized"
+grep -E '^mem: alloc=[0-9]+ free=[0-9]+ live=[0-9]+ ' "$work/nested.normalized"
+grep -E '^interp timing phase=reset elapsed_ms=([0-9]+|unavailable)$' "$work/nested.normalized"
+
+"${adb[@]}" push "$tests/arm64_bionic_probe.tg" "$remote/bionic.tg" >/dev/null
+status=0
+"${adb[@]}" shell "cd '$remote' && ./daomai run --no-cache --timings bionic.tg" >"$work/ffi.out" 2>"$work/ffi.err" || status=$?
+[[ $status == 1 && ! -s "$work/ffi.out" ]] || fail "$target must reject interpreted native FFI before running guest code"
+tr -d '\r' <"$work/ffi.err" >"$work/ffi.normalized"
+grep -Fx 'daomai run: native FFI is unavailable on this Android interpreter' "$work/ffi.normalized"
+grep -E '^interp timing phase=reset elapsed_ms=([0-9]+|unavailable)$' "$work/ffi.normalized"
+"${adb[@]}" shell "cd '$remote' && ./daomai build bionic.tg --release --no-cache -o bionic"
+result=$("${adb[@]}" shell "cd '$remote' && ./bionic" | tr -d '\r')
+[[ $result == $'4294967338\n-1' ]] || fail "$target native Bionic FFI probe returned: $result"
 echo "ANDROID-ARCHIVE-PASS target=$target api=$api abi=$abi"
 
 echo "ANDROID-RELEASE-GATE-PASS target=$target api=$api abi=$abi commit=$source_commit"
