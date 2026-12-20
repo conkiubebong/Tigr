@@ -75,19 +75,26 @@ WIN_MEM_HIST: int = 1152
 WIN_MEM_BUCKETS: int = 48
 WIN_MEM_BUF: int = 1920
 WIN_MEM_BUF_SIZE: int = 4096
-# Resource-inspector (docs/development/design/resource-inspector-2026-12-15.md, step 1):
-# one fixed word that a call site stashes a site_id into, mirroring WIN_MEM_NEXT_KIND;
-# `alloc` (ONO-0467's object path, win_runtime.tg win_rt_emit_alloc) reads and clears it
-# into the block's own extra header word, only when `profile_alloc` is set.
-WIN_MEM_NEXT_SITE: int = 6016
+# Reserved word between the output buffer and the class table. Used as the
+# profile lock only in a profiling image.
+WIN_MEM_PROFILE_LOCK: int = 6016
 # 16 bytes per class id: allocs, bytes.
 WIN_MEM_CLASSES: int = 6024
-# Site table: N fixed slots, 32 bytes/slot (allocs, frees, bytes, bytes_freed), right
-# after the class table's dynamic region (win_mem_sites_offset). Exists in .bss only
-# when `profile_alloc` is set (win_mem_bss_size) -- a plain --mem-stats/--mem-stats-table
-# build's layout is completely unchanged by this feature.
+# Profile-only .bss after the class table: site rows (counts, requested bytes,
+# freed requested bytes, return RVA), a sticky error, a report flag, then the
+# live pointer map.
+# The map stores full raw heap pointers, site row addresses and request sizes.
+# Each four-slot set is scanned in full, so deletion needs no tombstone.
 WIN_MEM_SITE_COUNT: int = 1024
-WIN_MEM_SITE_SIZE: int = 32
+WIN_MEM_SITE_SIZE: int = 40
+WIN_MEM_PROFILE_SETS: int = 16384
+WIN_MEM_PROFILE_SET_SIZE: int = 128
+WIN_MEM_PROFILE_SLOT_SIZE: int = 32
+WIN_MEM_PROFILE_POINTER_LIMIT: int = 1
+WIN_MEM_PROFILE_SITE_LIMIT: int = 2
+WIN_MEM_PROFILE_DUPLICATE: int = 3
+WIN_MEM_PROFILE_HEAP_FREE: int = 4
+WIN_MEM_PROFILE_EXTERNAL_FREE: int = 5
 
 class WinMemStats:
     """Options and addresses of the counters. `on` = --mem-stats, `table` =
@@ -108,6 +115,7 @@ class WinMemStats:
     l_put: int
     l_put_int: int
     l_flush: int
+    l_profile_find: int
     class_names: list[str]
     collecting: bool
     texts: list[str]
@@ -128,6 +136,7 @@ class WinMemStats:
         self.l_put = 0
         self.l_put_int = 0
         self.l_flush = 0
+        self.l_profile_find = 0
         self.class_names = []
         self.collecting = False
         self.texts = []
@@ -141,10 +150,13 @@ def win_mem_sites_offset(ms: WinMemStats) -> int:
     return WIN_MEM_CLASSES + 16 * len(ms.class_names)
 
 def win_mem_bss_size(ms: WinMemStats) -> int:
-    size: int = WIN_MEM_CLASSES + 16 * len(ms.class_names)
     if ms.profile_alloc:
-        size += WIN_MEM_SITE_SIZE * WIN_MEM_SITE_COUNT
-    return size
+        return win_mem_profile_error_offset(ms) + 16 + WIN_MEM_PROFILE_SETS * WIN_MEM_PROFILE_SET_SIZE
+    return win_mem_sites_offset(ms)
+
+def win_mem_profile_error_offset(ms: WinMemStats) -> int:
+    """Offset of the first accounting failure, or zero in that slot on success."""
+    return win_mem_sites_offset(ms) + WIN_MEM_SITE_COUNT * WIN_MEM_SITE_SIZE
 
 def win_mem_kind_names() -> list[str]:
     return ["unknown", "str", "bytes", "list", "list.slots", "list.slots.grow", "dict.rt",
@@ -189,96 +201,152 @@ def win_mem_bsr(a: X64Asm, dst: int, src: int) -> None:
 # ------------------------------------------------------------ hooks (call sites)
 
 def win_mem_kind(a: X64Asm, ms: WinMemStats, code: int) -> None:
-    """Before a call of `alloc` / `free`: the kind of the block. Nothing without the option.
-    Resource-inspector step 4: every call site that already stashes a kind/class code
-    this way (~15 hand-written ones in win_runtime.tg/win_codegen.tg, plus every object
-    and SSA-backend allocation via win_cg_call_named/x64_emit.tg -- i.e. literally every
-    tracked allocation in the program, with zero new call sites anywhere) gets that SAME
-    code reused as its site id, for free, when `profile_alloc` is set: `win_mem_kind`'s
-    `code` already distinguishes str/list/dict/object kinds, and for an object
-    specifically already encodes which CLASS (`win_mem_class_code`'s `WIN_MK_COUNT + 2 *
-    class_id + exc`) -- exactly the resolution needed to tell one app class's live count
-    (e.g. a specific suspect class rebuilt every frame) apart from another's, without
-    touching the front end's lowering passes (pipeline_v2.tg) at all, which the project's
-    own history (MEMORY.md, ownership variants 1-16) already flagged as too fragile to
-    touch again for this. A hand-picked *source-line* site id (one int literal per call
-    site in the app, as the design doc's step 4 literally describes) is still possible
-    later by calling `win_mem_site` directly at a specific call site instead of relying
-    on this reuse -- nothing here forecloses that, it is simply not needed for the first
-    pass of suspects (classes/kinds), which this already covers."""
+    """Before alloc or free, set the existing aggregate kind counter's code."""
     if ms.on:
         win_mem_store_imm_rip(a, ms.base + WIN_MEM_NEXT_KIND, code)
-    win_mem_site(a, ms, code)
 
-def win_mem_site(a: X64Asm, ms: WinMemStats, site_id: int) -> None:
-    """Before a call that reaches `win_rt_emit_alloc`'s object path (win_runtime.tg
-    `l_alloc_obj`): the site id to write into the new header word and count against
-    `WIN_MEM_SITES[site_id]`. Nothing unless `profile_alloc` is set (resource-inspector
-    design doc, step 1/2) -- a call site that never calls this counts as site 0
-    ("unassigned"), same shape as `win_mem_kind`'s "unknown"."""
-    if ms.profile_alloc:
-        if site_id < 0 or site_id >= WIN_MEM_SITE_COUNT:
-            site_id = 0
-        win_mem_store_imm_rip(a, ms.base + WIN_MEM_NEXT_SITE, site_id)
 
-def win_mem_profile_header_extra(ms: WinMemStats) -> int:
-    """Extra bytes `win_rt_emit_alloc`'s object path (win_runtime.tg, `l_alloc_obj`)
-    must add to `WIN_OBJ_HEADER` when `profile_alloc` is set: one more qword, placed
-    BEFORE the existing count word (so the count word stays at `p - 8`, every existing
-    `retain`/`release`/`destroy` access in win_gc.tg is untouched; the new site-id word
-    lives at `p - 16`, i.e. at the raw HeapAlloc block's offset 0). Nothing (0) without
-    the option: a plain --mem-stats build's object layout is byte-identical to before
-    this feature existed."""
-    if ms.profile_alloc:
-        return 8
-    return 0
+def win_mem_profile_lock(a: X64Asm, ms: WinMemStats) -> None:
+    """Acquire the profile lock, clobbering RAX, R10 and R11."""
+    retry: int = a.new_label()
+    acquire: int = a.new_label()
+    a.lea_rip(X64_R10, ms.base + WIN_MEM_PROFILE_LOCK)
+    a.mov_ri(X64_R11, 1)
+    a.jmp(acquire)
+    a.bind(retry)
+    a.b(0xF3)  # pause
+    a.b(0x90)
+    a.bind(acquire)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.lock_cmpxchg(X64_R10, 0, X64_R11)
+    a.jcc(X64_CC_NE, retry)
 
-def win_mem_site_clamp(a: X64Asm, ms: WinMemStats, id_reg: int) -> None:
-    """id_reg = 0 if id_reg is not a valid index into WIN_MEM_SITES (unsigned compare,
-    so a negative/garbage word also clamps to 0 rather than indexing out of the table)."""
-    ok: int = a.new_label()
-    a.alu_ri(X64_I_CMP, id_reg, WIN_MEM_SITE_COUNT)
-    a.jcc(X64_CC_B, ok)
-    a.mov_ri(id_reg, 0)
-    a.bind(ok)
+
+def win_mem_profile_unlock(a: X64Asm, ms: WinMemStats) -> None:
+    """Release the aligned profile lock with an x64 release store."""
+    win_mem_store_imm_rip(a, ms.base + WIN_MEM_PROFILE_LOCK, 0)
+
+
+def win_mem_profile_skip_closed(a: X64Asm, ms: WinMemStats, skip: int) -> None:
+    """Skip an update after an accounting error or the final report snapshot."""
+    error: int = ms.base + win_mem_profile_error_offset(ms)
+    a.load_rip(X64_RAX, error)
+    a.load_rip(X64_R10, error + 8)
+    a.alu_rr(X64_OR, X64_RAX, X64_R10)
+    a.jcc(X64_CC_NE, skip)
+
 
 def win_mem_site_alloc_ok(a: X64Asm, ms: WinMemStats) -> None:
-    """Called from `win_rt_emit_alloc`'s object path only (header != 0), right after
-    `win_mem_alloc_ok`, while RAX is still the raw HeapAlloc result (the block, before
-    the header is added back in) and RBX is the size `win_mem_alloc_enter` stashed
-    (content + header, i.e. the same value the kind/class counters count as `bytes`).
-    Writes the stashed site id into the block's new header word and counts one alloc
-    for that site. Leaves RAX/RBX exactly as it found them. Nothing unless
-    `profile_alloc` is set."""
-    if ms.profile_alloc:
-        a.load_rip(X64_RDX, ms.base + WIN_MEM_NEXT_SITE)
-        win_mem_store_imm_rip(a, ms.base + WIN_MEM_NEXT_SITE, 0)
-        win_mem_site_clamp(a, ms, X64_RDX)
-        a.store(X64_RAX, 0, X64_RDX)
-        a.mov_rr(X64_R10, X64_RDX)
-        a.shift_ri(X64_S_SHL, X64_R10, 5)  # * WIN_MEM_SITE_SIZE (32)
-        a.lea_rip(X64_R9, ms.base + win_mem_sites_offset(ms))
-        a.alu_rr(X64_ADD, X64_R9, X64_R10)
-        a.alu_mi(X64_I_ADD, X64_R9, 0, 1)        # allocs += 1
-        a.op_mr(X64_ADD, X64_R9, 16, X64_RBX)    # bytes += rbx (heap-requested size)
+    """Insert the successful allocation (RAX raw block, RBX request size)."""
+    if not ms.profile_alloc:
+        return
+    finish: int = a.new_label()
+    duplicate: int = a.new_label()
+    pointer_limit: int = a.new_label()
+    site_limit: int = a.new_label()
+    scan: int = a.new_label()
+    found: int = a.new_label()
+    error: int = ms.base + win_mem_profile_error_offset(ms)
+    a.mov_rr(X64_R12, X64_RAX)
+    win_mem_profile_lock(a, ms)
+    win_mem_profile_skip_closed(a, ms, finish)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.call(ms.l_profile_find)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_NE, duplicate)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_E, pointer_limit)
 
-def win_mem_site_count_free(a: X64Asm, ms: WinMemStats, id_reg: int) -> None:
-    """Called from win_gc.tg's generic destroy cascade, wherever it is about to
-    HeapFree a block that was allocated through the object path: `id_reg` must already
-    hold the site id read back from that block's own header word (block + 0, i.e.
-    `p - 16` relative to the content pointer, NOT `p - 8` which is still the count
-    word) -- this is what makes the free side trustworthy even through the one generic
-    cascade that defeated the existing per-kind/per-class free counters (every kind
-    reaches this same cascade, so the free-time kind is read from the live block, never
-    guessed at the call site of `free`). Clobbers `id_reg` and R9/R10. Nothing unless
-    `profile_alloc` is set."""
+    # The framed allocator's return PC identifies the machine call site.
+    # Subtract the image base so ASLR cannot change the ID.
+    a.load(X64_R10, X64_RBP, 8)
+    a.lea_rip(X64_R11, 0)
+    a.alu_rr(X64_SUB, X64_R10, X64_R11)
+    a.lea_rip(X64_R9, ms.base + win_mem_sites_offset(ms))
+    a.lea_rip(X64_R11, error)
+    a.bind(scan)
+    a.load(X64_RDX, X64_R9, 32)
+    a.alu_rr(X64_CMP, X64_RDX, X64_R10)
+    a.jcc(X64_CC_E, found)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, found)
+    a.alu_ri(X64_I_ADD, X64_R9, WIN_MEM_SITE_SIZE)
+    a.alu_rr(X64_CMP, X64_R9, X64_R11)
+    a.jcc(X64_CC_B, scan)
+    a.jmp(site_limit)
+
+    a.bind(found)
+    a.store(X64_R9, 32, X64_R10)
+    a.store(X64_R8, 0, X64_R12)
+    a.store(X64_R8, 8, X64_R9)
+    a.store(X64_R8, 16, X64_RBX)
+    a.alu_mi(X64_I_ADD, X64_R9, 0, 1)
+    a.op_mr(X64_ADD, X64_R9, 16, X64_RBX)
+    a.jmp(finish)
+
+    a.bind(duplicate)
+    win_mem_store_imm_rip(a, error, WIN_MEM_PROFILE_DUPLICATE)
+    a.jmp(finish)
+    a.bind(pointer_limit)
+    win_mem_store_imm_rip(a, error, WIN_MEM_PROFILE_POINTER_LIMIT)
+    a.jmp(finish)
+    a.bind(site_limit)
+    win_mem_store_imm_rip(a, error, WIN_MEM_PROFILE_SITE_LIMIT)
+    a.bind(finish)
+    win_mem_profile_unlock(a, ms)
+    a.mov_rr(X64_RAX, X64_R12)
+
+
+def win_mem_site_free_begin(a: X64Asm, ms: WinMemStats) -> None:
+    """Keep the raw free pointer and lock out insertions until HeapFree returns."""
     if ms.profile_alloc:
-        win_mem_site_clamp(a, ms, id_reg)
-        a.mov_rr(X64_R10, id_reg)
-        a.shift_ri(X64_S_SHL, X64_R10, 5)
-        a.lea_rip(X64_R9, ms.base + win_mem_sites_offset(ms))
-        a.alu_rr(X64_ADD, X64_R9, X64_R10)
-        a.alu_mi(X64_I_ADD, X64_R9, 8, 1)        # frees += 1
+        a.mov_rr(X64_R12, X64_RCX)
+        win_mem_profile_lock(a, ms)
+
+
+def win_mem_site_free_end(a: X64Asm, ms: WinMemStats) -> None:
+    """Apply a successful physical free before another allocation can reuse its slot."""
+    if not ms.profile_alloc:
+        return
+    failed: int = a.new_label()
+    finish: int = a.new_label()
+    error: int = ms.base + win_mem_profile_error_offset(ms)
+    a.mov_rr(X64_R13, X64_RAX)
+    win_mem_profile_skip_closed(a, ms, finish)
+    # HeapFree returns a 32-bit BOOL.
+    a.mov_rr32(X64_RAX, X64_R13)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, failed)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.call(ms.l_profile_find)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, finish)  # an allocation outside the common heap entry points
+    a.load(X64_R10, X64_R9, 8)
+    a.load(X64_R11, X64_R9, 16)
+    a.alu_mi(X64_I_ADD, X64_R10, 8, 1)
+    a.op_mr(X64_ADD, X64_R10, 24, X64_R11)
+    a.store_imm(X64_R9, 0, 0)
+    a.jmp(finish)
+    a.bind(failed)
+    win_mem_store_imm_rip(a, error, WIN_MEM_PROFILE_HEAP_FREE)
+    a.bind(finish)
+    win_mem_profile_unlock(a, ms)
+    a.mov_rr(X64_RAX, X64_R13)
+
+
+def win_mem_profile_check_external_free(a: X64Asm, ms: WinMemStats) -> None:
+    """Suppress site totals if a tracked address reaches a free with no result hook."""
+    finish: int = a.new_label()
+    error: int = ms.base + win_mem_profile_error_offset(ms)
+    win_mem_profile_lock(a, ms)
+    win_mem_profile_skip_closed(a, ms, finish)
+    a.call(ms.l_profile_find)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, finish)
+    win_mem_store_imm_rip(a, error, WIN_MEM_PROFILE_EXTERNAL_FREE)
+    a.bind(finish)
+    win_mem_profile_unlock(a, ms)
+
 
 def win_mem_alloc_enter(a: X64Asm, ms: WinMemStats) -> None:
     """In `alloc` after its frame is set up: keep the size (rcx) in rbx."""
@@ -325,6 +393,12 @@ def win_mem_free_fixed(a: X64Asm, ms: WinMemStats, code: int) -> None:
     it as `code`; rcx is kept."""
     if ms.on:
         a.mov_rr(X64_RBX, X64_RCX)
+        # Unknown-kind GC quarantines keep their heap storage. The raw-memory
+        # free path has no result hook, so crossing into it with a tracked block
+        # prevents a complete physical report.
+        if ms.profile_alloc and code == WIN_MK_MEM_ALLOC:
+            win_mem_profile_check_external_free(a, ms)
+            a.mov_rr(X64_RCX, X64_RBX)
         a.mov_ri(X64_RDX, code)
         a.call(ms.l_free_note)
         a.mov_rr(X64_RCX, X64_RBX)
@@ -367,6 +441,8 @@ def win_mem_declare(a: X64Asm, ms: WinMemStats) -> None:
         ms.l_put = a.new_label()
         ms.l_put_int = a.new_label()
         ms.l_flush = a.new_label()
+        if ms.profile_alloc:
+            ms.l_profile_find = a.new_label()
 
 def win_mem_emit(a: X64Asm, ms: WinMemStats) -> None:
     """The routines of the counters (only with the option)."""
@@ -376,6 +452,44 @@ def win_mem_emit(a: X64Asm, ms: WinMemStats) -> None:
     win_mem_emit_free_note(a, ms)
     win_mem_emit_output(a, ms)
     win_mem_emit_report(a, ms)
+    if ms.profile_alloc:
+        win_mem_emit_profile_find(a, ms)
+
+
+def win_mem_emit_profile_find(a: X64Asm, ms: WinMemStats) -> None:
+    """With the profile locked, look up RCX. Return the match in R9 and an empty slot in R8."""
+    scan: int = a.new_label()
+    next_slot: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(ms.l_profile_find)
+    a.mov_ri(X64_R8, 0)
+    a.mov_ri(X64_R9, 0)
+    a.alu_rr(X64_TEST, X64_RCX, X64_RCX)
+    a.jcc(X64_CC_E, done)
+    a.mov_rr(X64_R10, X64_RCX)
+    a.shift_ri(X64_S_SHR, X64_R10, 4)
+    a.mov_rr(X64_R11, X64_R10)
+    a.shift_ri(X64_S_SHR, X64_R11, 16)
+    a.alu_rr(X64_XOR, X64_R10, X64_R11)
+    a.alu_ri(X64_I_AND, X64_R10, WIN_MEM_PROFILE_SETS - 1)
+    a.shift_ri(X64_S_SHL, X64_R10, 7)  # 128 bytes per set
+    a.lea_rip(X64_R9, ms.base + win_mem_profile_error_offset(ms) + 16)
+    a.alu_rr(X64_ADD, X64_R9, X64_R10)
+    a.lea(X64_RDX, X64_R9, WIN_MEM_PROFILE_SET_SIZE)
+    a.bind(scan)
+    a.load(X64_RAX, X64_R9, 0)
+    a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
+    a.jcc(X64_CC_E, done)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, next_slot)
+    a.mov_rr(X64_R8, X64_R9)
+    a.bind(next_slot)
+    a.alu_ri(X64_I_ADD, X64_R9, WIN_MEM_PROFILE_SLOT_SIZE)
+    a.alu_rr(X64_CMP, X64_R9, X64_RDX)
+    a.jcc(X64_CC_B, scan)
+    a.mov_ri(X64_R9, 0)
+    a.bind(done)
+    a.ret()
 
 def win_mem_emit_note(a: X64Asm, ms: WinMemStats) -> None:
     # note(rcx = size, rdx = code). Leaf; clobbers rax, rcx?, rdx, r8-r11 (rcx kept).
@@ -624,12 +738,23 @@ def win_mem_itoa(v: int) -> str:
 def win_mem_emit_report(a: X64Asm, ms: WinMemStats) -> None:
     """report(): the summary line and, with --mem-stats-table, the table. Framed; keeps
     every register a framed run-time routine keeps."""
+    done: int = a.new_label()
     a.bind(ms.l_report)
     a.push(X64_RBP)
     a.mov_rr(X64_RBP, X64_RSP)
     # Site reporting keeps two nonvolatile registers across the output calls.
     frame_size: int = 48 if ms.profile_alloc else 32
     a.alu_ri(X64_I_SUB, X64_RSP, frame_size)
+    if ms.profile_alloc:
+        # Freeze counters before writing so workers can still use the heap
+        # while output blocks. Only the first terminating caller writes.
+        reported: int = ms.base + win_mem_profile_error_offset(ms) + 8
+        win_mem_profile_lock(a, ms)
+        a.load_rip(X64_RAX, reported)
+        win_mem_store_imm_rip(a, reported, 1)
+        win_mem_profile_unlock(a, ms)
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        a.jcc(X64_CC_NE, done)
     win_mem_lit(a, ms, "mem: alloc=")
     win_mem_word(a, ms, WIN_MEM_ALLOCS)
     win_mem_lit(a, ms, " free=")
@@ -648,6 +773,7 @@ def win_mem_emit_report(a: X64Asm, ms: WinMemStats) -> None:
         win_mem_emit_table(a, ms)
     if ms.profile_alloc:
         win_mem_emit_sites(a, ms)
+    a.bind(done)
     a.leave()
     a.ret()
 
@@ -723,8 +849,20 @@ def win_mem_emit_table(a: X64Asm, ms: WinMemStats) -> None:
 
 def win_mem_emit_sites(a: X64Asm, ms: WinMemStats) -> None:
     """Scan the site table at runtime and print rows with an allocation or free count."""
+    complete: int = a.new_label()
+    done: int = a.new_label()
     loop: int = a.new_label()
     next_slot: int = a.new_label()
+    error: int = win_mem_profile_error_offset(ms)
+    a.cmp_rip_imm(ms.base + error, 0)
+    a.jcc(X64_CC_E, complete)
+    win_mem_lit(a, ms, "mem: profile scope=windows-common-heap status=incomplete code=")
+    win_mem_word(a, ms, error)
+    win_mem_end_line(a, ms)
+    a.jmp(done)
+    a.bind(complete)
+    win_mem_lit(a, ms, "mem: profile scope=windows-common-heap id=return-rva free=physical status=complete")
+    win_mem_end_line(a, ms)
     a.store(X64_RBP, -8, X64_R12)
     a.store(X64_RBP, -16, X64_R13)
     a.mov_ri(X64_R12, 0)
@@ -735,7 +873,7 @@ def win_mem_emit_sites(a: X64Asm, ms: WinMemStats) -> None:
     a.alu_rr(X64_OR, X64_RAX, X64_RCX)
     a.jcc(X64_CC_E, next_slot)
     win_mem_lit(a, ms, "mem: site id=")
-    a.mov_rr(X64_RCX, X64_R12)
+    a.load(X64_RCX, X64_R13, 32)
     a.call(ms.l_put_int)
     win_mem_lit(a, ms, " alloc=")
     a.load(X64_RCX, X64_R13, 0)
@@ -757,3 +895,4 @@ def win_mem_emit_sites(a: X64Asm, ms: WinMemStats) -> None:
     a.jcc(X64_CC_B, loop)
     a.load(X64_R12, X64_RBP, -8)
     a.load(X64_R13, X64_RBP, -16)
+    a.bind(done)

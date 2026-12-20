@@ -1,0 +1,114 @@
+# Check Windows common-heap allocation profiling with real heap calls.
+param(
+    [Parameter(Mandatory = $true)][string]$Compiler
+)
+
+$ErrorActionPreference = 'Stop'
+$Compiler = (Resolve-Path -LiteralPath $Compiler).Path
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ('tigr-alloc-profile-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $scratch | Out-Null
+$source = Join-Path $scratch 'profile.tg'
+
+$program = @'
+import mem
+import sys
+
+class Cell:
+    value: int
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+def count_cell(value: int) -> int:
+    cell: Cell = Cell(value)
+    return cell.value
+
+@callback("C")
+def worker(total: int) -> int:
+    for index in range(2000):
+        mem.atomic_add(total, count_cell(index))
+    return 0
+
+def parallel() -> None:
+    total: int = mem.alloc(8)
+    mem.atomic_store(total, 0)
+    first: int = mem.thread_create(callback_address(worker), total)
+    second: int = mem.thread_create(callback_address(worker), total)
+    assert first != 0 and second != 0
+    worker(total)
+    mem.thread_join(first)
+    mem.thread_join(second)
+    assert mem.atomic_load(total) == 5997000
+    mem.free(total)
+
+def fill() -> None:
+    cells: list[Cell] = []
+    for index in range(65537):
+        cells.append(Cell(index))
+    assert len(cells) == 65537
+    sys.exit(3)
+
+'@
+
+function Build-Probe([string]$Name, [string]$Entry, [string[]]$Options) {
+    [IO.File]::WriteAllText($source, "$program`n$Entry`n")
+    $binary = Join-Path $scratch "$Name.exe"
+    $build = & $Compiler build $source --target=windows-x64 --no-cache @Options -o $binary
+    if ($LASTEXITCODE -ne 0) { throw "$Name build failed: $build" }
+    return $binary
+}
+
+function Invoke-Probe([string]$Binary, [string]$Mode, [int]$ExitCode) {
+    $stderr = Join-Path $scratch 'report.txt'
+    & $Binary 2> $stderr
+    if ($LASTEXITCODE -ne $ExitCode) {
+        throw "$Mode exit was $LASTEXITCODE, expected $ExitCode"
+    }
+    Get-Content -LiteralPath $stderr
+}
+
+try {
+    $profile = Build-Probe 'parallel' 'parallel()' @('--profile-alloc')
+    $debugProfile = Build-Probe 'quarantine' 'assert count_cell(3) == 3' @('--profile-alloc', '--mem-debug')
+    $capacity = Build-Probe 'capacity' 'fill()' @('--profile-alloc')
+    $trap = Build-Probe 'trap' 'assert count_cell(3) == 4' @('--profile-alloc')
+    $stats = Build-Probe 'stats' 'assert count_cell(3) == 3' @('--mem-stats')
+    $complete = 'mem: profile scope=windows-common-heap id=return-rva free=physical status=complete'
+
+    # The only profiled block is Cell. The separate raw mem.alloc for the
+    # atomic counter contributes to aggregate memstats outside these rows.
+    for ($run = 0; $run -lt 3; $run++) {
+        $lines = @(Invoke-Probe $profile 'parallel' 0)
+        $rows = @($lines | Where-Object { $_ -like 'mem: site *' })
+        if ($lines -cnotcontains $complete -or $rows.Count -ne 1 -or
+            $rows[0] -cnotmatch '^mem: site id=[1-9][0-9]* alloc=6000 free=6000 bytes=192000 freed=192000$') {
+            throw "Unexpected concurrent profile: $lines"
+        }
+    }
+
+    $lines = @(Invoke-Probe $debugProfile 'quarantine' 0)
+    $rows = @($lines | Where-Object { $_ -like 'mem: site *' })
+    if ($lines -cnotcontains $complete -or $rows.Count -ne 1 -or
+        $rows[0] -cnotmatch '^mem: site id=[1-9][0-9]* alloc=1 free=0 bytes=32 freed=0$') {
+        throw "Quarantined storage was not counted as physically live: $lines"
+    }
+
+    $lines = @(Invoke-Probe $capacity 'capacity' 3)
+    if ($lines -cnotcontains 'mem: profile scope=windows-common-heap status=incomplete code=1' -or
+        @($lines | Where-Object { $_ -like 'mem: site *' }).Count -ne 0) {
+        throw "Pointer-map exhaustion produced a partial report: $lines"
+    }
+
+    $lines = @(Invoke-Probe $trap 'trap' 70)
+    if (@($lines | Where-Object { $_ -like 'mem: *' }).Count -ne 0) {
+        throw "Trap produced a memory report: $lines"
+    }
+    $lines = @(Invoke-Probe $stats 'quarantine' 0)
+    if ($lines.Count -ne 1 -or $lines[0] -cnotmatch '^mem: alloc=1 free=1 live=0 peak=32 bytes=32$') {
+        throw "Plain memstats output changed: $lines"
+    }
+    Write-Output 'Windows allocation profile: OK'
+} finally {
+    Get-ChildItem -LiteralPath $scratch -File | Remove-Item
+    Remove-Item -LiteralPath $scratch
+}
