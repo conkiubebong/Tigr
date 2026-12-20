@@ -9,6 +9,7 @@ from ffi_lowering import *
 from ffi_types import *
 from float_literals import *
 from mir_model import *
+from mir_lowering_state import MirLowererScalars, MirLoopState, MirExceptionRegions, MirFunctionState
 from mir_drop import *
 from mir_exception_flow import MirExceptionFlow
 from mir_fault_guards import mir_emit_guarded_arithmetic, mir_emit_guarded_fault, mir_exception_emit_throw, mir_exception_push_fresh
@@ -142,92 +143,16 @@ def mir_join_sorted_set_source(ast: Ast, info: TypeInfo, expr: int, fi: int) -> 
     return source
 
 
-class MirLowerer:
-    """Lowers a type-checked module to typed MIR. Every operation whose meaning depends
-    on a type is chosen from `TypeInfo.node_type`; there is no untyped fallback."""
+class MirLowerer(MirLowererScalars):
+    """Lower a type-checked module to MIR using TypeInfo for typed operations."""
 
-    label_counter: int
-    # The number of unnamed temporaries currently held for a borrowing consumer.
-    tmp_depth: int
-    # AST node of the compiler-loaded standard string count function.
-    native_str_count_node: int
-    native_dict_hash_node: int
-    native_dict_probe_node: int
-    native_dict_find_word_node: int
-    native_dict_new_index_node: int
-    native_dict_index_insert_node: int
-    library: bool
-    interpreter: bool
-    # First lowering error ("" = none). The pipeline reports it instead of emitting IR.
     error: str
     file: str
-    # The file of each node for a program of several files (see TypeChecker.sources).
     sources: SourceMap
-    # Innermost-last: the labels `continue` and `break` jump to.
-    continue_labels: list[str]
-    # ONO-0423: the range(...) or d.keys()/d.values() call that may be lowered as a value (the argument
-    # of list, len, sum, min, max, sorted, reversed, any, all, or a loop iterable); -1 = none.
-    range_arg: int
-    break_labels: list[str]
-    # Owned list iterator slots of active `for` statements, innermost last.
-    # A closure's return ignores slots below its function's base.
-    m8_iterators: list[str]
-    m8_iter_unwind_depth: list[int]
-    m8_iter_base: int
-    # ONO-0420: the function being lowered (index into TypeInfo.fn_*, 0 = module level)
-    # and the name of its receiver parameter ("" when it has none).
-    cur_fn: int
-    cur_recv: str
-    # ONO-0421: the function being lowered (TypeInfo index, 0 = module level); the
-    # bodies of closures, emitted after the module's code; the top-level functions
-    # and the methods used as values (each gets a small adapter function).
-    cur_fi: int
-    pending: list[str]
-    fnval_names: list[str]
-    bound_names: list[str]
-    # ONO-0419: exceptions. `exc_used`: the program has a `try` or a `raise` (the
-    # markers are then resolved by exc_finish). `exc_open`: `try` regions open at this
-    # point of the function being lowered. `exc_cur`: the variables holding the
-    # exception of the `except` bodies being lowered, innermost last. `exc_fin_*`: the
-    # enclosing `try` statements with a `finally`, innermost last: the N_FINALLY node,
-    # the number of loops, `exc_open` and the length of `exc_cur` when it was entered.
-    # ONO-0429: the entries below `exc_fin_base` / `exc_cur_base` belong to an
-    # enclosing function (a closure is lowered while its enclosing function is).
-    exc_used: bool
-    exc_open: int
-    exc_cur: list[str]
-    exc_discards: bool  # exception handlers or the terminal reporter can discard a fresh built-in
+    loops: MirLoopState
+    regions: MirExceptionRegions
+    functions: MirFunctionState
     runtime_exit_lists: list[str]
-    exc_fin_node: list[int]  # -1 means release the borrowed exception of this handler.
-    exc_fin_loops: list[int]
-    exc_fin_open: list[int]
-    exc_fin_cur: list[int]
-    exc_fin_base: int
-    exc_cur_base: int
-    # variant-16 CL_UNIQUE (lot 5): latches True the first time lower_stmt emits an
-    # @exc_unwind_stmt marker for a non-empty drops.unwind_at(stmt) - from then on (for
-    # the rest of the program) exc_finish is guaranteed to run (the non-empty row itself
-    # is proof the program has a real raise/try), so later statements may safely emit a
-    # marker too even when their own unwind_at is empty, to reset exc_rewrite's cur_unwind
-    # back to empty for them. Never emitting before the first non-empty row keeps exactly
-    # the same "never leak a marker exc_finish will not run to strip" guarantee exc_used
-    # itself relies on.
-    exc_any_unwind: bool
-    # --- ONO-0440: dicts are hash tables of rt/collections.tg (set by compile_program;
-    # the WebAssembly driver leaves it off). A display with entries is then built with
-    # `new_dict 0` and one `dict_set` per entry, and hd_rewrite turns every dict
-    # instruction into a call of an rt_coll_hd_* routine. ---
-    hd_on: bool
-    # ONO-0470: the default-value variables of nested defs (lower_def_defaults).
-    dflt_globals: list[str]
-    # ONO-0490: names of the local variables (or module globals, cur_fi == 0) of the
-    # function being lowered that currently own a `tracked`-carrying value, in the
-    # order each became owned; saved/restored around a nested lower_function the same
-    # way cur_fi / exc_open are.
-    trk_live: list[str]
-    # ONO-0504 (M5): the drop points own_compile computed for unique, non-observable
-    # list/object values; empty (DropInfo()) for every caller that does not set it, so
-    # nothing they lower changes.
     drops: DropInfo
 
     def __init__(self) -> None:
@@ -239,20 +164,15 @@ class MirLowerer:
         self.native_dict_index_insert_node = -1
         self.library = False
         self.interpreter = False
-        self.hd_on = False  # ONO-0440
-        self.dflt_globals = []
-        self.trk_live = []  # ONO-0490
-        self.drops = DropInfo()  # ONO-0504
+        self.hd_on = False  # Hash dictionaries are enabled by the main pipeline.
+        self.functions = MirFunctionState()
+        self.drops = DropInfo()
         self.exc_used = False
         self.exc_any_unwind = False
         self.exc_open = 0
-        self.exc_cur = []
+        self.regions = MirExceptionRegions()
         self.exc_discards = False
         self.runtime_exit_lists = []
-        self.exc_fin_node = []
-        self.exc_fin_loops = []
-        self.exc_fin_open = []
-        self.exc_fin_cur = []
         self.exc_fin_base = 0
         self.exc_cur_base = 0
         self.cur_fi = 0
@@ -261,17 +181,10 @@ class MirLowerer:
         self.sources = SourceMap()
         self.label_counter = 0
         self.tmp_depth = 0
-        self.continue_labels = []
+        self.loops = MirLoopState()
         self.range_arg = -1
-        self.break_labels = []
-        self.m8_iterators = []
-        self.m8_iter_unwind_depth = []
         self.m8_iter_base = 0
         self.cur_fn = 0
-        self.cur_recv = ""
-        self.pending = []
-        self.fnval_names = []
-        self.bound_names = []
 
     def fail(self, ast: Ast, node: int, message: str) -> None:
         if self.error == "":
@@ -1727,7 +1640,7 @@ class MirLowerer:
             self.emit_exit_walk_call(instrs)  # ONO-0506 (M7): same walk as sys.exit / an uncaught exception
         self.emit_exit_walk_function(root, counted, class_drops, module_drops, call_roots, instrs)
         self.lower_function_values(info, instrs, imports)
-        if len(self.dflt_globals) > 0:
+        if len(self.functions.dflt_globals) > 0:
             instrs = self.dflt_prelude(instrs)  # ONO-0470
         # ONO-0419: the exception markers become instructions.
         if self.exc_used and self.error == "":
@@ -1757,18 +1670,18 @@ class MirLowerer:
         # enclosing function (ONO-0417 cur_fi, ONO-0420 cur_fn / cur_recv) is put back at the end.
         outer_fi: int = self.cur_fi
         outer_fn: int = self.cur_fn
-        outer_recv: str = self.cur_recv
+        outer_recv: str = self.functions.receiver
         # ONO-0429: nor are the `try` statements of the enclosing function this body's.
         outer_open: int = self.exc_open
         outer_fin_base: int = self.exc_fin_base
         outer_cur_base: int = self.exc_cur_base
         outer_iter_base: int = self.m8_iter_base
         outer_trk: list[str] = self.trk_snapshot()  # ONO-0490: a closure has its own scope
-        self.trk_live = []
+        self.functions.tracked_live = []
         self.exc_open = 0
-        self.exc_fin_base = len(self.exc_fin_node)
-        self.exc_cur_base = len(self.exc_cur)
-        self.m8_iter_base = len(self.m8_iterators)
+        self.exc_fin_base = len(self.regions.finally_node)
+        self.exc_cur_base = len(self.regions.current)
+        self.m8_iter_base = len(self.loops.iterators)
         self.cur_fi = info.find_fn_node(node)
         if self.cur_fi < 0:
             self.cur_fi = info.find_fn(name)
@@ -1798,10 +1711,10 @@ class MirLowerer:
             out.append("label __native_dict_index_insert")
         # ONO-0420: which function this is (super(), cls(...)); a closure is not a method.
         self.cur_fn = self.cur_fi
-        self.cur_recv = ""
+        self.functions.receiver = ""
         if self.cur_fn > 0 and info.fn_class[self.cur_fn] >= 0 and info.fn_kind[self.cur_fn] != FK_STATIC and ast.nodes[node].n1 > 0 and not is_closure:
             recv_node: int = ast.kid1(node, 0)
-            self.cur_recv = ast.nodes[recv_node].text
+            self.functions.receiver = ast.nodes[recv_node].text
         if is_closure:
             mir_emit_closure_prologue(info, self.cur_fi, out)
         self.lower_array_params(info, out)  # ONO-0472
@@ -1833,8 +1746,8 @@ class MirLowerer:
                 q += 1
         self.cur_fi = outer_fi
         self.cur_fn = outer_fn
-        self.cur_recv = outer_recv
-        self.trk_live = outer_trk  # ONO-0490
+        self.functions.receiver = outer_recv
+        self.functions.tracked_live = outer_trk  # ONO-0490
         self.exc_open = outer_open
         self.exc_fin_base = outer_fin_base
         self.exc_cur_base = outer_cur_base
@@ -1923,7 +1836,7 @@ class MirLowerer:
             out.append("@exc_unwind_stmt " + int_to_str(stmt))
         kind: int = ast.nodes[stmt].kind
         # ONO-0419: try / raise / assert, and what leaves a `try` that has a `finally`.
-        if exc_is_stmt(kind) or len(self.exc_fin_node) > self.exc_fin_base:
+        if exc_is_stmt(kind) or len(self.regions.finally_node) > self.exc_fin_base:
             if self.exc_lower_stmt(ast, info, stmt, kind, out, imports):
                 return
         if self.lower_stmt_ext(ast, info, stmt, out, imports):
@@ -2007,10 +1920,10 @@ class MirLowerer:
                 self.lower_array_value(ast, info, ast.nodes[stmt].a, True, out, imports)  # ONO-0472
                 self.m8_ret_value(ast, info, ast.nodes[stmt].a, out)  # MEM-M8: the caller owns it
                 rv: int = ast.nodes[stmt].a
-                if ast.nodes[rv].kind == N_NAME and str_list_contains(self.trk_live, ast.nodes[rv].text):
+                if ast.nodes[rv].kind == N_NAME and str_list_contains(self.functions.tracked_live, ast.nodes[rv].text):
                     moved = ast.nodes[rv].text  # ONO-0490: the caller takes it, not dropped
             self.m8_release_loop_iterators(out)
-            self.trk_drop_listed(info, self.trk_live, moved, out)  # ONO-0490: DK_RET
+            self.trk_drop_listed(info, self.functions.tracked_live, moved, out)  # ONO-0490: DK_RET
             self.emit_destroy_ret(stmt, out)  # ONO-0504 (M5): DK_RET (own_compile already
             # excludes the returned variable itself from this table when it is moved out)
             out.append("return")
@@ -2048,7 +1961,7 @@ class MirLowerer:
             if not self.trk_block_exits(ast, stmt):
                 self.trk_drop_new(ast, stmt, info, trk_snap_then, out)
                 self.emit_destroy_end(stmt, out)  # ONO-0504 (M5): DK_END, then-arm falls through
-            self.trk_live = trk_snap_then
+            self.functions.tracked_live = trk_snap_then
             out.append("jump " + end_label)
             out.append("label " + else_label)
             e: int = 0
@@ -2061,7 +1974,7 @@ class MirLowerer:
                 if not self.trk_block_exits(ast, elif_node):
                     self.trk_drop_new(ast, elif_node, info, trk_snap_elif, out)
                     self.emit_destroy_end(elif_node, out)  # ONO-0504 (M5): DK_END, elif-arm falls through
-                self.trk_live = trk_snap_elif
+                self.functions.tracked_live = trk_snap_elif
                 out.append("jump " + end_label)
                 out.append("label " + next_label)
                 e += 1
@@ -2071,7 +1984,7 @@ class MirLowerer:
                 if not self.trk_block_exits(ast, ast.nodes[stmt].c):
                     self.trk_drop_new(ast, ast.nodes[stmt].c, info, trk_snap_else, out)
                     self.emit_destroy_end(ast.nodes[stmt].c, out)  # ONO-0504 (M5): DK_END, else-arm falls through
-                self.trk_live = trk_snap_else
+                self.functions.tracked_live = trk_snap_else
             out.append("label " + end_label)
 
         elif kind == N_WHILE:
@@ -2081,14 +1994,14 @@ class MirLowerer:
             out.append("label " + loop_label)
             self.lower_branch(ast, info, ast.nodes[stmt].a, end_wlabel, False, out, imports)
             body_start: int = len(out)
-            self.continue_labels.append(loop_label)
-            self.break_labels.append(end_wlabel)
+            self.loops.continue_labels.append(loop_label)
+            self.loops.break_labels.append(end_wlabel)
             trk_snap_w: list[str] = self.trk_snapshot()  # ONO-0490
             self.lower_body(ast, info, stmt, out, imports)
             self.trk_check_no_growth(ast, stmt, trk_snap_w)
             self.emit_destroy_end(stmt, out)  # ONO-0504 (M5): DK_END, end of every iteration
-            self.continue_labels.pop()
-            self.break_labels.pop()
+            self.loops.continue_labels.pop()
+            self.loops.break_labels.pop()
             out.append("jump " + loop_label)
             out.append("label " + end_wlabel)
             if self.cur_fi > 0 and self.exc_open == 0 and self.drops.m8_on:
@@ -2097,28 +2010,28 @@ class MirLowerer:
         elif kind == N_FOR:
             # ONO-0423: lists, str, dicts and range(...) share CollLoop.
             loop: CollLoop = self.lower_loop_open(ast, info, ast.nodes[stmt].a, ast.nodes[stmt].text, out, imports)
-            self.continue_labels.append(loop.step)
-            self.break_labels.append(loop.end)
+            self.loops.continue_labels.append(loop.step)
+            self.loops.break_labels.append(loop.end)
             if loop.m8_iter != "":
-                self.m8_iterators.append(loop.m8_iter)
-                self.m8_iter_unwind_depth.append(0)
+                self.loops.iterators.append(loop.m8_iter)
+                self.loops.unwind_depth.append(0)
             trk_snap_f: list[str] = self.trk_snapshot()  # ONO-0490
             self.lower_body(ast, info, stmt, out, imports)
             self.trk_check_no_growth(ast, stmt, trk_snap_f)
             self.emit_destroy_end(stmt, out)  # ONO-0504 (M5): DK_END, end of every iteration
             if loop.m8_iter != "":
-                self.m8_iterators.pop()
-                self.m8_iter_unwind_depth.pop()
-            self.continue_labels.pop()
-            self.break_labels.pop()
+                self.loops.iterators.pop()
+                self.loops.unwind_depth.pop()
+            self.loops.continue_labels.pop()
+            self.loops.break_labels.pop()
             self.lower_loop_close(loop, out)
 
         elif kind == N_BREAK:
-            if not mir_emit_loop_jump(self.drops, stmt, self.break_labels, out):
+            if not mir_emit_loop_jump(self.drops, stmt, self.loops.break_labels, out):
                 self.fail(ast, stmt, "`break` outside a loop")
 
         elif kind == N_CONTINUE:
-            if not mir_emit_loop_jump(self.drops, stmt, self.continue_labels, out):
+            if not mir_emit_loop_jump(self.drops, stmt, self.loops.continue_labels, out):
                 self.fail(ast, stmt, "`continue` outside a loop")
 
         # N_IMPORT, N_FROM_IMPORT, N_PASS: no code.
@@ -2202,7 +2115,7 @@ class MirLowerer:
             out.append("none")
 
         elif kind == N_NAME:
-            mir_emit_name_value(info, self.cur_fi, ast.nodes[expr].text, self.fnval_names, out)
+            mir_emit_name_value(info, self.cur_fi, ast.nodes[expr].text, self.functions.fnval_names, out)
 
         elif kind == N_LAMBDA:
             self.lower_closure(ast, info, expr, out, imports)
@@ -2314,8 +2227,8 @@ class MirLowerer:
                 self.m8_keep(ast, info, ast.nodes[expr].a, -1, out)  # MEM-M8: the receiver is a capture
                 bci: int = info.elem(ot)
                 qualified_m: str = info.cls_name[bci] + "." + ast.nodes[expr].text
-                if not str_list_contains(self.bound_names, qualified_m):
-                    self.bound_names.append(qualified_m)
+                if not str_list_contains(self.functions.bound_names, qualified_m):
+                    self.functions.bound_names.append(qualified_m)
                 owns_receiver: bool = self.m8_counted(info, ot) or self.m8_counted_name(ast, info, ast.nodes[expr].a)
                 out.append("fn_make __bound." + qualified_m + (" 1 1" if owns_receiver else " 1"))
             elif info.kind(ot) == TK_CLASS:
@@ -2892,22 +2805,22 @@ class MirLowerer:
         separately and emitted after the module's code."""
         fi: int = info.find_fn_node(node)
         # "" on top of the loop labels: the enclosing loops are not this body's.
-        self.continue_labels.append("")
-        self.break_labels.append("")
+        self.loops.continue_labels.append("")
+        self.loops.break_labels.append("")
         body: list[str] = []
         fname: str = info.fn_name[fi]
         self.lower_function(ast, info, node, fname, body, imports)
-        self.continue_labels.pop()
-        self.break_labels.pop()
+        self.loops.continue_labels.pop()
+        self.loops.break_labels.pop()
         k: int = 0
         while k < len(body):
-            self.pending.append(body[k])
+            self.functions.pending.append(body[k])
             k += 1
         caps: list[str] = info.captures_of(fi)
         c: int = 0
         mask: int = 0
         while c < len(caps):
-            mir_emit_name_value(info, self.cur_fi, caps[c], self.fnval_names, out)
+            mir_emit_name_value(info, self.cur_fi, caps[c], self.functions.fnval_names, out)
             if self.drops.m8_on and not self.drops.rt_fn(self.cur_fi):
                 cap_r: int = info.resolve_name(self.cur_fi, caps[c])
                 owns: bool = cap_r <= -2
@@ -2924,7 +2837,7 @@ class MirLowerer:
         out.append(desc)
 
     def lower_function_values(self, info: TypeInfo, out: list[str], imports: list[str]) -> None:
-        mir_emit_function_values(info, self.fnval_names, self.bound_names, self.pending, out, imports)
+        mir_emit_function_values(info, self.functions.fnval_names, self.functions.bound_names, self.functions.pending, out, imports)
 
     def lower_adapter(self, out: list[str], name: str, call_instr: str, count: int, bound: bool) -> None:
         mir_emit_call_adapter(out, name, call_instr, count, bound)
@@ -3867,7 +3780,7 @@ class MirLowerer:
 
     def m8_release_loop_iterators(self, out: list[str]) -> None:
         """A return skips the loop end labels that normally release these slots."""
-        mir_release_loop_iterators(self.m8_iterators, self.m8_iter_base, out)
+        mir_release_loop_iterators(self.loops.iterators, self.m8_iter_base, out)
 
     def lower_comp(self, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
         """A list or dict comprehension: the result is built in a temporary."""
@@ -4877,11 +4790,11 @@ class MirLowerer:
         if kind == N_RAISE:
             value: int = ast.nodes[stmt].a
             if value < 0:
-                depth: int = len(self.exc_cur)
+                depth: int = len(self.regions.current)
                 if depth <= self.exc_cur_base:
                     self.fail(ast, stmt, "a bare `raise` outside an `except` clause")
                     return True
-                current: str = self.exc_cur[depth - 1]
+                current: str = self.regions.current[depth - 1]
                 out.append("load " + current)
                 out.append("@reraise " + current)
                 return True
@@ -4942,20 +4855,20 @@ class MirLowerer:
             out.append("return")
             return True
         if kind == N_BREAK or kind == N_CONTINUE:
-            loops: int = len(self.break_labels)
-            if loops == 0 or self.break_labels[loops - 1] == "":
+            loops: int = len(self.loops.break_labels)
+            if loops == 0 or self.loops.break_labels[loops - 1] == "":
                 return False
             # The `try` statements entered inside the innermost loop are left.
-            keep: int = len(self.exc_fin_node)
-            while keep > self.exc_fin_base and self.exc_fin_loops[keep - 1] >= loops:
+            keep: int = len(self.regions.finally_node)
+            while keep > self.exc_fin_base and self.regions.finally_loops[keep - 1] >= loops:
                 keep -= 1
-            if keep == len(self.exc_fin_node):
+            if keep == len(self.regions.finally_node):
                 return False
             self.exc_run_finally(ast, info, keep, out, imports)
             if kind == N_BREAK:
-                out.append("jump " + self.break_labels[loops - 1])
+                out.append("jump " + self.loops.break_labels[loops - 1])
             else:
-                out.append("jump " + self.continue_labels[loops - 1])
+                out.append("jump " + self.loops.continue_labels[loops - 1])
             return True
         return False
 
@@ -5006,34 +4919,34 @@ class MirLowerer:
         curs: list[int] = []
         held: list[str] = []
         open_now: int = self.exc_open
-        while len(self.exc_fin_node) > keep:
-            fnode: int = self.exc_fin_node.pop()
-            floops: int = self.exc_fin_loops.pop()
-            fopen: int = self.exc_fin_open.pop()
-            fcur: int = self.exc_fin_cur.pop()
+        while len(self.regions.finally_node) > keep:
+            fnode: int = self.regions.finally_node.pop()
+            floops: int = self.regions.finally_loops.pop()
+            fopen: int = self.regions.finally_open.pop()
+            fcur: int = self.regions.finally_current.pop()
             nodes.append(fnode)
             loops.append(floops)
             opens.append(fopen)
             curs.append(fcur)
-            while len(self.exc_cur) > fcur:
-                held.append(self.exc_cur.pop())
-            mir_release_cut_iterators(self.m8_iterators, self.m8_iter_unwind_depth, self.m8_iter_base, fopen, out)
+            while len(self.regions.current) > fcur:
+                held.append(self.regions.current.pop())
+            mir_release_cut_iterators(self.loops.iterators, self.loops.unwind_depth, self.m8_iter_base, fopen, out)
             out.append("@cut " + int_to_str(fopen))
             self.exc_open = fopen
             if fnode < 0:
-                out.append("@exc_drop " + self.exc_cur[fcur - 1])
+                out.append("@exc_drop " + self.regions.current[fcur - 1])
             else:
                 self.lower_body(ast, info, fnode, out, imports)
             out.append("@uncut")
         self.exc_open = open_now
         while len(held) > 0:
-            self.exc_cur.append(held.pop())
+            self.regions.current.append(held.pop())
         k: int = len(nodes) - 1
         while k >= 0:
-            self.exc_fin_node.append(nodes[k])
-            self.exc_fin_loops.append(loops[k])
-            self.exc_fin_open.append(opens[k])
-            self.exc_fin_cur.append(curs[k])
+            self.regions.finally_node.append(nodes[k])
+            self.regions.finally_loops.append(loops[k])
+            self.regions.finally_open.append(opens[k])
+            self.regions.finally_current.append(curs[k])
             k -= 1
 
     def exc_family(self, ast: Ast, info: TypeInfo, handler: int) -> str:
@@ -5105,19 +5018,19 @@ class MirLowerer:
         """Release an unescaped fresh exception on every exit from the handler."""
         cleanup: str = self.fresh_label("exc_release")
         self.exc_discards = True
-        self.exc_fin_node.append(-1)
-        self.exc_fin_loops.append(len(self.break_labels))
-        self.exc_fin_open.append(self.exc_open)
-        self.exc_fin_cur.append(len(self.exc_cur))
+        self.regions.finally_node.append(-1)
+        self.regions.finally_loops.append(len(self.loops.break_labels))
+        self.regions.finally_open.append(self.exc_open)
+        self.regions.finally_current.append(len(self.regions.current))
         out.append("@try " + cleanup)
         self.exc_open += 1
         self.lower_body(ast, info, handler, out, imports)
         self.exc_open -= 1
         out.append("@endtry")
-        self.exc_fin_node.pop()
-        self.exc_fin_loops.pop()
-        self.exc_fin_open.pop()
-        self.exc_fin_cur.pop()
+        self.regions.finally_node.pop()
+        self.regions.finally_loops.pop()
+        self.regions.finally_open.pop()
+        self.regions.finally_current.pop()
         out.append("@exc_drop " + current)
         out.append("jump " + done)
         out.append("exc_label " + cleanup)
@@ -5157,10 +5070,10 @@ class MirLowerer:
         number: str = int_to_str(self.label_counter)
         self.label_counter += 1
         if fin >= 0:
-            self.exc_fin_node.append(fin)
-            self.exc_fin_loops.append(len(self.break_labels))
-            self.exc_fin_open.append(self.exc_open)
-            self.exc_fin_cur.append(len(self.exc_cur))
+            self.regions.finally_node.append(fin)
+            self.regions.finally_loops.append(len(self.loops.break_labels))
+            self.regions.finally_open.append(self.exc_open)
+            self.regions.finally_current.append(len(self.regions.current))
         if handlers > 0:
             out.append("@try " + pad)
         else:
@@ -5179,7 +5092,7 @@ class MirLowerer:
             out.append("exc_label " + pad)
             cur: str = "__exc_cur_" + number
             out.append("@exc_take " + cur)
-            self.exc_cur.append(cur)
+            self.regions.current.append(cur)
             catch_all: bool = False
             h: int = 0
             while h < handlers:
@@ -5225,7 +5138,7 @@ class MirLowerer:
                 if family != "":
                     out.append("label " + skip)
                 h += 1
-            self.exc_cur.pop()
+            self.regions.current.pop()
             if not catch_all:
                 out.append("load " + cur)
                 out.append("@raise " + cur)
@@ -5234,10 +5147,10 @@ class MirLowerer:
                 self.exc_open -= 1
         out.append("label " + done)
         if fin >= 0:
-            self.exc_fin_node.pop()
-            self.exc_fin_loops.pop()
-            self.exc_fin_open.pop()
-            self.exc_fin_cur.pop()
+            self.regions.finally_node.pop()
+            self.regions.finally_loops.pop()
+            self.regions.finally_open.pop()
+            self.regions.finally_current.pop()
             self.lower_body(ast, info, fin, out, imports)
             out.append("jump " + tail)
             out.append("exc_label " + fin_pad)
@@ -5604,19 +5517,19 @@ class MirLowerer:
     def trk_snapshot(self) -> list[str]:
         out: list[str] = []
         i: int = 0
-        while i < len(self.trk_live):
-            out.append(self.trk_live[i])
+        while i < len(self.functions.tracked_live):
+            out.append(self.functions.tracked_live[i])
             i += 1
         return out
 
     def trk_remove_live(self, name: str) -> None:
         kept: list[str] = []
         i: int = 0
-        while i < len(self.trk_live):
-            if self.trk_live[i] != name:
-                kept.append(self.trk_live[i])
+        while i < len(self.functions.tracked_live):
+            if self.functions.tracked_live[i] != name:
+                kept.append(self.functions.tracked_live[i])
             i += 1
-        self.trk_live = kept
+        self.functions.tracked_live = kept
 
     def trk_drop_listed(self, info: TypeInfo, names: list[str], skip: str, out: list[str]) -> None:
         """Drops `names` in reverse order (declaration / most-recent-ownership order),
@@ -5632,8 +5545,8 @@ class MirLowerer:
     def trk_drop_remaining(self, info: TypeInfo, out: list[str]) -> None:
         """DK_END: every value still owned when a function falls off its end, in
         reverse declaration order."""
-        self.trk_drop_listed(info, self.trk_live, "", out)
-        self.trk_live = []
+        self.trk_drop_listed(info, self.functions.tracked_live, "", out)
+        self.functions.tracked_live = []
 
     def trk_drop_remaining_module(self, info: TypeInfo, out: list[str]) -> None:
         """DK_END at N_MODULE (program exit): unlike a function's locals, a bare
@@ -5643,15 +5556,15 @@ class MirLowerer:
         (oracle: `g = (tracked("a"), 1)` prints "drop a" at exit) -- this mirrors
         OWNERSHIP.md 4.7's module-exit walk, which only names class instances and
         lists (containers), not bare scalars."""
-        i: int = len(self.trk_live) - 1
+        i: int = len(self.functions.tracked_live) - 1
         while i >= 0:
-            name: str = self.trk_live[i]
+            name: str = self.functions.tracked_live[i]
             t: int = self.trk_type_of(info, name)
             if t != T_TRACKED:
                 out.append("load " + name)
                 self.trk_emit_drop(info, t, out)
             i -= 1
-        self.trk_live = []
+        self.functions.tracked_live = []
 
     def trk_block_exits(self, ast: Ast, owner: int) -> bool:
         """True when the last statement of `owner`'s body is `return` / `break` /
@@ -5667,9 +5580,9 @@ class MirLowerer:
         """Block scoping (OWNERSHIP.md 4.3): a value first owned inside an `if` arm that
         falls through is dropped at the arm's own end, so after the whole `if` every
         path agrees (the pre-arm snapshot) regardless of which arm ran."""
-        i: int = len(self.trk_live) - 1
+        i: int = len(self.functions.tracked_live) - 1
         while i >= 0:
-            name: str = self.trk_live[i]
+            name: str = self.functions.tracked_live[i]
             if not str_list_contains(snap, name):
                 out.append("load " + name)
                 self.trk_emit_drop(info, self.trk_type_of(info, name), out)
@@ -5681,8 +5594,8 @@ class MirLowerer:
         drop an old value first, so a binding born in the loop would miss that drop from
         its second iteration on. Loud, not silent: bind it before the loop instead."""
         i: int = 0
-        while i < len(self.trk_live):
-            if not str_list_contains(snap, self.trk_live[i]):
+        while i < len(self.functions.tracked_live):
+            if not str_list_contains(snap, self.functions.tracked_live[i]):
                 self.fail(ast, stmt, "a tracked value first bound inside a loop body is not supported yet (ONO-0490): bind it before the loop")
                 return
             i += 1
@@ -5699,14 +5612,14 @@ class MirLowerer:
         tt: int = self.trk_type_of(info, name)
         if not trk_is(info, tt):
             return
-        if str_list_contains(self.trk_live, name):
+        if str_list_contains(self.functions.tracked_live, name):
             out.append("load " + name)
             self.trk_emit_drop(info, tt, out)
         else:
-            self.trk_live.append(name)
+            self.functions.tracked_live.append(name)
         if value >= 0 and ast.nodes[value].kind == N_NAME:
             vname: str = ast.nodes[value].text
-            if vname != name and str_list_contains(self.trk_live, vname):
+            if vname != name and str_list_contains(self.functions.tracked_live, vname):
                 self.trk_remove_live(vname)
 
     def trk_lower_list_set_drop(self, ast: Ast, info: TypeInfo, target: int, elem_t: int, out: list[str], imports: list[str]) -> None:
@@ -5782,7 +5695,7 @@ class MirLowerer:
                     # A nested def: the variable is still a module-level one (lower makes
                     # it known to the back ends with a store at the start of the program).
                     out.append("store_global " + dflt_name(pnode))
-                    self.dflt_globals.append(dflt_name(pnode))
+                    self.functions.dflt_globals.append(dflt_name(pnode))
             p += 1
 
     def dflt_prelude(self, instrs: list[str]) -> list[str]:
@@ -5790,9 +5703,9 @@ class MirLowerer:
         the program's first instruction: a module-level store makes it a global."""
         res: list[str] = []
         k: int = 0
-        while k < len(self.dflt_globals):
+        while k < len(self.functions.dflt_globals):
             res.append("none")
-            res.append("store " + self.dflt_globals[k])
+            res.append("store " + self.functions.dflt_globals[k])
             k += 1
         k = 0
         while k < len(instrs):
@@ -6304,13 +6217,13 @@ class MirLowerer:
         end_label: str = self.fresh_label("endwhile")
         out.append("label " + loop_label)
         self.lower_branch(ast, info, ast.nodes[stmt].a, exit_label, False, out, imports)
-        self.continue_labels.append(loop_label)
-        self.break_labels.append(end_label)
+        self.loops.continue_labels.append(loop_label)
+        self.loops.break_labels.append(end_label)
         trk_snap_we: list[str] = self.trk_snapshot()  # ONO-0490
         self.lower_body(ast, info, stmt, out, imports)
         self.trk_check_no_growth(ast, stmt, trk_snap_we)
-        self.continue_labels.pop()
-        self.break_labels.pop()
+        self.loops.continue_labels.pop()
+        self.loops.break_labels.pop()
         out.append("jump " + loop_label)
         out.append("label " + exit_label)
         self.lower_body(ast, info, ast.nodes[stmt].c, out, imports)
@@ -6409,19 +6322,19 @@ class MirLowerer:
             if not direct:
                 out.append("tuple_new " + int_to_str(ncomp))
                 self.lower_for_target(ast, info, stmt, out, imports)
-        self.continue_labels.append(for_step)
-        self.break_labels.append(for_end)
+        self.loops.continue_labels.append(for_step)
+        self.loops.break_labels.append(for_end)
         trk_snap_fe: list[str] = self.trk_snapshot()  # ONO-0490
         if owned_iter != "":
-            self.m8_iterators.append(owned_iter)
-            self.m8_iter_unwind_depth.append(self.exc_open if cleanup_pad != "" else 0)
+            self.loops.iterators.append(owned_iter)
+            self.loops.unwind_depth.append(self.exc_open if cleanup_pad != "" else 0)
         self.lower_body(ast, info, stmt, out, imports)
         if owned_iter != "":
-            self.m8_iterators.pop()
-            self.m8_iter_unwind_depth.pop()
+            self.loops.iterators.pop()
+            self.loops.unwind_depth.pop()
         self.trk_check_no_growth(ast, stmt, trk_snap_fe)
-        self.continue_labels.pop()
-        self.break_labels.pop()
+        self.loops.continue_labels.pop()
+        self.loops.break_labels.pop()
         out.append("label " + for_step)
         out.append("load " + idx_var)
         out.append("iconst 1")
@@ -7584,7 +7497,7 @@ class MirLowerer:
                 # super().__init__() of a class whose bases have no __init__.
                 out.append("none")
                 return True
-            out.append("load " + self.cur_recv)
+            out.append("load " + self.functions.receiver)
             pushed: int = self.lower_call_args(ast, info, expr, fj, 1, out, imports)
             out.append("call " + info.fn_name[fj] + " " + int_to_str(1 + pushed))
             return True
@@ -7672,7 +7585,7 @@ class MirLowerer:
                 q += 1
             depth -= 1
         if len(ordered) == 0:
-            out.append("load " + self.cur_recv)
+            out.append("load " + self.functions.receiver)
             pushed: int = self.lower_call_args(ast, info, expr, mine, 1, out, imports)
             out.append("call " + info.fn_name[mine] + " " + int_to_str(1 + pushed))
             return
@@ -7682,17 +7595,17 @@ class MirLowerer:
         while q2 < len(ordered):
             target: int = info.super_target(ordered[q2], ci, mname)
             next_label: str = self.fresh_label("supernext")
-            out.append("load " + self.cur_recv)
+            out.append("load " + self.functions.receiver)
             out.append("instance_of " + info.cls_name[ordered[q2]])
             out.append("branch_false " + next_label)
-            out.append("load " + self.cur_recv)
+            out.append("load " + self.functions.receiver)
             pushed_t: int = self.lower_call_args(ast, info, expr, target, 1, out, imports)
             out.append("call " + info.fn_name[target] + " " + int_to_str(1 + pushed_t))
             out.append("store " + tmp)
             out.append("jump " + done_label)
             out.append("label " + next_label)
             q2 += 1
-        out.append("load " + self.cur_recv)
+        out.append("load " + self.functions.receiver)
         pushed_m: int = self.lower_call_args(ast, info, expr, mine, 1, out, imports)
         out.append("call " + info.fn_name[mine] + " " + int_to_str(1 + pushed_m))
         out.append("store " + tmp)
