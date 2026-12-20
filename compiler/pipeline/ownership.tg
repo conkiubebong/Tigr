@@ -43,6 +43,8 @@ from pipeline import stdmod_pick
 from pipeline import N_PAT_SEQ, N_STARRED
 from ownership_dataflow import own_diff_lines  # ONO-0461 follow-up: `--own-diff`, observe-only
 from ownership_model import *
+from ownership_state_dataflow import own_state_is_borrow_slot, own_state_touch, own_state_set
+from ownership_state_dataflow import own_state_borrow_equal, own_state_borrow_live, own_state_merge
 from ownership_diagnostics import *
 from ownership_paths import *
 from ownership_ffi import own_is_ffi_packed
@@ -1700,25 +1702,13 @@ class OwnershipChecker:
         return False
 
     def try_join(self, state: list[int]) -> None:
-        """Joins `state` into the handler-entry state of the innermost `try` being checked:
-        an exception may be raised wherever the body is."""
+        """Join the current state into the innermost handler's entry state."""
         top: int = len(self.try_acc) - 1
         if top < 0:
             return
-        n: int = self.nslots
-        s: int = 0
-        while s < n:
-            a: int = self.try_acc[top][s]
-            j: int = own_join(a, state[s])
-            if self.is_borrow_slot(s):
-                j = a
-                if a != state[s] or not self.borrow_equal(self.try_acc[top][2 * n + s], state[2 * n + s]):
-                    j = OWN_MOVED
-                    self.try_acc[top][2 * n + s] = -1
-            self.try_acc[top][s] = j
-            if self.try_acc[top][n + s] != state[n + s]:
-                self.try_acc[top][n + s] = self.fresh_gen()
-            s += 1
+        entry: list[int] = self.try_acc[top]
+        self.clock = own_state_merge(entry, state, self.nslots, self.borrow_only,
+                                     self.brw_root, self.brw_gen, self.brw_steps, self.clock, True)
 
     def has_jump(self, ast: Ast, owner: int) -> int:
         """Line of the first `return` / `break` / `continue` / `raise` in the statements of
@@ -3352,19 +3342,15 @@ class OwnershipChecker:
         return self.clock
 
     def st_set(self, state: list[int], slot: int, value: int) -> None:
-        """Sets the OWN_* of `slot`. Every caller does so because the slot's value changed,
-        so this also starts a new generation and ends any borrow the slot held."""
-        state[slot] = value
-        state[self.nslots + slot] = self.fresh_gen()
-        state[2 * self.nslots + slot] = -1
+        """Replace a slot's value, advancing its generation and clearing its borrow."""
+        self.clock = own_state_set(state, self.nslots, slot, value, self.clock, -1)
 
     def st_touch(self, state: list[int], slot: int) -> None:
-        """A new generation of `slot`: borrows taken through it are no longer valid."""
-        state[self.nslots + slot] = self.fresh_gen()
+        """Invalidate borrows taken through the slot."""
+        self.clock = own_state_touch(state, self.nslots, slot, self.clock)
 
     def st_bind_borrow(self, state: list[int], slot: int, b: int) -> None:
-        self.st_set(state, slot, OWN_BORROWED)
-        state[2 * self.nslots + slot] = b
+        self.clock = own_state_set(state, self.nslots, slot, OWN_BORROWED, self.clock, b)
 
     def st_end_borrow(self, state: list[int], slot: int) -> None:
         """Ends the borrow binding `slot` holds (a later read of it is E0403)."""
@@ -3372,9 +3358,7 @@ class OwnershipChecker:
             self.st_set(state, slot, OWN_MOVED)
 
     def is_borrow_slot(self, slot: int) -> bool:
-        if slot < 0 or slot >= len(self.borrow_only):
-            return False
-        return self.borrow_only[slot] == 1
+        return own_state_is_borrow_slot(self.borrow_only, slot)
 
     def new_borrow(self, root: int, gen: int, steps: list[int]) -> int:
         self.brw_root.append(root)
@@ -3385,18 +3369,7 @@ class OwnershipChecker:
         return len(self.brw_root) - 1
 
     def borrow_equal(self, a: int, b: int) -> bool:
-        if a < 0 or b < 0:
-            return a == b
-        if self.brw_root[a] != self.brw_root[b] or self.brw_gen[a] != self.brw_gen[b]:
-            return False
-        if len(self.brw_steps[a]) != len(self.brw_steps[b]):
-            return False
-        k: int = 0
-        while k < len(self.brw_steps[a]):
-            if self.brw_steps[a][k] != self.brw_steps[b][k]:
-                return False
-            k += 1
-        return True
+        return own_state_borrow_equal(self.brw_root, self.brw_gen, self.brw_steps, a, b)
 
     def borrow_steps(self, b: int) -> list[int]:
         """A copy of the owner links of borrow `b`."""
@@ -3417,35 +3390,13 @@ class OwnershipChecker:
         return out
 
     def borrow_live(self, state: list[int], slot: int) -> bool:
-        """True when the borrow binding `slot` is live: bound, and its root variable still
-        holds the value the borrow was taken through."""
-        b: int = state[2 * self.nslots + slot]
-        if b < 0:
-            return False
-        root: int = self.brw_root[b]
-        if root < 0:
-            return True
-        if state[self.nslots + root] != self.brw_gen[b]:
-            return False
-        return state[root] == OWN_OWNED or state[root] == OWN_BORROWED
+        return own_state_borrow_live(state, self.nslots, self.brw_root, self.brw_gen, slot)
 
     def st_merge(self, dst: list[int], arms: list[list[int]], k: int) -> None:
-        """Joins the path state `arms[k]` into `dst`, slot by slot. A borrow binding is
-        never dropped: it stays live when both paths hold the same borrow, and is dead
-        (MOVED) otherwise."""
-        n: int = self.nslots
-        s: int = 0
-        while s < n:
-            if self.is_borrow_slot(s):
-                same: bool = dst[s] == arms[k][s] and self.borrow_equal(dst[2 * n + s], arms[k][2 * n + s])
-                if not same:
-                    dst[s] = OWN_MOVED
-                    dst[2 * n + s] = -1
-            else:
-                dst[s] = own_join(dst[s], arms[k][s])
-                if dst[n + s] != arms[k][n + s]:
-                    dst[n + s] = self.fresh_gen()
-            s += 1
+        """Join one normal control-flow arm into the destination state."""
+        incoming: list[int] = arms[k]
+        self.clock = own_state_merge(dst, incoming, self.nslots, self.borrow_only,
+                                     self.brw_root, self.brw_gen, self.brw_steps, self.clock, False)
 
     def end_borrows_hit_by(self, state: list[int], effects: list[int]) -> None:
         """Ends every borrow binding that goes through a link `effects` may cut."""
