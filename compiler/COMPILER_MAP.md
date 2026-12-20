@@ -258,6 +258,7 @@ The Resource Inspector checkout still uses the historical module name. Keep
 - `native/win_ffi.tg` → `native/win_ffi_thread.tg`: Windows native thread creation and join emission. The SSA and stack fixtures matched the previous compiler.
 - `native/win_codegen.tg` → `native/win_codegen_calls.tg`: Windows x64 argument register selection and register/stack call emission (`win_arg_reg`, `win_emit_stack_call`, `win_emit_register_call`, `win_emit_stack_closure_call`).
 - `native/win_codegen.tg` → `native/win_codegen_model.tg`: `WinProgram`, program indexes and scanner input functions. Seven class fixtures passed in both stack and SSA backends with identical executables.
+- `native/win_codegen_model.tg` and `native/win_ffi.tg` own bounded groups in `native/win_codegen_tables.tg` and `native/win_ffi_tables.tg`. Native emitters borrow program, layout, import and callback metadata. The Windows release gate checks that a completed scan releases those tables. Windows/Linux parity and the Android shared-library matrix passed.
 - `native/win_codegen.tg` → `native/win_codegen_layout.tg`: class field layout, inheritance numbering and method resolution order.
 - `native/compile_driver.tg`: retires the build driver's private MIR after the final emitter or diagnostic. The native and WASM retirement probe passed; Windows output matched the baseline byte-for-byte, and the Android shared-library matrix passed structural checks.
 - `native/win_pe.tg`: PE construction retires its private read-only data buffer after use. EXE and DLL parity checks passed.
