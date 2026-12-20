@@ -137,17 +137,17 @@ from ssa_driver import ssa_backend_functions, ssa_backend_data, ssa_backend_clas
 from ssa_driver import ssa_backend_function, ssa_backend_toplevel, ssa_copy_strs, ssa_copy_ints
 from ssa_inline import ssa_inline_tables
 from linux_runtime2 import linux_rt_declare, linux_rt_emit_all, linux_rt_emit_free_slots, LINUX_RAW_POOL_HEAD_BYTES
-from linux_runtime2 import linux_rt_emit_free_managed
+from linux_runtime2 import linux_rt_emit_free_managed, linux_rt_emit_depth_failure
 from linux_tcp import linux_tcp_declare, linux_socket_emit_connect, linux_socket_emit_listen, linux_socket_emit_accept, linux_tcp_emit_transfer, linux_tcp_emit_close
 from linux_tcp import linux_file_emit_path_op, linux_file_emit_publish, linux_file_emit_handle_op
 from linux_tcp import linux_socket_emit_poll_read, linux_emit_monotonic_ms
 from linux_tcp import linux_emit_lock_io
 from host_platform import HOST_LINUX_X64, HOST_MACOS_X64
-from linux_entry import linux_rt_emit_entry
+from linux_entry import linux_rt_emit_entry, linux_rt_emit_depth_context
 from linux_codegen_rodata import linux_add_bytes, linux_add_str
 from linux_elf2 import ElfImage, elf_new, elf_add_rdata, elf_add_bss, elf_layout
 from linux_elf2 import elf_text_rva, elf_rdata_rva, elf_bss_rva, elf_emit
-from linux_dyn import ElfImports, elf_dyn_import, elf_dyn_prepare, elf_dyn_finish, elf_dyn_slot
+from linux_dyn import ElfImports, elf_dyn_import, elf_dyn_prepare, elf_dyn_finish, elf_dyn_slot, elf_dyn_tls_index
 from linux_library import linux_library_exports, linux_library_lifecycle, linux_library_emit_exports
 from linux_worker import linux_worker_emit
 from host_environment import linux_host_environment_emit
@@ -761,7 +761,9 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
     raw_pool: int = elf_add_bss(elf, LINUX_RAW_POOL_HEAD_BYTES, 8)
     argc_off: int = elf_add_bss(elf, 8, 8)
     argv_off: int = elf_add_bss(elf, 8, 8)
-    depth_off: int = elf_add_bss(elf, 8, 8)
+    if macos or result.android:
+        # Preserve the existing layout of targets without a Linux depth context.
+        elf_add_bss(elf, 8, 8)
     # --- LINUX-GC (ONO-0495, ONO-0504 M6): the class table + the str
     # code-point cache's bss region (win_gc.tg's `win_gc_invalidate_cache`
     # unconditionally writes into it for every destroyed, non-ASCII-tagged
@@ -824,6 +826,11 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
             if native_ffi[index]:
                 result.error = "ELF export uses an unsupported foreign call: " + name
                 return image
+    linux_depth: bool = not macos and not result.android
+    depth_resolver: int = -1
+    if linux_depth and (len(imported_names) > 0 or elf.shared):
+        elf.tls_off = elf_add_rdata(elf, [0, 0, 0, 0, 0, 0, 0, 0], 8)
+        depth_resolver = elf_dyn_import(elf, imports, "ld-linux-x86-64.so.2", "__tls_get_addr")
     if not macos and (len(imported_names) > 0 or elf.shared):
         elf_dyn_prepare(elf, imports, "/system/bin/linker64" if result.android else "/lib64/ld-linux-x86-64.so.2")
     capacity: int = 16384 + 256 * len(lines)  # same formula as win_build_image's, win_pe.tg:338
@@ -882,7 +889,6 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
     if msg_strbuild_overflow != 0:
         e.msg_oom = elf_rdata_rva(elf, msg_strbuild_overflow)
     e.fl.msg_div = elf_rdata_rva(elf, msg_fdiv_off)  # LINUX-GAP-FLOAT
-    e.depth.counter_rva = elf_bss_rva(elf, depth_off)
     msg_native_ffi_rva: int = elf_rdata_rva(elf, msg_native_ffi_off)  # LINUXSSA-FP
     # --- LINUX-GC: wire `gc`'s table addresses into `e.gc`, same shape as
     # win_pe.tg's own gc.g_head/g_class_tab/g_class_del assignment ---
@@ -936,8 +942,11 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
         f += 1
     toplevel: int = a.new_label()
     p.l_none = a.new_label()
-    # The optional logical depth guard stays disabled on POSIX x64.
-    # The current image-wide counter cannot count pthreads independently.
+    depth_context: int = 0
+    if linux_depth:
+        e.depth.enable_thread_context(a)
+        if depth_resolver >= 0:
+            depth_context = a.new_label()
     if elf.shared:
         detach: int = win_ffi_find(p.fn_names, "__library_detach")
         if detach < 0:
@@ -946,9 +955,9 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
         init_label: int = a.new_label()
         fini_label: int = a.new_label()
         imports.init = elf.text_rva + len(a.code)
-        linux_library_lifecycle(a, init_label, toplevel)
+        linux_library_lifecycle(a, init_label, toplevel, depth_context)
         imports.fini = elf.text_rva + len(a.code)
-        linux_library_lifecycle(a, fini_label, p.fn_labels[detach])
+        linux_library_lifecycle(a, fini_label, p.fn_labels[detach], depth_context)
     else:
         if macos:
             macos_x64_entry(a, e.g_argc, e.g_argv, toplevel)
@@ -957,7 +966,7 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
                 slots.append(macho.import_address(i))
             e.posix = macos_x64_posix_emit(a, slots)
         else:
-            linux_rt_emit_entry(a, e, toplevel)
+            linux_rt_emit_entry(a, e, toplevel, depth_context)
 
     if write_executable:
         e.l_fs_write_executable = a.new_label()
@@ -1065,7 +1074,7 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
         widths: list[str] = []
         if p.ffi.cb_params[cb] != "":
             win_ffi_split(p.ffi.cb_params[cb], ",", widths)
-        linux_ffi_emit_thunk(a, p.ffi.cb_labels[cb], p.fn_labels[target], widths)
+        linux_ffi_emit_thunk(a, p.ffi.cb_labels[cb], p.fn_labels[target], widths, depth_context)
         cb += 1
 
     stub_error: str = win_emit_stubs(a, p)  # LINUX-GAP-VIRTUAL: dispatch stubs of call_virtual
@@ -1074,7 +1083,11 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
         return []
     a.bind(p.l_none)
     win_rt_fail_with(a, e, e.msg_none)
-    e.depth.emit_runtime(a, e.rf.msg_stack, e.l_fail)
+    if e.depth.thread_context:
+        depth_failed: int = a.new_label()
+        e.depth.emit_runtime(a, e.rf.msg_stack, depth_failed)
+        a.bind(depth_failed)
+        linux_rt_emit_depth_failure(a, e)
     # The shared destructor releases children and cached offsets before
     # recycling the parent. The raw slot callback uses its owner's capacity.
     linux_rt_emit_free_managed(a, e, l_gc_free_managed)
@@ -1152,13 +1165,16 @@ def _posix_x64_build_image(lines: list[str], result: LinuxBuild, macos: bool) ->
     linux_rt_emit_all(a, e, elf_bss_rva(elf, object_arena_cursor), elf_bss_rva(elf, object_arena_limit), elf_bss_rva(elf, raw_pool), elf_bss_rva(elf, heap_lock), macos)
     x64_str_builder_emit(a, e)
     if elf.shared:
-        result.error = linux_library_emit_exports(a, p, imports, elf.text_rva)
+        result.error = linux_library_emit_exports(a, p, imports, elf.text_rva, depth_context)
         if result.error != "":
             return image
         elf_dyn_finish(elf, imports)
     if ssa.emit_error != "":
         result.error = ssa.emit_error
         return []
+    if depth_context != 0:
+        linux_rt_emit_depth_context(a, depth_context, elf_dyn_tls_index(elf, imports),
+                                    elf_dyn_slot(elf, imports, depth_resolver))
     a.resolve()
     if a.error != "":
         result.error = a.error
