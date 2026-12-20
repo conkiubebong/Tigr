@@ -67,13 +67,17 @@ function Get-GitState([string]$git, [string]$dir) {
 }
 
 function Get-ModulePaths([hashtable]$paths) {
-    # The folders of the compiler's modules (the --path arguments of tigrc).
-    # ONO-0488: tigr-sha256 and tigr-checksums hold modules (sha256, crc32/adler32) that some
-    # library-corpus programs import alongside hexcodec/byteints/strbytes (already covered by
-    # tigr-bytesutil); kept here too so every --path/TIGR_PATH list this test tooling builds agrees.
-    return @((Join-Path $paths.SelfHosting "pipeline"), (Join-Path $paths.SelfHosting "native"), (Join-Path $paths.SelfHosting "interp"), (Join-Path $paths.SelfHosting "wasm"), (Join-Path $paths.Repo "cli"),
-             (Join-Path $paths.NewRepos "tigr-pe"), (Join-Path $paths.NewRepos "tigr-bytesutil"),
-             (Join-Path $paths.NewRepos "tigr-sha256"), (Join-Path $paths.NewRepos "tigr-checksums"))
+    $roots = @((Join-Path $paths.SelfHosting "pipeline"), (Join-Path $paths.SelfHosting "native"),
+               (Join-Path $paths.SelfHosting "interp"), (Join-Path $paths.SelfHosting "wasm"),
+               (Join-Path $paths.Repo "cli"))
+    foreach ($name in @("tigr-pe", "tigr-bytesutil", "tigr-sha256", "tigr-checksums")) {
+        $dependency = Join-Path $paths.NewRepos $name
+        if (-not (Test-Path -LiteralPath $dependency -PathType Container)) {
+            $dependency = Join-Path $paths.Repo ("vendor/" + $name.Replace('-', '_'))
+        }
+        $roots += $dependency
+    }
+    return $roots
 }
 
 function Quote-Arg([string]$s) { return '"' + $s + '"' }
