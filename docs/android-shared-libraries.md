@@ -60,6 +60,7 @@ APEX, copy `bin/linker` and `bin/linker64` into `system/bin` and copy
 ```bash
 bash compiler/tests/check_android_shared_qemu.sh arm64-v8a "$root" "$loader64" "$library64"
 bash compiler/tests/check_android_shared_qemu.sh armeabi-v7a "$root" "$loader32" "$library32"
+bash compiler/tests/check_android_shared_qemu.sh x86_64 "$root_x86_64" "$loader_x86_64" "$library_x86_64"
 ```
 
 ARMv7 requires `unshare` with user and PID namespaces enabled. The fresh PID

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# != 4 ]]; then
-    echo "Usage: bash $0 {arm64-v8a|armeabi-v7a} BIONIC_ROOT LOADER LIBRARY" >&2
+    echo "Usage: bash $0 {arm64-v8a|armeabi-v7a|x86_64} BIONIC_ROOT LOADER LIBRARY" >&2
     exit 2
 fi
 
@@ -20,6 +20,11 @@ case "$abi" in
         runner=(qemu-arm -cpu max)
         linker=linker
         libdir=lib
+        ;;
+    x86_64)
+        runner=(qemu-x86_64)
+        linker=linker64
+        libdir=lib64
         ;;
     *)
         echo "Unsupported Android ABI: $abi" >&2
