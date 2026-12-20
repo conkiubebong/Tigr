@@ -87,6 +87,13 @@ callback address to `usize` when the C import takes a pointer-sized argument.
 For QEMU, pass the fixture's success line as the optional fifth argument to
 `check_android_shared_qemu.sh`.
 
+For the corresponding ARM64 check, build
+`compiler/tests/android_arm64_shared_callback/tigr.toml` with
+`--locked --lib --target android-arm64`. Its NDK loader verifies the qsort
+round trip, checks that both the direct and adapted exports match their
+callback addresses, and calls through an adapter with narrow stack arguments.
+Run the loader on the device or pass its ARM64 success line to the QEMU check.
+
 Android `x86` (32-bit) is not registered: this compiler has no x86 32-bit
 machine-code backend, so it must not be advertised as supported until one is
 implemented and device-tested.
