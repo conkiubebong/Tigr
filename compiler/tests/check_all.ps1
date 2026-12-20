@@ -66,6 +66,8 @@ $layers += @{ Id = "L4"; Name = "ownership"; Script = "check_ownership.ps1"; Nee
               Args = @("-Tigr", $OwnTigr, "-Compiler", $compiler); RequiresOwn = $true }
 $layers += @{ Id = "L3"; Name = "strict"; Script = "check_strict.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
 $layers += @{ Id = "L2s"; Name = "ssa"; Script = "check_ssa.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
+$layers += @{ Id = "L2p"; Name = "ssa-packed-release"; Script = "check_ssa_packed_release.ps1"; Needs = @("L0"); Gates = "merge round full"
+              Args = @("-Compiler", $compiler) }
 $layers += @{ Id = "L2m"; Name = "memrun"; Script = "check_memrun.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
 # ONO-0480: `--mem-stats` (ONO-0467, MEMORY.md step M0): the plan's L4 "allocations and frees counted".
 $layers += @{ Id = "L4m"; Name = "memstats"; Script = "check_memstats.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
