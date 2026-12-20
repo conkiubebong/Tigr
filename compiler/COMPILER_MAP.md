@@ -117,6 +117,7 @@ wrapper.
 | `compiler/pipeline/ownership_diagnostics.tg` | diagnostic labels and ordering | `own_class_name`, `own_reason_code`, `own_kind_name`, `own_sort*` | ownership checker and harnesses via facade | ownership 197/197 | moved |
 | `compiler/pipeline/ownership_ffi.tg` | FFI packed-list ownership rule | `own_is_ffi_packed` | ownership checker | Windows packed-list lifetime and interpreter FFI width fixtures | moved |
 | `compiler/pipeline/ownership_dataflow.tg` | post-MIR control flow and ownership observer | `build_cfg`, `find_leak_candidates`, `own_diff_lines` | ownership checker, `--own-diff` | standalone CFG 9/9 and multi-module build | moved |
+| `compiler/pipeline/ownership_state_dataflow.tg` | AST ownership state transfers, joins and borrow liveness | `own_state_*` | `ownership.tg` | `ownership_state_dataflow_probe.tg` | moved |
 | `compiler/interp/mir_interp.tg` | interpreter/session runtime | interpreter entry and MIR execution | CLI, memory and self-host gates | memory/leak gates | pending split |
 | `compiler/native/win_codegen.tg` | Windows native code generation | Windows backend entrypoints | Windows native driver | `check_native_win.ps1` | pending split |
 
@@ -128,8 +129,8 @@ facade until its target files, importer list and focused tests are verified.
 
 | Current source | Target responsibility | Planned file(s) | Status |
 | --- | --- | --- | --- |
-| `pipeline/ownership.tg` | ownership states and type predicates | `pipeline/ownership_model.tg` | pending |
-| `pipeline/ownership.tg` | expression/use dataflow | `pipeline/ownership_dataflow.tg` | pending |
+| `pipeline/ownership.tg` | value states and state joins | `pipeline/ownership_model.tg`, `pipeline/ownership_state_dataflow.tg` | moved |
+| `pipeline/ownership.tg` | expression/use traversal and transfer orchestration | `pipeline/ownership_state_dataflow.tg`, `pipeline/ownership.tg` | transfer primitives moved, traversal pending |
 | `pipeline/ownership.tg` | path, branch and loop analysis | `pipeline/ownership_paths.tg` | pending |
 | `pipeline/ownership.tg` | drop/count generation | `pipeline/ownership_drops.tg` | pending |
 | `pipeline/ownership.tg` | FFI and manual ownership rules | `pipeline/ownership_ffi.tg` | pending |
@@ -144,8 +145,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/mir_interp.tg` | MIR scanning, operand resolution and label fixups | `interp/mir_decoder.tg`; Windows and Linux decoder checks | moved |
 | `interp/mir_interp.tg` | arena slot initialization, reuse and iterative reference release | `interp/value_arenas.tg` (`mi_arenas_init`, `mi_*_new`, `mi_arena_*`); Windows memory and Linux mixed-arena checks | moved |
 | `interp/mir_interp.tg` | session reset and retained-cache limits | `interp/arena_lifetime.tg` | pending |
-| `interp/mir_interp.tg` | string interning and caches | `interp/string_interner.tg`, `interp/interpreter_cache.tg` | pending |
-| `interp/mir_interp.tg` | callback dispatch and thunk entrypoints | `interp/ffi_callbacks.tg` | pending split |
+| `interp/value_arenas.tg` | string slots, interning, recycling and indexed-character caching | `interp/string_interner.tg` (`mi_str_new`, `mi_str_recycle`, `mi_str_index`); strict arena probe, Windows parity and WSL smoke | moved |
 | `interp/mir_interp.tg` | C word call dispatch and result widths | `interp/ffi_dispatch.tg` (`interp_ffi_dispatch`, `interp_ffi_truncate`, `interp_ffi_ret_code`); Windows nested FFI fixture | moved |
 | `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
 | `interp/ffi_buffers.tg`, `interp/mir_interp.tg` | per-call ownership of transient FFI argument buffers; Windows callback re-entry and trap fixtures | `interp/ffi_buffers.tg` | moved |
@@ -165,6 +165,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/win_runtime.tg` → `native/win_runtime_abi.tg`, `win_runtime_files.tg` and `win_runtime_process.tg`: framed ABI helpers, file operations, argv and process exit; Windows argv and file fixture parity passed.
 - `native/win_runtime.tg` → `native/win_runtime_memory.tg`: `win_rt_emit_alloc`, `win_rt_emit_heap`, `win_rt_grow`, `win_rt_collection_new`; Windows strict self-build and native memory ownership fixtures passed.
 - `native/win_ffi.tg` → `native/win_ffi_thread.tg`: Windows native thread creation and join emission. The SSA and stack fixtures matched the previous compiler.
+- `native/win_codegen.tg` → `native/win_codegen_calls.tg`: Windows x64 argument register selection and register/stack call emission (`win_arg_reg`, `win_emit_stack_call`, `win_emit_register_call`).
 - `native/compile_driver.tg`: retires the build driver's private MIR after the final emitter or diagnostic. The native and WASM retirement probe passed; Windows output matched the baseline byte-for-byte, and the Android shared-library matrix passed structural checks.
 - `native/win_pe.tg`: PE construction retires its private read-only data buffer after use. EXE and DLL parity checks passed.
 - `native/x64_regalloc.tg` → `x64_regalloc_state.tg`, `x64_regalloc_liveness.tg`, `x64_regalloc_assign.tg`: allocator state, intervals, register assignment and spill slots; Windows SSA parity and Linux inline-depth fixture passed.
