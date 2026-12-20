@@ -31,32 +31,48 @@ adb=("$adb_bin")
 if [[ -n ${ADB_PORT:-} ]]; then adb+=( -P "$ADB_PORT" ); fi
 adb+=( -s "$serial" )
 state=$("${adb[@]}" get-state 2>/dev/null | tr -d '\r\n')
-[[ $state == device ]] || fail "device $serial is not online"
+[[ $state == device ]] || fail 'selected device is not online'
 api=$("${adb[@]}" shell getprop ro.build.version.sdk | tr -d '\r\n')
 [[ -z $expected_api || $api == "$expected_api" ]] || fail "device API $api does not match requested API $expected_api"
-abi=$("${adb[@]}" shell getprop ro.product.cpu.abi | tr -d '\r\n')
-case "$target:$abi" in
-  android-arm64:arm64-v8a|android-armv7:armeabi-v7a) ;;
-  *) fail "target $target does not match device ABI $abi; use one ABI-matching self-hosted device per target" ;;
+case "$target" in
+  android-arm64) abi=arm64-v8a; elf_class=2; machine=183 ;;
+  android-armv7) abi=armeabi-v7a; elf_class=1; machine=40 ;;
+  *) fail "unsupported Android target: $target" ;;
+esac
+abis=$("${adb[@]}" shell getprop ro.product.cpu.abilist | tr -d '\r\n')
+if [[ -z $abis ]]; then
+  abis=$("${adb[@]}" shell getprop ro.product.cpu.abi | tr -d '\r\n')
+fi
+case ",$abis," in
+  *",$abi,"*) ;;
+  *) fail "$target requires $abi but the device supports: $abis" ;;
 esac
 
 work=$(mktemp -d "$scratch/tigr-release-android.XXXXXXXX")
-remote=/data/local/tmp/tigr-release-${RANDOM}-${RANDOM}
-cleanup() { "${adb[@]}" shell rm -rf "$remote" >/dev/null 2>&1 || true; rm -rf -- "$work"; }
+remote=
+cleanup() {
+  if [[ -n $remote ]]; then "${adb[@]}" shell rm -rf "$remote" >/dev/null 2>&1 || true; fi
+  rm -rf -- "$work"
+}
 trap cleanup EXIT
-"${adb[@]}" shell mkdir -p "$remote"
 
 archive="$dist/tigr-v${version}-${target}.tar.gz"
 [[ -f $archive ]] || fail "missing archive for device ABI: $archive"
 tar -xzf "$archive" -C "$work"
 home="$work/tigr-v${version}-${target}"
 [[ -x "$home/daomai" ]] || fail "$target archive has no executable daomai"
+read -r magic1 magic2 magic3 magic4 class byte_order <<<"$(od -An -t u1 -N 6 "$home/daomai")"
+read -r machine_low machine_high <<<"$(od -An -t u1 -j 18 -N 2 "$home/daomai")"
+[[ "$magic1 $magic2 $magic3 $magic4 $class $byte_order" == "127 69 76 70 $elf_class 1" &&
+   "$machine_low $machine_high" == "$machine 0" ]] || fail "$target archive contains an executable for the wrong ELF architecture"
+remote=/data/local/tmp/tigr-release-${RANDOM}-${RANDOM}
+"${adb[@]}" shell mkdir -p "$remote"
 "${adb[@]}" push "$home/daomai" "$remote/daomai" >/dev/null
 "${adb[@]}" shell mkdir -p "$remote/rt"
 "${adb[@]}" push "$home/rt/." "$remote/rt/" >/dev/null
 "${adb[@]}" shell chmod 700 "$remote/daomai"
 version_text=$("${adb[@]}" shell "$remote/daomai --version" | tr -d '\r')
-grep -Fq "$version" <<<"$version_text" || fail "$target archive reports wrong version: $version_text"
+grep -Fxq "DaoMai $version" <<<"$version_text" || fail "$target archive reports wrong version: $version_text"
 reported_commit=$(sed -n 's/^Build commit: //p' <<<"$version_text")
 [[ $reported_commit == "$source_commit" ]] || fail "$target archive expected Build commit: $source_commit; --version reported: $version_text"
 "${adb[@]}" shell "printf 'print(42)\\n' > '$remote/hello.tg'"
@@ -65,6 +81,6 @@ result=$("${adb[@]}" shell "cd '$remote' && ./daomai run hello.tg" | tr -d '\r')
 "${adb[@]}" shell "cd '$remote' && ./daomai build hello.tg --release -o hello"
 result=$("${adb[@]}" shell "cd '$remote' && ./hello" | tr -d '\r')
 [[ $result == 42 ]] || fail "$target archive build probe returned: $result"
-echo "ANDROID-ARCHIVE-PASS target=$target serial=$serial api=$api abi=$abi"
+echo "ANDROID-ARCHIVE-PASS target=$target api=$api abi=$abi"
 
-echo "ANDROID-RELEASE-GATE-PASS serial=$serial api=$api abi=$abi commit=$source_commit"
+echo "ANDROID-RELEASE-GATE-PASS target=$target api=$api abi=$abi commit=$source_commit"
