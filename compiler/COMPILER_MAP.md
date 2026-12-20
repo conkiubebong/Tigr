@@ -106,7 +106,7 @@ wrapper.
 | `type_model.tg` | `TypeInfo`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
-| `parser_statements.tg` | `ParserImportStatements`, `statement_global`, `statement_nonlocal`, `statement_for`, `statement_while` | `parser_core.tg` | parser import and scope declaration probes, loader token lifetime probe | moved |
+| `parser_statements.tg` | `ParserImportStatements`, `statement_global`, `statement_nonlocal`, `statement_for`, `statement_while`, `statement_try`, `statement_raise`, `statement_assert` | `parser_core.tg` | parser import and scope declaration probes, loader token lifetime probe | moved |
 | `parser_patterns.tg` | `pattern_case`, `pattern_at_match`, `pattern_case_clause` | `parser_core.tg` | parser contract, sequence and match pattern fixtures, strict Windows and Linux self-host | moved |
 | `parser_expressions.tg` | `expression_comprehension`, `expression_at_compare`, `expression_compare`, `expression_at_infix`, `expression_infix` | `parser_core.tg` | comprehension and comparison contract probes, strict Windows and Linux self-host | moved |
 | `type_checker_core.tg` | `TypeChecker` | pipeline facade, MIR lowerer | strict Windows self-build, kwargs and class protocol fixtures | moved |
@@ -134,14 +134,14 @@ wrapper.
 | `compiler/main.tg` | compiler CLI coordination | `tigrc_entry` | release bootstrap, canonical self-host gates | `check_version_provenance.ps1`, fixed-point gate | verified |
 | `compiler/pipeline/pipeline.tg` | front-end compilation pipeline | `compile_front`, `compile_program`, `compile_lower` | `main.tg`, ownership driver, native/SSA tests | ownership 197/197, Windows native 436/436 | verified |
 | `compiler/pipeline/pipeline_v2.tg` | compatibility facade only | re-export of `pipeline` | legacy external callers | compatibility import check | verified/facade |
-| `compiler/pipeline/ownership.tg` | public ownership facade | `OwnOptions`, `OwnershipChecker`, `own_compile`, `own_build_drops`, `own_build_counts` | DaoMai, native compile driver, ownership runner | `check_ownership.ps1` | verified |
+| `compiler/pipeline/ownership.tg` | public ownership facade | `own_compile`, `own_build_drops`, `own_build_counts` | DaoMai and native compilation | `check_ownership.ps1` | verified |
 | `compiler/pipeline/ownership_checker.tg` | AST ownership analysis, binding state and finding collection | `OwnershipChecker`, `own_m8_countable` | ownership compile stage and runner | strict self-host and ownership fixtures | verified |
 | `compiler/pipeline/ownership_compile.tg` | front-end integration and publication of drop, swap and count plans | `own_compile`, `own_build_drops`, `own_build_swaps`, `own_build_counts` | native compile driver and CLI through the facade | ownership fixtures and native memory checks | verified |
 | `compiler/pipeline/ownership_model.tg` | stage options, value states, expression shapes and drop kinds | `OwnOptions`, `OWN_*`, `DK_*`, `CL_*`, `EK_*`, `own_join` | ownership checker, compile stage, diagnostics | Windows strict self-build and ownership fixtures | moved |
 | `compiler/pipeline/ownership_scan.tg` | stateless AST traversal and mutation searches | `own_scan_*` | `ownership_checker.tg` | ownership regression and Windows self-host | moved |
 | `compiler/pipeline/ownership_drops.tg` | unique-value drop filtering and emission | `own_drop_observable`, `own_emit_unique_drop` | checker and compile stage | `ownership_drops_probe.tg` | moved |
 | `compiler/pipeline/ownership_paths.tg` | effect sets, links and runtime source paths | `STEP_*`, `fx_has`, `fx_add`, `fx_hits`, `fx_first_hit`, `own_runtime_file` | ownership checker | ownership 197/197 | moved |
-| `compiler/pipeline/ownership_diagnostics.tg` | diagnostic labels and ordering | `own_class_name`, `own_reason_code`, `own_kind_name`, `own_sort*` | ownership checker and harnesses via facade | ownership 197/197 | moved |
+| `compiler/pipeline/ownership_diagnostics.tg` | diagnostic labels and ordering | `own_class_name`, `own_reason_code`, `own_kind_name`, `own_sort*` | ownership checker and harnesses through direct imports | ownership 197/197 | moved |
 | `compiler/pipeline/ownership_ffi.tg` | FFI packed-list storage and drop eligibility | `own_is_ffi_packed`, `own_ffi_preserve_list_header`, `own_ffi_excludes_counting` | ownership checker and drop planner | Windows packed-list lifetime and Linux packed copy-back fixture | moved |
 | `compiler/pipeline/ownership_dataflow.tg` | post-MIR control flow and ownership observer | `build_cfg`, `find_leak_candidates`, `own_diff_lines` | ownership checker, `--own-diff` | standalone CFG 9/9 and multi-module build | moved |
 | `compiler/pipeline/ownership_state_dataflow.tg` | AST ownership state transfers, joins and borrow liveness | `own_state_*` | `ownership.tg` | `ownership_state_dataflow_probe.tg` | moved |
@@ -197,6 +197,7 @@ facade until its target files, importer list and focused tests are verified.
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
 - Split native runtime/codegen only; keep Windows, Linux and Android backends separate and share ABI/model code.
+- `native/armv7_host.tg`: discovers and emits host services, including Bionic imports and SSA label registration. Host-service and shared-object byte parity passed.
 - `native/armv7_ffi.tg`: owns C export validation, address recording and AAPCS32 argument normalization. ARMv7 shared-object and loader parity passed.
 - `native/arm64_ssa.tg`: `arm64_c_export_needs_adapter` and `arm64_emit_c_export_adapter` share the AAPCS64 emitter with outbound calls. Default and release .so parity and API 21/33 Bionic loader checks passed.
 - `native/linux_codegen.tg` → `native/linux_ffi_callback.tg`: `linux_ffi_emit_thunk`; SysV x64 callback argument mapping; Linux qsort, eight-argument ABI tests and Linux self-host passed.
@@ -220,6 +221,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/win_pe.tg`: PE construction retires its private read-only data buffer after use. EXE and DLL parity checks passed.
 - `native/x64_regalloc.tg` → `x64_regalloc_state.tg`, `x64_regalloc_liveness.tg`, `x64_regalloc_assign.tg`: allocator state, intervals, register assignment and spill slots; Windows SSA parity and Linux inline-depth fixture passed.
 - `native/x64_regalloc_assign.tg` → `native/x64_regalloc_frame.tg`: spill-frame layout separated from register assignment.
+- `native/x64_emit.tg` → `native/x64_emit_frame.tg`: shared SSA frame sizing, stack probing, register save/restore and depth-guard entry/exit; Windows PE and WSL ELF parity.
 - The Web capability workflow builds DaoMai from checkout, then runs `daomai install` for the pinned `tigr_daomaiui` release before Web tests.
 - The Windows release runs `daomai install` in its source export and builds the Web MCP bridge from the installed DaoMaiUI example.
 - `native/arm64_codegen.tg` shares the AAPCS64 export entry between native callback addresses and ELF export values. The ARM64 shared-library callback fixture passed with API 21 and API 33 loaders on physical Android API 33.

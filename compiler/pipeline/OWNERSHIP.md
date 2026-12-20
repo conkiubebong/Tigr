@@ -614,10 +614,11 @@ Deferred (not in the self-hosted subset today, or a decision is open):
 `pipeline.tg` keeps `compile_program(path, paths)` (used by the other callers) but splits
 it into `compile_front` (module loader, parser, type checker; the `Compilation` keeps `root`,
 `loader`, `checker`) and `compile_lower` (MIR lowering, unreachable-code pruning).
-`ownership.tg` exports `OwnOptions` from the model, `OwnershipChecker` from the checker,
-and `own_compile(path, paths, opts)` from the compile stage. The stage runs `compile_front`,
-passes the loader's source map to the checker, and runs `compile_lower` when the build
-can lower and `opts.lower` is set. `opts.strict` makes ownership findings build errors.
+`ownership.tg` exports `own_compile`, `own_build_drops` and `own_build_counts`.
+Callers import `OwnOptions` from `ownership_model` and `OwnershipChecker` from
+`ownership_checker`. The compile stage runs `compile_front`, passes the loader's
+source map to the checker, and runs `compile_lower` when the build can lower and
+`opts.lower` is set. `opts.strict` makes ownership findings build errors.
 `tigrc.tg` builds through `own_compile`; the errors are printed like type errors
 (`file:line: E04xx: message`, then `tigrc: N error(s), nothing written`, exit 1). The codes are
 those of the reference (E0390, E0400, E0402, E0403, E0405, E0406, E0407, E0650, ...).
