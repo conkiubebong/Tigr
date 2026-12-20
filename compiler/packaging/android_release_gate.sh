@@ -3,19 +3,21 @@
 # ABI-matching emulator. Hosted GitHub runners do not provide this device.
 set -euo pipefail
 
-if [[ $# -lt 4 || $# -gt 6 ]]; then
-  echo 'usage: android_release_gate.sh SERIAL DIST VERSION TARGET [ANDROID_API] [SCRATCH]' >&2
+if [[ $# -lt 5 || $# -gt 7 ]]; then
+  echo 'usage: android_release_gate.sh SERIAL DIST VERSION TARGET SOURCE_COMMIT [ANDROID_API] [SCRATCH]' >&2
   exit 2
 fi
 serial=$1
 dist=$2
 version=$3
 target=$4
-expected_api=${5:-}
-scratch=${6:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}
+source_commit=$5
+expected_api=${6:-}
+scratch=${7:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}
 adb_bin=${ADB:-adb}
 
 fail() { echo "android release gate: $*" >&2; exit 1; }
+[[ $source_commit =~ ^[0-9a-f]{40}$ ]] || fail 'SOURCE_COMMIT must be a full lowercase Git SHA'
 command -v "$adb_bin" >/dev/null 2>&1 || fail "adb not found; use a self-hosted Android runner"
 [[ -d $dist ]] || fail "asset directory does not exist: $dist"
 
@@ -55,6 +57,8 @@ home="$work/tigr-v${version}-${target}"
 "${adb[@]}" shell chmod 700 "$remote/daomai"
 version_text=$("${adb[@]}" shell "$remote/daomai --version" | tr -d '\r')
 grep -Fq "$version" <<<"$version_text" || fail "$target archive reports wrong version: $version_text"
+reported_commit=$(sed -n 's/^Build commit: //p' <<<"$version_text")
+[[ $reported_commit == "$source_commit" ]] || fail "$target archive expected Build commit: $source_commit; --version reported: $version_text"
 "${adb[@]}" shell "printf 'print(42)\\n' > '$remote/hello.tg'"
 result=$("${adb[@]}" shell "cd '$remote' && ./daomai run hello.tg" | tr -d '\r')
 [[ $result == 42 ]] || fail "$target archive run probe returned: $result"
@@ -63,4 +67,4 @@ result=$("${adb[@]}" shell "cd '$remote' && ./hello" | tr -d '\r')
 [[ $result == 42 ]] || fail "$target archive build probe returned: $result"
 echo "ANDROID-ARCHIVE-PASS target=$target serial=$serial api=$api abi=$abi"
 
-echo "ANDROID-RELEASE-GATE-PASS serial=$serial api=$api abi=$abi"
+echo "ANDROID-RELEASE-GATE-PASS serial=$serial api=$api abi=$abi commit=$source_commit"

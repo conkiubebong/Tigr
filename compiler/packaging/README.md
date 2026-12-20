@@ -55,14 +55,17 @@ one online ABI-matching serial in each of `android_arm64_serial` and
 `android_armv7_serial`. The matrix calls:
 
 ```sh
-bash compiler/packaging/android_release_gate.sh SERIAL dist VERSION android-arm64 36
-bash compiler/packaging/android_release_gate.sh SERIAL dist VERSION android-armv7 36
+bash compiler/packaging/android_release_gate.sh SERIAL dist VERSION android-arm64 SOURCE_COMMIT 36
+bash compiler/packaging/android_release_gate.sh SERIAL dist VERSION android-armv7 SOURCE_COMMIT 36
 ```
 
 The helper verifies the downloaded release checksums, pushes the exact archive binary
-and `rt/` tree, checks `--version`, runs a Tigr source file, builds it on-device and
-executes the result. It requires `arm64-v8a` for `android-arm64` and `armeabi-v7a` for
-`android-armv7`; use two devices or two emulator jobs when both ABIs are required.
+and `rt/` tree, checks `--version` against the release version and the full Git SHA
+of the revision used to build the archives, runs a Tigr source file, builds it
+on-device and executes the result. Use the selected revision's lowercase SHA as
+`SOURCE_COMMIT` for a local archive as well. It requires `arm64-v8a` for
+`android-arm64` and `armeabi-v7a` for `android-armv7`. Use two devices or two
+emulator jobs when both ABIs are required.
 Record the two `ANDROID-RELEASE-GATE-PASS` lines before manually promoting the
 pre-release to latest.
 
