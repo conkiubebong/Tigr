@@ -1,0 +1,244 @@
+"""Coalesce parallel copies between noninterfering x64 virtual registers."""
+
+from x64_mir import XmFn, XM_ENTRY, XM_PARMOVE
+from x64_regalloc_liveness import xra_has, xra_operands
+from x64_regalloc_state import XraState, XRA_BITS, XRA_FAR
+
+def xra_rep(st: XraState, v: int) -> int:
+    """The virtual register that stands for `v` after the merges so far."""
+    r: int = v
+    while st.alias[r] >= 0:
+        r = st.alias[r]
+    return r
+
+def xra_def_add(st: XraState, v: int, i: int, bi: int) -> None:
+    k: int = len(st.def_ins)
+    st.def_ins.append(i)
+    st.def_blk.append(bi)
+    st.def_next.append(-1)
+    if st.def_head[v] < 0:
+        st.def_head[v] = k
+    else:
+        st.def_next[st.def_tail[v]] = k
+    st.def_tail[v] = k
+
+def xra_live_after(m: XmFn, st: XraState, u: int, k: int, bi: int) -> bool:
+    """True when `u` (a representative) is live just after instruction `k`
+    of block `bi`: from the live-out set, walking back to `k`."""
+    live: bool = xra_has(st, st.live_out, bi * st.nw, u)
+    j: int = m.b_last[bi]
+    while j > k:
+        xra_operands(m, st, j)
+        q: int = 0
+        while q < len(st.ds):
+            if xra_rep(st, st.ds[q]) == u:
+                live = False
+            q += 1
+        q = 0
+        while q < len(st.us):
+            if xra_rep(st, st.us[q]) == u:
+                live = True
+            q += 1
+        st.budget -= 1
+        j -= 1
+    return live
+
+def xra_is_copy(m: XmFn, st: XraState, i: int, x: int, y: int) -> bool:
+    """True when instruction `i` defines `x` as a copy of `y` (a pair of a
+    parallel move)."""
+    if m.op[i] != XM_PARMOVE:
+        return False
+    at: int = m.arg_at[i]
+    q: int = 0
+    while q < m.arg_n[i]:
+        if xra_rep(st, m.pool[at + q]) == x:
+            src: int = m.pool[at + q + 1]
+            return src >= 0 and xra_rep(st, src) == y
+        q += 2
+    return False
+
+def xra_clash_one(m: XmFn, st: XraState, x: int, y: int) -> bool:
+    """True when `y` is live after a definition of `x` that is not a copy of
+    `y` (or when the budget of the walks is used up)."""
+    k: int = st.def_head[x]
+    while k >= 0:
+        i: int = st.def_ins[k]
+        if not xra_is_copy(m, st, i, x, y):
+            if st.budget <= 0:
+                return True
+            if xra_live_after(m, st, y, i, st.def_blk[k]):
+                return True
+        k = st.def_next[k]
+    return False
+
+def xra_crosses_call(m: XmFn, st: XraState, v: int) -> bool:
+    return st.cl_all[m.v_end[v]] - st.cl_all[m.v_start[v]] > 0
+
+def xra_may_merge(m: XmFn, st: XraState, x: int, y: int) -> bool:
+    """True when the representatives `x` and `y` (related by a copy) may
+    become one virtual register."""
+    if m.v_cls[x] != m.v_cls[y] or m.v_must[x] != 0 or m.v_must[y] != 0:
+        return False
+    if m.v_end[x] < 0 or m.v_end[y] < 0:
+        return False
+    if m.v_home[x] >= 0 and m.v_home[y] >= 0:
+        return False
+    # A part made by the splitting and the value it was split from stay apart.
+    if m.v_split[x] >= 0 or m.v_split[y] >= 0:
+        return False
+    cx: bool = xra_crosses_call(m, st, x)
+    cy: bool = xra_crosses_call(m, st, y)
+    if cx and not cy and m.v_weight[y] > m.v_weight[x]:
+        return False
+    if cy and not cx and m.v_weight[x] > m.v_weight[y]:
+        return False
+    if xra_clash_one(m, st, x, y):
+        return False
+    return not xra_clash_one(m, st, y, x)
+
+def xra_merge(m: XmFn, st: XraState, x: int, y: int) -> None:
+    """`y` becomes `x`: definitions, liveness, interval, weight, hints."""
+    st.alias[y] = x
+    if st.def_head[y] >= 0:
+        if st.def_head[x] < 0:
+            st.def_head[x] = st.def_head[y]
+        else:
+            st.def_next[st.def_tail[x]] = st.def_head[y]
+        st.def_tail[x] = st.def_tail[y]
+    wy: int = y // XRA_BITS
+    py: int = st.pow2[y % XRA_BITS]
+    wx: int = x // XRA_BITS
+    px: int = st.pow2[x % XRA_BITS]
+    nb: int = len(m.b_first)
+    nw: int = st.nw
+    bi: int = 0
+    while bi < nb:
+        base: int = bi * nw
+        if (st.live_in[base + wy] & py) != 0:
+            st.live_in[base + wy] = st.live_in[base + wy] - py
+            st.live_in[base + wx] = st.live_in[base + wx] | px
+        if (st.live_out[base + wy] & py) != 0:
+            st.live_out[base + wy] = st.live_out[base + wy] - py
+            st.live_out[base + wx] = st.live_out[base + wx] | px
+        bi += 1
+    if m.v_start[y] < m.v_start[x]:
+        m.v_start[x] = m.v_start[y]
+    if m.v_end[y] > m.v_end[x]:
+        m.v_end[x] = m.v_end[y]
+    m.v_weight[x] = m.v_weight[x] + m.v_weight[y]
+    m.v_start[y] = XRA_FAR
+    m.v_end[y] = -1
+    m.v_weight[y] = 0
+    if m.v_home[x] < 0:
+        m.v_home[x] = m.v_home[y]
+    if m.v_hint[x] < 0:
+        m.v_hint[x] = m.v_hint[y]
+
+def xra_rename_all(m: XmFn, st: XraState) -> None:
+    """Writes the merges into the machine IR: every operand becomes its
+    representative, and a pair of a parallel move that now copies a register
+    to itself is dropped."""
+    n: int = len(m.op)
+    i: int = 0
+    while i < n:
+        if m.a[i] >= 0:
+            m.a[i] = xra_rep(st, m.a[i])
+        if m.b[i] >= 0:
+            m.b[i] = xra_rep(st, m.b[i])
+        if m.c[i] >= 0:
+            m.c[i] = xra_rep(st, m.c[i])
+        if m.d[i] >= 0:
+            m.d[i] = xra_rep(st, m.d[i])
+        cnt: int = m.arg_n[i]
+        if cnt > 0:
+            op: int = m.op[i]
+            at: int = m.arg_at[i]
+            q: int = 0
+            if op == XM_PARMOVE:
+                out: int = 0
+                while q < cnt:
+                    dst: int = xra_rep(st, m.pool[at + q])
+                    src: int = m.pool[at + q + 1]
+                    if src >= 0:
+                        src = xra_rep(st, src)
+                    if dst != src:
+                        m.pool[at + out] = dst
+                        m.pool[at + out + 1] = src
+                        out += 2
+                    q += 2
+                m.arg_n[i] = out
+            elif op == XM_ENTRY:
+                while q < cnt:
+                    m.pool[at + q] = xra_rep(st, m.pool[at + q])
+                    q += 2
+            else:
+                while q < cnt:
+                    if m.pool[at + q] >= 0:
+                        m.pool[at + q] = xra_rep(st, m.pool[at + q])
+                    q += 1
+        i += 1
+    nv: int = len(m.v_must)
+    v: int = 0
+    while v < nv:
+        like: int = m.v_like[v]
+        if like >= 0:
+            like = xra_rep(st, like)
+            if like == v:
+                like = -1
+            m.v_like[v] = like
+        v += 1
+
+def xra_coalesce(m: XmFn, st: XraState) -> None:
+    """Merges the two sides of parallel-move pairs that do not interfere.
+    Needs liveness and live intervals; keeps both
+    up to date for the merged registers."""
+    nv: int = len(m.v_must)
+    nb: int = len(m.b_first)
+    k: int = 0
+    while k < nv:
+        st.alias.append(-1)
+        st.def_head.append(-1)
+        st.def_tail.append(-1)
+        k += 1
+    c_at: list[int] = []
+    c_w: list[int] = []
+    bi: int = 0
+    while bi < nb:
+        i: int = m.b_first[bi]
+        while i <= m.b_last[bi]:
+            xra_operands(m, st, i)
+            j: int = 0
+            while j < len(st.ds):
+                xra_def_add(st, st.ds[j], i, bi)
+                j += 1
+            if m.op[i] == XM_PARMOVE:
+                at: int = m.arg_at[i]
+                q: int = 0
+                while q < m.arg_n[i]:
+                    if m.pool[at + q + 1] >= 0:
+                        c_at.append(at + q)
+                        c_w.append(st.wt[bi])
+                    q += 2
+            i += 1
+        bi += 1
+    nc: int = len(c_at)
+    if nc == 0:
+        return
+    st.budget = 30 * len(m.op) + 1000
+    made: int = 0
+    w: int = 1000000
+    while w >= 1:
+        k = 0
+        while k < nc and st.budget > 0:
+            if c_w[k] == w:
+                x: int = xra_rep(st, m.pool[c_at[k]])
+                y: int = xra_rep(st, m.pool[c_at[k] + 1])
+                if x != y:
+                    if xra_may_merge(m, st, x, y):
+                        xra_merge(m, st, x, y)
+                        made += 1
+            k += 1
+        w = w // 10
+    if made > 0:
+        xra_rename_all(m, st)
+        m.n_coal = made
