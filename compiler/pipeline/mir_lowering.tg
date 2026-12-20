@@ -9,6 +9,7 @@ from ffi_lowering import *
 from ffi_types import *
 from float_literals import *
 from mir_model import *
+from mir_class_layout import mir_emit_class_layout, mir_emit_default_object_text, mir_join, mir_to_hex
 from mir_lowering_state import MirLowererScalars, MirLoopState, MirExceptionRegions, MirFunctionState
 from mir_drop import *
 from mir_exception_flow import MirExceptionFlow
@@ -246,30 +247,11 @@ class MirLowerer(MirLowererScalars):
     #     `+`, `*`, `sorted`, `list`, ...) holds borrowed words: m8_fixup retains each one
     #     and marks the list REFS (MEMORY.md 5.3: "new lists copy the flag of their source",
     #     done here after the routine instead of inside it).
-    def m8_ptr(self, info: TypeInfo, t: int) -> bool:
-        """Whether the type is represented by a reference with a count word."""
-        t = info.nonnull(t)
-        if t == T_STR or t == T_BYTES:
-            return True
-        if t < T_FIRST_COMPOUND:
-            return False
-        k: int = info.kind(t)
-        if k == TK_LIST:
-            return not info.is_array(t)
-        return k == TK_CLASS or k == TK_FUNC or own_managed_dict(info, self.drops, t)
-
-    def m8_counted(self, info: TypeInfo, t: int) -> bool:
-        """A value of type `t` is counted here: never inside an rt routine, whose types
-        are erased (`list[int]` there is any list; it follows MEMORY.md 5.3 by hand)."""
-        if not self.drops.m8_on or self.drops.rt_fn(self.cur_fi):
-            return False
-        return self.m8_ptr(info, t) and self.drops.counted_type(t)
-
     def m8_refs_list(self, info: TypeInfo, t: int) -> bool:
         """A list whose elements are counted: it is marked REFS where it is made."""
         if not self.drops.m8_on or t < T_FIRST_COMPOUND or info.kind(t) != TK_LIST or info.is_array(t):
             return False
-        return self.m8_counted(info, info.elem(t))
+        return mir_m8_counted(info, self.drops, self.cur_fi, info.elem(t))
 
     def m8_user_fn(self, info: TypeInfo, fi: int) -> bool:
         """A function this lowerer lowers with the counts on (not an rt routine)."""
@@ -401,7 +383,7 @@ class MirLowerer(MirLowererScalars):
         return ast.nodes[func].kind == N_ATTR and ast.nodes[func].text == "pop" and self.m8_refs_list(info, info.syntax.node_type[ast.nodes[func].a])
 
     def m8_owned_dict_lookup(self, ast: Ast, info: TypeInfo, e: int) -> bool:
-        if ast.nodes[e].kind != N_CALL or not self.m8_counted(info, T_STR):
+        if ast.nodes[e].kind != N_CALL or not mir_m8_counted(info, self.drops, self.cur_fi, T_STR):
             return False
         fn: int = ast.nodes[e].a
         if ast.nodes[fn].kind != N_ATTR:
@@ -439,7 +421,7 @@ class MirLowerer(MirLowererScalars):
             name: str = ast.nodes[e].text
             return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) >= 0
         if k == N_IFEXP:
-            return self.temp_str(ast, info, e) or self.temp_list(ast, info, e) or self.m8_callable(info, info.syntax.node_type[e])
+            return self.temp_str(ast, info, e) or self.temp_list(ast, info, e) or mir_m8_callable(info, self.drops, self.cur_fi, info.syntax.node_type[e])
         if k == N_ATTR:
             # A field read from a fresh temporary receiver is an ownership
             # transfer for strings, lists, and class-valued fields alike.
@@ -504,7 +486,7 @@ class MirLowerer(MirLowererScalars):
         elif k == N_SUBSCRIPT:
             # The index operation already retained this result for its consumer.
             return self.temp_index_element(ast, info, e)
-        if self.m8_counted(info, t) and self.m8_copy_expr(ast, info, e):
+        if mir_m8_counted(info, self.drops, self.cur_fi, t) and self.m8_copy_expr(ast, info, e):
             return self.m8_fresh_builtin(ast, info, e)
         return False
 
@@ -574,9 +556,9 @@ class MirLowerer(MirLowererScalars):
         if not self.drops.m8_on or e < 0:
             return
         t: int = info.syntax.node_type[e]
-        if not self.m8_ptr(info, t):
+        if not mir_m8_pointer(info, self.drops, t):
             return
-        if not (self.m8_counted(info, t) or (dest_t >= 0 and self.m8_counted(info, dest_t)) or self.m8_counted_name(ast, info, e)):
+        if not (mir_m8_counted(info, self.drops, self.cur_fi, t) or (dest_t >= 0 and mir_m8_counted(info, self.drops, self.cur_fi, dest_t)) or self.m8_counted_name(ast, info, e)):
             return
         if self.m8_owned_expr(ast, info, e):
             return
@@ -594,10 +576,6 @@ class MirLowerer(MirLowererScalars):
                 return self.drops.is_counted(self.cur_fi, name)
         return self.drops.is_counted(0, name)
 
-    def m8_callable(self, info: TypeInfo, t: int) -> bool:
-        """True when a function value at this site follows the owner-count protocol."""
-        return info.is_func(info.nonnull(t)) and self.m8_counted(info, t)
-
     def hold_callable(self, owned: bool, out: list[str]) -> str:
         """Keep a callee or argument in a counted slot across calls that can unwind."""
         name: str = self.fresh_temp("__callable_hold")
@@ -614,7 +592,7 @@ class MirLowerer(MirLowererScalars):
 
     def owned_dict_key(self, ast: Ast, info: TypeInfo, expr: int) -> bool:
         """Whether the key expression produced a counted temporary."""
-        return info.syntax.node_type[expr] == T_STR and self.m8_counted(info, T_STR) and self.m8_owned_expr(ast, info, expr)
+        return info.syntax.node_type[expr] == T_STR and mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and self.m8_owned_expr(ast, info, expr)
 
     def save_dict_key(self, ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> str:
         """Keep the temporary key accessible while a table operation borrows it."""
@@ -647,7 +625,7 @@ class MirLowerer(MirLowererScalars):
             return False
         t: int = info.syntax.node_type[e]
         base: int = info.nonnull(t)
-        if (base != T_STR and base != T_BYTES) or not self.m8_counted(info, t):
+        if (base != T_STR and base != T_BYTES) or not mir_m8_counted(info, self.drops, self.cur_fi, t):
             return False
         k: int = ast.nodes[e].kind
         if k == N_STR:
@@ -756,7 +734,7 @@ class MirLowerer(MirLowererScalars):
         """A scalar or counted field read from a counted temporary receiver."""
         obj: int = ast.nodes[e].a
         receiver_t: int = self.typed(ast, info, obj)
-        if info.kind(receiver_t) != TK_CLASS or not self.m8_counted(info, receiver_t):
+        if info.kind(receiver_t) != TK_CLASS or not mir_m8_counted(info, self.drops, self.cur_fi, receiver_t):
             return -1
         if not self.temp_obj(ast, info, obj) and not self.temp_index_element(ast, info, obj):
             return -1
@@ -769,7 +747,7 @@ class MirLowerer(MirLowererScalars):
         # ``parse_ip_ex(text).ip`` returns a counted IpAddr field; omitting
         # class-typed fields leaves both the temporary result and its field
         # graph alive after the receiver is released.
-        if self.scalar_type(info, t) or self.m8_counted(info, t):
+        if self.scalar_type(info, t) or mir_m8_counted(info, self.drops, self.cur_fi, t):
             return field
         return -1
 
@@ -796,7 +774,7 @@ class MirLowerer(MirLowererScalars):
         k: int = ast.nodes[e].kind
         declared: int = info.syntax.node_type[e]
         if k == N_IFEXP:
-            if info.kind(info.nonnull(declared)) != TK_LIST or not self.m8_counted(info, declared):
+            if info.kind(info.nonnull(declared)) != TK_LIST or not mir_m8_counted(info, self.drops, self.cur_fi, declared):
                 return False
             return self.m8_owned_expr(ast, info, ast.nodes[e].a) or self.m8_owned_expr(ast, info, ast.nodes[e].c)
         if k == N_LIST:
@@ -842,7 +820,7 @@ class MirLowerer(MirLowererScalars):
         # already proved `e` fresh; only the scalar-only restriction here was stopping
         # the release from firing for a ref-element list used as an unnamed temporary
         # (e.g. a call argument built inline: `f([a(), b()])`).
-        return self.m8_ptr(info, et)
+        return mir_m8_pointer(info, self.drops, et)
 
     def temp_index_element(self, ast: Ast, info: TypeInfo, e: int) -> bool:
         """Indexing an owned temporary container transfers one count to the result."""
@@ -852,14 +830,14 @@ class MirLowerer(MirLowererScalars):
         result: int = info.syntax.node_type[e]
         # The fresh argv list owns counted strings even if the list is unique.
         if self.m8_argv_expr(ast, info, source):
-            return result == T_STR and self.m8_counted(info, result)
+            return result == T_STR and mir_m8_counted(info, self.drops, self.cur_fi, result)
         t: int = info.syntax.node_type[source]
         if info.kind(t) == TK_DICT:
             return (own_counted_list_dict(info, self.drops, t) and result == info.value(t)
-                    and self.m8_counted(info, t) and self.m8_owned_expr(ast, info, source))
+                    and mir_m8_counted(info, self.drops, self.cur_fi, t) and self.m8_owned_expr(ast, info, source))
         if info.kind(t) != TK_LIST:
             return False
-        if not self.m8_counted(info, t):
+        if not mir_m8_counted(info, self.drops, self.cur_fi, t):
             # A user call transfers its list even when the list type is unique.
             # Its REFS slots own counted strings, so protect the selected string
             # before releasing the source. A named list is still borrowed.
@@ -1010,11 +988,11 @@ class MirLowerer(MirLowererScalars):
         if param == 1 and info.functions.fn_name[targets[0]].endswith(".__init__") and info.kind(info.nonnull(info.syntax.node_type[e])) == TK_CLASS and not self.drops.counted_type(t):
             return ""
         op: str = ""
-        if self.temp_str(ast, info, e) or (self.m8_callable(info, t) and self.m8_owned_expr(ast, info, e)):
+        if self.temp_str(ast, info, e) or (mir_m8_callable(info, self.drops, self.cur_fi, t) and self.m8_owned_expr(ast, info, e)):
             op = "release"
         elif self.temp_list(ast, info, e) or self.temp_obj(ast, info, e) or self.temp_dict(ast, info, e):
             op = "release" if self.drops.counted_type(t) else "destroy"
-        elif self.m8_ptr(info, t) and self.m8_owned_expr(ast, info, e):
+        elif mir_m8_pointer(info, self.drops, t) and self.m8_owned_expr(ast, info, e):
             # A user function can return a fresh managed list/dict/object even
             # when the expression is not a literal constructor.  Such a result
             # is still a temporary borrowed by the callee's initializer and
@@ -1050,7 +1028,7 @@ class MirLowerer(MirLowererScalars):
             self.lower_expr(ast, info, e, out, imports)
             op: str = self.held_arg_drop(ast, info, e, targets, k + given)
             if op != "":
-                if self.m8_callable(info, self.held_arg_type(ast, info, e, targets, k + given)):
+                if mir_m8_callable(info, self.drops, self.cur_fi, self.held_arg_type(ast, info, e, targets, k + given)):
                     holds.append(self.hold_callable(True, out))
                     ops.append("clear")
                 else:
@@ -1463,53 +1441,6 @@ class MirLowerer(MirLowererScalars):
         out.append("jump " + head)
         out.append("label " + done)
 
-    def m8_class_refs(self, info: TypeInfo, ci: int) -> int:
-        """The `class_refs` mask of class `ci`: bit i = slot i (base class slots first, the
-        layout of win_class_size) holds a value of a counted type. -1 when the class or a
-        base has several bases (another layout) or a reference slot is beyond bit 30 (the
-        mask is stored as a sign-extended imm32, win_gc_emit_class_table)."""
-        chain: list[int] = []
-        cur: int = ci
-        steps: int = 0
-        while cur >= 0 and steps < 1000:
-            cname: str = info.classes.cls_name[cur]
-            if cname in info.classes.class_mi:
-                return -1
-            chain.append(cur)
-            if cname in info.classes.class_parent:
-                cur = info.find_class(info.classes.class_parent[cname])
-                if cur < 0:
-                    return -1
-            else:
-                cur = -1
-            steps += 1
-        mask: int = 0
-        slot: int = 0
-        j: int = len(chain) - 1
-        while j >= 0:
-            c: int = chain[j]
-            f: int = info.classes.cls_field_start[c]
-            f_end: int = f + info.classes.cls_field_count[c]
-            while f < f_end:
-                if self.m8_flat_int_list(info, info.classes.fld_type[f]) or self.m8_counted(info, info.classes.fld_type[f]):
-                    if slot > 30:
-                        return -1
-                    mask = mask + (1 << slot)
-                slot += 1
-                f += 1
-            j -= 1
-        return mask
-
-    def m8_flat_int_list(self, info: TypeInfo, t: int) -> bool:
-        """True only for the flat, counted list shape allowed in a wide class.
-
-        Keep this predicate deliberately narrower than ``mir_type_is_ref``: a
-        wide class may be scanned for a plain ``list[int]`` field, but not for
-        a list of objects, a nested list, an array, or a managed dictionary.
-        """
-        return (t >= T_FIRST_COMPOUND and info.kind(t) == TK_LIST
-                and not info.is_array(t) and info.elem(t) == T_INT)
-
     def m8_before_store(self, ast: Ast, info: TypeInfo, target: int, value: int, out: list[str]) -> None:
         """`target = value` with the value on the stack, before lower_store: a variable
         gets the marker `m8_owned` when the value is owned (m8_rewrite then does not retain
@@ -1621,7 +1552,7 @@ class MirLowerer(MirLowererScalars):
                     if ci_calls >= 0:
                         managed_call = True
                     fi_calls: int = info.find_fn(callee_calls)
-                    if fi_calls >= 0 and self.m8_ptr(info, info.functions.fn_ret[fi_calls]):
+                    if fi_calls >= 0 and mir_m8_pointer(info, self.drops, info.functions.fn_ret[fi_calls]):
                         managed_call = True
                     if "::" in callee_calls and managed_call:
                         bound_calls: str = mir_arg_of(instrs[k_calls])
@@ -1905,11 +1836,11 @@ class MirLowerer(MirLowererScalars):
                     # DK_VALUE row predates that protocol and used destroy,
                     # which skips the last-owner transition for constructor /
                     # user-call results and leaves their class field graph live.
-                    if self.m8_ptr(info, info.syntax.node_type[value]):
+                    if mir_m8_pointer(info, self.drops, info.syntax.node_type[value]):
                         out.append("release")
                     else:
                         out.append("destroy")
-                elif self.m8_counted(info, info.syntax.node_type[value]) and self.m8_owned_expr(ast, info, value):
+                elif mir_m8_counted(info, self.drops, self.cur_fi, info.syntax.node_type[value]) and self.m8_owned_expr(ast, info, value):
                     out.append("release")  # MEM-M8: an owned counted value nobody keeps
                 else:
                     out.append("pop")
@@ -2229,7 +2160,7 @@ class MirLowerer(MirLowererScalars):
                 qualified_m: str = info.classes.cls_name[bci] + "." + ast.nodes[expr].text
                 if not str_list_contains(self.functions.bound_names, qualified_m):
                     self.functions.bound_names.append(qualified_m)
-                owns_receiver: bool = self.m8_counted(info, ot) or self.m8_counted_name(ast, info, ast.nodes[expr].a)
+                owns_receiver: bool = mir_m8_counted(info, self.drops, self.cur_fi, ot) or self.m8_counted_name(ast, info, ast.nodes[expr].a)
                 out.append("fn_make __bound." + qualified_m + (" 1 1" if owns_receiver else " 1"))
             elif info.kind(ot) == TK_CLASS:
                 # ONO-0420: `get_attr Owner.field`, or a property getter.
@@ -2376,7 +2307,7 @@ class MirLowerer(MirLowererScalars):
         if member and info.kind(rt) == TK_LIST:
             if self.temp_list(ast, info, right):
                 right_tmp = self.temp_save(out)
-                if not self.m8_counted(info, rt):
+                if not mir_m8_counted(info, self.drops, self.cur_fi, rt):
                     right_drop = "destroy"
         elif reads:
             right_tmp = self.save_temp_str(ast, info, right, out)
@@ -2607,7 +2538,7 @@ class MirLowerer(MirLowererScalars):
                     measured_drop: str = "destroy"
                     if self.temp_list(ast, info, operand):
                         measured_list = self.temp_save(out)
-                        if self.m8_counted(info, at):
+                        if mir_m8_counted(info, self.drops, self.cur_fi, at):
                             measured_drop = "release"
                     elif (self.drops.m8_on and self.m8_argv_expr(ast, info, operand)) or self.m8_sorted_scalar_list(ast, info, operand):
                         measured_list = self.temp_save(out)
@@ -2788,7 +2719,7 @@ class MirLowerer(MirLowererScalars):
             return
         func: int = ast.nodes[expr].a
         held: str = ""
-        if self.m8_callable(info, info.syntax.node_type[func]):
+        if mir_m8_callable(info, self.drops, self.cur_fi, info.syntax.node_type[func]):
             # Arguments can run user code and replace the field or global that supplied the callee.
             held = self.hold_callable(self.m8_owned_expr(ast, info, func), out)
         pushed: int = ast.nodes[expr].n1
@@ -2824,8 +2755,8 @@ class MirLowerer(MirLowererScalars):
             if self.drops.m8_on and not self.drops.rt_fn(self.cur_fi):
                 cap_r: int = info.resolve_name(self.cur_fi, caps[c])
                 owns: bool = cap_r <= -2
-                if cap_r >= 0 and self.m8_ptr(info, info.bindings.var_type[cap_r]):
-                    owns = self.m8_counted(info, info.bindings.var_type[cap_r]) or self.drops.is_counted(info.found_in, caps[c])
+                if cap_r >= 0 and mir_m8_pointer(info, self.drops, info.bindings.var_type[cap_r]):
+                    owns = mir_m8_counted(info, self.drops, self.cur_fi, info.bindings.var_type[cap_r]) or self.drops.is_counted(info.found_in, caps[c])
                 if owns:
                     out.append("retain")
                     if c < 32:
@@ -3652,7 +3583,7 @@ class MirLowerer(MirLowererScalars):
         return mir_dict_key_op(base, key_t)
 
     def emit_dict_set(self, info: TypeInfo, t: int, out: list[str]) -> None:
-        if self.m8_counted(info, T_STR) and own_ref_value_dict(info, self.drops, t):
+        if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and own_ref_value_dict(info, self.drops, t):
             setter: str = "rt_coll_hd_set_ss" if info.elem(t) == T_STR else "rt_coll_hd_set_ws"
             out.append(self.rt_call(setter, 3))
             out.append("pop")
@@ -3690,8 +3621,8 @@ class MirLowerer(MirLowererScalars):
         self.label_counter += 1
         iter_var: str = "__for_iter_" + int_to_str(self.label_counter)
         self.label_counter += 1
-        if self.drops.m8_on and (info.kind(it) == TK_LIST or own_ref_value_dict(info, self.drops, it)) and self.m8_ptr(info, it):
-            if self.m8_counted(info, it) or self.m8_counted_name(ast, info, iter_node):
+        if self.drops.m8_on and (info.kind(it) == TK_LIST or own_ref_value_dict(info, self.drops, it)) and mir_m8_pointer(info, self.drops, it):
+            if mir_m8_counted(info, self.drops, self.cur_fi, it) or self.m8_counted_name(ast, info, iter_node):
                 # The loop owns the iterated collection until it ends (MEMORY.md 3.1), so
                 # re-binding its source in the body cannot free it; released after the loop.
                 if not self.m8_owned_expr(ast, info, iter_node):
@@ -3956,7 +3887,7 @@ class MirLowerer(MirLowererScalars):
         st: int = self.typed(ast, info, source)
         self.lower_expr(ast, info, source, out, imports)
         refs: bool = self.m8_refs_list(info, info.syntax.node_type[expr])
-        release_list: bool = refs and self.m8_counted(info, st) and self.temp_list(ast, info, source)
+        release_list: bool = refs and mir_m8_counted(info, self.drops, self.cur_fi, st) and self.temp_list(ast, info, source)
         sliced_op: str = "release"
         sliced: str = self.temp_save(out) if release_list else self.save_temp_str(ast, info, source, out)
         if sliced == "":
@@ -4076,7 +4007,7 @@ class MirLowerer(MirLowererScalars):
                 return False
             self.lower_args(ast, info, expr, out, imports)
             arg: int = ast.kid1(expr, 0)
-            owns_slice: bool = self.m8_counted(info, T_STR) and mir_scalar_print_slice(ast, info, arg)
+            owns_slice: bool = mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and mir_scalar_print_slice(ast, info, arg)
             slice_temp: str = self.temp_save(out) if owns_slice else ""
             if owns_slice and info.exc_on:
                 out.append("@arg_hold " + slice_temp + " destroy")
@@ -4267,7 +4198,7 @@ class MirLowerer(MirLowererScalars):
                 self.lower_expr(ast, info, obj, out, imports)
                 refs: bool = self.m8_refs_list(info, ot)
                 temporary: str = ""
-                if refs and self.m8_counted(info, ot) and self.temp_list(ast, info, obj):
+                if refs and mir_m8_counted(info, self.drops, self.cur_fi, ot) and self.temp_list(ast, info, obj):
                     temporary = self.temp_save(out)
                 element: int = info.elem(ot)
                 if mir_type_is_ref(info, element) or (refs and (element == T_STR or element == T_BYTES)):
@@ -4350,7 +4281,7 @@ class MirLowerer(MirLowererScalars):
         if key_t == T_STR:
             str_keys = "1"
         if mname == "get" or mname == "pop" or mname == "setdefault":
-            if self.m8_counted(info, T_STR) and own_ref_value_dict(info, self.drops, ot):
+            if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and own_ref_value_dict(info, self.drops, ot):
                 self.lower_ref_dict_lookup(ast, info, expr, mname, out, imports)
             else:
                 self.lower_dict_lookup(ast, info, expr, mname, key_t, out, imports)
@@ -4358,7 +4289,7 @@ class MirLowerer(MirLowererScalars):
         if mname == "items":
             self.lower_dict_items(ast, info, expr, out, imports)
             return True
-        if self.m8_counted(info, T_STR) and own_ref_value_dict(info, self.drops, ot):
+        if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and own_ref_value_dict(info, self.drops, ot):
             if mname == "copy" or mname == "update" or mname == "clear":
                 self.lower_expr(ast, info, obj, out, imports)
                 receiver: str = self.temp_save(out) if self.m8_owned_expr(ast, info, obj) else ""
@@ -4451,7 +4382,7 @@ class MirLowerer(MirLowererScalars):
         if argc == 2:
             value: int = ast.kid1(expr, 1)
             self.lower_expr(ast, info, value, out, imports)
-            if self.m8_ptr(info, info.syntax.node_type[value]) and self.m8_owned_expr(ast, info, value):
+            if mir_m8_pointer(info, self.drops, info.syntax.node_type[value]) and self.m8_owned_expr(ast, info, value):
                 if ast.nodes[value].kind != N_STR:
                     value_temp = self.temp_save(out)
         else:
@@ -5781,7 +5712,7 @@ class MirLowerer(MirLowererScalars):
                     while k < count:
                         return_node: int = ast.kid1(v, k)
                         return_type: int = info.syntax.node_type[return_node]
-                        if not self.m8_counted(info, return_type):
+                        if not mir_m8_counted(info, self.drops, self.cur_fi, return_type):
                             rel[k] = False
                         k += 1
                     returns += 1
@@ -6452,7 +6383,7 @@ class MirLowerer(MirLowererScalars):
             yes: int = ast.nodes[expr].a
             no: int = ast.nodes[expr].c
             t: int = info.syntax.node_type[expr]
-            owned: bool = self.temp_str(ast, info, expr) or self.temp_list(ast, info, expr) or self.m8_callable(info, t)
+            owned: bool = self.temp_str(ast, info, expr) or self.temp_list(ast, info, expr) or mir_m8_callable(info, self.drops, self.cur_fi, t)
             self.lower_branch(ast, info, ast.nodes[expr].b, no_label, False, out, imports)
             self.lower_expr(ast, info, yes, out, imports)
             if owned:
@@ -6875,7 +6806,7 @@ class MirLowerer(MirLowererScalars):
             op: str = self.held_arg_drop(ast, info, value, targets, skip + param)
             kw_var: str = ""
             if op != "":
-                if self.m8_callable(info, self.held_arg_type(ast, info, value, targets, skip + param)):
+                if mir_m8_callable(info, self.drops, self.cur_fi, self.held_arg_type(ast, info, value, targets, skip + param)):
                     kw_var = self.hold_callable(True, out)
                     holds.append(kw_var)
                     ops.append("clear")
@@ -7038,7 +6969,7 @@ class MirLowerer(MirLowererScalars):
         self.lower_text(info, t, conv, out, imports)
         self.temp_free(quoted, "release", out)
         padded: str = ""
-        if self.m8_counted(info, T_STR) and self.format_text_temp(ast, info, value, conv):
+        if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and self.format_text_temp(ast, info, value, conv):
             padded = self.temp_save(out)
         str_align: int = f.align
         if str_align < 0:
@@ -7173,7 +7104,7 @@ class MirLowerer(MirLowererScalars):
         self.lower_expr(ast, info, obj, out, imports)
         # The routines of rt/str.tg only read the receiver and the arguments.
         receiver: str = self.save_temp_str(ast, info, obj, out)
-        if mname == "join" and self.m8_counted(info, T_STR):
+        if mname == "join" and mir_m8_counted(info, self.drops, self.cur_fi, T_STR):
             source: int = mir_join_sorted_set_source(ast, info, expr, self.cur_fi)
             if source >= 0:
                 self.lower_join_sorted_set(ast, info, expr, source, receiver, out, imports)
@@ -7190,13 +7121,13 @@ class MirLowerer(MirLowererScalars):
                 self.lower_expr(ast, info, arg, out, imports)
                 at: int = self.typed(ast, info, arg)
                 self.lower_text(info, at, "-", out, imports)
-                if self.m8_counted(info, T_STR) and (at == T_INT or (at == T_STR and self.temp_str(ast, info, arg))):
+                if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and (at == T_INT or (at == T_STR and self.temp_str(ast, info, arg))):
                     held.append(self.temp_save(out))
                 k += 1
             out.append("list_new " + int_to_str(argc))
             # The list of texts is this call's own; destroying it leaves the texts.
             texts: str = ""
-            if self.m8_counted(info, T_STR):
+            if mir_m8_counted(info, self.drops, self.cur_fi, T_STR):
                 texts = self.temp_save(out)
             out.append("call rt_str_format 2")
             self.temp_free(texts, "destroy", out)
@@ -7270,133 +7201,6 @@ class MirLowerer(MirLowererScalars):
     # end picks the method of the object's class at run time). Special methods are
     # ordinary method calls chosen here from the types (compiler/MIR.md, ONO-0420).
 
-    def lower_class_base_slots(self, info: TypeInfo, cls_name: str) -> int:
-        """ONO-0504 (M6): the count of slots that come before `cls_name`'s own fields in
-        its object layout - every base class's own field count, base first (MEMORY.md
-        5.1's `class_refs` bit index is the *absolute* slot number, "base class slots
-        first", the same layout `win_class_size` / `win_mi_layout` (native/win_codegen.tg)
-        build from the chain of `class_def` lines). Single inheritance only
-        (`info.classes.class_parent`): a class with more than one base (`info.classes.class_mi`) is a
-        known limitation left for a follow-up - this returns 0 for it, so its own
-        `class_refs` mask would be wrong for an inherited slot; not reached by this
-        step's two named corpus programs, neither of which has a multi-base class."""
-        if cls_name in info.classes.class_parent:
-            base: str = info.classes.class_parent[cls_name]
-            bci: int = info.find_class(base)
-            if bci >= 0:
-                return self.lower_class_base_slots(info, base) + info.classes.cls_field_count[bci]
-        return 0
-
-    def callable_field_mask(self, info: TypeInfo, ci: int) -> int:
-        """Mark inherited and local callable fields with a known single-base layout."""
-        if not self.drops.m8_on:
-            return 0
-        if len(info.classes.class_mi) > 0:
-            family: int = info.family_of(ci)
-            for name in info.classes.class_mi:
-                member: int = info.find_class(name)
-                if member >= 0 and info.family_of(member) == family:
-                    # A connected multiple-base layout can move fields of any class in the family.
-                    return 0
-        mask: int = 0
-        mro_owners: list[int] = info.mro_of(ci)
-        for owner in mro_owners:
-            slot: int = self.lower_class_base_slots(info, info.classes.cls_name[owner])
-            for offset in range(info.classes.cls_field_count[owner]):
-                field: int = info.classes.cls_field_start[owner] + offset
-                bit: int = slot + offset
-                if bit < 63 and self.m8_callable(info, info.classes.fld_type[field]):
-                    mask |= 1 << bit
-        return mask
-
-    def lower_class_refs(self, ast: Ast, info: TypeInfo, cls_name: str, ci: int, out: list[str]) -> None:
-        """ONO-0504 (M6, MEMORY.md 5.1): `class_refs C HEX` right after `class_def C`,
-        the reference mask the destroy loop (win_gc.tg) reads to walk an object's fields
-        as children - without it every class's mask stays 0 and only the object's own
-        header is ever freed, its fields leaking (safe, but it is exactly what stops
-        this step's `process_io__015` corpus program from reaching the nested `Item`s
-        that print `del 2` / `del 3`)."""
-        if ci < 0:
-            return
-        # ONO-0504 follow-up (compiler/pipeline/ownership.tg, `cls_unaudited` /
-        # `type_class`'s TK_CLASS branch): the field-uniqueness gap this cap was first
-        # written to dodge is now fixed at the root - a class above this bound is
-        # classified CL_SHARED by default (so `own_compile`'s drop filter, which keeps
-        # only `CL_UNIQUE` rows, no longer emits a static `destroy` for one of its
-        # *bindings* that might in fact have a second owner the M5 classifier's finding
-        # patterns never caught).
-        #
-        # That fix does NOT make it safe to lift this cap, though - confirmed by actually
-        # trying it (`check_all.ps1 -Gate round`): with the cap lifted and the classifier
-        # fix both in place, self-compiling `tigrc.tg` with the result still crashes
-        # (access violation partway through stage 2 of `check_selfhost_fixedpoint.ps1`).
-        # The reason is a second, independent gap: `class_refs`' destroy-loop recursion
-        # (win_gc.tg, M1/M2, already live for every class with a nonzero mask) decides
-        # release-vs-destroy for a child purely from that child's own run-time count
-        # word - it does not consult the classifier at all, and nothing anywhere in this
-        # lowerer yet emits a `retain` to keep that count word correct for a CL_SHARED
-        # value (M8, "counts for shared lists and objects", MEMORY.md section 8, is not
-        # built). So the instant a class above this bound gets a mask, destroying ANY
-        # object that reaches it (not just one of its own unmasked bindings - any
-        # CL_UNIQUE container with a field of this type, which is the common case) walks
-        # into fields that may be genuinely aliased with no count to protect them, and
-        # frees a value something else still points to - the exact double-free/UAF this
-        # cap exists to prevent, independent of what the classifier believes. Lifting
-        # this cap is only sound once M8 lands (every CL_SHARED value's count word is
-        # kept correct by a `retain` at every store); until then it must stay, at this
-        # same bound, in step with `cls_unaudited`. 8 (own fields; not the inherited
-        # total `cls_unaudited` also counts - this cap predates that refinement and
-        # changing it is not needed to fix the crash above) is pipeline.tg's own
-        # copy of ownership.tg's `CLS_AUDITED_FIELD_BOUND` - duplicated, not imported,
-        # for the circular-import reason this function's own docstring area already
-        # explains for this file/ownership.tg; keep both literals in sync by hand.
-        if info.classes.cls_field_count[ci] > 8:
-            # Text/bytes-only wide classes are safe to walk: their fields use the
-            # counted string path and do not contain nested class/list ownership.
-            f_safe: int = info.classes.cls_field_start[ci]
-            f_safe_end: int = f_safe + info.classes.cls_field_count[ci]
-            while f_safe < f_safe_end:
-                safe_type: int = info.classes.fld_type[f_safe]
-                if own_managed_dict(info, self.drops, safe_type):
-                    return
-                if mir_type_is_ref(info, safe_type):
-                    safe_kind: int = info.kind(safe_type)
-                    safe_elem: int = info.elem(safe_type)
-                    if safe_kind != TK_LIST or info.is_array(safe_type):
-                        return
-                    # A wide class may safely contain a flat list[int] field:
-                    # the list itself is counted, while its scalar elements do
-                    # not require a nested class reference mask. Keep the
-                    # existing cap for nested managed classes.
-                    if safe_elem != T_INT:
-                        return
-                f_safe += 1
-        base_slots: int = self.lower_class_base_slots(info, cls_name)
-        mask: int = self.callable_field_mask(info, ci)
-        if self.drops.m8_on and base_slots > 0 and info.exc_is_class(ci):
-            # The inherited BaseException message occupies the first slot.
-            mask |= 1
-        f: int = info.classes.cls_field_start[ci]
-        f_end: int = f + info.classes.cls_field_count[ci]
-        bit: int = base_slots
-        while f < f_end:
-            # ONO-0504 (M6): `mask` is one 64-bit word, so a slot at bit 63 or beyond
-            # cannot be named in it (`1 << 63` overflows a signed 64-bit int and traps;
-            # the compiler's own largest classes already have more than 64 fields). A
-            # slot that falls off the end of the mask is the same "leaking a kind that
-            # is not counted yet is safe" case MEMORY.md section 4 already allows for
-            # unmasked slots, not a new kind of bug - a known limitation, not fixed by
-            # this step (MEMORY.md 5.1 does not say how a mask wider than one word
-            # should work).
-            ft: int = info.classes.fld_type[f]
-            is_counted_ref: bool = self.drops.m8_on and (ft == T_STR or ft == T_BYTES or own_managed_dict(info, self.drops, ft))
-            if bit < 63 and (self.m8_flat_int_list(info, ft) or mir_type_is_ref(info, ft) or is_counted_ref):
-                mask = mask | (1 << bit)
-            bit += 1
-            f += 1
-        if mask != 0:
-            out.append("class_refs " + cls_name + " " + mir_to_hex(mask))
-
     def lower_class(self, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
         """The methods of a class, its default __str__ / __repr__ when the program needs
         them, then `class_def C Owned.fields instance,methods [Base]`."""
@@ -7415,51 +7219,12 @@ class MirLowerer(MirLowererScalars):
                 self.lower_function(ast, info, member, fname, out, imports)
             k += 1
         if ci >= 0 and info.obj_str and info.find_method(ci, "__str__") < 0:
-            self.lower_default_text(cls_name, "__str__", out)
+            mir_emit_default_object_text(cls_name, "__str__", out)
             method_parts.append("__str__")
         if ci >= 0 and info.obj_repr and info.find_method(ci, "__repr__") < 0:
-            self.lower_default_text(cls_name, "__repr__", out)
+            mir_emit_default_object_text(cls_name, "__repr__", out)
             method_parts.append("__repr__")
-        method_str: str = mir_join(method_parts, ",")
-        # The field list is joined pairwise (mir_join): appending each field to one growing
-        # string allocates a copy of the whole prefix per field, which is quadratic in the
-        # field count and, since the compiler never frees memory, exhausted the heap
-        # ("trap: out of memory") for a class of about 14,000 fields (fuzz finding
-        # stress_many_fields).
-        field_parts: list[str] = []
-        if ci >= 0:
-            f: int = info.classes.cls_field_start[ci]
-            f_end: int = f + info.classes.cls_field_count[ci]
-            while f < f_end:
-                field_parts.append(cls_name + "." + info.classes.fld_name[f])
-                f += 1
-        field_str: str = mir_join(field_parts, ",")
-        line: str = "class_def " + cls_name + " " + field_str + " " + method_str
-        if cls_name in info.classes.class_mi:
-            line = line + " " + info.classes.class_mi[cls_name]  # ONO-0487: the MRO after the class
-        elif cls_name in info.classes.class_parent:
-            line = line + " " + info.classes.class_parent[cls_name]
-        out.append(line)
-        # ONO-0504 (M6) + MEM-M8/M9: one combined `class_refs` line per class - the
-        # mask lower_class_refs already builds (every list/class field, unique or
-        # shared alike: MEMORY.md 1.3's classifier criterion, `mir_type_is_ref`) now
-        # also sets the bit of an own `str`/`bytes` field when M9's naive protocol
-        # (own_build_counts_m9) is turned on, since that is the one slot kind M9 adds
-        # that `mir_type_is_ref` does not already cover (a CL_SHARED list/class field
-        # is already a hit under `mir_type_is_ref`'s "regardless of unique vs shared"
-        # rule, so MEM-M8 needs no separate bit there - only the str/bytes case is new).
-        # A single combined mask (rather than two separate `class_refs C ...` lines for
-        # the same class) matters because the scan-time reader (win_codegen.tg) treats
-        # each `class_refs` line as an outright overwrite of the class's mask, not an
-        # OR - a second line for the same class would silently discard the first.
-        self.lower_class_refs(ast, info, cls_name, ci, out)  # ONO-0504 (M6), MEM-M8/M9
-
-    def lower_default_text(self, cls_name: str, mname: str, out: list[str]) -> None:
-        """`<C object>`, the text of an object whose class has no __str__ / __repr__."""
-        out.append("func_begin " + cls_name + "." + mname + " self")
-        out.append("sconst <" + mod_bare_name(cls_name) + " object>")  # ONO-0438
-        out.append("return")
-        out.append("func_end " + cls_name + "." + mname)
+        mir_emit_class_layout(info, self.drops, self.cur_fi, cls_name, ci, method_parts, out)
 
     def text_impl(self, info: TypeInfo, ci: int, mname: str) -> str:
         """The function that gives the __str__ / __repr__ of a `ci` object."""
@@ -7627,7 +7392,7 @@ class MirLowerer(MirLowererScalars):
             out.append("get_attr " + info.classes.cls_name[info.classes.fld_class[fx]] + "." + fname)
             if owner != "":
                 # Protect the selected field before dropping the receiver's count.
-                if self.m8_counted(info, info.classes.fld_type[fx]):
+                if mir_m8_counted(info, self.drops, self.cur_fi, info.classes.fld_type[fx]):
                     out.append("retain")
                 self.temp_free(owner, "release", out)
         else:
@@ -7645,7 +7410,7 @@ class MirLowerer(MirLowererScalars):
         if fx >= 0:
             self.lower_expr(ast, info, obj, out, imports)
             field: str = info.classes.cls_name[info.classes.fld_class[fx]] + "." + fname
-            if self.m8_counted(info, info.classes.fld_type[fx]):
+            if mir_m8_counted(info, self.drops, self.cur_fi, info.classes.fld_type[fx]):
                 # The new value already owns its field count (m8_before_store).
                 out.append("swap_attr " + field)
                 out.append("release")
@@ -8107,44 +7872,3 @@ def ffi_lower_pack(lw: MirLowerer, et: int, windows_storage: bool, hold: bool, o
     if windows_storage:
         capacity = lw.fresh_temp("__ffcap")
     ffi_emit_pack(et, windows_storage, hold, lst, blk, cnt, capacity, out, packed)
-
-def mir_join(parts: list[str], sep: str) -> str:
-    """`sep.join(parts)`, built by joining neighbours pairwise until one string is left:
-    each round copies the text once, so the total allocated is about len(text) * log2(len(parts))
-    instead of the len(text) * len(parts) / 2 of appending to one growing string (the
-    compiler's memory is never freed, so that quadratic total is what it keeps)."""
-    if len(parts) == 0:
-        return ""
-    level: list[str] = []
-    i: int = 0
-    while i < len(parts):
-        if i + 1 < len(parts):
-            level.append(parts[i] + sep + parts[i + 1])
-        else:
-            level.append(parts[i])
-        i += 2
-    while len(level) > 1:
-        nxt: list[str] = []
-        j: int = 0
-        while j < len(level):
-            if j + 1 < len(level):
-                nxt.append(level[j] + sep + level[j + 1])
-            else:
-                nxt.append(level[j])
-            j += 2
-        level = nxt
-    return level[0]
-
-def mir_to_hex(v: int) -> str:
-    """Upper-case hex digits, no prefix (ONO-0504, M6) - the exact format
-    `win_cg_hex_value` (native/win_codegen.tg) parses back for `class_refs` / `mark_refs`
-    mask operands (MEMORY.md 5.1)."""
-    if v == 0:
-        return "0"
-    digits: str = "0123456789ABCDEF"
-    out: str = ""
-    n: int = v
-    while n > 0:
-        out = digits[n % 16] + out
-        n = n // 16
-    return out

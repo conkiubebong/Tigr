@@ -1,0 +1,155 @@
+"""Emit MIR class layouts and reference masks from checked classes.
+
+Borrow the type tables and drop plan. Append declarations to the caller's MIR.
+"""
+
+from mir_drop import mir_m8_callable
+from module_names import mod_bare_name
+from ownership_bridge import DropInfo
+from ownership_drops import own_managed_dict
+from type_checker_core import mir_type_is_ref
+from type_model import T_BYTES, T_FIRST_COMPOUND, T_INT, T_STR, TK_LIST, TypeInfo
+
+def mir_flat_int_list(info: TypeInfo, t: int) -> bool:
+    """Identify the flat integer list shape allowed in a wide class."""
+    return (t >= T_FIRST_COMPOUND and info.kind(t) == TK_LIST
+            and not info.is_array(t) and info.elem(t) == T_INT)
+
+def mir_class_base_slots(info: TypeInfo, cls_name: str) -> int:
+    """Count inherited slots in the single-base chain before this class's own fields."""
+    if cls_name in info.classes.class_parent:
+        base: str = info.classes.class_parent[cls_name]
+        bci: int = info.find_class(base)
+        if bci >= 0:
+            return mir_class_base_slots(info, base) + info.classes.cls_field_count[bci]
+    return 0
+
+def mir_callable_field_mask(info: TypeInfo, drops: DropInfo, fi: int, ci: int) -> int:
+    """Mark inherited and local callable fields with a known single-base layout."""
+    if not drops.m8_on:
+        return 0
+    if len(info.classes.class_mi) > 0:
+        family: int = info.family_of(ci)
+        for name in info.classes.class_mi:
+            member: int = info.find_class(name)
+            if member >= 0 and info.family_of(member) == family:
+                # A connected multiple-base layout can move fields of any class in the family.
+                return 0
+    mask: int = 0
+    mro_owners: list[int] = info.mro_of(ci)
+    for owner in mro_owners:
+        slot: int = mir_class_base_slots(info, info.classes.cls_name[owner])
+        for offset in range(info.classes.cls_field_count[owner]):
+            field: int = info.classes.cls_field_start[owner] + offset
+            bit: int = slot + offset
+            if bit < 63 and mir_m8_callable(info, drops, fi, info.classes.fld_type[field]):
+                mask |= 1 << bit
+    return mask
+
+def mir_emit_class_refs(info: TypeInfo, drops: DropInfo, fi: int, cls_name: str, ci: int, out: list[str]) -> None:
+    """Mark the fields the runtime releases when destroying an instance."""
+    if ci < 0:
+        return
+    # Wide classes may contain counted text or flat integer lists. Other managed
+    # fields still need the release policy for nested and aliased references
+    # described by cls_unaudited in ownership_checker.tg.
+    if info.classes.cls_field_count[ci] > 8:
+        f_safe: int = info.classes.cls_field_start[ci]
+        f_safe_end: int = f_safe + info.classes.cls_field_count[ci]
+        while f_safe < f_safe_end:
+            safe_type: int = info.classes.fld_type[f_safe]
+            if own_managed_dict(info, drops, safe_type):
+                return
+            if mir_type_is_ref(info, safe_type):
+                safe_kind: int = info.kind(safe_type)
+                safe_elem: int = info.elem(safe_type)
+                if safe_kind != TK_LIST or info.is_array(safe_type):
+                    return
+                # Scalar elements need no nested reference mask.
+                if safe_elem != T_INT:
+                    return
+            f_safe += 1
+    base_slots: int = mir_class_base_slots(info, cls_name)
+    mask: int = mir_callable_field_mask(info, drops, fi, ci)
+    if drops.m8_on and base_slots > 0 and info.exc_is_class(ci):
+        # The inherited BaseException message occupies the first slot.
+        mask |= 1
+    f: int = info.classes.cls_field_start[ci]
+    f_end: int = f + info.classes.cls_field_count[ci]
+    bit: int = base_slots
+    while f < f_end:
+        # The MIR mask uses a signed 64-bit word and can address slots 0 through 62.
+        ft: int = info.classes.fld_type[f]
+        is_counted_ref: bool = drops.m8_on and (ft == T_STR or ft == T_BYTES or own_managed_dict(info, drops, ft))
+        if bit < 63 and (mir_flat_int_list(info, ft) or mir_type_is_ref(info, ft) or is_counted_ref):
+            mask = mask | (1 << bit)
+        bit += 1
+        f += 1
+    if mask != 0:
+        out.append("class_refs " + cls_name + " " + mir_to_hex(mask))
+
+def mir_emit_class_layout(info: TypeInfo, drops: DropInfo, fi: int, cls_name: str, ci: int,
+                          method_parts: list[str], out: list[str]) -> None:
+    """Append the class layout and its single combined field reference mask."""
+    method_str: str = mir_join(method_parts, ",")
+    # Join fields in pairs to limit copying for large class definitions.
+    field_parts: list[str] = []
+    if ci >= 0:
+        f: int = info.classes.cls_field_start[ci]
+        f_end: int = f + info.classes.cls_field_count[ci]
+        while f < f_end:
+            field_parts.append(cls_name + "." + info.classes.fld_name[f])
+            f += 1
+    field_str: str = mir_join(field_parts, ",")
+    line: str = "class_def " + cls_name + " " + field_str + " " + method_str
+    if cls_name in info.classes.class_mi:
+        line = line + " " + info.classes.class_mi[cls_name]  # ONO-0487: the MRO after the class
+    elif cls_name in info.classes.class_parent:
+        line = line + " " + info.classes.class_parent[cls_name]
+    out.append(line)
+    mir_emit_class_refs(info, drops, fi, cls_name, ci, out)
+
+def mir_emit_default_object_text(cls_name: str, mname: str, out: list[str]) -> None:
+    """`<C object>`, the text of an object whose class has no __str__ / __repr__."""
+    out.append("func_begin " + cls_name + "." + mname + " self")
+    out.append("sconst <" + mod_bare_name(cls_name) + " object>")  # ONO-0438
+    out.append("return")
+    out.append("func_end " + cls_name + "." + mname)
+
+def mir_join(parts: list[str], sep: str) -> str:
+    """Join neighboring parts in rounds so each round copies the text once."""
+    if len(parts) == 0:
+        return ""
+    level: list[str] = []
+    i: int = 0
+    while i < len(parts):
+        if i + 1 < len(parts):
+            level.append(parts[i] + sep + parts[i + 1])
+        else:
+            level.append(parts[i])
+        i += 2
+    while len(level) > 1:
+        nxt: list[str] = []
+        j: int = 0
+        while j < len(level):
+            if j + 1 < len(level):
+                nxt.append(level[j] + sep + level[j + 1])
+            else:
+                nxt.append(level[j])
+            j += 2
+        level = nxt
+    return level[0]
+
+def mir_to_hex(v: int) -> str:
+    """Upper-case hex digits, no prefix (ONO-0504, M6) - the exact format
+    `win_cg_hex_value` (native/win_codegen.tg) parses back for `class_refs` / `mark_refs`
+    mask operands (MEMORY.md 5.1)."""
+    if v == 0:
+        return "0"
+    digits: str = "0123456789ABCDEF"
+    out: str = ""
+    n: int = v
+    while n > 0:
+        out = digits[n % 16] + out
+        n = n // 16
+    return out
