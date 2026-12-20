@@ -40,7 +40,13 @@ if (-not (Test-Path $Daomai)) { Write-Host "check_wasm: daomai not found: $Daoma
 if (-not (Test-Path $Node)) { Write-Host "check_wasm: node not found: $Node"; exit 99 }
 $runner = Join-Path $compilerDir "wasm\host\run_node.mjs"
 New-Item -ItemType Directory -Force $Out | Out-Null
-$paths = @("--path", $testsDir, "--path", $compilerDir, "--path", (Join-Path $testsDir "win_mod"), "--path", (Join-Path $compilerDir "rt"))
+. (Join-Path $testsDir "check_common.ps1")
+$paths = @("--path", (Quote-Arg $testsDir), "--path", (Quote-Arg (Join-Path $testsDir "win_mod")))
+foreach ($modulePath in (Get-ModulePaths (Get-RepoPaths $testsDir))) {
+    $paths += @("--path", (Quote-Arg $modulePath))
+}
+$paths += @("--path", (Quote-Arg (Join-Path $compilerDir "wasm/lib")))
+$paths += @("--path", (Quote-Arg (Join-Path $compilerDir "daomaiui")))
 
 # What a page cannot do: the compile error of the back end names the construct.
 $refusal = "unsupported on wasm32|which a WebAssembly module cannot load"
