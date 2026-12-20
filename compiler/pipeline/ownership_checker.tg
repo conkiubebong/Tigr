@@ -39,6 +39,7 @@ from pipeline import stdmod_pick
 from pipeline import N_STARRED
 from ownership_dataflow import own_diff_lines  # ONO-0461 follow-up: `--own-diff`, observe-only
 from ownership_model import *
+from ownership_tables import OwnCheckerScalars, OwnCheckerResults, OwnCheckerFlow
 from ownership_state_dataflow import own_state_is_borrow_slot, own_state_touch, own_state_set
 from ownership_state_dataflow import own_state_borrow_equal, own_state_borrow_live, own_state_merge
 from ownership_diagnostics import *
@@ -68,288 +69,32 @@ def own_flag(value: bool) -> int:
         return 1
     return 0
 
-class OwnershipChecker:
+class OwnershipChecker(OwnCheckerScalars):
     """Checks the ownership of one type-checked module and computes its drop points.
 
-    Set `file` (used in messages), call `check(ast, root, info)`; it returns the number of
-    diagnostics. The tables below are the result. Ownership is tracked for values of
+    Set `result.diagnostics.file`, then call `check(ast, root, info)`; it returns the
+    number of diagnostics. `result` owns published tables and `flow` owns working
+    tables. Ownership is tracked for values of
     list and class types; `str`, `dict`, `int`, `bool` and `None` are plain values here
     (as in the reference, where a dict handle is copyable and never dropped)."""
 
-    file: str
-    # Diagnostics, in the order they were found.
-    errors: list[str]
-    err_code: list[str]
-    err_file: list[str]  # ONO-0442: the file of each error
-    err_line: list[int]
-    # Drop points: function index (0 = module level), anchor node, DK_*, slot (-1 for
-    # DK_VALUE), variable name ("" for DK_VALUE), type id of the dropped value, and the
-    # source line used in `drop_text`.
-    drop_fn: list[int]
-    drop_node: list[int]
-    drop_kind: list[int]
-    drop_slot: list[int]
-    drop_name: list[str]
-    drop_type: list[int]
-    drop_line: list[int]
-    # Hoisted temporaries. hoist_tmp[node] is the temporary an expression node is bound
-    # to (-1 = evaluated in place). The records (rec_stmt[r], rec_node[r]) list, in
-    # evaluation order, the expressions to bind before statement rec_stmt[r]; the records
-    # of one statement are contiguous: hoist_first[stmt] .. + hoist_count[stmt].
-    hoist_tmp: list[int]
-    hoist_first: list[int]
-    hoist_count: list[int]
-    rec_stmt: list[int]
-    rec_node: list[int]
-    # Temporary N is the local `__own_tN` of function tmp_fn[N]; its type is tmp_type[N]
-    # and it holds the value of expression node tmp_node[N].
-    tmp_fn: list[int]
-    tmp_type: list[int]
-    tmp_node: list[int]
-    # consumed[v] = 1 when variable v (an index into TypeInfo.var_*) is a parameter of an
-    # `__init__` that the constructor moves into the new object: the caller's argument is
-    # moved, not borrowed.
-    consumed: list[int]
-    # glob_read[g] = 1 when some function reads module-level variable g.
-    glob_read: list[int]
-    # The scope being checked.
-    cur_fn: int
-    module: bool
-    quiet: bool
-    summary: bool
-    summary_changed: bool
-    uses_ffi_packing: bool
-    nvars: int
-    tmp_base: int
-    # One entry per slot of the scope: the variables of the function (parameters first),
-    # then its temporaries. slot_ty is the type id of an owned slot and 0 for a variable
-    # that is not tracked.
-    slot_ty: list[int]
-    slot_nm: list[str]
-    # One frame per enclosing loop: the slots whose value lives for one iteration.
-    loop_scoped: list[list[int]]
-    # --- ONO-0432: effect summaries and borrow bindings ---
-    # fx_fn[f]: the owner links a call of function f may cut, transitively (calls,
-    # destructors of the values it may drop). Computed once by `fx_compute`.
-    fx_fn: list[list[int]]
-    # The `__del__` functions dropping a value of type dels_type[k] may run: dels_list[k].
-    dels_type: list[int]
-    dels_list: list[list[int]]
-    # The state vector of a scope has 3 * nslots entries: the OWN_* of every slot, then its
-    # generation (a number that changes whenever the slot may hold another value), then
-    # the borrow it holds (an index into brw_*, or -1).
-    nslots: int
-    clock: int
-    # borrow_only[slot] = 1 for a borrow binding: a local whose every binding is an owned
-    # field or element read, or the variable of a loop over owned elements.
-    borrow_only: list[int]
-    has_borrows: bool
-    # Borrow records (immutable once made): the root slot (-1 for a module-level variable
-    # read in a function), the root's generation, the owner links read through.
-    brw_root: list[int]
-    brw_gen: list[int]
-    brw_steps: list[list[int]]
-    # DAOMAI-GRAPH-3: the function each borrow record was made in (self.cur_fn at the time
-    # `new_borrow` appended it) - not a new analysis, just recording context the checker
-    # already has in hand, so `daomai graph`'s BORROWS transcode (compiler/pipeline/
-    # graph_extract.tg's `extract_ownership`) can filter these records by function the same
-    # way drop_fn/tmp_fn already let it filter DEALLOCATES/ALLOCATES. Nothing in this file's
-    # own analysis reads it.
-    brw_fn: list[int]
-    # What evaluating the statement being checked may cut (scopes with borrow bindings).
-    eval_fx: list[int]
-    # One frame per enclosing loop: the slots that must be OWNED wherever an iteration ends.
-    loop_stable: list[list[int]]
-    # Set while `bound_slots` collects: a `return` counts as a move.
-    touch_returns: bool
-    # --- ONO-0442 ---
-    # The files of a program of several modules (ModuleLoader.sources): file k owns the AST
-    # nodes from src_starts[k] on; `file` is set to the file of the code being checked.
-    src_names: list[str]
-    src_starts: list[int]
-    default_file: str
-    # Located notes (`file:line: note: ...`) for the constructs the checker does not analyse
-    # ("not checked"), each text once; note_kinds counts them per construct.
-    notes: list[str]
-    note_what: list[str]
-    note_count: list[int]
-    # One frame per enclosing `try` body: the state at the entry of its handlers (the join of
-    # every state the body may raise from), and whether the frame is live.
-    try_acc: list[list[int]]
-    # Whether the function being checked uses `raise` / `try`: then every statement gets
-    # unwinding drops (DK_UNWIND, see check_block).
-    unwind_on: bool
-    # ONO-0442 follow-up (variant-16 CL_UNIQUE): whether ANY function in the whole
-    # program uses `raise` / `try`, computed once before the main per-function loop
-    # (`check`). `unwind_on` used to require the function BEING checked to itself
-    # contain a `raise` / `try` (`exc_first`); a function that only *calls* a raising
-    # function (never containing one itself - the shape `tests/probes/probe2.tg`/`probe3.tg` test)
-    # never got DK_UNWIND rows at all, so its CL_UNIQUE locals leaked on every call site
-    # that could raise. `unwind_on` now instead gates on this program-wide flag: once
-    # exceptions are used ANYWHERE, every function's statements get the same
-    # (already-correct, already-flow-sensitive) DK_UNWIND bookkeeping check_block always
-    # did for a function with its own `raise`/`try` - safe because it is the exact same
-    # per-statement live-set computation, just run more widely, not a new analysis.
-    any_raise_anywhere: bool
-    # Names the comprehension being checked binds (they shadow the function's variables).
-    comp_names: list[str]
-    # The value of the assignment being checked (a comprehension is accepted only there).
-    assign_value: int
-    # --- ONO-0457: the classifier (ADR-0023, OWNERSHIP.md section 12) ---
-    # Program-wide results. One row per slot of every analysed function, in slot order
-    # (bind_first[f] is the row of slot 0 of function f, -1 when f was not analysed):
-    # bind_type is the slot's owned type (0 = not tracked: no row in the counts),
-    # bind_reason the reason it is shared ("" = not shared by a finding of its own; it can
-    # still be shared through its type, see binding_class), bind_line the line reported.
-    bind_first: list[int]
-    bind_fn: list[int]
-    bind_name: list[str]
-    bind_type: list[int]
-    bind_line: list[int]
-    bind_file: list[str]
-    bind_reason: list[str]
-    # tmp_row[N]: the row of temporary `__own_tN`.
-    tmp_row: list[int]
-    # Unbound temporaries (expression nodes) a finding made shared.
-    sh_node: list[int]
-    sh_node_fn: list[int]
-    sh_node_line: list[int]
-    sh_node_reason: list[str]
-    # Types whose values are shared wherever they are held (fields, elements, dict values,
-    # bindings), with the finding that made them so; sh_cls[c] = 1 for a class.
-    sh_type: list[int]       # the type id of a list type, -1 - c for class c
-    sh_type_name: list[str]
-    sh_type_fn: list[int]
-    sh_type_file: list[str]
-    sh_type_line: list[int]
-    sh_type_reason: list[str]
-    sh_cls: list[int]
-    # Per function being checked: the statement being checked (-1 outside one), the slots
-    # a finding names (cl_mark_*), alias edges between slots (a value passed from one name
-    # to another, a borrow binding and the names it borrows from), and cl_place[slot] = 1
-    # when the slot's value was moved into a place (a list, a dict, a field, a constructor,
-    # a returned value).
-    cur_stmt: int
-    direct_node: int
-    cl_mark_slot: list[int]
-    cl_mark_line: list[int]
-    cl_mark_reason: list[str]
-    cl_edge_a: list[int]
-    cl_edge_b: list[int]
-    cl_place: list[int]
-    # The findings of the function being checked, resolved at its end (cl_resolve): the
-    # statement (-1: none), line, file, reason, the slot it is about (-1), flags (1: only
-    # about where a binding is dropped, 2: E0406, 4: every owned slot of the scope).
-    pf_stmt: list[int]
-    pf_line: list[int]
-    pf_file: list[str]
-    pf_reason: list[str]
-    pf_slot: list[int]
-    pf_flags: list[int]
-    # Types to share, with their closure, at the end of `check` (cl_finish).
-    pt_type: list[int]
-    pt_fn: list[int]
-    pt_file: list[str]
-    pt_line: list[int]
-    pt_reason: list[str]
-    # What the finding being reported concerns besides its statement (set just before
-    # err_at, cleared by it): a slot, a type, every owned slot of the scope; whether the
-    # finding is only about where a binding is dropped (no aliasing: no type is shared),
-    # or certainly about aliasing (the types are shared).
-    hint_slot: int
-    hint_type: int
-    hint_all: bool
-    hint_local: bool
-    hint_escape: bool
-    # --- ONO-0468: run-time support functions (rt/*.tg) ---
-    # rt_fn[f] = 1 when function f is in an rt file; rt_changed[f]: bit k set when f (or a
-    # function it calls) may change list or object parameter k (element store, `append`,
-    # `pop`, a field store, ...), from the analysis of its body (rt_mark).
-    rt_fn: list[int]
-    rt_changed: list[int]
-    rt_notes: int  # "not checked" notes located in rt files
+    result: OwnCheckerResults
+    flow: OwnCheckerFlow
 
     def __init__(self) -> None:
+        self.result = OwnCheckerResults()
+        self.flow = OwnCheckerFlow()
         self.assign_value = -1
-        self.rt_fn = []  # ONO-0468
-        self.rt_changed = []
         self.rt_notes = 0
-        # --- ONO-0457 ---
-        self.bind_first = []
-        self.bind_fn = []
-        self.bind_name = []
-        self.bind_type = []
-        self.bind_line = []
-        self.bind_file = []
-        self.bind_reason = []
-        self.tmp_row = []
-        self.sh_type_name = []
-        self.pf_stmt = []
-        self.pf_line = []
-        self.pf_file = []
-        self.pf_reason = []
-        self.pf_slot = []
-        self.pf_flags = []
-        self.pt_type = []
-        self.pt_fn = []
-        self.pt_file = []
-        self.pt_line = []
-        self.pt_reason = []
-        self.sh_node = []
-        self.sh_node_fn = []
-        self.sh_node_line = []
-        self.sh_node_reason = []
-        self.sh_type = []
-        self.sh_type_fn = []
-        self.sh_type_file = []
-        self.sh_type_line = []
-        self.sh_type_reason = []
-        self.sh_cls = []
         self.cur_stmt = -1
         self.direct_node = -1
-        self.cl_mark_slot = []
-        self.cl_mark_line = []
-        self.cl_mark_reason = []
-        self.cl_edge_a = []
-        self.cl_edge_b = []
-        self.cl_place = []
         self.hint_slot = -1
         self.hint_type = -1
         self.hint_all = False
         self.hint_local = False
         self.hint_escape = False
-        self.src_names = []
-        self.src_starts = []
-        self.default_file = "<input>"
-        self.notes = []
-        self.note_what = []
-        self.note_count = []
-        self.try_acc = []
         self.unwind_on = False
         self.any_raise_anywhere = False
-        self.comp_names = []
-        self.file = "<input>"
-        self.errors = []
-        self.err_code = []
-        self.err_file = []
-        self.err_line = []
-        self.drop_fn = []
-        self.drop_node = []
-        self.drop_kind = []
-        self.drop_slot = []
-        self.drop_name = []
-        self.drop_type = []
-        self.drop_line = []
-        self.hoist_tmp = []
-        self.hoist_first = []
-        self.hoist_count = []
-        self.rec_stmt = []
-        self.rec_node = []
-        self.tmp_fn = []
-        self.tmp_type = []
-        self.tmp_node = []
-        self.consumed = []
-        self.glob_read = []
         self.cur_fn = 0
         self.module = True
         self.quiet = False
@@ -358,44 +103,31 @@ class OwnershipChecker:
         self.uses_ffi_packing = False
         self.nvars = 0
         self.tmp_base = 0
-        self.slot_ty = []
-        self.slot_nm = []
-        self.loop_scoped = []
-        self.fx_fn = []
-        self.dels_type = []
-        self.dels_list = []
         self.nslots = 0
         self.clock = 0
-        self.borrow_only = []
         self.has_borrows = False
-        self.brw_root = []
-        self.brw_gen = []
-        self.brw_steps = []
-        self.brw_fn = []
-        self.eval_fx = []
-        self.loop_stable = []
         self.touch_returns = False
 
-    # ── Entry point ──────────────────────────────────────────────────────
+    # Entry point
 
     def check(self, ast: Ast, root: int, info: TypeInfo) -> int:
         """Checks the module at `root`, typed by `info`. Returns the number of
         diagnostics; on 0 the drop points and hoisted temporaries are complete."""
         count: int = len(ast.nodes)
-        while len(self.hoist_tmp) < count:
-            self.hoist_tmp.append(-1)
-            self.hoist_first.append(0)
-            self.hoist_count.append(0)
-        while len(self.consumed) < len(info.bindings.var_name):
-            self.consumed.append(0)
-        while len(self.glob_read) < info.functions.fn_var_count[0]:
-            self.glob_read.append(0)
+        while len(self.result.hoists.hoist_tmp) < count:
+            self.result.hoists.hoist_tmp.append(-1)
+            self.result.hoists.hoist_first.append(0)
+            self.result.hoists.hoist_count.append(0)
+        while len(self.flow.scope.consumed) < len(info.bindings.var_name):
+            self.flow.scope.consumed.append(0)
+        while len(self.flow.scope.glob_read) < info.functions.fn_var_count[0]:
+            self.flow.scope.glob_read.append(0)
         self.find_global_reads(ast, info)
         # ONO-0457: no function classified yet; no class shared yet.
-        while len(self.bind_first) < len(info.functions.fn_name):
-            self.bind_first.append(-1)
-        while len(self.sh_cls) < len(info.classes.cls_name):
-            self.sh_cls.append(0)
+        while len(self.result.bindings.bind_first) < len(info.functions.fn_name):
+            self.result.bindings.bind_first.append(-1)
+        while len(self.result.shared_types.sh_cls) < len(info.classes.cls_name):
+            self.result.shared_types.sh_cls.append(0)
         self.rt_mark(ast, info)  # ONO-0468: the summaries of the rt functions
         # ONO-0432: what every function may cut, before anything is hoisted.
         self.fx_compute(ast, info)
@@ -438,7 +170,7 @@ class OwnershipChecker:
         self.cl_list_binary_elements(ast, info)
         self.cl_bound_receivers(ast, info)
         self.cl_finish(info)  # ONO-0457
-        return len(self.errors)
+        return len(self.result.diagnostics.errors)
 
     def is_init(self, info: TypeInfo, fi: int) -> bool:
         ci: int = info.functions.fn_class[fi]
@@ -454,33 +186,33 @@ class OwnershipChecker:
         self.quiet = summary
         self.summary = summary
         node: int = info.functions.fn_node[fi]
-        self.file = self.file_of(node)  # ONO-0442
-        tmp_mark: int = len(self.tmp_type)
-        rec_mark: int = len(self.rec_node)
+        self.result.diagnostics.file = self.file_of(node)  # ONO-0442
+        tmp_mark: int = len(self.result.hoists.tmp_type)
+        rec_mark: int = len(self.result.hoists.rec_node)
         self.tmp_base = tmp_mark
         self.nvars = info.functions.fn_var_count[fi]
         self.hoist_block(ast, info, node)
         # The slots: the variables, then the temporaries made just now.
-        self.slot_ty = []
-        self.slot_nm = []
+        self.flow.scope.slot_ty = []
+        self.flow.scope.slot_nm = []
         start: int = info.functions.fn_var_start[fi]
         k: int = 0
         while k < self.nvars:
             vt: int = info.bindings.var_type[start + k]
             if self.owned(info, vt):
-                self.slot_ty.append(vt)
+                self.flow.scope.slot_ty.append(vt)
             else:
-                self.slot_ty.append(0)
-            self.slot_nm.append(info.bindings.var_name[start + k])
+                self.flow.scope.slot_ty.append(0)
+            self.flow.scope.slot_nm.append(info.bindings.var_name[start + k])
             k += 1
         t: int = tmp_mark
-        while t < len(self.tmp_type):
-            tt: int = self.tmp_type[t]
+        while t < len(self.result.hoists.tmp_type):
+            tt: int = self.result.hoists.tmp_type[t]
             if self.owned(info, tt):
-                self.slot_ty.append(tt)
+                self.flow.scope.slot_ty.append(tt)
             else:
-                self.slot_ty.append(0)
-            self.slot_nm.append("__own_t" + str(t))
+                self.flow.scope.slot_ty.append(0)
+            self.flow.scope.slot_nm.append("__own_t" + str(t))
             t += 1
         if fi == 0:
             self.untrack_runtime_globals(ast, info, node)  # ONO-0442
@@ -488,7 +220,7 @@ class OwnershipChecker:
         # Entry state: an owned parameter is borrowed from the caller, except a
         # constructor parameter that the constructor moves into the object.
         state: list[int] = []
-        total: int = len(self.slot_ty)
+        total: int = len(self.flow.scope.slot_ty)
         self.nslots = total
         if not summary:
             self.cl_begin()  # ONO-0457
@@ -496,10 +228,10 @@ class OwnershipChecker:
         k = 0
         while k < total:
             s: int = OWN_NOTINIT
-            if fi != 0 and k < info.functions.fn_param_count[fi] and self.slot_ty[k] != 0:
+            if fi != 0 and k < info.functions.fn_param_count[fi] and self.flow.scope.slot_ty[k] != 0:
                 s = OWN_BORROWED
                 if is_ctor and k > 0:
-                    if summary or self.consumed[start + k] == 1:
+                    if summary or self.flow.scope.consumed[start + k] == 1:
                         s = OWN_OWNED
             state.append(s)
             k += 1
@@ -515,12 +247,12 @@ class OwnershipChecker:
         self.find_borrow_slots(ast, info, fi, node)
         if fi == 0 and not summary:
             self.check_global_lists(ast, info, node)
-        self.loop_scoped = []
-        self.loop_stable = []
-        self.eval_fx = []
+        self.flow.loops.loop_scoped = []
+        self.flow.loops.loop_stable = []
+        self.flow.scope.eval_fx = []
         # --- ONO-0442 ---
-        self.try_acc = []
-        self.comp_names = []
+        self.flow.loops.try_acc = []
+        self.flow.scope.comp_names = []
         if not summary:
             self.check_exceptions(ast, info, fi, node)
         # The reference's unwind-cleanup wrap (`rewrite_block`): a function that uses `raise`
@@ -546,15 +278,15 @@ class OwnershipChecker:
             self.cl_resolve(ast, info, fi)  # ONO-0457
         if summary:
             # Forget the temporaries of this trial run.
-            while len(self.rec_node) > rec_mark:
-                rn: int = self.rec_node.pop()
-                rs: int = self.rec_stmt.pop()
-                self.hoist_tmp[rn] = -1
-                self.hoist_count[rs] = 0
-            while len(self.tmp_type) > tmp_mark:
-                self.tmp_type.pop()
-                self.tmp_fn.pop()
-                self.tmp_node.pop()
+            while len(self.result.hoists.rec_node) > rec_mark:
+                rn: int = self.result.hoists.rec_node.pop()
+                rs: int = self.result.hoists.rec_stmt.pop()
+                self.result.hoists.hoist_tmp[rn] = -1
+                self.result.hoists.hoist_count[rs] = 0
+            while len(self.result.hoists.tmp_type) > tmp_mark:
+                self.result.hoists.tmp_type.pop()
+                self.result.hoists.tmp_fn.pop()
+                self.result.hoists.tmp_node.pop()
 
     # ── Results for the lowerer and for tests ────────────────────────────
 
@@ -563,9 +295,9 @@ class OwnershipChecker:
         order they must be emitted."""
         out: list[int] = []
         i: int = 0
-        n: int = len(self.drop_node)
+        n: int = len(self.result.drops.drop_node)
         while i < n:
-            if self.drop_node[i] == node and self.drop_kind[i] == kind:
+            if self.result.drops.drop_node[i] == node and self.result.drops.drop_kind[i] == kind:
                 out.append(i)
             i += 1
         return out
@@ -573,7 +305,7 @@ class OwnershipChecker:
     def tmp_name(self, node: int) -> str:
         """Name of the temporary that expression `node` is bound to ("" when the
         expression is evaluated in place)."""
-        t: int = self.hoist_tmp[node]
+        t: int = self.result.hoists.hoist_tmp[node]
         if t < 0:
             return ""
         return "__own_t" + str(t)
@@ -581,9 +313,9 @@ class OwnershipChecker:
     def drop_text(self, info: TypeInfo, i: int) -> str:
         """Drop point `i` as `function:kind@line:variable` (for tests and dumps). The
         line of an `end` drop is the line of the last statement of the block it ends."""
-        text: str = info.functions.fn_name[self.drop_fn[i]] + ":" + own_kind_name(self.drop_kind[i]) + "@" + str(self.drop_line[i])
-        if self.drop_kind[i] != DK_VALUE:
-            text = text + ":" + self.drop_name[i]
+        text: str = info.functions.fn_name[self.result.drops.drop_fn[i]] + ":" + own_kind_name(self.result.drops.drop_kind[i]) + "@" + str(self.result.drops.drop_line[i])
+        if self.result.drops.drop_kind[i] != DK_VALUE:
+            text = text + ":" + self.result.drops.drop_name[i]
         return text
 
     def dump_text(self, ast: Ast, info: TypeInfo) -> str:
@@ -592,16 +324,16 @@ class OwnershipChecker:
         text: str = "# tigr drop points v2 (ONO-0457): drop / temp / note / bind / shared-temp / shared-type / classes lines\n"
         block: str = ""
         i: int = 0
-        n: int = len(self.drop_node)
+        n: int = len(self.result.drops.drop_node)
         while i < n:
-            anchor: int = self.drop_node[i]
-            var: str = self.drop_name[i]
+            anchor: int = self.result.drops.drop_node[i]
+            var: str = self.result.drops.drop_name[i]
             if var == "":
                 var = "-"
-            line: str = "drop " + self.file_of(anchor) + ":" + str(self.drop_line[i])
-            line = line + " fn=" + info.functions.fn_name[self.drop_fn[i]] + " kind=" + own_kind_name(self.drop_kind[i])
+            line: str = "drop " + self.file_of(anchor) + ":" + str(self.result.drops.drop_line[i])
+            line = line + " fn=" + info.functions.fn_name[self.result.drops.drop_fn[i]] + " kind=" + own_kind_name(self.result.drops.drop_kind[i])
             line = line + " anchor=" + str(anchor) + ":" + kind_name(ast.nodes[anchor].kind)
-            line = line + " var=" + var + " type=" + info.type_name(self.drop_type[i])
+            line = line + " var=" + var + " type=" + info.type_name(self.result.drops.drop_type[i])
             line = line + " class=" + own_class_name(self.drop_class(info, i))  # ONO-0457
             block = block + line + "\n"
             if i % 200 == 199:
@@ -611,11 +343,11 @@ class OwnershipChecker:
         text = text + block
         block = ""
         t: int = 0
-        while t < len(self.tmp_type):
-            tline: str = "temp __own_t" + str(t) + " fn=" + info.functions.fn_name[self.tmp_fn[t]]
-            tline = tline + " node=" + str(self.tmp_node[t]) + " type=" + info.type_name(self.tmp_type[t])
-            if t < len(self.tmp_row):  # ONO-0457
-                tline = tline + " class=" + own_class_name(self.row_class(info, self.tmp_row[t]))
+        while t < len(self.result.hoists.tmp_type):
+            tline: str = "temp __own_t" + str(t) + " fn=" + info.functions.fn_name[self.result.hoists.tmp_fn[t]]
+            tline = tline + " node=" + str(self.result.hoists.tmp_node[t]) + " type=" + info.type_name(self.result.hoists.tmp_type[t])
+            if t < len(self.result.bindings.tmp_row):  # ONO-0457
+                tline = tline + " class=" + own_class_name(self.row_class(info, self.result.bindings.tmp_row[t]))
             block = block + tline + "\n"
             if t % 200 == 199:
                 text = text + block
@@ -624,16 +356,16 @@ class OwnershipChecker:
         text = text + block
         block = ""
         k: int = 0
-        while k < len(self.notes):
-            block = block + "note " + self.notes[k] + "\n"
+        while k < len(self.result.notes.notes):
+            block = block + "note " + self.result.notes.notes[k] + "\n"
             if k % 200 == 199:
                 text = text + block
                 block = ""
             k += 1
         text = text + block
         k = 0
-        while k < len(self.note_what):
-            text = text + "notes " + self.note_what[k] + " " + str(self.note_count[k]) + "\n"
+        while k < len(self.result.notes.note_what):
+            text = text + "notes " + self.result.notes.note_what[k] + " " + str(self.result.notes.note_count[k]) + "\n"
             k += 1
         return text + self.class_dump_text(info)
 
@@ -645,17 +377,17 @@ class OwnershipChecker:
         unique: int = 0
         fns: list[int] = []
         row: int = 0
-        while row < len(self.bind_fn):
-            if self.bind_type[row] != 0:
-                fi: int = self.bind_fn[row]
+        while row < len(self.result.bindings.bind_fn):
+            if self.result.bindings.bind_type[row] != 0:
+                fi: int = self.result.bindings.bind_fn[row]
                 cls: int = self.row_class(info, row)
-                bl: str = "bind fn=" + info.functions.fn_name[fi] + " slot=" + str(row - self.bind_first[fi]) + " var=" + self.bind_name[row]
-                bl = bl + " type=" + info.type_name(self.bind_type[row]) + " class=" + own_class_name(cls)
+                bl: str = "bind fn=" + info.functions.fn_name[fi] + " slot=" + str(row - self.result.bindings.bind_first[fi]) + " var=" + self.result.bindings.bind_name[row]
+                bl = bl + " type=" + info.type_name(self.result.bindings.bind_type[row]) + " class=" + own_class_name(cls)
                 if cls == CL_SHARED:
                     shared += 1
                     if not (fi in fns):
                         fns.append(fi)
-                    bl = bl + " why=" + own_reason_code(self.bind_reason[row])
+                    bl = bl + " why=" + own_reason_code(self.result.bindings.bind_reason[row])
                 else:
                     unique += 1
                 block = block + bl + "\n"
@@ -665,19 +397,19 @@ class OwnershipChecker:
             row += 1
         text = text + block
         k: int = 0
-        while k < len(self.sh_node):
-            nd: int = self.sh_node[k]
-            text = text + "shared-temp " + self.file_of(nd) + ":" + str(self.sh_node_line[k]) + " fn=" + info.functions.fn_name[self.sh_node_fn[k]]
-            text = text + " node=" + str(nd) + " type=" + info.type_name(info.syntax.node_type[nd]) + " why=" + own_reason_code(self.sh_node_reason[k]) + "\n"
+        while k < len(self.result.shared_nodes.sh_node):
+            nd: int = self.result.shared_nodes.sh_node[k]
+            text = text + "shared-temp " + self.file_of(nd) + ":" + str(self.result.shared_nodes.sh_node_line[k]) + " fn=" + info.functions.fn_name[self.result.shared_nodes.sh_node_fn[k]]
+            text = text + " node=" + str(nd) + " type=" + info.type_name(info.syntax.node_type[nd]) + " why=" + own_reason_code(self.result.shared_nodes.sh_node_reason[k]) + "\n"
             shared += 1
-            if not (self.sh_node_fn[k] in fns):
-                fns.append(self.sh_node_fn[k])
+            if not (self.result.shared_nodes.sh_node_fn[k] in fns):
+                fns.append(self.result.shared_nodes.sh_node_fn[k])
             k += 1
         k = 0
-        while k < len(self.sh_type):
-            text = text + "shared-type " + self.sh_type_file[k] + ":" + str(self.sh_type_line[k]) + " type=" + self.sh_type_name[k] + " why=" + own_reason_code(self.sh_type_reason[k]) + "\n"
+        while k < len(self.result.shared_types.sh_type):
+            text = text + "shared-type " + self.result.shared_types.sh_type_file[k] + ":" + str(self.result.shared_types.sh_type_line[k]) + " type=" + self.result.shared_types.sh_type_name[k] + " why=" + own_reason_code(self.result.shared_types.sh_type_reason[k]) + "\n"
             k += 1
-        return text + "classes shared=" + str(shared) + " unique=" + str(unique) + " functions=" + str(len(fns)) + " types=" + str(len(self.sh_type)) + "\n"
+        return text + "classes shared=" + str(shared) + " unique=" + str(unique) + " functions=" + str(len(fns)) + " types=" + str(len(self.result.shared_types.sh_type)) + "\n"
 
     # ── Small helpers ────────────────────────────────────────────────────
 
@@ -685,14 +417,14 @@ class OwnershipChecker:
 
     def file_of(self, node: int) -> str:
         """The source file AST node `node` came from (`default_file` for a single file)."""
-        k: int = len(self.src_starts) - 1
+        k: int = len(self.result.diagnostics.src_starts) - 1
         while k >= 0:
-            if self.src_starts[k] <= node:
-                return self.src_names[k]
+            if self.result.diagnostics.src_starts[k] <= node:
+                return self.result.diagnostics.src_names[k]
             k -= 1
-        if self.default_file == "":
-            return self.file  # a caller that set only `file` (tests/own_runner.tg)
-        return self.default_file
+        if self.result.diagnostics.default_file == "":
+            return self.result.diagnostics.file  # a caller that set only `file` (tests/own_runner.tg)
+        return self.result.diagnostics.default_file
 
     def note_at(self, line: int, what: str, detail: str) -> None:
         """A construct the checker does not analyse: one located note (`what` names the
@@ -703,45 +435,45 @@ class OwnershipChecker:
         # ONO-0457: what the checker does not analyse is shared. (ONO-0468: the run-time
         # support functions are analysed too; there is no exception any more.)
         self.cl_finding(line, "note", "not checked: " + what + detail)
-        if own_runtime_file(self.file):
+        if own_runtime_file(self.result.diagnostics.file):
             self.rt_notes += 1  # ONO-0468
-        text: str = self.file + ":" + str(line) + ": note: ownership not checked: " + what + detail
+        text: str = self.result.diagnostics.file + ":" + str(line) + ": note: ownership not checked: " + what + detail
         k: int = 0
-        while k < len(self.note_what):
-            if self.note_what[k] == what:
-                self.note_count[k] = self.note_count[k] + 1
-                k = len(self.note_what) + 1
+        while k < len(self.result.notes.note_what):
+            if self.result.notes.note_what[k] == what:
+                self.result.notes.note_count[k] = self.result.notes.note_count[k] + 1
+                k = len(self.result.notes.note_what) + 1
             else:
                 k += 1
-        if k == len(self.note_what):
-            self.note_what.append(what)
-            self.note_count.append(1)
-        self.notes.append(text)
+        if k == len(self.result.notes.note_what):
+            self.result.notes.note_what.append(what)
+            self.result.notes.note_count.append(1)
+        self.result.notes.notes.append(text)
 
     def err_at(self, line: int, code: str, message: str) -> None:
         if self.quiet:
             self.cl_clear_hints()  # ONO-0457
             return
-        self.errors.append(self.file + ":" + str(line) + ": " + code + ": " + message)
-        self.err_file.append(self.file)  # ONO-0442
-        self.err_code.append(code)
-        self.err_line.append(line)
+        self.result.diagnostics.errors.append(self.result.diagnostics.file + ":" + str(line) + ": " + code + ": " + message)
+        self.result.diagnostics.err_file.append(self.result.diagnostics.file)  # ONO-0442
+        self.result.diagnostics.err_code.append(code)
+        self.result.diagnostics.err_line.append(line)
         self.cl_finding(line, code, code + ": " + message)  # ONO-0457: the finding is a reason to share
 
     def add_drop(self, kind: int, node: int, slot: int, line: int, value_type: int) -> None:
         if self.quiet:
             return
-        self.drop_fn.append(self.cur_fn)
-        self.drop_node.append(node)
-        self.drop_kind.append(kind)
-        self.drop_slot.append(slot)
-        self.drop_line.append(line)
+        self.result.drops.drop_fn.append(self.cur_fn)
+        self.result.drops.drop_node.append(node)
+        self.result.drops.drop_kind.append(kind)
+        self.result.drops.drop_slot.append(slot)
+        self.result.drops.drop_line.append(line)
         if slot >= 0:
-            self.drop_name.append(self.slot_nm[slot])
-            self.drop_type.append(self.slot_ty[slot])
+            self.result.drops.drop_name.append(self.flow.scope.slot_nm[slot])
+            self.result.drops.drop_type.append(self.flow.scope.slot_ty[slot])
         else:
-            self.drop_name.append("")
-            self.drop_type.append(value_type)
+            self.result.drops.drop_name.append("")
+            self.result.drops.drop_type.append(value_type)
 
     def owned(self, info: TypeInfo, t: int) -> bool:
         """True for a type with move semantics and a destructor: a list or a class."""
@@ -775,20 +507,20 @@ class OwnershipChecker:
         if vi < 0:
             return -1
         k: int = vi - info.functions.fn_var_start[self.cur_fn]
-        if self.slot_ty[k] == 0:
+        if self.flow.scope.slot_ty[k] == 0:
             return -1
         return k
 
     def load_slot(self, ast: Ast, info: TypeInfo, node: int) -> int:
         """Slot read by the EK_LOAD expression `node`, or -1 when it is not an owned slot
         of this scope."""
-        t: int = self.hoist_tmp[node]
+        t: int = self.result.hoists.hoist_tmp[node]
         if t >= 0:
             k: int = self.nvars + t - self.tmp_base
-            if self.slot_ty[k] == 0:
+            if self.flow.scope.slot_ty[k] == 0:
                 return -1
             return k
-        if len(self.comp_names) > 0 and ast.nodes[node].text in self.comp_names:
+        if len(self.flow.scope.comp_names) > 0 and ast.nodes[node].text in self.flow.scope.comp_names:
             return -1  # ONO-0442: a name a comprehension binds
         return self.name_slot(info, ast.nodes[node].text)
 
@@ -820,7 +552,7 @@ class OwnershipChecker:
 
     def classify(self, ast: Ast, info: TypeInfo, node: int) -> int:
         """The EK_* shape of expression `node`."""
-        if self.hoist_tmp[node] >= 0:
+        if self.result.hoists.hoist_tmp[node] >= 0:
             return EK_LOAD
         kind: int = ast.nodes[node].kind
         if kind == N_NAME:
@@ -929,7 +661,7 @@ class OwnershipChecker:
     def owning_display(self, ast: Ast, info: TypeInfo, node: int) -> bool:
         """True for a dict display that takes ownership of at least one value (a list or
         a class instance), directly or through a nested dict display."""
-        if self.hoist_tmp[node] >= 0:
+        if self.result.hoists.hoist_tmp[node] >= 0:
             return False
         if ast.nodes[node].kind != N_DICT:
             return False
@@ -1038,7 +770,7 @@ class OwnershipChecker:
                 if info.find_var(fi, name) < 0:
                     gi: int = info.find_var(0, name)
                     if gi >= 0:
-                        self.glob_read[gi - info.functions.fn_var_start[0]] = 1
+                        self.flow.scope.glob_read[gi - info.functions.fn_var_start[0]] = 1
             fi += 1
 
     def drop_observable(self, info: TypeInfo, t: int, seen: list[int], dicts: bool) -> bool:
@@ -1049,14 +781,14 @@ class OwnershipChecker:
         global at program exit, and no destructor may see a half-dropped list (E0390)."""
         g: int = 0
         while g < self.nvars:
-            gt: int = self.slot_ty[g]
+            gt: int = self.flow.scope.slot_ty[g]
             if gt != 0 and info.kind(gt) == TK_LIST:
                 seen: list[int] = []
                 if self.drop_observable(info, gt, seen, False):
-                    line: int = self.scan_stmts(ast, root, SCAN_NAME, self.slot_nm[g], "")
+                    line: int = self.scan_stmts(ast, root, SCAN_NAME, self.flow.scope.slot_nm[g], "")
                     self.hint_slot = g  # ONO-0457: where the list is dropped, not aliasing
                     self.hint_local = True
-                    self.err_at(line, "E0390", "the module-level list '" + self.slot_nm[g] + "' holds values that run a destructor when dropped; keep such a list inside a function (not supported yet)")
+                    self.err_at(line, "E0390", "the module-level list '" + self.flow.scope.slot_nm[g] + "' holds values that run a destructor when dropped; keep such a list inside a function (not supported yet)")
             g += 1
 
     # ── Pre-pass: bind owned temporaries to synthetic locals ─────────────
@@ -1116,11 +848,11 @@ class OwnershipChecker:
             if a >= 0:
                 self.hoist_in(ast, info, a, out, 0)
         if len(out) > 0:
-            self.hoist_first[stmt] = len(self.rec_node)
-            self.hoist_count[stmt] = len(out)
+            self.result.hoists.hoist_first[stmt] = len(self.result.hoists.rec_node)
+            self.result.hoists.hoist_count[stmt] = len(out)
             for node in out:
-                self.rec_stmt.append(stmt)
-                self.rec_node.append(node)
+                self.result.hoists.rec_stmt.append(stmt)
+                self.result.hoists.rec_node.append(node)
 
     def hoist_in(self, ast: Ast, info: TypeInfo, node: int, out: list[int], depth: int) -> None:
         """Searches the operands of `node` that are evaluated unconditionally."""
@@ -1266,10 +998,10 @@ class OwnershipChecker:
         out.append(node)
 
     def alloc_tmp(self, info: TypeInfo, node: int) -> None:
-        self.hoist_tmp[node] = len(self.tmp_type)
-        self.tmp_type.append(info.syntax.node_type[node])
-        self.tmp_fn.append(self.cur_fn)
-        self.tmp_node.append(node)
+        self.result.hoists.hoist_tmp[node] = len(self.result.hoists.tmp_type)
+        self.result.hoists.tmp_type.append(info.syntax.node_type[node])
+        self.result.hoists.tmp_fn.append(self.cur_fn)
+        self.result.hoists.tmp_node.append(node)
 
     def temp_producer(self, ast: Ast, info: TypeInfo, node: int) -> bool:
         """True for an expression that builds an owned value when evaluated in place: a
@@ -1301,7 +1033,7 @@ class OwnershipChecker:
         """True for an operand whose evaluation has no effect and whose value no code of
         the same statement can change: a literal, a local variable, a temporary, a
         display of such parts."""
-        if self.hoist_tmp[node] >= 0:
+        if self.result.hoists.hoist_tmp[node] >= 0:
             return True
         ek: int = self.classify(ast, info, node)
         if ek == EK_LEAF:
@@ -1329,7 +1061,7 @@ class OwnershipChecker:
         while depth < HOIST_MAX_DEPTH:
             if not self.node_owned(info, cur):
                 return False
-            if self.hoist_tmp[cur] >= 0:
+            if self.result.hoists.hoist_tmp[cur] >= 0:
                 return not self.module
             ek: int = self.classify(ast, info, cur)
             if ek == EK_LOAD:
@@ -1381,7 +1113,7 @@ class OwnershipChecker:
                 if sk != N_BREAK and sk != N_CONTINUE:
                     u: int = first_local
                     while u < self.nslots:
-                        if self.slot_ty[u] != 0 and not self.is_borrow_slot(u) and state[u] == OWN_OWNED:
+                        if self.flow.scope.slot_ty[u] != 0 and not self.is_borrow_slot(u) and state[u] == OWN_OWNED:
                             self.add_drop(DK_UNWIND, stmt, u, self.first_line(ast, stmt), 0)
                         u += 1
             if not self.check_stmt(ast, info, stmt, state):
@@ -1403,7 +1135,7 @@ class OwnershipChecker:
                     hnode: int = ast.kid1(stmt, h)
                     if ast.nodes[hnode].text != "":
                         slot: int = self.name_slot(info, ast.nodes[hnode].text)
-                        if slot >= 0 and slot < len(self.slot_ty):
+                        if slot >= 0 and slot < len(self.flow.scope.slot_ty):
                             # Exception handlers bind the actual exception object.  The
                             # old front-end model treated ``e`` as only a borrowed
                             # message string, which silently removed imported exception
@@ -1415,7 +1147,7 @@ class OwnershipChecker:
                             class_id: int = info.elem(nonnull_vt)
                             class_name: str = info.classes.cls_name[class_id]
                             if not (info.kind(nonnull_vt) == TK_CLASS and exc_builtin_index(class_name) < 0):
-                                self.slot_ty[slot] = 0
+                                self.flow.scope.slot_ty[slot] = 0
                     h += 1
             if kind != N_FUNCDEF and kind != N_CLASSDEF:
                 subs: list[int] = self.sub_blocks(ast, stmt)
@@ -1434,16 +1166,16 @@ class OwnershipChecker:
                 target: int = ast.nodes[stmt].a
                 if ast.nodes[target].kind == N_NAME:
                     slot: int = self.name_slot(info, ast.nodes[target].text)
-                    if slot >= 0 and slot < len(self.slot_ty):
-                        self.slot_ty[slot] = 0
+                    if slot >= 0 and slot < len(self.flow.scope.slot_ty):
+                        self.flow.scope.slot_ty[slot] = 0
             k += 1
 
     def check_stmt(self, ast: Ast, info: TypeInfo, stmt: int, state: list[int]) -> bool:
         if not own_scan_is_code(ast, stmt):
             return True
-        self.file = self.file_of(stmt)  # ONO-0442
+        self.result.diagnostics.file = self.file_of(stmt)  # ONO-0442
         # ONO-0442: inside a `try` body an exception may come before and after every statement.
-        in_try: bool = len(self.try_acc) > 0
+        in_try: bool = len(self.flow.loops.try_acc) > 0
         if in_try:
             self.try_join(state)
         # --- ONO-0457: the statement a finding belongs to, and the aliases it makes ---
@@ -1477,10 +1209,10 @@ class OwnershipChecker:
             evalfx = self.fx_of_stmt_exprs(ast, info, stmt)
         if not simple:
             self.end_borrows_hit_by(state, evalfx)
-        saved: list[int] = own_copy(self.eval_fx)
-        self.eval_fx = own_copy(evalfx)
+        saved: list[int] = own_copy(self.flow.scope.eval_fx)
+        self.flow.scope.eval_fx = own_copy(evalfx)
         flow: bool = self.check_stmt_kind(ast, info, stmt, state)
-        self.eval_fx = saved
+        self.flow.scope.eval_fx = saved
         self.end_borrows_hit_by(state, total)
         return flow
 
@@ -1598,14 +1330,14 @@ class OwnershipChecker:
             else:
                 self.rhs(ast, info, value, state)
         line: int = self.first_line(ast, stmt)
-        if len(self.try_acc) > 0:
+        if len(self.flow.loops.try_acc) > 0:
             self.try_join(state)
         return False
 
     def try_join(self, state: list[int]) -> None:
         """Join the current state into the innermost handler's entry state."""
-        self.clock = own_join_handler_entry(self.try_acc, state, self.nslots, self.borrow_only,
-                                            self.brw_root, self.brw_gen, self.brw_steps, self.clock)
+        self.clock = own_join_handler_entry(self.flow.loops.try_acc, state, self.nslots, self.flow.scope.borrow_only,
+                                            self.flow.borrows.brw_root, self.flow.borrows.brw_gen, self.flow.borrows.brw_steps, self.clock)
 
     def stmt_try(self, ast: Ast, info: TypeInfo, stmt: int, state: list[int]) -> bool:
         """`try` / `except` / `else` / `finally`. The body is checked from the entry state;
@@ -1621,10 +1353,10 @@ class OwnershipChecker:
         entry: list[int] = own_copy(state)
         line: int = ast.nodes[stmt].line
         frame: list[int] = own_copy(state)
-        self.try_acc.append(frame)
+        self.flow.loops.try_acc.append(frame)
         body: list[int] = own_copy(state)
         body_flow: bool = self.check_block(ast, info, stmt, body)
-        acc: list[int] = self.try_acc.pop()
+        acc: list[int] = self.flow.loops.try_acc.pop()
         # What no handler here catches goes on to an enclosing `try` of the function.
         self.try_join(acc)
         unwound: list[int] = []
@@ -1637,7 +1369,7 @@ class OwnershipChecker:
             # counts as moved (no drop there, as in the reference).
             if acc[s] == OWN_CONFLICT and not self.is_borrow_slot(s):
                 if entry[s] == OWN_OWNED or self.block_scopable(s):
-                    t: int = self.slot_ty[s]
+                    t: int = self.flow.scope.slot_ty[s]
                     if self.unwind_on and ast.nodes[stmt].c >= 0 and not own_runtime_file(self.file_of(stmt)) and own_m8_countable(self, info, t):
                         # Normal and exceptional entries into finally can have different live owners.
                         # Use a counted slot so cleanup observes the actual owner on either path.
@@ -1676,7 +1408,7 @@ class OwnershipChecker:
             eslot: int = -1
             if ast.nodes[handler].text != "":
                 eslot = self.name_slot(info, ast.nodes[handler].text)
-            if eslot >= 0 and self.slot_ty[eslot] != 0:
+            if eslot >= 0 and self.flow.scope.slot_ty[eslot] != 0:
                 self.bind_slot(eslot, True, handler, hline, hs)
             hflow: bool = self.check_block(ast, info, handler, hs)
             if hflow and eslot >= 0 and hs[eslot] == OWN_OWNED:
@@ -1747,8 +1479,8 @@ class OwnershipChecker:
             stmt: int = ast.kid2(owner, k)
             kind: int = ast.nodes[stmt].kind
             r: int = 0
-            while r < self.hoist_count[stmt]:
-                tslot: int = self.nvars + self.hoist_tmp[self.rec_node[self.hoist_first[stmt] + r]] - self.tmp_base
+            while r < self.result.hoists.hoist_count[stmt]:
+                tslot: int = self.nvars + self.result.hoists.hoist_tmp[self.result.hoists.rec_node[self.result.hoists.hoist_first[stmt] + r]] - self.tmp_base
                 if tslot >= 0 and tslot < len(counts):
                     counts[tslot] = counts[tslot] + 1
                     if looping:
@@ -1821,12 +1553,12 @@ class OwnershipChecker:
         s: int = 0
         while s < self.nslots:
             # The exception an `except ... as e` binds is dropped by the handler itself.
-            if self.slot_ty[s] != 0 and not self.is_borrow_slot(s) and not own_scan_except_binds(ast, node, self.slot_nm[s]):
+            if self.flow.scope.slot_ty[s] != 0 and not self.is_borrow_slot(s) and not own_scan_except_binds(ast, node, self.flow.scope.slot_nm[s]):
                 any_owned = True
             s += 1
         if not any_owned:
             return
-        self.file = self.file_of(first)
+        self.result.diagnostics.file = self.file_of(first)
         if fi == 0:
             self.hint_all = True  # ONO-0457: unwinding drops of every module-level value
             self.hint_local = True
@@ -1840,11 +1572,11 @@ class OwnershipChecker:
         self.exc_scan(ast, info, node, False, counts, inloop, deleted, hazard)
         s = 0
         while s < n:
-            if self.slot_ty[s] != 0 and not self.is_borrow_slot(s) and not own_scan_except_binds(ast, node, self.slot_nm[s]):
+            if self.flow.scope.slot_ty[s] != 0 and not self.is_borrow_slot(s) and not own_scan_except_binds(ast, node, self.flow.scope.slot_nm[s]):
                 if counts[s] > 1 or inloop[s] == 1 or deleted[s] == 1 or hazard[s] == 1:
                     self.hint_all = True  # ONO-0457: the function's unwinding drops
                     self.hint_local = True
-                    self.err_at(line, "E0390", "'raise'/'try' in a function that also uses an owned value (a list or a class instance) whose ownership is reassigned, 'del'eted, or bound in a loop ('" + self.slot_nm[s] + "') is not supported yet (only a value bound once and dropped at the function's normal exit gets unwinding drops; drop flags for the general case are planned for G2)")
+                    self.err_at(line, "E0390", "'raise'/'try' in a function that also uses an owned value (a list or a class instance) whose ownership is reassigned, 'del'eted, or bound in a loop ('" + self.flow.scope.slot_nm[s] + "') is not supported yet (only a value bound once and dropped at the function's normal exit gets unwinding drops; drop flags for the general case are planned for G2)")
                     return
             s += 1
 
@@ -1861,7 +1593,7 @@ class OwnershipChecker:
             if vi >= 0 and self.owned(info, info.bindings.var_type[vi]):
                 t: int = info.bindings.var_type[vi]
                 fnode: int = info.functions.fn_node[cf]
-                self.file = self.file_of(fnode)
+                self.result.diagnostics.file = self.file_of(fnode)
                 line: int = ast.nodes[fnode].line
                 uses: list[int] = []
                 if ast.nodes[fnode].kind == N_LAMBDA:
@@ -1927,23 +1659,23 @@ class OwnershipChecker:
     def bind_hoists(self, ast: Ast, info: TypeInfo, stmt: int, state: list[int]) -> None:
         """The temporaries bound before `stmt`: each is an assignment `__own_tN = value`
         (a statement of its own for the borrow tracking of ONO-0432)."""
-        count: int = self.hoist_count[stmt]
-        first: int = self.hoist_first[stmt]
+        count: int = self.result.hoists.hoist_count[stmt]
+        first: int = self.result.hoists.hoist_first[stmt]
         r: int = 0
         while r < count:
-            node: int = self.rec_node[first + r]
-            t: int = self.hoist_tmp[node]
-            self.hoist_tmp[node] = -1
-            saved: list[int] = own_copy(self.eval_fx)
+            node: int = self.result.hoists.rec_node[first + r]
+            t: int = self.result.hoists.hoist_tmp[node]
+            self.result.hoists.hoist_tmp[node] = -1
+            saved: list[int] = own_copy(self.flow.scope.eval_fx)
             effects: list[int] = []
             if self.has_borrows:
                 effects = self.fx_of_expr(ast, info, node, True)
-                self.eval_fx = own_copy(effects)
+                self.flow.scope.eval_fx = own_copy(effects)
             produced: bool = self.rhs(ast, info, node, state)
-            self.eval_fx = saved
-            self.hoist_tmp[node] = t
+            self.flow.scope.eval_fx = saved
+            self.result.hoists.hoist_tmp[node] = t
             slot: int = self.nvars + t - self.tmp_base
-            if self.slot_ty[slot] != 0:
+            if self.flow.scope.slot_ty[slot] != 0:
                 self.bind_slot(slot, produced, node, self.first_line(ast, stmt), state)
             if self.has_borrows:
                 self.end_borrows_hit_by(state, effects)
@@ -1960,7 +1692,7 @@ class OwnershipChecker:
             self.add_drop(DK_OLD, anchor, slot, line, 0)
         elif old == OWN_CONFLICT:
             self.hint_slot = slot  # ONO-0457
-            self.err_at(line, "E0405", "value '" + self.slot_nm[slot] + "' is owned on some execution paths but not others where it is overwritten; bind it unconditionally (run-time drop flags are not supported)")
+            self.err_at(line, "E0405", "value '" + self.flow.scope.slot_nm[slot] + "' is owned on some execution paths but not others where it is overwritten; bind it unconditionally (run-time drop flags are not supported)")
 
     def stmt_assign(self, ast: Ast, info: TypeInfo, stmt: int, target: int, value: int, state: list[int]) -> None:
         # --- ONO-0442: a comprehension is accepted as the value of an assignment only (as
@@ -2122,9 +1854,9 @@ class OwnershipChecker:
             start: int = info.functions.fn_var_start[self.cur_fn]
             p: int = 1
             while p < info.functions.fn_param_count[self.cur_fn]:
-                if self.slot_ty[p] != 0 and self.consumed[start + p] == 0:
+                if self.flow.scope.slot_ty[p] != 0 and self.flow.scope.consumed[start + p] == 0:
                     if state[p] == OWN_MOVED or state[p] == OWN_CONFLICT:
-                        self.consumed[start + p] = 1
+                        self.flow.scope.consumed[start + p] = 1
                         self.summary_changed = True
                 p += 1
         slot: int = self.nslots - 1
@@ -2134,7 +1866,7 @@ class OwnershipChecker:
                 self.add_drop(kind, anchor, slot, drop_line, 0)
             elif s == OWN_CONFLICT:
                 self.hint_slot = slot  # ONO-0457
-                self.err_at(diag_line, "E0405", "value '" + self.slot_nm[slot] + "' is owned on some execution paths but not others at this scope exit; a value must be owned on all paths or none (run-time drop flags are not supported)")
+                self.err_at(diag_line, "E0405", "value '" + self.flow.scope.slot_nm[slot] + "' is owned on some execution paths but not others at this scope exit; a value must be owned on all paths or none (run-time drop flags are not supported)")
             slot -= 1
 
     def module_exit(self, info: TypeInfo, root: int, line: int, state: list[int]) -> None:
@@ -2144,7 +1876,7 @@ class OwnershipChecker:
         while phase < 2:
             slot: int = self.nslots - 1
             while slot >= 0:
-                st: int = self.slot_ty[slot]
+                st: int = self.flow.scope.slot_ty[slot]
                 wanted: bool = False
                 if st != 0:
                     is_list: bool = info.kind(st) == TK_LIST
@@ -2155,7 +1887,7 @@ class OwnershipChecker:
                         self.add_drop(DK_END, root, slot, line, 0)
                     elif s == OWN_CONFLICT:
                         self.hint_slot = slot  # ONO-0457
-                        self.err_at(line, "E0405", "the value in '" + self.slot_nm[slot] + "' is owned on some execution paths but not others at program exit; a module-level class instance or list must be owned on all paths or none (run-time drop flags are not supported)")
+                        self.err_at(line, "E0405", "the value in '" + self.flow.scope.slot_nm[slot] + "' is owned on some execution paths but not others at program exit; a module-level class instance or list must be owned on all paths or none (run-time drop flags are not supported)")
                 slot -= 1
             phase += 1
 
@@ -2212,7 +1944,7 @@ class OwnershipChecker:
             scoped: bool = entry[slot] == OWN_NOTINIT or entry[slot] == OWN_MOVED
             if entry[slot] == OWN_OWNED and not self.is_borrow_slot(slot):
                 seen: list[int] = []
-                scoped = not self.drop_observable(info, self.slot_ty[slot], seen, True)
+                scoped = not self.drop_observable(info, self.flow.scope.slot_ty[slot], seen, True)
             if scoped and self.block_scopable(slot):
                 any_owned: bool = False
                 any_empty: bool = False
@@ -2279,7 +2011,7 @@ class OwnershipChecker:
             it_kind = self.classify(ast, info, it)
             it_type: int = info.syntax.node_type[it]
             if info.kind(it_type) == TK_LIST:
-                if it_kind == EK_LOAD and self.hoist_tmp[it] < 0:
+                if it_kind == EK_LOAD and self.result.hoists.hoist_tmp[it] < 0:
                     # The loop borrows its list: changing it in the body is E0402.
                     name: str = ast.nodes[it].text
                     hit: int = self.scan_stmts(ast, stmt, SCAN_LIST, name, "")
@@ -2344,14 +2076,14 @@ class OwnershipChecker:
         target: int = -1
         if is_for and not direct_change:
             target = self.for_list_borrow(ast, info, stmt, body_state)
-        self.loop_scoped.append(scoped)
-        self.loop_stable.append(stable)
+        self.flow.loops.loop_scoped.append(scoped)
+        self.flow.loops.loop_stable.append(stable)
         flow: bool = self.check_block(ast, info, stmt, body_state)
         if flow:
             self.end_iteration(stmt, DK_END, line, own_scan_tail_line(ast, stmt), body_state)
             self.check_loop_stable(line, body_state)
-        self.loop_scoped.pop()
-        self.loop_stable.pop()
+        self.flow.loops.loop_scoped.pop()
+        self.flow.loops.loop_stable.pop()
         if target >= 0:
             # The loop variable is dead after the loop.
             self.st_end_borrow(state, target)
@@ -2372,16 +2104,16 @@ class OwnershipChecker:
     def check_loop_stable(self, line: int, state: list[int]) -> None:
         """ONO-0432: the loop-stable slots of the innermost loop must be OWNED wherever an
         iteration ends (the invariant the loop head assumed)."""
-        top: int = len(self.loop_stable) - 1
+        top: int = len(self.flow.loops.loop_stable) - 1
         if top < 0:
             return
         j: int = 0
-        while j < len(self.loop_stable[top]):
-            slot: int = self.loop_stable[top][j]
+        while j < len(self.flow.loops.loop_stable[top]):
+            slot: int = self.flow.loops.loop_stable[top][j]
             j += 1
             if state[slot] != OWN_OWNED:
                 self.hint_slot = slot  # ONO-0457
-                self.err_at(line, "E0405", "value '" + self.slot_nm[slot] + "' is owned on some execution paths but not others at the end of this loop iteration; bind it unconditionally (run-time drop flags are not supported)")
+                self.err_at(line, "E0405", "value '" + self.flow.scope.slot_nm[slot] + "' is owned on some execution paths but not others at the end of this loop iteration; bind it unconditionally (run-time drop flags are not supported)")
 
     def for_list_borrow(self, ast: Ast, info: TypeInfo, stmt: int, head: list[int]) -> int:
         """ONO-0432 (the reference's `for_list_borrow`): `for x in xs:` over a list of owned
@@ -2417,35 +2149,35 @@ class OwnershipChecker:
         b: int = self.borrow_path(ast, info, it, head)
         if b < 0:
             return -1
-        root: int = self.brw_root[b]
+        root: int = self.flow.borrows.brw_root[b]
         if root >= 0 and not self.is_borrow_slot(root):
             rebound: list[int] = self.bound_slots(ast, info, stmt)
             if rebound[root] == 1:
-                self.err_at(line, "E0402", "the list iterated here is reached through '" + self.slot_nm[root] + "', which the loop body re-binds or moves")
+                self.err_at(line, "E0402", "the list iterated here is reached through '" + self.flow.scope.slot_nm[root] + "', which the loop body re-binds or moves")
                 return -1
         steps: list[int] = self.borrow_steps(b)
         steps.append(STEP_ELEMS * STEP_SCALE + lt)
-        self.st_bind_borrow(head, slot, self.new_borrow(root, self.brw_gen[b], steps))
+        self.st_bind_borrow(head, slot, self.new_borrow(root, self.flow.borrows.brw_gen[b], steps))
         return slot
 
     def is_plain_name(self, ast: Ast, node: int) -> bool:
-        return ast.nodes[node].kind == N_NAME and self.hoist_tmp[node] < 0
+        return ast.nodes[node].kind == N_NAME and self.result.hoists.hoist_tmp[node] < 0
 
     def end_iteration(self, anchor: int, kind: int, diag_line: int, drop_line: int, state: list[int]) -> None:
         """An iteration of the innermost loop ends here (the end of its body, a `break`
         or a `continue`): drop its iteration-scoped slots that are still owned."""
-        top: int = len(self.loop_scoped) - 1
+        top: int = len(self.flow.loops.loop_scoped) - 1
         if top < 0:
             return
-        j: int = len(self.loop_scoped[top]) - 1
+        j: int = len(self.flow.loops.loop_scoped[top]) - 1
         while j >= 0:
-            slot: int = self.loop_scoped[top][j]
+            slot: int = self.flow.loops.loop_scoped[top][j]
             s: int = state[slot]
             if s == OWN_OWNED:
                 self.add_drop(kind, anchor, slot, drop_line, 0)
             elif s == OWN_CONFLICT:
                 self.hint_slot = slot  # ONO-0457
-                self.err_at(diag_line, "E0405", "value '" + self.slot_nm[slot] + "' is owned on some execution paths but not others at the end of this loop iteration; bind it unconditionally (run-time drop flags are not supported)")
+                self.err_at(diag_line, "E0405", "value '" + self.flow.scope.slot_nm[slot] + "' is owned on some execution paths but not others at the end of this loop iteration; bind it unconditionally (run-time drop flags are not supported)")
             j -= 1
 
     def collect_touched(self, ast: Ast, info: TypeInfo, owner: int, touched: list[int]) -> None:
@@ -2463,18 +2195,18 @@ class OwnershipChecker:
 
     def touch_hoists(self, ast: Ast, info: TypeInfo, stmt: int, assigned: list[int], moved: list[int]) -> None:
         """The temporaries bound before `stmt` are assignments too."""
-        count: int = self.hoist_count[stmt]
-        first: int = self.hoist_first[stmt]
+        count: int = self.result.hoists.hoist_count[stmt]
+        first: int = self.result.hoists.hoist_first[stmt]
         r: int = 0
         while r < count:
-            node: int = self.rec_node[first + r]
-            t: int = self.hoist_tmp[node]
+            node: int = self.result.hoists.rec_node[first + r]
+            t: int = self.result.hoists.hoist_tmp[node]
             slot: int = self.nvars + t - self.tmp_base
-            if self.slot_ty[slot] != 0:
+            if self.flow.scope.slot_ty[slot] != 0:
                 assigned[slot] = 1
-            self.hoist_tmp[node] = -1
+            self.result.hoists.hoist_tmp[node] = -1
             self.touch_moves(ast, info, node, moved)
-            self.hoist_tmp[node] = t
+            self.result.hoists.hoist_tmp[node] = t
             r += 1
 
     def touch_stmt(self, ast: Ast, info: TypeInfo, stmt: int, assigned: list[int], moved: list[int]) -> None:
@@ -2565,7 +2297,7 @@ class OwnershipChecker:
             k: int = 0
             while k < ast.nodes[node].n1:
                 if init >= 0 and k + 1 < info.functions.fn_param_count[init]:
-                    if self.consumed[info.functions.fn_var_start[init] + 1 + k] == 1:
+                    if self.flow.scope.consumed[info.functions.fn_var_start[init] + 1 + k] == 1:
                         self.touch_mark(ast, info, ast.kid1(node, k), touched)
                 k += 1
         elif ek == EK_LIST_NEW:
@@ -2784,7 +2516,7 @@ class OwnershipChecker:
     def iter_builtin(self, ast: Ast, info: TypeInfo, node: int) -> bool:
         """True for an iterable the loop reads lazily, never as an owned list of its own:
         `range`, `enumerate`, `zip`, `reversed`, `d.keys()`, `d.values()`, `d.items()`."""
-        if ast.nodes[node].kind != N_CALL or self.hoist_tmp[node] >= 0:
+        if ast.nodes[node].kind != N_CALL or self.result.hoists.hoist_tmp[node] >= 0:
             return False
         func: int = ast.nodes[node].a
         if ast.nodes[func].kind == N_NAME:
@@ -2834,7 +2566,7 @@ class OwnershipChecker:
         element is moved into the new list once per iteration - a fresh value, not a name
         of the comprehension (E0403: it only borrows an element) nor a variable of the
         scope (E0400: it would be moved once per element)."""
-        saved: int = len(self.comp_names)
+        saved: int = len(self.flow.scope.comp_names)
         k: int = 0
         while k < ast.nodes[node].n1:
             clause: int = ast.kid1(node, k)
@@ -2842,23 +2574,23 @@ class OwnershipChecker:
                 self.check_iter(ast, info, ast.nodes[clause].a, state)
                 names: list[str] = comp_targets(ast.nodes[clause].text)
                 for nm in names:
-                    self.comp_names.append(nm)
+                    self.flow.scope.comp_names.append(nm)
             else:
                 self.check_value(ast, info, ast.nodes[clause].a, state)
             k += 1
         self.check_comp_elem(ast, info, ast.nodes[node].a, state)
         if ast.nodes[node].b >= 0:
             self.check_comp_elem(ast, info, ast.nodes[node].b, state)
-        while len(self.comp_names) > saved:
-            self.comp_names.pop()
+        while len(self.flow.scope.comp_names) > saved:
+            self.flow.scope.comp_names.pop()
 
     def check_comp_elem(self, ast: Ast, info: TypeInfo, elem: int, state: list[int]) -> None:
         if not self.node_owned(info, elem):
             self.check_value(ast, info, elem, state)
             return
         line: int = self.first_line(ast, elem)
-        if ast.nodes[elem].kind == N_NAME and self.hoist_tmp[elem] < 0:
-            if ast.nodes[elem].text in self.comp_names:
+        if ast.nodes[elem].kind == N_NAME and self.result.hoists.hoist_tmp[elem] < 0:
+            if ast.nodes[elem].text in self.flow.scope.comp_names:
                 self.err_at(line, "E0403", "cannot move '" + ast.nodes[elem].text + "': it only borrows a list element that its container still owns, so it cannot be stored, appended, returned or bound to another variable. Use it in place, or take the value out of the container first (`pop`)")
                 return
         scratch: list[int] = own_copy(state)
@@ -2887,7 +2619,7 @@ class OwnershipChecker:
             if init >= 0:
                 known = k + 1 < info.functions.fn_param_count[init]
             if known:
-                moved = self.consumed[info.functions.fn_var_start[init] + 1 + k] == 1
+                moved = self.flow.scope.consumed[info.functions.fn_var_start[init] + 1 + k] == 1
             if moved:
                 self.rhs(ast, info, arg, state)
             elif known and self.node_owned(info, arg) and ast.nodes[arg].kind == N_CALL and self.classify(ast, info, arg) == EK_NEW:
@@ -2932,14 +2664,14 @@ class OwnershipChecker:
         if slot >= 0 and self.is_borrow_slot(slot):
             # ONO-0432: a borrow binding never owns what it names.
             self.hint_slot = slot  # ONO-0457
-            self.err_at(line, "E0403", "cannot move '" + self.slot_nm[slot] + "': it only borrows a field or a list element that its container still owns, so it cannot be stored, appended, returned or bound to another variable. Use it in place, or take the value out of the container first (`pop`)")
+            self.err_at(line, "E0403", "cannot move '" + self.flow.scope.slot_nm[slot] + "': it only borrows a field or a list element that its container still owns, so it cannot be stored, appended, returned or bound to another variable. Use it in place, or take the value out of the container first (`pop`)")
             return
-        if self.hoist_tmp[node] < 0:
+        if self.result.hoists.hoist_tmp[node] < 0:
             name: str = ast.nodes[node].text
             if self.module and slot >= 0:
                 # A module-level list that a function reads cannot be moved: the function
                 # would keep reading it through the variable after its owner changed.
-                if info.kind(self.slot_ty[slot]) == TK_LIST and self.glob_read[slot] == 1:
+                if info.kind(self.flow.scope.slot_ty[slot]) == TK_LIST and self.flow.scope.glob_read[slot] == 1:
                     self.err_at(line, "E0403", "cannot move the module-level list '" + name + "' out: a function reads it, and would read it after the move")
                     return
             if slot < 0:
@@ -2949,23 +2681,23 @@ class OwnershipChecker:
                 return
         if slot < 0:
             return
-        if not self.quiet and node != self.direct_node and slot < len(self.cl_place):
-            self.cl_place[slot] = 1  # ONO-0457: moved into a list, a field, a return value ...
+        if not self.quiet and node != self.direct_node and slot < len(self.flow.aliases.cl_place):
+            self.flow.aliases.cl_place[slot] = 1  # ONO-0457: moved into a list, a field, a return value ...
         s: int = state[slot]
         if s == OWN_OWNED:
             self.st_set(state, slot, OWN_MOVED)
         elif s == OWN_BORROWED:
             self.hint_slot = slot  # ONO-0457
-            self.err_at(line, "E0403", "cannot move '" + self.slot_nm[slot] + "' out: it is borrowed (its owner is the caller), so moving it would let the reference outlive its owner")
+            self.err_at(line, "E0403", "cannot move '" + self.flow.scope.slot_nm[slot] + "' out: it is borrowed (its owner is the caller), so moving it would let the reference outlive its owner")
         elif s == OWN_MOVED or s == OWN_CONFLICT:
             self.use_after_move(info, slot, line)
 
     def use_after_move(self, info: TypeInfo, slot: int, line: int) -> None:
         hint: str = " (assigning, returning, appending or storing a value into a list, a dict or a field moves it)"
-        if info.kind(self.slot_ty[slot]) == TK_CLASS:
+        if info.kind(self.flow.scope.slot_ty[slot]) == TK_CLASS:
             hint = " (class instances are move-only; keep one binding, or construct a fresh instance)"
         self.hint_slot = slot  # ONO-0457
-        self.err_at(line, "E0400", "use of '" + self.slot_nm[slot] + "' after it was moved; a moved value cannot be used again" + hint)
+        self.err_at(line, "E0400", "use of '" + self.flow.scope.slot_nm[slot] + "' after it was moved; a moved value cannot be used again" + hint)
 
     def borrow_operand(self, ast: Ast, info: TypeInfo, operand: int, later: list[int], state: list[int]) -> None:
         """`operand` is used in place as a list or object base (a field read, `len`, an
@@ -3175,25 +2907,25 @@ class OwnershipChecker:
             self.st_set(state, slot, OWN_MOVED)
 
     def is_borrow_slot(self, slot: int) -> bool:
-        return own_state_is_borrow_slot(self.borrow_only, slot)
+        return own_state_is_borrow_slot(self.flow.scope.borrow_only, slot)
 
     def new_borrow(self, root: int, gen: int, steps: list[int]) -> int:
-        self.brw_root.append(root)
-        self.brw_gen.append(gen)
+        self.flow.borrows.brw_root.append(root)
+        self.flow.borrows.brw_gen.append(gen)
         copied: list[int] = own_copy(steps)
-        self.brw_steps.append(copied)
-        self.brw_fn.append(self.cur_fn)  # DAOMAI-GRAPH-3: see brw_fn's field comment.
-        return len(self.brw_root) - 1
+        self.flow.borrows.brw_steps.append(copied)
+        self.flow.borrows.brw_fn.append(self.cur_fn)  # DAOMAI-GRAPH-3: see brw_fn's field comment.
+        return len(self.flow.borrows.brw_root) - 1
 
     def borrow_equal(self, a: int, b: int) -> bool:
-        return own_state_borrow_equal(self.brw_root, self.brw_gen, self.brw_steps, a, b)
+        return own_state_borrow_equal(self.flow.borrows.brw_root, self.flow.borrows.brw_gen, self.flow.borrows.brw_steps, a, b)
 
     def borrow_steps(self, b: int) -> list[int]:
         """A copy of the owner links of borrow `b`."""
         out: list[int] = []
         k: int = 0
-        while k < len(self.brw_steps[b]):
-            out.append(self.brw_steps[b][k])
+        while k < len(self.flow.borrows.brw_steps[b]):
+            out.append(self.flow.borrows.brw_steps[b][k])
             k += 1
         return out
 
@@ -3201,24 +2933,24 @@ class OwnershipChecker:
         """A copy of the effect summary of function `fi`."""
         out: list[int] = []
         k: int = 0
-        while k < len(self.fx_fn[fi]):
-            out.append(self.fx_fn[fi][k])
+        while k < len(self.flow.effects.fx_fn[fi]):
+            out.append(self.flow.effects.fx_fn[fi][k])
             k += 1
         return out
 
     def borrow_live(self, state: list[int], slot: int) -> bool:
-        return own_state_borrow_live(state, self.nslots, self.brw_root, self.brw_gen, slot)
+        return own_state_borrow_live(state, self.nslots, self.flow.borrows.brw_root, self.flow.borrows.brw_gen, slot)
 
     def st_merge(self, dst: list[int], arms: list[list[int]], k: int) -> None:
         """Join one normal control-flow arm into the destination state."""
         incoming: list[int] = arms[k]
-        self.clock = own_state_merge(dst, incoming, self.nslots, self.borrow_only,
-                                     self.brw_root, self.brw_gen, self.brw_steps, self.clock, False)
+        self.clock = own_state_merge(dst, incoming, self.nslots, self.flow.scope.borrow_only,
+                                     self.flow.borrows.brw_root, self.flow.borrows.brw_gen, self.flow.borrows.brw_steps, self.clock, False)
 
     def join_fallthrough(self, state: list[int], arms: list[list[int]], live: list[int]) -> bool:
         """Update the current path state when at least one edge falls through."""
         clock: int = own_join_fallthrough(state, arms, live, self.nslots,
-                                         self.borrow_only, self.brw_root, self.brw_gen, self.brw_steps, self.clock)
+                                         self.flow.scope.borrow_only, self.flow.borrows.brw_root, self.flow.borrows.brw_gen, self.flow.borrows.brw_steps, self.clock)
         if clock < 0:
             return False
         self.clock = clock
@@ -3243,7 +2975,7 @@ class OwnershipChecker:
         owned locals whose every binding is an owned field read or an owned element read,
         or the variable of a `for` over owned elements. None at module level (a module
         variable can be read by any function at any later time)."""
-        self.borrow_only = own_zeros(self.nslots)
+        self.flow.scope.borrow_only = own_zeros(self.nslots)
         self.has_borrows = False
         if fi == 0:
             return
@@ -3251,8 +2983,8 @@ class OwnershipChecker:
         self.note_borrows(ast, info, node, kinds)
         k: int = 0
         while k < self.nvars:
-            if kinds[k] == 1 and self.slot_ty[k] != 0:
-                self.borrow_only[k] = 1
+            if kinds[k] == 1 and self.flow.scope.slot_ty[k] != 0:
+                self.flow.scope.borrow_only[k] = 1
                 self.has_borrows = True
             k += 1
 
@@ -3354,14 +3086,14 @@ class OwnershipChecker:
                             return -1
                         b: int = state[2 * n + slot]
                         q: int = 0
-                        while q < len(self.brw_steps[b]):
-                            steps.append(self.brw_steps[b][q])
+                        while q < len(self.flow.borrows.brw_steps[b]):
+                            steps.append(self.flow.borrows.brw_steps[b][q])
                             q += 1
-                        return self.new_borrow(self.brw_root[b], self.brw_gen[b], steps)
+                        return self.new_borrow(self.flow.borrows.brw_root[b], self.flow.borrows.brw_gen[b], steps)
                     if state[slot] == OWN_OWNED or state[slot] == OWN_BORROWED:
                         return self.new_borrow(slot, state[n + slot], steps)
                     return -1
-                if self.hoist_tmp[cur] < 0 and not self.module and owned_here:
+                if self.result.hoists.hoist_tmp[cur] < 0 and not self.module and owned_here:
                     # A module-level variable read inside a function: no function stores
                     # one, so it holds the same value for the whole call.
                     if info.find_var(0, ast.nodes[cur].text) >= 0:
@@ -3403,26 +3135,26 @@ class OwnershipChecker:
             return
         bottom: int = self.bottom_of_chain(ast, info, value)
         if self.classify(ast, info, bottom) != EK_LOAD:
-            self.err_at(line, "E0406", "'" + self.slot_nm[slot] + "' would borrow from a value that has no owner (a temporary); bind that value to a variable first")
+            self.err_at(line, "E0406", "'" + self.flow.scope.slot_nm[slot] + "' would borrow from a value that has no owner (a temporary); bind that value to a variable first")
         self.st_end_borrow(state, slot)
 
     def check_borrow_use(self, slot: int, line: int, state: list[int]) -> None:
         """The borrow binding `slot` is read: it must be live, and the statement reading it
         must not be able to cut it."""
-        name: str = self.slot_nm[slot]
+        name: str = self.flow.scope.slot_nm[slot]
         if not self.borrow_live(state, slot):
             self.err_at(line, "E0403", "'" + name + "' only borrows a field or a list element, and that borrow is not valid here: since it was taken, the variable it was read through was reassigned or moved, or code ran that may free or replace the borrowed value (a store into the field, a `pop`, an element store, or a call that may do one of these), or it is bound on only some paths. Read the field or element again after that code")
             return
         steps: list[int] = self.borrow_steps(state[2 * self.nslots + slot])
-        if fx_hits(self.eval_fx, steps):
-            self.err_at(line, "E0402", "'" + name + "' borrows a field or a list element, and this statement may " + self.cut_text(fx_first_hit(self.eval_fx, steps)) + " (directly or through a function it calls), which could free the borrowed value while it is in use; do that in a separate statement, after the last use of '" + name + "'")
+        if fx_hits(self.flow.scope.eval_fx, steps):
+            self.err_at(line, "E0402", "'" + name + "' borrows a field or a list element, and this statement may " + self.cut_text(fx_first_hit(self.flow.scope.eval_fx, steps)) + " (directly or through a function it calls), which could free the borrowed value while it is in use; do that in a separate statement, after the last use of '" + name + "'")
 
     def check_passed_borrows(self, ast: Ast, info: TypeInfo, callee: int, ops: list[int]) -> None:
         """A field or element borrowed in place and passed to function `callee` (-1: not
         known) must outlive the call: E0402 when the callee - or anything it can reach -
         may cut one of the links the argument was read through."""
         effects: list[int] = [FX_ALL]
-        if callee >= 0 and callee < len(self.fx_fn):
+        if callee >= 0 and callee < len(self.flow.effects.fx_fn):
             effects = self.fn_effects(callee)
         for arg in ops:
             if self.node_owned(info, arg):
@@ -3480,15 +3212,15 @@ class OwnershipChecker:
     def rt_mark(self, ast: Ast, info: TypeInfo) -> None:
         """rt_fn and rt_changed of every function (a fixed point over the calls)."""
         n: int = len(info.functions.fn_name)
-        self.rt_fn = []
-        self.rt_changed = []
+        self.result.runtime.rt_fn = []
+        self.result.runtime.rt_changed = []
         fi: int = 0
         while fi < n:
             flag: int = 0
             if fi > 0 and own_runtime_file(self.file_of(info.functions.fn_node[fi])):
                 flag = 1
-            self.rt_fn.append(flag)
-            self.rt_changed.append(0)
+            self.result.runtime.rt_fn.append(flag)
+            self.result.runtime.rt_changed.append(0)
             fi += 1
         rounds: int = 0
         going: bool = True
@@ -3496,10 +3228,10 @@ class OwnershipChecker:
             going = False
             fi = 1
             while fi < n:
-                if self.rt_fn[fi] == 1:
+                if self.result.runtime.rt_fn[fi] == 1:
                     bits: int = self.rt_changes(ast, info, fi)
-                    if bits != self.rt_changed[fi]:
-                        self.rt_changed[fi] = bits
+                    if bits != self.result.runtime.rt_changed[fi]:
+                        self.result.runtime.rt_changed[fi] = bits
                         going = True
                 fi += 1
             rounds += 1
@@ -3591,9 +3323,9 @@ class OwnershipChecker:
                 return 0
             offset = 1
         callee: int = self.callee_fn(ast, info, node)
-        if callee < 0 or callee >= len(self.rt_changed):
+        if callee < 0 or callee >= len(self.result.runtime.rt_changed):
             return 0
-        cbits: int = self.rt_changed[callee]
+        cbits: int = self.result.runtime.rt_changed[callee]
         if cbits == 0:
             return 0
         if offset == 1 and (cbits & 1) == 1:
@@ -3639,11 +3371,11 @@ class OwnershipChecker:
         """What a host call cuts: the arguments its rt function changes (a reordered or
         rewritten list cuts its order and, with owned elements, its elements)."""
         fi: int = self.hostcall_fn(ast, info, node)
-        if fi < 0 or fi >= len(self.rt_changed):
+        if fi < 0 or fi >= len(self.result.runtime.rt_changed):
             return
         k: int = 0
         while k < ast.nodes[node].n1:
-            if ((self.rt_changed[fi] >> k) & 1) == 1:
+            if ((self.result.runtime.rt_changed[fi] >> k) & 1) == 1:
                 arg: int = ast.kid1(node, k)
                 lt: int = info.syntax.node_type[arg]
                 if lt >= 0 and info.kind(lt) == TK_LIST:
@@ -3677,7 +3409,7 @@ class OwnershipChecker:
         into the object being built (the reference inlines `__init__`, which may only store
         fields)."""
         n: int = len(info.functions.fn_name)
-        self.fx_fn = []
+        self.flow.effects.fx_fn = []
         edges_all: list[list[int]] = []
         fi: int = 0
         while fi < n:
@@ -3692,7 +3424,7 @@ class OwnershipChecker:
                     # Every owned local is dropped somewhere.
                     self.fx_dropped(info, info.bindings.var_type[v], edges)
                     v += 1
-            self.fx_fn.append(keys)
+            self.flow.effects.fx_fn.append(keys)
             edges_all.append(edges)
             fi += 1
         changed: bool = True
@@ -3713,7 +3445,7 @@ class OwnershipChecker:
                                 grew = True
                 # Stored unconditionally: a conditional move of `cur` is E0405 under the
                 # older reference compilers.
-                self.fx_fn[fi] = cur
+                self.flow.effects.fx_fn[fi] = cur
                 if grew:
                     changed = True
                 fi += 1
@@ -3727,11 +3459,11 @@ class OwnershipChecker:
         if tk != TK_LIST and tk != TK_CLASS and tk != TK_DICT:
             return
         k: int = 0
-        while k < len(self.dels_type):
-            if self.dels_type[k] == t:
+        while k < len(self.flow.effects.dels_type):
+            if self.flow.effects.dels_type[k] == t:
                 q: int = 0
-                while q < len(self.dels_list[k]):
-                    fx_add(edges, self.dels_list[k][q])
+                while q < len(self.flow.effects.dels_list[k]):
+                    fx_add(edges, self.flow.effects.dels_list[k][q])
                     q += 1
                 return
             k += 1
@@ -3759,21 +3491,21 @@ class OwnershipChecker:
                     stack.append(info.value(ty))
         for d2 in dels:
             fx_add(edges, d2)
-        self.dels_type.append(t)
-        self.dels_list.append(dels)
+        self.flow.effects.dels_type.append(t)
+        self.flow.effects.dels_list.append(dels)
 
     def fx_walk_expr(self, ast: Ast, info: TypeInfo, node: int, keys: list[int], edges: list[int], skip: bool) -> None:
         """Records the effects of evaluating `node` and everything below it. With `skip`, an
         expression bound to a temporary is a load (its own statement came first)."""
         if node < 0:
             return
-        t: int = self.hoist_tmp[node]
+        t: int = self.result.hoists.hoist_tmp[node]
         if t >= 0:
             if skip:
                 return
-            self.hoist_tmp[node] = -1
+            self.result.hoists.hoist_tmp[node] = -1
             self.fx_walk_expr(ast, info, node, keys, edges, skip)
-            self.hoist_tmp[node] = t
+            self.result.hoists.hoist_tmp[node] = t
             return
         ek: int = self.classify(ast, info, node)
         if ek == EK_CALL:
@@ -3920,7 +3652,7 @@ class OwnershipChecker:
         """The direct effects `keys` plus the summaries of the functions in `edges`."""
         out: list[int] = own_copy(keys)
         for e in edges:
-            if e >= 0 and e < len(self.fx_fn):
+            if e >= 0 and e < len(self.flow.effects.fx_fn):
                 callee: list[int] = self.fn_effects(e)
                 for key in callee:
                     fx_add(out, key)
@@ -4003,18 +3735,18 @@ class OwnershipChecker:
 
     def cl_begin(self) -> None:
         """The real pass over a function starts: no findings, aliases or places yet."""
-        self.cl_mark_slot = []
-        self.cl_mark_line = []
-        self.cl_mark_reason = []
-        self.cl_edge_a = []
-        self.cl_edge_b = []
-        self.cl_place = own_zeros(self.nslots)
-        self.pf_stmt = []
-        self.pf_line = []
-        self.pf_file = []
-        self.pf_reason = []
-        self.pf_slot = []
-        self.pf_flags = []
+        self.flow.aliases.cl_mark_slot = []
+        self.flow.aliases.cl_mark_line = []
+        self.flow.aliases.cl_mark_reason = []
+        self.flow.aliases.cl_edge_a = []
+        self.flow.aliases.cl_edge_b = []
+        self.flow.aliases.cl_place = own_zeros(self.nslots)
+        self.flow.findings.pf_stmt = []
+        self.flow.findings.pf_line = []
+        self.flow.findings.pf_file = []
+        self.flow.findings.pf_reason = []
+        self.flow.findings.pf_slot = []
+        self.flow.findings.pf_flags = []
         self.cur_stmt = -1
         self.direct_node = -1
 
@@ -4039,23 +3771,23 @@ class OwnershipChecker:
             flags = flags + 2
         if self.hint_all or not subject:
             flags = flags + 4  # when in doubt: every owned value of the scope
-        self.pf_stmt.append(self.cur_stmt)
-        self.pf_line.append(line)
-        self.pf_file.append(self.file)
-        self.pf_reason.append(reason)
-        self.pf_slot.append(self.hint_slot)
-        self.pf_flags.append(flags)
+        self.flow.findings.pf_stmt.append(self.cur_stmt)
+        self.flow.findings.pf_line.append(line)
+        self.flow.findings.pf_file.append(self.result.diagnostics.file)
+        self.flow.findings.pf_reason.append(reason)
+        self.flow.findings.pf_slot.append(self.hint_slot)
+        self.flow.findings.pf_flags.append(flags)
         self.cl_clear_hints()
 
     def cl_pend_type(self, t: int, line: int, reason: str) -> None:
         """Type `t` becomes shared (applied with its closure at the end of `check`)."""
         if t <= 0:
             return
-        self.pt_type.append(t)
-        self.pt_fn.append(self.cur_fn)
-        self.pt_file.append(self.file)
-        self.pt_line.append(line)
-        self.pt_reason.append(reason)
+        self.flow.type_findings.pt_type.append(t)
+        self.flow.type_findings.pt_fn.append(self.cur_fn)
+        self.flow.type_findings.pt_file.append(self.result.diagnostics.file)
+        self.flow.type_findings.pt_line.append(line)
+        self.flow.type_findings.pt_reason.append(reason)
 
     def cl_list_binary_elements(self, ast: Ast, info: TypeInfo) -> None:
         """Built-in list copies share their element objects with the input lists."""
@@ -4070,7 +3802,7 @@ class OwnershipChecker:
                 element: int = info.elem(result)
                 where: str = self.file_of(node)
                 if self.owned(info, element) and not own_runtime_file(where):
-                    self.file = where
+                    self.result.diagnostics.file = where
                     self.cl_pend_type(element, self.first_line(ast, node), "list concatenation or repetition shares its elements")
 
     def cl_bound_receivers(self, ast: Ast, info: TypeInfo) -> None:
@@ -4092,14 +3824,14 @@ class OwnershipChecker:
             fi: int = info.find_method(ci, method)
             if fi < 0 or info.callables.fn_kind[fi] != FK_PLAIN or info.find_field(ci, method) >= 0:
                 continue
-            self.file = self.file_of(node)
-            if not own_runtime_file(self.file) and own_m8_countable(self, info, t):
+            self.result.diagnostics.file = self.file_of(node)
+            if not own_runtime_file(self.result.diagnostics.file) and own_m8_countable(self, info, t):
                 self.cl_pend_type(t, self.first_line(ast, node), "kept by a bound method")
 
     def cl_edge(self, a: int, b: int) -> None:
         if a >= 0 and b >= 0 and a != b:
-            self.cl_edge_a.append(a)
-            self.cl_edge_b.append(b)
+            self.flow.aliases.cl_edge_a.append(a)
+            self.flow.aliases.cl_edge_b.append(b)
 
     def cl_names_to(self, ast: Ast, info: TypeInfo, slot: int, node: int) -> None:
         """Alias edges between `slot` and every owned slot named in expression `node`."""
@@ -4120,7 +3852,7 @@ class OwnershipChecker:
             if ast.nodes[target].kind == N_NAME:
                 t = self.name_slot(info, ast.nodes[target].text)
             if t >= 0:
-                if ast.nodes[value].kind == N_NAME and self.hoist_tmp[value] < 0:
+                if ast.nodes[value].kind == N_NAME and self.result.hoists.hoist_tmp[value] < 0:
                     # `b = a`: one value, two names (the move is not into a place).
                     self.cl_edge(t, self.load_slot(ast, info, value))
                     self.direct_node = value
@@ -4154,11 +3886,11 @@ class OwnershipChecker:
             if fs0 >= 0 and not (fs0 in out):
                 out.append(fs0)
         r: int = 0
-        while r < self.hoist_count[stmt]:
-            tn: int = self.hoist_tmp[self.rec_node[self.hoist_first[stmt] + r]]
+        while r < self.result.hoists.hoist_count[stmt]:
+            tn: int = self.result.hoists.hoist_tmp[self.result.hoists.rec_node[self.result.hoists.hoist_first[stmt] + r]]
             if tn >= 0:
                 ts: int = self.nvars + tn - self.tmp_base
-                if ts >= 0 and ts < self.nslots and self.slot_ty[ts] != 0 and not (ts in out):
+                if ts >= 0 and ts < self.nslots and self.flow.scope.slot_ty[ts] != 0 and not (ts in out):
                     out.append(ts)
             r += 1
 
@@ -4182,27 +3914,27 @@ class OwnershipChecker:
             mark_file.append("")
             k += 1
         p: int = 0
-        while p < len(self.pf_stmt):
-            stmt: int = self.pf_stmt[p]
-            flags: int = self.pf_flags[p]
-            reason: str = self.pf_reason[p]
+        while p < len(self.flow.findings.pf_stmt):
+            stmt: int = self.flow.findings.pf_stmt[p]
+            flags: int = self.flow.findings.pf_flags[p]
+            reason: str = self.flow.findings.pf_reason[p]
             subjects: list[int] = []
             if flags >= 4:
                 k = 0
                 while k < n:
-                    if self.slot_ty[k] != 0:
+                    if self.flow.scope.slot_ty[k] != 0:
                         subjects.append(k)
                     k += 1
-            hs: int = self.pf_slot[p]
-            if hs >= 0 and hs < n and self.slot_ty[hs] != 0 and not (hs in subjects):
+            hs: int = self.flow.findings.pf_slot[p]
+            if hs >= 0 and hs < n and self.flow.scope.slot_ty[hs] != 0 and not (hs in subjects):
                 subjects.append(hs)
             if stmt >= 0:
                 self.cl_stmt_slots(ast, info, stmt, subjects)
             for s in subjects:
                 if mark_reason[s] == "":
                     mark_reason[s] = reason
-                    mark_line[s] = self.pf_line[p]
-                    mark_file[s] = self.pf_file[p]
+                    mark_line[s] = self.flow.findings.pf_line[p]
+                    mark_file[s] = self.flow.findings.pf_file[p]
             nodes: list[int] = []
             if stmt >= 0:
                 roots: list[int] = self.stmt_exprs(ast, stmt)
@@ -4211,19 +3943,19 @@ class OwnershipChecker:
             if flags % 4 >= 2:
                 # E0406: the owned temporaries of the statement that nobody binds.
                 for nd in nodes:
-                    if self.node_owned(info, nd) and self.hoist_tmp[nd] < 0 and self.fresh_owned(ast, info, nd) and not (nd in self.sh_node):
-                        self.sh_node.append(nd)
-                        self.sh_node_fn.append(fi)
-                        self.sh_node_line.append(self.first_line(ast, nd))
-                        self.sh_node_reason.append(reason)
+                    if self.node_owned(info, nd) and self.result.hoists.hoist_tmp[nd] < 0 and self.fresh_owned(ast, info, nd) and not (nd in self.result.shared_nodes.sh_node):
+                        self.result.shared_nodes.sh_node.append(nd)
+                        self.result.shared_nodes.sh_node_fn.append(fi)
+                        self.result.shared_nodes.sh_node_line.append(self.first_line(ast, nd))
+                        self.result.shared_nodes.sh_node_reason.append(reason)
             if flags % 2 == 0:
                 # About aliasing a place: every owned type the statement handles.
-                self.file = self.pf_file[p]
+                self.result.diagnostics.file = self.flow.findings.pf_file[p]
                 for s2 in subjects:
-                    self.cl_pend_type(self.slot_ty[s2], self.pf_line[p], reason)
+                    self.cl_pend_type(self.flow.scope.slot_ty[s2], self.flow.findings.pf_line[p], reason)
                 for nd2 in nodes:
                     if self.node_owned(info, nd2):
-                        self.cl_pend_type(info.syntax.node_type[nd2], self.pf_line[p], reason)
+                        self.cl_pend_type(info.syntax.node_type[nd2], self.flow.findings.pf_line[p], reason)
             p += 1
         # Aliases: a slot shares the reason of any slot it was bound from or to.
         parent: list[int] = []
@@ -4232,9 +3964,9 @@ class OwnershipChecker:
             parent.append(k)
             k += 1
         e: int = 0
-        while e < len(self.cl_edge_a):
-            ra: int = self.cl_find(parent, self.cl_edge_a[e])
-            rb: int = self.cl_find(parent, self.cl_edge_b[e])
+        while e < len(self.flow.aliases.cl_edge_a):
+            ra: int = self.cl_find(parent, self.flow.aliases.cl_edge_a[e])
+            rb: int = self.cl_find(parent, self.flow.aliases.cl_edge_b[e])
             if ra != rb:
                 parent[ra] = rb
             e += 1
@@ -4250,57 +3982,57 @@ class OwnershipChecker:
                 if root_mark[rk] < 0:
                     root_mark[rk] = k
             k += 1
-        self.bind_first[fi] = len(self.bind_fn)
+        self.result.bindings.bind_first[fi] = len(self.result.bindings.bind_fn)
         fn_file: str = self.file_of(info.functions.fn_node[fi])
         k = 0
         while k < n:
             why: str = mark_reason[k]
             line: int = mark_line[k]
             where: str = mark_file[k]
-            if why == "" and self.slot_ty[k] != 0:
+            if why == "" and self.flow.scope.slot_ty[k] != 0:
                 src: int = root_mark[self.cl_find(parent, k)]
                 if src >= 0:
-                    why = "shares its value with '" + self.slot_nm[src] + "': " + mark_reason[src]
+                    why = "shares its value with '" + self.flow.scope.slot_nm[src] + "': " + mark_reason[src]
                     line = mark_line[src]
                     where = mark_file[src]
-            if why != "" and k < len(self.cl_place) and self.cl_place[k] == 1:
-                self.file = where
-                self.cl_pend_type(self.slot_ty[k], line, "'" + self.slot_nm[k] + "' was moved into a list, a dict, a field or a returned value while shared: " + why)
+            if why != "" and k < len(self.flow.aliases.cl_place) and self.flow.aliases.cl_place[k] == 1:
+                self.result.diagnostics.file = where
+                self.cl_pend_type(self.flow.scope.slot_ty[k], line, "'" + self.flow.scope.slot_nm[k] + "' was moved into a list, a dict, a field or a returned value while shared: " + why)
             if where == "":
                 where = fn_file
                 line = -1
-            self.bind_fn.append(fi)
-            self.bind_name.append(self.slot_nm[k])
-            self.bind_type.append(self.slot_ty[k])
-            self.bind_line.append(line)
-            self.bind_file.append(where)
-            self.bind_reason.append(why)
+            self.result.bindings.bind_fn.append(fi)
+            self.result.bindings.bind_name.append(self.flow.scope.slot_nm[k])
+            self.result.bindings.bind_type.append(self.flow.scope.slot_ty[k])
+            self.result.bindings.bind_line.append(line)
+            self.result.bindings.bind_file.append(where)
+            self.result.bindings.bind_reason.append(why)
             k += 1
         # The row of each temporary of this function.
-        while len(self.tmp_row) < len(self.tmp_type):
-            self.tmp_row.append(self.bind_first[fi] + self.nvars + len(self.tmp_row) - self.tmp_base)
+        while len(self.result.bindings.tmp_row) < len(self.result.hoists.tmp_type):
+            self.result.bindings.tmp_row.append(self.result.bindings.bind_first[fi] + self.nvars + len(self.result.bindings.tmp_row) - self.tmp_base)
 
     def cl_finish(self, info: TypeInfo) -> None:
         """End of `check`: the pending shared types, closed over what is reachable."""
         q: int = 0
-        while q < len(self.pt_type):
-            work: list[int] = [self.pt_type[q]]
+        while q < len(self.flow.type_findings.pt_type):
+            work: list[int] = [self.flow.type_findings.pt_type[q]]
             first: bool = True
             while len(work) > 0:
                 t: int = work.pop()
-                why: str = self.pt_reason[q]
+                why: str = self.flow.type_findings.pt_reason[q]
                 if not first:
-                    why = "reachable from a value of type '" + mod_display(info.type_name(self.pt_type[q])) + "': " + why
+                    why = "reachable from a value of type '" + mod_display(info.type_name(self.flow.type_findings.pt_type[q])) + "': " + why
                 first = False
                 if t > 0:
                     tk: int = info.kind(t)
                     if tk == TK_LIST:
-                        if not (t in self.sh_type):
+                        if not (t in self.result.shared_types.sh_type):
                             self.cl_type_row(t, info.type_name(t), q, why)
                             work.append(info.elem(t))
                     elif tk == TK_CLASS:
                         ci: int = info.elem(t)
-                        if self.sh_cls[ci] == 0:
+                        if self.result.shared_types.sh_cls[ci] == 0:
                             self.cl_share_family(info, ci, q, why, work)
                     elif tk == TK_DICT:
                         work.append(info.value(t))
@@ -4310,12 +4042,12 @@ class OwnershipChecker:
             q += 1
 
     def cl_type_row(self, t: int, name: str, q: int, why: str) -> None:
-        self.sh_type.append(t)
-        self.sh_type_name.append(name)
-        self.sh_type_fn.append(self.pt_fn[q])
-        self.sh_type_file.append(self.pt_file[q])
-        self.sh_type_line.append(self.pt_line[q])
-        self.sh_type_reason.append(why)
+        self.result.shared_types.sh_type.append(t)
+        self.result.shared_types.sh_type_name.append(name)
+        self.result.shared_types.sh_type_fn.append(self.flow.type_findings.pt_fn[q])
+        self.result.shared_types.sh_type_file.append(self.flow.type_findings.pt_file[q])
+        self.result.shared_types.sh_type_line.append(self.flow.type_findings.pt_line[q])
+        self.result.shared_types.sh_type_reason.append(why)
 
     def cl_root_class(self, info: TypeInfo, ci: int) -> str:
         """The name of the topmost base class of class `ci`."""
@@ -4335,8 +4067,8 @@ class OwnershipChecker:
         top: str = self.cl_root_class(info, ci)
         c: int = 0
         while c < len(info.classes.cls_name):
-            if self.sh_cls[c] == 0 and self.cl_root_class(info, c) == top:
-                self.sh_cls[c] = 1
+            if self.result.shared_types.sh_cls[c] == 0 and self.cl_root_class(info, c) == top:
+                self.result.shared_types.sh_cls[c] = 1
                 text: str = why
                 if c != ci:
                     text = "same class family as '" + info.classes.cls_name[ci] + "': " + why
@@ -4420,22 +4152,22 @@ class OwnershipChecker:
             return CL_SHARED
         if info.kind(t) == TK_CLASS:
             ci: int = info.elem(t)
-            if ci >= 0 and ci < len(self.sh_cls) and self.sh_cls[ci] == 1:
+            if ci >= 0 and ci < len(self.result.shared_types.sh_cls) and self.result.shared_types.sh_cls[ci] == 1:
                 return CL_SHARED
             if self.cls_unaudited(info, ci):
                 return CL_SHARED  # ONO-0504 follow-up: unaudited large class, default safe
             return CL_UNIQUE
-        if t in self.sh_type:
+        if t in self.result.shared_types.sh_type:
             return CL_SHARED
         return CL_UNIQUE
 
     def row_class(self, info: TypeInfo, row: int) -> int:
-        t: int = self.bind_type[row]
+        t: int = self.result.bindings.bind_type[row]
         if t == 0:
             return CL_PLAIN
-        if self.bind_reason[row] != "":
+        if self.result.bindings.bind_reason[row] != "":
             return CL_SHARED
-        if self.rt_erased(self.bind_fn[row]):
+        if self.rt_erased(self.result.bindings.bind_fn[row]):
             return CL_UNIQUE  # ONO-0468
         return self.type_class(info, t)
 
@@ -4446,13 +4178,13 @@ class OwnershipChecker:
         program: a type in rt stands for every type (`list[int]` for every list), and a
         clean rt function only borrows what it is given and owns what it makes (OWNERSHIP.md
         section 13). With a finding anywhere in rt, the types count as everywhere."""
-        if fi <= 0 or fi >= len(self.rt_fn) or self.rt_fn[fi] == 0:
+        if fi <= 0 or fi >= len(self.result.runtime.rt_fn) or self.result.runtime.rt_fn[fi] == 0:
             return False
         if self.rt_notes > 0:
             return False
         e: int = 0
-        while e < len(self.err_file):
-            if own_runtime_file(self.err_file[e]):
+        while e < len(self.result.diagnostics.err_file):
+            if own_runtime_file(self.result.diagnostics.err_file[e]):
                 return False
             e += 1
         return True
@@ -4463,8 +4195,8 @@ class OwnershipChecker:
         if not own_runtime_file(self.file_of(node)):
             return False
         fi: int = 1
-        while fi < len(self.rt_fn):
-            if self.rt_fn[fi] == 1:
+        while fi < len(self.result.runtime.rt_fn):
+            if self.result.runtime.rt_fn[fi] == 1:
                 return self.rt_erased(fi)
             fi += 1
         return False
@@ -4475,17 +4207,17 @@ class OwnershipChecker:
         `drop_slot`: the variables of the function, parameters first, then its hoisted
         temporaries). CL_UNCHECKED for a slot of no analysed function (none since ONO-0468),
         CL_PLAIN for a slot that is not of a list or class type."""
-        if fi < 0 or fi >= len(self.bind_first) or self.bind_first[fi] < 0:
+        if fi < 0 or fi >= len(self.result.bindings.bind_first) or self.result.bindings.bind_first[fi] < 0:
             return CL_UNCHECKED
-        row: int = self.bind_first[fi] + slot
-        if slot < 0 or row >= len(self.bind_fn) or self.bind_fn[row] != fi:
+        row: int = self.result.bindings.bind_first[fi] + slot
+        if slot < 0 or row >= len(self.result.bindings.bind_fn) or self.result.bindings.bind_fn[row] != fi:
             return CL_UNCHECKED
         return self.row_class(info, row)
 
     def temp_class(self, info: TypeInfo, node: int) -> int:
         """Unique or shared: the value of expression `node` when it is not bound to a
         variable (a hoisted one is a binding: `binding_class` of its temporary)."""
-        if node in self.sh_node:
+        if node in self.result.shared_nodes.sh_node:
             return CL_SHARED
         if self.owned(info, info.syntax.node_type[node]) and self.rt_erased_node(node):
             return CL_UNIQUE  # ONO-0468
@@ -4493,28 +4225,28 @@ class OwnershipChecker:
 
     def drop_class(self, info: TypeInfo, i: int) -> int:
         """The class of the value drop point `i` drops."""
-        if self.drop_slot[i] >= 0:
-            return self.binding_class(info, self.drop_fn[i], self.drop_slot[i])
-        if self.owned(info, self.drop_type[i]) and self.rt_erased(self.drop_fn[i]):
+        if self.result.drops.drop_slot[i] >= 0:
+            return self.binding_class(info, self.result.drops.drop_fn[i], self.result.drops.drop_slot[i])
+        if self.owned(info, self.result.drops.drop_type[i]) and self.rt_erased(self.result.drops.drop_fn[i]):
             return CL_UNIQUE  # ONO-0468
-        return self.type_class(info, self.drop_type[i])
+        return self.type_class(info, self.result.drops.drop_type[i])
 
     # ── ONO-0457: `--explain-shared` ─────────────────────────────────────
 
     def cl_bind_where(self, ast: Ast, info: TypeInfo, row: int) -> int:
         """A node to report binding `row` at: its first assignment, the expression of a
         temporary, else the function."""
-        fi: int = self.bind_fn[row]
-        slot: int = row - self.bind_first[fi]
-        name: str = self.bind_name[row]
+        fi: int = self.result.bindings.bind_fn[row]
+        slot: int = row - self.result.bindings.bind_first[fi]
+        name: str = self.result.bindings.bind_name[row]
         if own_has_prefix(name, "__own_t"):
             tn: int = 0
             c: int = 7
             while c < len(name):
                 tn = tn * 10 + ord(name[c]) - 48
                 c += 1
-            if tn < len(self.tmp_node):
-                return self.tmp_node[tn]
+            if tn < len(self.result.hoists.tmp_node):
+                return self.result.hoists.tmp_node[tn]
         owner: int = info.functions.fn_node[fi]
         if slot >= info.functions.fn_param_count[fi] or fi == 0:
             found: int = own_scan_first_bind(ast, owner, name)
@@ -4530,42 +4262,42 @@ class OwnershipChecker:
         fns: list[int] = []
         unique: int = 0
         row: int = 0
-        while row < len(self.bind_fn):
+        while row < len(self.result.bindings.bind_fn):
             cls: int = self.row_class(info, row)
             if cls == CL_UNIQUE:
                 unique += 1
             elif cls == CL_SHARED:
-                fi: int = self.bind_fn[row]
-                file: str = self.bind_file[row]
-                line: int = self.bind_line[row]
-                why: str = self.bind_reason[row]
+                fi: int = self.result.bindings.bind_fn[row]
+                file: str = self.result.bindings.bind_file[row]
+                line: int = self.result.bindings.bind_line[row]
+                why: str = self.result.bindings.bind_reason[row]
                 if why == "" or line < 0:
                     at: int = self.cl_bind_where(ast, info, row)
                     file = self.file_of(at)
                     line = self.first_line(ast, at)
                 if why == "":
-                    why = "its type '" + mod_display(info.type_name(self.bind_type[row])) + "' is shared"
-                what: str = mod_display(self.bind_name[row]) + " (" + mod_display(info.type_name(self.bind_type[row])) + ") in " + mod_display(info.functions.fn_name[fi])
+                    why = "its type '" + mod_display(info.type_name(self.result.bindings.bind_type[row])) + "' is shared"
+                what: str = mod_display(self.result.bindings.bind_name[row]) + " (" + mod_display(info.type_name(self.result.bindings.bind_type[row])) + ") in " + mod_display(info.functions.fn_name[fi])
                 keys.append(own_sort_key(file, line, file + ":" + str(line) + ": shared: " + what + ": " + why))
                 if not (fi in fns):
                     fns.append(fi)
             row += 1
         k: int = 0
-        while k < len(self.sh_node):
-            nd: int = self.sh_node[k]
+        while k < len(self.result.shared_nodes.sh_node):
+            nd: int = self.result.shared_nodes.sh_node[k]
             nfile: str = self.file_of(nd)
-            nwhat: str = "temporary " + kind_name(ast.nodes[nd].kind) + " (" + mod_display(info.type_name(info.syntax.node_type[nd])) + ") in " + mod_display(info.functions.fn_name[self.sh_node_fn[k]])
-            keys.append(own_sort_key(nfile, self.sh_node_line[k], nfile + ":" + str(self.sh_node_line[k]) + ": shared: " + nwhat + ": " + self.sh_node_reason[k]))
-            if not (self.sh_node_fn[k] in fns):
-                fns.append(self.sh_node_fn[k])
+            nwhat: str = "temporary " + kind_name(ast.nodes[nd].kind) + " (" + mod_display(info.type_name(info.syntax.node_type[nd])) + ") in " + mod_display(info.functions.fn_name[self.result.shared_nodes.sh_node_fn[k]])
+            keys.append(own_sort_key(nfile, self.result.shared_nodes.sh_node_line[k], nfile + ":" + str(self.result.shared_nodes.sh_node_line[k]) + ": shared: " + nwhat + ": " + self.result.shared_nodes.sh_node_reason[k]))
+            if not (self.result.shared_nodes.sh_node_fn[k] in fns):
+                fns.append(self.result.shared_nodes.sh_node_fn[k])
             k += 1
         k = 0
-        while k < len(self.sh_type):
-            tfile: str = self.sh_type_file[k]
-            twhat: str = "values of type '" + mod_display(self.sh_type_name[k]) + "'"
-            keys.append(own_sort_key(tfile, self.sh_type_line[k], tfile + ":" + str(self.sh_type_line[k]) + ": shared: " + twhat + ": " + self.sh_type_reason[k]))
-            if not (self.sh_type_fn[k] in fns):
-                fns.append(self.sh_type_fn[k])
+        while k < len(self.result.shared_types.sh_type):
+            tfile: str = self.result.shared_types.sh_type_file[k]
+            twhat: str = "values of type '" + mod_display(self.result.shared_types.sh_type_name[k]) + "'"
+            keys.append(own_sort_key(tfile, self.result.shared_types.sh_type_line[k], tfile + ":" + str(self.result.shared_types.sh_type_line[k]) + ": shared: " + twhat + ": " + self.result.shared_types.sh_type_reason[k]))
+            if not (self.result.shared_types.sh_type_fn[k] in fns):
+                fns.append(self.result.shared_types.sh_type_fn[k])
             k += 1
         own_sort(keys)
         out: list[str] = []
@@ -4582,8 +4314,8 @@ class OwnershipChecker:
         files: list[str] = []
         fns: int = 0
         fi: int = 1
-        while fi < len(self.rt_fn):
-            if self.rt_fn[fi] == 1:
+        while fi < len(self.result.runtime.rt_fn):
+            if self.result.runtime.rt_fn[fi] == 1:
                 fns += 1
                 path: str = self.file_of(info.functions.fn_node[fi])
                 k: int = len(path) - 1
@@ -4596,15 +4328,15 @@ class OwnershipChecker:
         own_sort(files)
         findings: int = self.rt_notes
         e: int = 0
-        while e < len(self.err_file):
-            if own_runtime_file(self.err_file[e]):
+        while e < len(self.result.diagnostics.err_file):
+            if own_runtime_file(self.result.diagnostics.err_file[e]):
                 findings += 1
             e += 1
         manual: list[str] = []
         names: list[str] = own_manual_names()
         for name in names:
             mf: int = info.find_fn(name)
-            if mf > 0 and mf < len(self.rt_fn) and self.rt_fn[mf] == 1:
+            if mf > 0 and mf < len(self.result.runtime.rt_fn) and self.result.runtime.rt_fn[mf] == 1:
                 manual.append(name)
         return "rt: files=" + str(len(files)) + " functions=" + str(fns) + " findings=" + str(findings) + " manual=" + str(len(manual)) + " files:" + own_commas(files) + " manual:" + own_commas(manual)
     # --- end ONO-0468 ---

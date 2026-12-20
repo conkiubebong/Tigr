@@ -4,6 +4,15 @@
 is only the compatibility import/re-export shim. Historical commit notes below
 retain the filename used when those changes were recorded.
 
+**Current table owners:** `OwnershipChecker.result` holds diagnostics, drops,
+hoists, binding classifications, shared nodes/types, notes and runtime summaries.
+`OwnershipChecker.flow` holds scope, effect, borrow, loop and finding work tables.
+Their bounded owners are defined in `ownership_tables.tg`; scalar state remains
+on the checker. For example, `oc.result.drops.drop_node` and
+`oc.flow.borrows.brw_root` retain the row shapes described below. Callers borrow
+these tables until the checker is released. Analysis order, drop order and
+strict-mode decisions are unchanged.
+
 The self-hosted pipeline (`pipeline.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
 `MirLowerer`) allocates and never frees. This document describes the stage that makes
 freeing possible: `pipeline/ownership.tg`, a port of the Rust-hosted ownership checker
