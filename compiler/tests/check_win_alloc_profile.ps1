@@ -43,9 +43,10 @@ def parallel() -> None:
 
 def fill() -> None:
     cells: list[Cell] = []
-    for index in range(65537):
+    # Hold more objects than the 2^20 pointer slots.
+    for index in range(1048577):
         cells.append(Cell(index))
-    assert len(cells) == 65537
+    assert len(cells) == 1048577
     sys.exit(3)
 
 '@
