@@ -153,10 +153,26 @@ from win_runtime_model import WIN_TAG_STR, WIN_TAG_LIST, WIN_TAG_DICT, WIN_OBJ_H
 LINUX_MREMAP_MAYMOVE: int = 1
 LINUX_SYS_CLOSE: int = POSIX_CLOSE  # Also used by the Linux-only socket runtime.
 
-# A raw slot or temporary buffer at most 1 KiB uses its rounded 16-byte
-# size class. Larger buffers retain the Linux mapping grow/free path.
-LINUX_RAW_POOL_LIMIT: int = 1024
+# A raw slot or temporary buffer at most 64 KiB of user payload uses its
+# rounded 16-byte size class. `mem.alloc` adds its 16-byte header before this
+# routine, hence the internal cutoff is 64 KiB + 16. Larger buffers retain the
+# Linux mapping grow/free path. The previous 1 KiB cutoff made every 8 KiB
+# socket buffer a dedicated mmap, so a
+# long-lived connection fan-out consumed one VMA per buffer and hit Linux's
+# max_map_count long before RAM was exhausted.
+LINUX_RAW_POOL_LIMIT: int = 65552
 LINUX_RAW_POOL_HEAD_BYTES: int = (LINUX_RAW_POOL_LIMIT // 16) * 8
+# Refill the process-lifetime arena in large chunks.  mmap is lazy for
+# anonymous pages, while a larger extent keeps the number of VMAs bounded for
+# many simultaneously-live pooled buffers.  The size is intentionally a
+# power-of-two and is independent of the exact size class.
+LINUX_RAW_ARENA_BYTES: int = 67108864
+# Darwin keeps the pre-existing allocator geometry until it has an equivalent
+# VMA/RSS gate.  PosixX64 has labels only for macOS libSystem adapters; Linux
+# uses the empty-label direct-syscall path.
+MACOS_RAW_POOL_LIMIT: int = 1024
+MACOS_RAW_POOL_HEAD_BYTES: int = (MACOS_RAW_POOL_LIMIT // 16) * 8
+MACOS_RAW_ARENA_BYTES: int = 1048576
 # The private size word precedes the existing reference-count word.
 LINUX_MANAGED_HEADER: int = 8 + WIN_OBJ_HEADER
 # Decimal strings have immutable byte length and are always ASCII.
@@ -462,6 +478,11 @@ def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, 
     Managed blocks store their size before the existing count word. A fresh
     arena region is already zeroed, and a recycled slot must be cleared.
     """
+    pool_limit: int = LINUX_RAW_POOL_LIMIT
+    arena_bytes: int = LINUX_RAW_ARENA_BYTES
+    if len(ops.labels) != 0:
+        pool_limit = MACOS_RAW_POOL_LIMIT
+        arena_bytes = MACOS_RAW_ARENA_BYTES
     large: int = a.new_label()
     fallback: int = a.new_label()
     have_space: int = a.new_label()
@@ -491,7 +512,7 @@ def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, 
     else:
         a.alu_ri(X64_I_ADD, X64_RCX, header)
         a.jcc(X64_CC_B, oom)
-    a.alu_ri(X64_I_CMP, X64_RCX, LINUX_RAW_POOL_LIMIT)
+    a.alu_ri(X64_I_CMP, X64_RCX, pool_limit)
     a.jcc(X64_CC_A, large)
     a.lea(X64_R9, X64_RCX, 15)
     a.alu_ri(X64_I_AND, X64_R9, -16)
@@ -528,7 +549,7 @@ def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, 
     a.push(X64_RSI)
     a.push(X64_R9)
     a.mov_ri(X64_RDI, 0)
-    a.mov_ri(X64_RSI, 1048576)
+    a.mov_ri(X64_RSI, arena_bytes)
     a.mov_ri(X64_RDX, LINUX_PROT_READ + LINUX_PROT_WRITE)
     a.mov_ri(X64_R10, LINUX_MAP_PRIVATE + LINUX_MAP_ANONYMOUS)
     a.mov_ri(X64_R8, -1)
@@ -539,7 +560,7 @@ def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, 
     a.pop(X64_RDI)
     a.alu_ri(X64_I_CMP, X64_RAX, 0)
     a.jcc(X64_CC_L, fallback)
-    a.lea(X64_RDX, X64_RAX, 1048576)
+    a.lea(X64_RDX, X64_RAX, arena_bytes)
     a.store_rip(limit, X64_RDX)
     a.leax(X64_R8, X64_RAX, X64_R9, 0, 0)
     a.bind(have_space)
@@ -593,6 +614,9 @@ def linux_rt_emit_heap(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_hea
     done: int = a.new_label()
     lock_wait: int = a.new_label()
     lock_acquired: int = a.new_label()
+    pool_limit: int = LINUX_RAW_POOL_LIMIT
+    if len(e.posix.labels) != 0:
+        pool_limit = MACOS_RAW_POOL_LIMIT
     a.bind(e.l_free)
     a.alu_ri(X64_I_CMP, X64_RCX, 0)
     a.jcc(X64_CC_E, done)
@@ -610,7 +634,7 @@ def linux_rt_emit_heap(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_hea
     a.mov_rr(X64_RDX, X64_R9)
     a.alu_ri(X64_I_CMP, X64_RDX, 0)
     a.jcc(X64_CC_E, unmap)
-    a.alu_ri(X64_I_CMP, X64_RDX, LINUX_RAW_POOL_LIMIT)
+    a.alu_ri(X64_I_CMP, X64_RDX, pool_limit)
     a.jcc(X64_CC_A, unmap)
     a.alu_ri(X64_I_ADD, X64_RDX, 15)
     a.shift_ri(X64_S_SHR, X64_RDX, 4)
@@ -757,6 +781,9 @@ def linux_rt_grow(a: X64Asm, e: TargetEnv, shift: int) -> None:
     collection in rbx remains valid throughout. Slots contain words; aliases
     reload the backing pointer from the owner. The stride is 2**shift.
     """
+    pool_limit: int = LINUX_RAW_POOL_LIMIT
+    if len(e.posix.labels) != 0:
+        pool_limit = MACOS_RAW_POOL_LIMIT
     room: int = a.new_label()
     a.load(X64_RAX, X64_RBX, 8)
     a.op_rm(X64_CMP_RM, X64_RAX, X64_RBX, 16)
@@ -768,7 +795,7 @@ def linux_rt_grow(a: X64Asm, e: TargetEnv, shift: int) -> None:
     a.load(X64_RDI, X64_RBX, 24)
     a.load(X64_RSI, X64_RBX, 16)
     a.shift_ri(X64_S_SHL, X64_RSI, shift)
-    a.alu_ri(X64_I_CMP, X64_RSI, LINUX_RAW_POOL_LIMIT)
+    a.alu_ri(X64_I_CMP, X64_RSI, pool_limit)
     a.jcc(X64_CC_BE, copy)
     a.mov_rr(X64_RDX, X64_RSI)
     a.shift_ri(X64_S_SHL, X64_RDX, 1)
