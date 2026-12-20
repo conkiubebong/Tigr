@@ -65,6 +65,7 @@ wrapper.
 | `pipeline/mir_lowering.tg` | function-value adapters and class method dispatch | `pipeline/mir_lower_calls.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | float, fixed-width, and 128-bit scalar numeric MIR emission | `pipeline/mir_lower_expr.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | range step emission and loop control transfers | `pipeline/mir_lower_stmt.tg` | MIR lowerer, codegen, interpreter | moved |
+| `pipeline/pipeline_driver.tg` | hash-table runtime selection and dictionary MIR rewriting | `pipeline/mir_dict_lowering.tg` | front end and MIR pipeline | moved |
 | `pipeline/mir_lowering.tg` | static drop and exit-walk emission | `pipeline/mir_drop.tg` | MIR lowerer | moved |
 | `pipeline/pipeline.tg` | MIR reachability and class pruning | `pipeline/mir_reachability.tg` (`prune_unreachable`) | native, wasm | moved |
 | `pipeline/pipeline.tg`, `pipeline/mir_lowering.tg` | FFI declarations, argument conversion, call emission and packed-list cleanup | `pipeline/ffi_lowering.tg` | MIR, native | emission moved, expression evaluation stays in the lowerer |
@@ -102,6 +103,7 @@ wrapper.
 | `mir_model.tg` | `Mir`, `mir_text_line` | lowering, pipeline, compiler driver | byte literal and FFI module fixtures, Windows strict self-build | moved |
 | `mir_lower_expr.tg` | `mir_float_*`, `mir_fx_*`, `mir_wide_*` | `mir_lowering.tg` | strict Windows and Linux self-build, Windows numeric MIR/EXE parity, WSL float smoke | moved |
 | `mir_lower_stmt.tg` | `CollLoop`, `coll_range_call`, `mir_emit_range_loop`, `mir_emit_loop_close`, `mir_emit_loop_jump`, `mir_release_loop_iterators` | `mir_lowering.tg` | Windows and Linux strict self-build, native parity for range and collection loops, Windows trap parity | moved |
+| `mir_dict_lowering.tg` | `hd_uses_dicts`, `hd_rewrite`, `hd_guarded_read` | `pipeline_driver.tg` and facade exports | strict Windows/Linux self-build, guarded-read probe and dictionary native byte parity | moved |
 | `ffi_lowering.tg` | `ffi_lower_def`, `ffi_emit_callback_address`, `ffi_emit_direct_argument`, `ffi_emit_pack`, `ffi_emit_call`, `ffi_lower_unpack`, `ffi_emit_mem_float` | `mir_lowering.tg` | Windows and Linux strict self-build, FFI call and packed-buffer parity | moved |
 | `mir_drop.tg` | `mir_emit_destroy_names`, `mir_emit_exit_walk_function` | `mir_lowering.tg` | Windows strict self-build, ownership flags and memory-debug fixture | moved |
 | `compilation.tg`, `pipeline_driver.tg` | `Compilation`, `compile_front`, `compile_lower`, `compile_program` | pipeline facade, CLI, ownership | strict Windows/Linux self-build and 104 Windows negative front-end cases | moved |
