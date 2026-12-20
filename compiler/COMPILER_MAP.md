@@ -145,7 +145,7 @@ wrapper.
 
 | Source | Feature boundary | Public entry/symbols | Current importers | Verification | Status |
 | --- | --- | --- | --- | --- | --- |
-| `compiler/main.tg` | compiler CLI coordination | `tigrc_entry` | release bootstrap, canonical self-host gates | `check_version_provenance.ps1`, fixed-point gate | verified |
+| `compiler/main.tg`, `cli/daomai_driver.tg` | compiler entry, native argument normalization and source-first commands | `tigrc_entry` | release bootstrap, canonical self-host gates | `check_cli_entry.sh`, `check_version_provenance.ps1`, fixed-point gate | verified |
 | `compiler/pipeline/pipeline.tg` | front-end compilation pipeline | `compile_front`, `compile_program`, `compile_lower` | `main.tg`, ownership driver, native/SSA tests | ownership 197/197, Windows native 436/436 | verified |
 | `compiler/pipeline/pipeline_v2.tg` | compatibility facade only | re-export of `pipeline` | legacy external callers | compatibility import check | verified/facade |
 | `compiler/pipeline/ownership.tg` | public ownership facade | `own_compile`, `own_build_drops`, `own_build_counts` | DaoMai and native compilation | `check_ownership.ps1` | verified |
