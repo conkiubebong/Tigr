@@ -68,6 +68,7 @@ wrapper.
 | `pipeline/pipeline_driver.tg` | hash-table runtime selection and dictionary MIR rewriting | `pipeline/mir_dict_lowering.tg` | front end and MIR pipeline | moved |
 | `pipeline/pipeline_driver.tg` | AST inspection output and backend source diagnostic attribution | `pipeline/ast_dump.tg`, `pipeline/source_diagnostics.tg` | pipeline facade and native build driver | moved |
 | `pipeline/pipeline_driver.tg` | scalar-list field lifetime and scoped loop storage reuse | `pipeline/mir_list_storage.tg` | compiler driver and pipeline facade | moved |
+| `pipeline/pipeline_driver.tg` | source-text compilation and JSON result formatting | `pipeline/pipeline_source_ir.tg` | canonical pipeline entry and compatibility facade | moved |
 | `pipeline/mir_lowering.tg` | static drop and exit-walk emission | `pipeline/mir_drop.tg` | MIR lowerer | moved |
 | `pipeline/pipeline.tg` | MIR reachability and class pruning | `pipeline/mir_reachability.tg` (`prune_unreachable`) | native, wasm | moved |
 | `pipeline/pipeline.tg`, `pipeline/mir_lowering.tg` | FFI declarations, argument conversion, call emission and packed-list cleanup | `pipeline/ffi_lowering.tg` | MIR, native | emission moved, expression evaluation stays in the lowerer |
@@ -96,6 +97,7 @@ wrapper.
 | `format_spec.tg` | `FormatSpec`, `parse_format_spec`, `format_spec_problem` | `type_checker_core.tg`, MIR expression lowering | strict Windows and Linux self-build, f-string golden output and malformed format parity | moved |
 | `ast_dump.tg`, `source_diagnostics.tg` | `dump_ast`, `dump_stmts`, `compile_locate`, `locate_in` | pipeline facade and native build driver | exact AST/diagnostic output parity, native/WASM retirement fixture and Windows/Linux strict self-build | moved |
 | `mir_list_storage.tg` | `mir_close_scalar_list_fields`, `mir_closed_list_use`, `mir_empty_list_store`, `mir_reuse_loop_body`, `mir_reuse_scalar_loops` | `pipeline_driver.tg` and facade exports | strict Windows and Linux self-build, loop lifetime and field storage parity | moved |
+| `pipeline_source_ir.tg` | `CompileResult`, `Pipeline`, `escape_str`, `format_result` | `pipeline_driver.tg`, `pipeline.tg` and `pipeline_v2.tg` | exact JSON parity, compatibility import and strict Windows/Linux self-build | moved |
 | `type_model.tg` | `TypeInfo`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
@@ -183,6 +185,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/linux_codegen.tg` → `native/linux_ffi_calls.tg`: discover native FFI call metadata for the Linux x64 backend.
 - `native/linux_codegen.tg` → `native/linux_codegen_rodata.tg`: encode read-only strings and byte constants. Linux ELF parity and the three locked Android shared-library outputs matched.
 - `native/x64_sysv_abi.tg`: share the SysV x64 integer argument register order between Linux outgoing calls, callback thunks and ELF exports. Native Linux arity fixtures, an eight-argument ELF export and Android shared-library parity passed.
+- `native/x64_depth_guard.tg`: centralize x64 depth operations for inlining, SSA and native emission. Windows depth tests passed. Linux per-thread depth enforcement is pending.
 - `native/linux_ffi_call.tg` → `native/linux_ffi_call_frame.tg`: prepare and restore x64 foreign call frames. Linux ELF byte parity covers up to eight arguments, stack alignment, and preservation of older operands.
 - `native/win_runtime.tg` → `native/win_runtime_model.tg`: `TargetEnv`, `WinFloat`, `WinRtFix` and object layout; Windows strict self-build and Linux callback fixture passed.
 - `native/win_runtime.tg` → `native/win_runtime_abi.tg`, `win_runtime_files.tg` and `win_runtime_process.tg`: framed ABI helpers, file operations, argv and process exit; Windows argv and file fixture parity passed.
