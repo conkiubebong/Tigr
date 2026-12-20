@@ -21,8 +21,6 @@ or imported once the front end is importable as a module.
 
 from pipeline import Ast, TypeInfo
 from pipeline import T_NONE, TK_LIST, TK_DICT, TK_CLASS, TK_MODULE
-from pipeline import mir_managed_dict
-from pipeline import T_STR, T_BYTES  # MEM-M9
 from pipeline import N_INT, N_STR, N_BOOL, N_NONE, N_NAME, N_BINOP, N_BOOLOP, N_COMPARE, N_UNARYOP
 from pipeline import N_CALL, N_ATTR, N_SUBSCRIPT, N_SLICE, N_LIST, N_DICT
 from pipeline import N_IF, N_ELIF, N_ELSE, N_WHILE, N_FOR, N_RETURN, N_AUGASSIGN, N_ASSIGN, N_ANNASSIGN
@@ -49,6 +47,7 @@ from ownership_diagnostics import *
 from ownership_paths import *
 from ownership_ffi import own_is_ffi_packed
 from ownership_drops import own_drop_observable, own_is_hoisted_temp, own_is_captured, own_emit_unique_drop
+from ownership_drops import own_register_declared_counts, own_register_m9_counts
 from ownership_scan import own_scan_first_line, own_scan_sub_blocks, own_scan_block_head
 from ownership_scan import own_scan_expr_children, own_scan_stmt_exprs
 from ownership_scan import own_scan_assignment, own_scan_list_mutation, own_scan_expr_mutation
@@ -5095,70 +5094,9 @@ def own_build_counts(oc: OwnershipChecker, info: TypeInfo, drops: DropInfo) -> N
             if fi >= len(oc.rt_fn) or oc.rt_fn[fi] == 0:  # rt code counts by hand (5.3)
                 drops.add_counted(fi, oc.bind_name[row], is_param)
         row += 1
-    # Some plain text bindings never enter the move-only binding table at all:
-    # `owned()` intentionally returns false for strings, so a function whose
-    # only text local is assigned from a builtin can have no bind row.  M9's
-    # contract is broader than that table: every real str/bytes slot must get
-    # the counted binding protocol.  Walk the declared variable ranges as a
-    # final, duplicate-safe pass so returned and reassigned text is released
-    # even when it was not previously classified as owned.
-    fi: int = 0
-    while fi < len(info.fn_name):
-        if fi >= len(oc.rt_fn) or oc.rt_fn[fi] == 0:
-            slot: int = 0
-            while slot < info.fn_var_count[fi]:
-                vi: int = info.fn_var_start[fi] + slot
-                bt2: int = info.var_type[vi]
-                if (info.nonnull(bt2) == T_STR or bt2 == T_BYTES or mir_managed_dict(info, bt2) or info.is_func(info.nonnull(bt2))) and not own_is_hoisted_temp(info.var_name[vi]):
-                    if not drops.is_counted(fi, info.var_name[vi]):
-                        drops.add_counted(fi, info.var_name[vi], slot < info.fn_param_count[fi])
-                slot += 1
-        fi += 1
+    own_register_declared_counts(info, drops, oc.rt_fn)
+
 
 def own_build_counts_m9(oc: OwnershipChecker, info: TypeInfo, drops: DropInfo) -> None:
-    """MEM-M9 (compiler/MEMORY.md section 8, step M9): `str` and `bytes` counted by
-    the naive protocol (MEMORY.md 5.1/4/8: "every binding counts" - no CL_UNIQUE /
-    CL_SHARED distinction for these two always-counted kinds; M12 narrows this later,
-    driven by the measurement this step produces). Reuses own_build_counts's DropInfo
-    (`m8_types`, `m8_fn` / `add_counted`, `m8_rt`) so that every place in MirLowerer
-    that already asks "is this type counted" / "is this binding counted" for MEM-M8
-    (field and element stores, `REFS` lists, `class_refs`, captures, returns, loop
-    ownership) also handles `str`, `bytes`, and dictionaries managed by `m8_ptr`.
-    Requires own_build_counts to have run first (`drops.m8_on`
-    and `drops.m8_rt` already filled); a no-op otherwise, so a caller that never turns
-    M8 on cannot turn M9 on by accident."""
-    if not drops.m8_on:
-        return
-    if not drops.counted_type(T_STR):
-        drops.m8_types.append(T_STR)
-    if not drops.counted_type(T_BYTES):
-        drops.m8_types.append(T_BYTES)
-    for t in range(len(info.t_kind)):
-        if mir_managed_dict(info, t) or info.is_func(info.nonnull(t)) or (info.kind(t) == TK_NULLABLE and info.nonnull(t) == T_STR):
-            drops.m8_types.append(t)
-    row: int = 0
-    while row < len(oc.bind_fn):
-        # ONO-0504 (MEM-M9 bind-table root cause): `oc.bind_type[row]` is `slot_ty`,
-        # which `owned()` zeroes for every type that is not a list or a class (the M5/M6
-        # "has move semantics and a destructor" criterion) - so it is 0 for every `str`/
-        # `bytes` binding, never T_STR/T_BYTES, and this loop's registration of counted
-        # local names never actually ran for any `str`/`bytes` local (confirmed empirically:
-        # win_mem9_str.tg under --mem-stats showed alloc=110 free=4 live=106 before this
-        # fix - only the type-based M8 paths, via_list's REFS list and via_field's
-        # class_refs, ever released anything; two_names/rebind_in_loop/pass_and_concat's
-        # own local str bindings never did). The real, unfiltered declared type of a
-        # plain local/parameter slot (not a hoisted temporary, already excluded below by
-        # name) is `info.var_type` at its function's variable range, independent of
-        # `owned()` - that is what this naive "every str/bytes binding counts" protocol
-        # needs to look at, not the owned-type-only `bind_type`.
-        fi: int = oc.bind_fn[row]
-        slot: int = row - oc.bind_first[fi]
-        bt: int = 0
-        if slot >= 0 and slot < info.fn_var_count[fi]:
-            bt = info.var_type[info.fn_var_start[fi] + slot]
-        if (info.nonnull(bt) == T_STR or bt == T_BYTES or mir_managed_dict(info, bt) or info.is_func(info.nonnull(bt))) and not own_is_hoisted_temp(oc.bind_name[row]):
-            is_param: bool = fi > 0 and slot < info.fn_param_count[fi]
-            if fi >= len(oc.rt_fn) or oc.rt_fn[fi] == 0:  # rt code counts by hand (5.3)
-                if not drops.is_counted(fi, oc.bind_name[row]):
-                    drops.add_counted(fi, oc.bind_name[row], is_param)
-        row += 1
+    """Extend the counted metadata with always-counted types and bindings."""
+    own_register_m9_counts(info, drops, oc.rt_fn, oc.bind_fn, oc.bind_first, oc.bind_name)
