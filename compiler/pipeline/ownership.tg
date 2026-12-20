@@ -48,6 +48,7 @@ from ownership_state_dataflow import own_state_borrow_equal, own_state_borrow_li
 from ownership_diagnostics import *
 from ownership_paths import *
 from ownership_ffi import own_is_ffi_packed
+from ownership_drops import own_drop_observable, own_is_hoisted_temp, own_is_captured, own_emit_unique_drop
 from ownership_scan import own_scan_first_line, own_scan_sub_blocks, own_scan_block_head
 from ownership_scan import own_scan_expr_children, own_scan_stmt_exprs
 from ownership_scan import own_scan_assignment, own_scan_list_mutation, own_scan_expr_mutation
@@ -1135,31 +1136,7 @@ class OwnershipChecker:
             fi += 1
 
     def drop_observable(self, info: TypeInfo, t: int, seen: list[int], dicts: bool) -> bool:
-        """True when dropping a value of type `t` runs user code: a class with
-        `__del__`, directly or through its fields or list elements (and, with `dicts`,
-        dict values: the reference's `Pass::drop_observable` looks into them, its
-        module-level list rule does not)."""
-        if t < 0:
-            return False
-        k: int = info.kind(t)
-        if k == TK_LIST:
-            return self.drop_observable(info, info.elem(t), seen, dicts)
-        if k == TK_DICT and dicts:
-            return self.drop_observable(info, info.value(t), seen, dicts)
-        if k == TK_CLASS:
-            ci: int = info.elem(t)
-            if ci in seen:
-                return False
-            seen.append(ci)
-            if info.find_fn(info.cls_name[ci] + ".__del__") >= 0:
-                return True
-            f: int = info.cls_field_start[ci]
-            end: int = f + info.cls_field_count[ci]
-            while f < end:
-                if self.drop_observable(info, info.fld_type[f], seen, dicts):
-                    return True
-                f += 1
-        return False
+        return own_drop_observable(info, t, seen, dicts)
 
     def check_global_lists(self, ast: Ast, info: TypeInfo, root: int) -> None:
         """A module-level list must be silent to drop: it is dropped after every other
@@ -4939,109 +4916,13 @@ def own_compile(path: str, paths: list[str], opts: OwnOptions) -> Compilation:
             opts.diff_lines = own_diff_lines(comp.mir.instrs)
     return comp
 
-def own_is_hoisted_temp(name: str) -> bool:
-    """True for a hoisted temporary's name (`OwnershipChecker.tmp_name`: "__own_t" + a
-    number). ONO-0504 (M5) skips these: lowering a hoisted expression to its own local
-    (OWNERSHIP.md's checklist A3/A4) is not wired into MirLowerer yet, so no local of
-    that name exists for `load` to read - only a real, lowerer-visible variable's drop
-    point is safe to act on this increment."""
-    prefix: str = "__own_t"
-    if len(name) <= len(prefix):
-        return False
-    return name[0:len(prefix)] == prefix
-
-def own_is_captured(info: TypeInfo, fn: int, name: str) -> bool:
-    """True when some closure captures the variable bound as (`fn`, `name`).
-    ONO-0504 (M5) safety net on top of `OwnershipChecker.check_captures`'
-    E0390/share-the-type handling: `check_captures` is meant to make a captured owned
-    value CL_SHARED (so own_build_drops already skips it), but a program exists where
-    that did not happen (win_test_closure_escape.tg: `count` stayed CL_UNIQUE even
-    though the nested `step` closure captures it, and the native build crashed - heap
-    corruption - once M5 actually destroyed `count` while `step`'s copy of it was still
-    live). Rather than chase that classifier gap now (closures are M8/M10, not M5),
-    `own_build_drops` also checks the raw capture list (`info.cap_fn`/`cap_name`, the
-    same data `check_captures` itself reads) directly and refuses to destroy anything a
-    closure captures, regardless of what class the checker settled on. A missed capture
-    then leaks safely (MEMORY.md section 4); a missed non-capture would double-free, so
-    this errs toward leaking."""
-    i: int = 0
-    n: int = len(info.cap_fn)
-    while i < n:
-        if info.cap_name[i] == name:
-            cf: int = info.cap_fn[i]
-            parent: int = info.fn_parent[cf]
-            if parent >= 0:
-                vi: int = info.resolve_name(parent, name)
-                if vi >= 0 and info.var_fn[vi] == fn:
-                    return True
-        i += 1
-    return False
-
 def own_build_drops(oc: OwnershipChecker, info: TypeInfo, drops: DropInfo, uses_ffi_packing: bool) -> None:
-    """ONO-0504 (M5 and M6, compiler/MEMORY.md section 8): fills `drops` from `oc`'s
-    drop table with the unique list/object entries the lowerer frees with `destroy` -
-    MirLowerer.lower's own scoped rows (DK_OLD/DK_RET/DK_END/DK_DEL/DK_VALUE).
-
-    M5 landed this for non-observable types only. M6 (MEMORY.md section 4) asks for
-    observable types (a class with `__del__`, directly or through a field/element) to
-    use the *Python points* of MEMORY.md 3.1 instead of these scoped rows - storing
-    `None` into the local at function entry and destroying explicitly before a
-    re-binding and at every exit, in order of first binding - because a loop body or an
-    `if` arm is its own nested scope for the Rust-hosted reference checker that computed
-    these rows (OWNERSHIP.md), but not for Python (MEMORY.md 1.3: Python only re-drops
-    at the next rebinding or the function's own end, never at a loop iteration's end or
-    an arm's end on its own). SPEC-QUESTION(ONO-0504): the full rewrite to the explicit
-    Python-point scheme is deferred; this still uses the scoped rows for observable
-    types too, now that `finalize` (win_gc.tg) actually calls `__del__` there. The two
-    agree for every row the checker emits at an unconditional, straight-line reassignment
-    (the rebinding already drops the old value there: DK_OLD) - the case this step's
-    gate checks (`mem_del_*`, `native_loop_globals__004`, `process_io__015`) exercises -
-    and only disagree in observable-drop *timing* for a value whose scope the checker
-    narrows below function width while CPython would not (a loop-local rebound value, or
-    one bound in only one `if` arm: exactly what 3.1 calls out). This is the conservative
-    reading for now; a scoreboard program built specifically to probe loop/arm-scoped
-    `__del__` timing against CPython may still disagree and is left as a known limitation
-    for a later step to close with the full rewrite.
-
-    Shared values (M8), hoisted temporaries (own_is_hoisted_temp: not lowered to a real
-    local yet), anything a closure captures (own_is_captured: M8/M10's concern, not safe
-    to free here even when the checker calls it unique), lists packed for an `@extern`
-    call (own_is_ffi_packed: rt/ffipack.tg's address-keyed cache is not safe against M5
-    actually freeing a list header yet) and the kinds not wired into the lowerer yet
-    (DK_ELSE, DK_RAISE) are left alone: they leak exactly as they did
-    before M5 (MEMORY.md section 4: "leaking a kind that is not counted yet is safe").
-    DK_UNWIND (variant-16 CL_UNIQUE follow-up) IS wired below: it routes to
-    `drops.add_unwind`, consumed by `exc_rewrite`'s per-statement unwind markers."""
+    """Emit unique drop rows in checker order for the MIR lowerer."""
     i: int = 0
-    n: int = len(oc.drop_node)
-    while i < n:
-        cached_by_ffi: bool = uses_ffi_packing and own_is_ffi_packed(info, oc.drop_type[i])
-        if oc.drop_class(info, i) == CL_UNIQUE and not own_is_hoisted_temp(oc.drop_name[i]) and not own_is_captured(info, oc.drop_fn[i], oc.drop_name[i]) and not cached_by_ffi:
-            seen: list[int] = []
-            observable: bool = oc.drop_observable(info, oc.drop_type[i], seen, False)
-            # A module-level observable global has no function-scope unwind point.
-            # Keep its DK_END row so the process exit walk can run its finalizer.
-            # Imported module roots are flattened into the same ownership table,
-            # therefore `drop_fn == 0` covers both the entry and imported modules.
-            if (not observable) or (observable and (oc.drop_kind[i] == DK_DEL or (oc.drop_fn[i] == 0 and oc.drop_kind[i] == DK_END))):
-                kind: int = oc.drop_kind[i]
-                node: int = oc.drop_node[i]
-                name: str = oc.drop_name[i]
-                if kind == DK_OLD:
-                    drops.add_old(node, name)
-                elif kind == DK_RET:
-                    drops.add_ret(node, name)
-                elif kind == DK_END:
-                    drops.add_end(node, name)
-                elif kind == DK_JUMP:
-                    drops.add_jump(node, name)
-                elif kind == DK_DEL:
-                    drops.add_del(node, name)
-                elif kind == DK_VALUE:
-                    drops.add_value(node)
-                elif kind == DK_UNWIND:
-                    drops.add_unwind(node, name)
-                # else: DK_ELSE, DK_RAISE - not wired yet (see above).
+    while i < len(oc.drop_node):
+        if oc.drop_class(info, i) == CL_UNIQUE:
+            own_emit_unique_drop(info, drops, oc.drop_kind[i], oc.drop_node[i],
+                                 oc.drop_fn[i], oc.drop_name[i], oc.drop_type[i], uses_ffi_packing)
         i += 1
 
 def own_build_swaps(oc: OwnershipChecker, ast: Ast, info: TypeInfo, root: int, drops: DropInfo, uses_ffi_packing: bool) -> None:

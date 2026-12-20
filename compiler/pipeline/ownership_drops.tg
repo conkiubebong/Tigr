@@ -1,0 +1,108 @@
+"""Filter and emit classified unique drop rows for the MIR lowerer."""
+
+from ownership_bridge import DropInfo
+from ownership_ffi import own_is_ffi_packed
+from ownership_model import DK_DEL, DK_END, DK_JUMP, DK_OLD, DK_RET, DK_UNWIND, DK_VALUE
+from type_model import TK_CLASS, TK_DICT, TK_LIST, TypeInfo
+
+
+def own_drop_observable(info: TypeInfo, t: int, seen: list[int], dicts: bool) -> bool:
+    """True when dropping a value of type `t` runs user code: a class with
+    `__del__`, directly or through its fields or list elements (and, with `dicts`,
+    dict values: the reference's `Pass::drop_observable` looks into them, its
+    module-level list rule does not)."""
+    if t < 0:
+        return False
+    k: int = info.kind(t)
+    if k == TK_LIST:
+        return own_drop_observable(info, info.elem(t), seen, dicts)
+    if k == TK_DICT and dicts:
+        return own_drop_observable(info, info.value(t), seen, dicts)
+    if k == TK_CLASS:
+        ci: int = info.elem(t)
+        if ci in seen:
+            return False
+        seen.append(ci)
+        if info.find_fn(info.cls_name[ci] + ".__del__") >= 0:
+            return True
+        f: int = info.cls_field_start[ci]
+        end: int = f + info.cls_field_count[ci]
+        while f < end:
+            if own_drop_observable(info, info.fld_type[f], seen, dicts):
+                return True
+            f += 1
+    return False
+
+def own_is_hoisted_temp(name: str) -> bool:
+    """True for a hoisted temporary's name (`OwnershipChecker.tmp_name`: "__own_t" + a
+    number). ONO-0504 (M5) skips these: lowering a hoisted expression to its own local
+    (OWNERSHIP.md's checklist A3/A4) is not wired into MirLowerer yet, so no local of
+    that name exists for `load` to read - only a real, lowerer-visible variable's drop
+    point is safe to act on this increment."""
+    prefix: str = "__own_t"
+    if len(name) <= len(prefix):
+        return False
+    return name[0:len(prefix)] == prefix
+
+def own_is_captured(info: TypeInfo, fn: int, name: str) -> bool:
+    """True when some closure captures the variable bound as (`fn`, `name`).
+    ONO-0504 (M5) safety net on top of `OwnershipChecker.check_captures`'
+    E0390/share-the-type handling: `check_captures` is meant to make a captured owned
+    value CL_SHARED (so own_build_drops already skips it), but a program exists where
+    that did not happen (win_test_closure_escape.tg: `count` stayed CL_UNIQUE even
+    though the nested `step` closure captures it, and the native build crashed - heap
+    corruption - once M5 actually destroyed `count` while `step`'s copy of it was still
+    live). Rather than chase that classifier gap now (closures are M8/M10, not M5),
+    `own_build_drops` also checks the raw capture list (`info.cap_fn`/`cap_name`, the
+    same data `check_captures` itself reads) directly and refuses to destroy anything a
+    closure captures, regardless of what class the checker settled on. A missed capture
+    then leaks safely (MEMORY.md section 4); a missed non-capture would double-free, so
+    this errs toward leaking."""
+    i: int = 0
+    n: int = len(info.cap_fn)
+    while i < n:
+        if info.cap_name[i] == name:
+            cf: int = info.cap_fn[i]
+            parent: int = info.fn_parent[cf]
+            if parent >= 0:
+                vi: int = info.resolve_name(parent, name)
+                if vi >= 0 and info.var_fn[vi] == fn:
+                    return True
+        i += 1
+    return False
+
+def own_emit_unique_drop(info: TypeInfo, drops: DropInfo, kind: int, node: int,
+                        fn: int, name: str, type_id: int, uses_ffi_packing: bool) -> None:
+    """Apply the M5/M6 drop policy to a row already classified as unique.
+
+    Hoisted locals are absent from MIR, captured values can outlive this scope,
+    and the FFI packing cache on some targets needs stable list headers.
+    Observable drops use explicit deletion or module exit. Other observable
+    rows need the Python destruction points described in MEMORY.md section 3.1.
+    """
+    if own_is_hoisted_temp(name) or own_is_captured(info, fn, name):
+        return
+    if uses_ffi_packing and own_is_ffi_packed(info, type_id):
+        return
+
+    seen: list[int] = []
+    observable: bool = own_drop_observable(info, type_id, seen, False)
+    # Imported module roots also use function 0 and share the process exit walk.
+    if observable and kind != DK_DEL and (fn != 0 or kind != DK_END):
+        return
+
+    if kind == DK_OLD:
+        drops.add_old(node, name)
+    elif kind == DK_RET:
+        drops.add_ret(node, name)
+    elif kind == DK_END:
+        drops.add_end(node, name)
+    elif kind == DK_JUMP:
+        drops.add_jump(node, name)
+    elif kind == DK_DEL:
+        drops.add_del(node, name)
+    elif kind == DK_VALUE:
+        drops.add_value(node)
+    elif kind == DK_UNWIND:
+        drops.add_unwind(node, name)
+    # DK_ELSE and DK_RAISE have no lowering action.
