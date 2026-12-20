@@ -50,12 +50,13 @@ from win_x64 import X64_U_NOT, X64_U_NEG, X64_U_IDIV
 from win_x64 import X64_S_SHL, X64_S_SHR, X64_S_SAR
 from win_x64 import X64_CC_B, X64_CC_AE, X64_CC_E, X64_CC_NE, X64_CC_S, X64_CC_NS, X64_CC_LE, X64_CC_GE, X64_CC_L, X64_CC_BE
 from win_runtime import TargetEnv, win_str_test_ascii
-from win_runtime import win_rt_fail_with, win_rt_stack_sub
+from win_runtime import win_rt_fail_with
 from win_memstats import win_mem_kind  # ONO-0481
 from win_trace import win_trace_field
 from ssa_ir import SsaBackend, SSA_OFF_THREAD
 from x64_list_add import x64_emit_list_add
 from x64_list_dot import x64_emit_list_dot
+from x64_emit_frame import xe_frame_uses_rbp, xe_frame_size, xe_frame_prologue, xe_frame_return
 from x64_mir import XmFn, XM_UNDEF, xm_const_value, xm_arg_reg, xm_shift_is_plain
 from x64_mir import XM_ENTRY, XM_MOVI, XM_LEASTR, XM_LEAFN, XM_GLOAD, XM_GSTORE
 from x64_mir import XM_ADD, XM_SUB, XM_IMUL, XM_AND, XM_OR, XM_XOR, XM_NEG, XM_NOT, XM_BOOLNOT, XM_SETCC
@@ -1295,50 +1296,7 @@ def xe_private_recursion_arm(st: XeState, m: XmFn) -> int:
             return -1
     return st.final[m.b_s1[0]]
 
-def xe_prologue(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn) -> None:
-    """The entry of every function this back end compiles: the frame and the
-    callee-saved registers it uses. (The one place for a stack probe.)"""
-    if not st.frame_pointer:
-        for reg in m.saved:
-            a.push(reg)
-        win_rt_stack_sub(a, st.frame, X64_RAX, X64_R11)
-        return
-    a.push(X64_RBP)
-    a.mov_rr(X64_RBP, X64_RSP)
-    # ONO-0439: count the nested call (WIN_MAX_DEPTH); a frame of a page or more probes
-    # each page (both keep rcx, rdx, r8, r9). ONO-0466: not for the module-level code,
-    # as in win_cg_body.
-    if st.private_entry >= 0:
-        pass
-    elif st.entry_continuation >= 0:
-        e.depth.adjust_unchecked(a, True)
-    elif m.is_top == 0:
-        e.depth.call_enter(a)
-    win_rt_stack_sub(a, st.frame, X64_RAX, X64_R11)
-    k: int = 0
-    while k < len(m.saved):
-        a.store(X64_RBP, 0 - 8 * (k + 1), m.saved[k])
-        k += 1
 # --- end ONO-0441 ---
-
-def xe_return(a: X64Asm, e: TargetEnv, st: XeState, m: XmFn) -> None:
-    """Restore the frame and return with the result already in RAX."""
-    if st.frame_pointer:
-        for k in range(len(m.saved)):
-            a.load(m.saved[k], X64_RBP, 0 - 8 * (k + 1))
-        if st.private_entry < 0:
-            if st.entry_continuation >= 0:
-                e.depth.adjust_unchecked(a, False)
-            elif m.is_top == 0:  # ONO-0466: the module-level code does not count (win_cg_body)
-                e.depth.call_leave(a)  # ONO-0439
-        a.leave()
-    else:
-        a.alu_ri(X64_I_ADD, X64_RSP, st.frame)
-        k2: int = len(m.saved)
-        while k2 > 0:
-            k2 -= 1
-            a.pop(m.saved[k2])
-    a.ret()
 
 def xe_ins(a: X64Asm, e: TargetEnv, ssa: SsaBackend, st: XeState, m: XmFn, i: int, bi: int) -> None:
     """Bytes for machine instruction `i` of block `bi`."""
@@ -1387,7 +1345,7 @@ def xe_ins(a: X64Asm, e: TargetEnv, ssa: SsaBackend, st: XeState, m: XmFn, i: in
         xe_dfin(a, m, st, d, dr2)
     elif op == XM_RET:
         xe_mov_r(a, m, st, X64_RAX, m.a[i])
-        xe_return(a, e, st, m)
+        xe_frame_return(a, e.depth, m, st.frame, st.frame_pointer, st.private_entry, st.entry_continuation)
     elif op == XM_STORE:
         xe_store(a, e, m, st, i)
     elif op == XM_ADD or op == XM_SUB or op == XM_IMUL or op == XM_AND or op == XM_OR or op == XM_XOR:
@@ -1795,36 +1753,22 @@ def xe_emit_body(a: X64Asm, e: TargetEnv, ssa: SsaBackend, m: XmFn, packed_list_
         st.traps.append(-1)
         k += 1
     xe_layout(st, m, a, (ssa.opt_off // SSA_OFF_THREAD) % 2 == 0)
-    out_area: int = 0
-    if m.has_call != 0:
-        out_area = 32
-        if m.max_args > 4:
-            out_area = 8 * m.max_args
-    if private_entry >= 0 and m.slots == 0 and m.arity <= 4 and m.max_args <= 4:
-        st.frame_pointer = False
-        # The private body uses no frame slots. Push the saved registers
-        # and align RSP for calls, leaving the usual argument home area.
-        st.frame = out_area
-        if len(m.saved) % 2 == 0:
-            st.frame += 8
-    else:
-        st.frame = 8 * (len(m.saved) + m.slots) + out_area
-        if st.frame % 16 != 0:
-            st.frame += 8
+    st.frame_pointer = xe_frame_uses_rbp(m, private_entry)
+    st.frame = xe_frame_size(m, st.frame_pointer)
     if private_entry >= 0:
         st.entry_continuation = xe_private_recursion_arm(st, m)
     else:
         st.entry_continuation = xe_early_return(a, e, st, m)
-    xe_prologue(a, e, st, m)  # ONO-0441: one function, for the stack probe of ONO-0439
+    xe_frame_prologue(a, e.depth, m, st.frame, st.frame_pointer, st.private_entry, st.entry_continuation)
     if list_dot:
         fallback_dot: int = a.new_label()
         x64_emit_list_dot(a, fallback_dot)
-        xe_return(a, e, st, m)
+        xe_frame_return(a, e.depth, m, st.frame, st.frame_pointer, st.private_entry, st.entry_continuation)
         a.bind(fallback_dot)
     if packed_list_arity != 0:
         fallback: int = a.new_label()
         x64_emit_list_add(a, fallback, packed_list_arity == 7)
-        xe_return(a, e, st, m)
+        xe_frame_return(a, e.depth, m, st.frame, st.frame_pointer, st.private_entry, st.entry_continuation)
         a.bind(fallback)
     nb: int = len(m.b_first)
     bi: int = 0
