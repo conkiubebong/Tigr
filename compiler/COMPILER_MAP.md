@@ -16,6 +16,14 @@ The historical embedded demo at `compiler/pipeline/main.tg` was removed in `57f9
 
 ## Pipeline
 
+```mermaid
+flowchart LR
+    S[Source] --> P[Feature preprocessing] --> L[Lexer] --> R[Parser]
+    R --> A[AST] --> M[Module resolution] --> T[Type checking]
+    T --> O[Ownership analysis] --> I[MIR lowering] --> U[Reachability]
+    U --> C[Code generation] --> B[Target backend]
+```
+
 `compiler/main.tg` is the canonical coordinator. `compiler/tigrc.tg` remains
 the compatibility compiler entry, while `cli/daomai.tg` remains the user-facing
 wrapper.
@@ -36,6 +44,7 @@ wrapper.
 | `pipeline/pipeline.tg` | lexical scanning | `pipeline/lexer_core.tg` | parser, tests | verified |
 | `pipeline/pipeline.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | verified |
 | `pipeline/pipeline.tg` | recursive-descent parsing | `pipeline/parser_core.tg` | front end, parser contract probe | verified |
+| `pipeline/parser_core.tg` | token position, diagnostics and import statements | `pipeline/parser_cursor.tg`, `pipeline/parser_statements.tg` | parser, module loader | moved |
 | `pipeline/pipeline.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
 | `pipeline/pipeline.tg` | source discovery, import resolution and namespace binding | `pipeline/module_loader.tg` | front end | moved |
 | `pipeline/pipeline.tg` | pure module-name transforms | `pipeline/module_names.tg` | loader, diagnostics | moved |
@@ -52,7 +61,7 @@ wrapper.
 | `pipeline/pipeline.tg` | lowered MIR data and text encoding | `pipeline/mir_model.tg` | compiler CLI, codegen | moved |
 | `pipeline/pipeline.tg` | stateful typed MIR lowering | `pipeline/mir_lowering.tg` (`MirLowerer`) | codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | expression, statement and call lowering | `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | further split pending |
-| `pipeline/pipeline.tg` | drop emission | `pipeline/mir_drop.tg` | native, wasm | pending |
+| `pipeline/mir_lowering.tg` | static drop and exit-walk emission | `pipeline/mir_drop.tg` | MIR lowerer | moved |
 | `pipeline/pipeline.tg` | MIR reachability and class pruning | `pipeline/mir_reachability.tg` (`prune_unreachable`) | native, wasm | moved |
 | `pipeline/pipeline.tg` | FFI declarations and argument unpacking | `pipeline/ffi_lowering.tg` | MIR, native | moved; expression lowering pending |
 | `pipeline/pipeline.tg` | Cranelift IR JSON emission | `pipeline/codegen_ir.tg` | pipeline source evaluation | moved |
@@ -80,12 +89,14 @@ wrapper.
 | `type_model.tg` | `TypeInfo`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
-| `type_checker_core.tg` | type-check entry points | ownership bridge, MIR | type/stdlib/invalid tests | pending |
-| `ownership_bridge.tg` | ownership handoff API | type checker, MIR | ownership tests | pending |
+| `parser_statements.tg` | import statement parsing | `parser_core.tg` | `parser_imports_probe.tg`, loader token lifetime probe | moved |
+| `type_checker_core.tg` | `TypeChecker` | pipeline facade, MIR lowerer | strict Windows self-build, kwargs and class protocol fixtures | moved |
+| `ownership_bridge.tg` | `DropInfo` | ownership checker, MIR lowerer | strict Windows self-build, kwargs and module fixtures | moved |
 | `stdmod_registry.tg` | `mod_is_builtin`, `mod_is_reserved`, `mod_from_ok`, `mod_builtin_provides`, `stdmod_pick` | `module_loader.tg`, `pipeline.tg` | `win_test_stdmods_import.tg`, Windows strict self-build | moved |
 | `mir_model.tg` | `Mir`, `mir_text_line` | lowering, pipeline, compiler driver | byte literal and FFI module fixtures, Windows strict self-build | moved |
+| `mir_drop.tg` | `mir_emit_destroy_names`, `mir_emit_exit_walk_function` | `mir_lowering.tg` | Windows strict self-build, ownership flags and memory-debug fixture | moved |
 | `codegen_ir.tg` | `Codegen.emit` | pipeline source evaluation | Cranelift IR JSON smoke | moved |
-| `ffi_checker.tg` | FFI validation API | type checker | FFI invalid tests | pending |
+| `ffi_checker.tg` | `ffi_convention_is_c`, `ffi_mem_width`, `ffi_plain_name` | `type_checker_core.tg` | Windows FFI fixture parity, strict self-build | moved |
 | `pipeline_v2.tg` | compatibility import/re-export shim | legacy external importers | focused import check | verified |
 
 ### Canonical gate/import map

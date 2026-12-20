@@ -1,0 +1,95 @@
+"""Emit static ownership drops and the module exit walk.
+
+Inputs are borrowed drop metadata and names. Only the output MIR is appended.
+"""
+
+from ownership_bridge import DropInfo
+from parser_core import str_list_contains
+
+def mir_emit_destroy_names(names: list[str], out: list[str]) -> None:
+    """ONO-0504 (M5): `destroy` each name in `names`, in order. `destroy` skips `None`
+    (MEMORY.md 5.1), so a variable that was never bound on this path is harmless."""
+    i: int = 0
+    while i < len(names):
+        out.append("load " + names[i])
+        out.append("destroy")
+        i += 1
+
+def mir_emit_destroy_old(drop_info: DropInfo, anchor: int, out: list[str]) -> None:
+    """ONO-0504 (M5): DK_OLD, at a reassignment, before the new value is stored."""
+    mir_emit_destroy_names(drop_info.old_at(anchor), out)
+
+def mir_emit_destroy_ret(drop_info: DropInfo, anchor: int, out: list[str]) -> None:
+    """ONO-0504 (M5): DK_RET, before a `return` instruction."""
+    mir_emit_destroy_names(drop_info.ret_at(anchor), out)
+
+def mir_emit_destroy_end(drop_info: DropInfo, anchor: int, out: list[str]) -> None:
+    """ONO-0504 (M5): DK_END, at a function/module/loop-body/if-arm falling through."""
+    mir_emit_destroy_names(drop_info.end_at(anchor), out)
+
+def mir_emit_destroy_del(drop_info: DropInfo, anchor: int, out: list[str]) -> None:
+    """ONO-0504 (M5): DK_DEL, at a plain `del x` statement."""
+    mir_emit_destroy_names(drop_info.del_at(anchor), out)
+
+def mir_emit_release_global(name: str, instrs: list[str]) -> None:
+    """Release the count held by a global and clear its owning slot first."""
+    instrs.append("load " + name)
+    instrs.append("none")
+    instrs.append("store_global " + name)
+    instrs.append("release")
+
+def mir_emit_destroy_global(name: str, instrs: list[str]) -> None:
+    """Force-destroy a class root at process exit after all user code stopped.
+    Counted class roots can retain their own storage graph; a final exit walk
+    must not leave that graph behind merely because the protocol count has an
+    extra borrowed edge from a constructor return."""
+    instrs.append("load " + name)
+    instrs.append("none")
+    instrs.append("store_global " + name)
+    instrs.append("destroy")
+
+def mir_emit_exit_walk_function(drop_info: DropInfo, runtime_exit_lists: list[str], root: int, counted: list[str], class_drops: list[str], module_drops: list[str], call_roots: list[str], instrs: list[str]) -> None:
+    """Release counted module bindings, run static module drops, then free the
+    runtime tables those drops may still use (ONO-0506, MEMORY.md M7).
+    The static list describes module fall-through, so an early exit can miss
+    a unique global that would be deleted later. Unbound slots are zero."""
+    instrs.append("func_begin __exit_walk")
+    for name in counted:
+        if not str_list_contains(class_drops, name):
+            mir_emit_release_global(name, instrs)
+    # Class-valued globals are counted bindings too.  They used to be sent
+    # through `destroy` here so their field graph would be walked at exit,
+    # but that violates the binding protocol when two globals alias the same
+    # object: the first name still has another owner and --mem-debug quite
+    # correctly traps.  Release each global ownership instead; the final
+    # release enters the ordinary destruction walk and cascades class fields.
+    for name in class_drops:
+        mir_emit_release_global(name, instrs)
+    # A module-level call result is an owning binding even when the source
+    # omitted an annotation and therefore produced no DK_END row. Release
+    # these roots before static module drops; unlike destroy, release also
+    # preserves aliasing when another root still owns the value.
+    for name in call_roots:
+        if not str_list_contains(counted, name) and not str_list_contains(module_drops, name):
+            mir_emit_release_global(name, instrs)
+    drops: list[str] = drop_info.end_at(root)
+    for name in module_drops:
+        if not str_list_contains(drops, name):
+            drops.append(name)
+    mir_emit_destroy_names(drops, instrs)
+    for name in runtime_exit_lists:
+        if not str_list_contains(drops, name) and not str_list_contains(counted, name):
+            mir_emit_release_global(name, instrs)
+    instrs.append("none")
+    instrs.append("return")
+    instrs.append("func_end __exit_walk")
+
+def mir_emit_exit_walk_call(out: list[str]) -> None:
+    """ONO-0506 (M7): `call __exit_walk 0` and discards its `None` result. Emitted
+    right before every instruction that can end the program (an explicit
+    `sys.exit`, or `exc_die`'s `call sys.exit` for a trap / uncaught exception) so
+    that the `mem:` line those paths print (native/win_memstats.tg,
+    win_mem_at_sys_exit) already reports the walk's frees -- MEMORY.md 8 M7's
+    "the leak line after the walk"."""
+    out.append("call __exit_walk 0")
+    out.append("pop")
