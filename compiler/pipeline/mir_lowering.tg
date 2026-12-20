@@ -24,6 +24,7 @@ from module_names import *
 from module_paths import *
 from numeric_literals import *
 from ownership_bridge import DropInfo
+from ownership_drops import own_counted_list_dict, own_managed_dict, own_ref_value_dict
 from parser_core import Parser, call_has_kwargs, str_list_contains
 from pipeline_config import *
 from source_map import SourceMap
@@ -346,7 +347,7 @@ class MirLowerer:
         k: int = info.kind(t)
         if k == TK_LIST:
             return not info.is_array(t)
-        return k == TK_CLASS or k == TK_FUNC or mir_managed_dict(info, t)
+        return k == TK_CLASS or k == TK_FUNC or own_managed_dict(info, self.drops, t)
 
     def m8_counted(self, info: TypeInfo, t: int) -> bool:
         """A value of type `t` is counted here: never inside an rt routine, whose types
@@ -497,7 +498,7 @@ class MirLowerer:
         if ast.nodes[fn].kind != N_ATTR:
             return False
         name: str = ast.nodes[fn].text
-        return (name == "get" or name == "pop" or name == "setdefault") and mir_ref_value_dict(info, info.node_type[ast.nodes[fn].a])
+        return (name == "get" or name == "pop" or name == "setdefault") and own_ref_value_dict(info, self.drops, info.node_type[ast.nodes[fn].a])
 
     def m8_fs_read(self, ast: Ast, info: TypeInfo, e: int, method: str) -> bool:
         """Recognize a fresh file read through the resolved standard fs module."""
@@ -560,10 +561,10 @@ class MirLowerer:
             # inflating every set's count by one forever: the single matching `release` at
             # its next rebind or function exit never brought it back to zero, so the
             # RtCollDict (and everything in it) never freed, regardless of its contents.
-            # Checked ahead of the `mir_managed_dict` guard below (not inside it): the call
+            # Checked ahead of the `own_managed_dict` guard below (not inside it): the call
             # expression's own inferred type is an unresolved `set[?]` placeholder before
             # unification with the assignment target's annotation (elem() reads back 0, not
-            # the target's T_INT/T_STR), so `mir_managed_dict(info, info.node_type[e])` is
+            # the target's T_INT/T_STR), so `own_managed_dict(info, self.drops, info.node_type[e])` is
             # false here even for a perfectly ordinary `s: set[int] = set()` - checking the
             # call shape directly instead sidesteps that. Confirmed empirically: `s:
             # set[int] = set()` in a loop leaked every allocation (live == alloc); the same
@@ -572,10 +573,10 @@ class MirLowerer:
             # empty-dict literal is always `{}`, already N_DICT), so only `set()` needs this.
             if ast.nodes[fn0].kind == N_NAME and ast.nodes[fn0].text == "set" and ast.nodes[e].n1 == 0:
                 return True
-        if mir_managed_dict(info, info.node_type[e]):
+        if own_managed_dict(info, self.drops, info.node_type[e]):
             if k == N_CALL:
                 fn: int = ast.nodes[e].a
-                if ast.nodes[fn].kind == N_ATTR and ast.nodes[fn].text == "copy" and mir_managed_dict(info, info.node_type[ast.nodes[fn].a]):
+                if ast.nodes[fn].kind == N_ATTR and ast.nodes[fn].text == "copy" and own_managed_dict(info, self.drops, info.node_type[ast.nodes[fn].a]):
                     return True
         if k == N_LISTCOMP:
             # ONO-0531: a set comprehension (an N_LISTCOMP node marked text=="set") is
@@ -593,7 +594,7 @@ class MirLowerer:
                 return True
         elif k == N_SUBSCRIPT:
             # The index operation already retained this result for its consumer.
-            return self.temp_list_element(ast, info, e)
+            return self.temp_index_element(ast, info, e)
         if self.m8_counted(info, t) and self.m8_copy_expr(ast, info, e):
             return self.m8_fresh_builtin(ast, info, e)
         return False
@@ -620,7 +621,7 @@ class MirLowerer:
         of gap for `xs.pop()`."""
         k: int = ast.nodes[e].kind
         if k == N_SUBSCRIPT:
-            return info.node_type[ast.nodes[e].a] == T_STR or self.temp_list_element(ast, info, e)
+            return info.node_type[ast.nodes[e].a] == T_STR or self.temp_index_element(ast, info, e)
         if k == N_CALL:
             func: int = ast.nodes[e].a
             if ast.nodes[func].kind == N_ATTR:
@@ -848,7 +849,7 @@ class MirLowerer:
         receiver_t: int = self.typed(ast, info, obj)
         if info.kind(receiver_t) != TK_CLASS or not self.m8_counted(info, receiver_t):
             return -1
-        if not self.temp_obj(ast, info, obj) and not self.temp_list_element(ast, info, obj):
+        if not self.temp_obj(ast, info, obj) and not self.temp_index_element(ast, info, obj):
             return -1
         field: int = info.find_field(info.elem(receiver_t), ast.nodes[e].text)
         if field < 0:
@@ -934,8 +935,8 @@ class MirLowerer:
         # (e.g. a call argument built inline: `f([a(), b()])`).
         return self.m8_ptr(info, et)
 
-    def temp_list_element(self, ast: Ast, info: TypeInfo, e: int) -> bool:
-        """Indexing an owned temporary list transfers one count to the result."""
+    def temp_index_element(self, ast: Ast, info: TypeInfo, e: int) -> bool:
+        """Indexing an owned temporary container transfers one count to the result."""
         if ast.nodes[e].kind != N_SUBSCRIPT:
             return False
         source: int = ast.nodes[e].a
@@ -944,6 +945,9 @@ class MirLowerer:
         if self.m8_argv_expr(ast, info, source):
             return result == T_STR and self.m8_counted(info, result)
         t: int = info.node_type[source]
+        if info.kind(t) == TK_DICT:
+            return (own_counted_list_dict(info, self.drops, t) and result == info.value(t)
+                    and self.m8_counted(info, t) and self.m8_owned_expr(ast, info, source))
         if info.kind(t) != TK_LIST or not self.m8_counted(info, t):
             return False
         if result != T_STR and result != T_BYTES:
@@ -2492,15 +2496,15 @@ class MirLowerer:
             source: int = ast.nodes[expr].a
             ct: int = self.typed(ast, info, source)
             self.lower_expr(ast, info, source, out, imports)
-            owned_element: bool = self.temp_list_element(ast, info, expr)
+            owned_element: bool = self.temp_index_element(ast, info, expr)
             # In rows()[i][j] the selected row can still have other owners.
             # Release its count after a scalar read, never destroy it outright.
-            release_list: bool = owned_element or (info.kind(ct) == TK_LIST
-                and self.scalar_type(info, info.elem(ct)) and self.temp_list_element(ast, info, source))
-            indexed: str = self.temp_save(out) if release_list else self.save_temp_list(ast, info, source, out)
+            release_indexed: bool = owned_element or (info.kind(ct) == TK_LIST
+                and self.scalar_type(info, info.elem(ct)) and self.temp_index_element(ast, info, source))
+            indexed: str = self.temp_save(out) if release_indexed else self.save_temp_list(ast, info, source, out)
             if indexed == "":
                 indexed = self.save_temp_str(ast, info, source, out)
-            if info.exc_on and release_list:
+            if info.exc_on and release_indexed:
                 out.append("@arg_hold " + indexed + " release")
             self.lower_array_index(ast, info, ct, ast.nodes[expr].b, out, imports)  # ONO-0463, ONO-0472
             if info.kind(ct) == TK_CLASS:
@@ -2516,13 +2520,7 @@ class MirLowerer:
                 self.temp_free(indexed, "release", out)
             elif info.kind(ct) == TK_LIST:
                 out.append("list_index")
-                if info.exc_on and release_list:
-                    out.append("@arg_drop")
-                if owned_element:
-                    out.append("retain")
-                if release_list:
-                    self.temp_free(indexed, "release", out)
-                else:
+                if not release_indexed:
                     self.temp_free(indexed, "destroy", out)
             elif info.kind(ct) == TK_DICT:
                 lookup_key: str = self.save_dict_key(ast, info, ast.nodes[expr].b, out)
@@ -2530,6 +2528,12 @@ class MirLowerer:
                 self.release_saved_dict_key(lookup_key, out)
             else:
                 self.fail(ast, expr, "this value cannot be indexed")
+            if release_indexed:
+                if info.exc_on:
+                    out.append("@arg_drop")
+                if owned_element:
+                    out.append("retain")
+                self.temp_free(indexed, "release", out)
 
         elif kind == N_LISTCOMP or kind == N_DICTCOMP:
             self.lower_comp(ast, info, expr, out, imports)
@@ -3943,7 +3947,7 @@ class MirLowerer:
         return mir_dict_key_op(base, key_t)
 
     def emit_dict_set(self, info: TypeInfo, t: int, out: list[str]) -> None:
-        if self.m8_counted(info, T_STR) and mir_ref_value_dict(info, t):
+        if self.m8_counted(info, T_STR) and own_ref_value_dict(info, self.drops, t):
             setter: str = "rt_coll_hd_set_ss" if info.elem(t) == T_STR else "rt_coll_hd_set_ws"
             out.append(self.rt_call(setter, 3))
             out.append("pop")
@@ -3981,7 +3985,7 @@ class MirLowerer:
         self.label_counter += 1
         iter_var: str = "__for_iter_" + int_to_str(self.label_counter)
         self.label_counter += 1
-        if self.drops.m8_on and (info.kind(it) == TK_LIST or mir_ref_value_dict(info, it)) and self.m8_ptr(info, it):
+        if self.drops.m8_on and (info.kind(it) == TK_LIST or own_ref_value_dict(info, self.drops, it)) and self.m8_ptr(info, it):
             if self.m8_counted(info, it) or self.m8_counted_name(ast, info, iter_node):
                 # The loop owns the iterated collection until it ends (MEMORY.md 3.1), so
                 # re-binding its source in the body cannot free it; released after the loop.
@@ -4633,7 +4637,7 @@ class MirLowerer:
         if key_t == T_STR:
             str_keys = "1"
         if mname == "get" or mname == "pop" or mname == "setdefault":
-            if self.m8_counted(info, T_STR) and mir_ref_value_dict(info, ot):
+            if self.m8_counted(info, T_STR) and own_ref_value_dict(info, self.drops, ot):
                 self.lower_ref_dict_lookup(ast, info, expr, mname, out, imports)
             else:
                 self.lower_dict_lookup(ast, info, expr, mname, key_t, out, imports)
@@ -4641,7 +4645,7 @@ class MirLowerer:
         if mname == "items":
             self.lower_dict_items(ast, info, expr, out, imports)
             return True
-        if self.m8_counted(info, T_STR) and mir_ref_value_dict(info, ot):
+        if self.m8_counted(info, T_STR) and own_ref_value_dict(info, self.drops, ot):
             if mname == "copy" or mname == "update" or mname == "clear":
                 self.lower_expr(ast, info, obj, out, imports)
                 receiver: str = self.temp_save(out) if self.m8_owned_expr(ast, info, obj) else ""
@@ -4707,7 +4711,7 @@ class MirLowerer:
         out.append("load " + d_var)
         out.append("load " + i_var)
         out.append("dict_value_at")
-        if mir_ref_value_dict(info, info.node_type[ast.nodes[func].a]):
+        if own_ref_value_dict(info, self.drops, info.node_type[ast.nodes[func].a]):
             out.append("retain")
         out.append("tuple_new 2")
         out.append("list_append")
@@ -8065,7 +8069,7 @@ class MirLowerer:
             f_safe_end: int = f_safe + info.cls_field_count[ci]
             while f_safe < f_safe_end:
                 safe_type: int = info.fld_type[f_safe]
-                if mir_managed_dict(info, safe_type):
+                if own_managed_dict(info, self.drops, safe_type):
                     return
                 if mir_type_is_ref(info, safe_type):
                     safe_kind: int = info.kind(safe_type)
@@ -8097,7 +8101,7 @@ class MirLowerer:
             # this step (MEMORY.md 5.1 does not say how a mask wider than one word
             # should work).
             ft: int = info.fld_type[f]
-            is_counted_ref: bool = self.drops.m8_on and (ft == T_STR or ft == T_BYTES or mir_managed_dict(info, ft))
+            is_counted_ref: bool = self.drops.m8_on and (ft == T_STR or ft == T_BYTES or own_managed_dict(info, self.drops, ft))
             if bit < 63 and (self.m8_flat_int_list(info, ft) or mir_type_is_ref(info, ft) or is_counted_ref):
                 mask = mask | (1 << bit)
             bit += 1
