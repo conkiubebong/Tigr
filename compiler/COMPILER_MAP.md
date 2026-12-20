@@ -68,6 +68,7 @@ wrapper.
 | `pipeline/mir_lowering.tg` | function-value adapters and class method dispatch | `pipeline/mir_lower_calls.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | float, fixed-width, and 128-bit scalar numeric MIR emission | `pipeline/mir_lower_expr.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | range step emission and loop control transfers | `pipeline/mir_lower_stmt.tg` | MIR lowerer, codegen, interpreter | moved |
+| `pipeline/mir_lowering.tg` | counted binding rewrites and module exit roots | `pipeline/mir_drop.tg` (`m8_rewrite`, `m8_exit_globals`) | MIR lowerer; standalone binding probe and 60 MIR/drop parity fixtures | verified |
 | `pipeline/mir_lowering.tg` | iterator opcode selection, literal enumerate ownership and exception cleanup emission | `pipeline/mir_lower_stmt.tg` | MIR lowerer, ownership checker | verified |
 | `pipeline/mir_lowering.tg` | count transfers for temporary container index, slice, pop, length and membership | `MirLowerer`, with policy shared by `pipeline/ownership_drops.tg` and `pipeline/ownership_ffi.tg` | `win_test_temp_list_elements.tg`, memory probes, Linux narrow-list and Android ARM QEMU tests | verified |
 | `pipeline/mir_lowering.tg` | string accumulation loop rewrite (`mir_rewrite_strbuild_loop`) | `pipeline/mir_lower_stmt.tg` | MIR lowerer; strict Windows/Linux self-host, shadowed conversions and label-collision tests | verified |

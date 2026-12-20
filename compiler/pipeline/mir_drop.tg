@@ -1,8 +1,9 @@
-"""Emit static ownership drops, tracked drops and the module exit walk.
+"""Rewrite counted bindings and emit static drops, tracked drops and the module exit walk.
 
-Inputs are borrowed drop metadata and names. Only the output MIR is appended.
+Borrow the drop metadata and input MIR. Rewrites return new lists and emitters append to their output.
 """
 
+from mir_reachability import mir_arg_of, mir_op_of
 from ownership_bridge import DropInfo
 from parser_core import str_list_contains
 from text_utils import int_to_str
@@ -32,6 +33,99 @@ def mir_emit_destroy_end(drop_info: DropInfo, anchor: int, out: list[str]) -> No
 def mir_emit_destroy_del(drop_info: DropInfo, anchor: int, out: list[str]) -> None:
     """ONO-0504 (M5): DK_DEL, at a plain `del x` statement."""
     mir_emit_destroy_names(drop_info.del_at(anchor), out)
+
+def m8_rewrite(drop_info: DropInfo, lines: list[str], fi: int, top_level: bool) -> list[str]:
+    """Return a new MIR stream with the counted binding protocol for function `fi`.
+
+    For module code (`top_level`, fi 0), skip the enclosed function bodies.
+    Initialize counted locals to None and release them before each return.
+    A store retains a borrowed value unless marked `m8_owned`. Local stores
+    also release the previous value. Parameter and global stores skip that step.
+    """
+    local_names: list[str] = drop_info.counted_names(fi, False)
+    param_names: list[str] = drop_info.counted_names(fi, True)
+    global_names: list[str] = drop_info.counted_names(0, False)
+    out: list[str] = []
+    owned_next: bool = False
+    depth: int = 0
+    i: int = 0
+    n: int = len(lines)
+    while i < n:
+        line: str = lines[i]
+        op: str = mir_op_of(line)
+        if op == "m8_owned":
+            owned_next = True
+        else:
+            inside: bool = top_level and depth > 0
+            if op == "func_begin":
+                depth += 1
+                out.append(line)
+                if not top_level:
+                    k0: int = 0
+                    while k0 < len(local_names):
+                        out.append("none")
+                        out.append("store " + local_names[k0])
+                        k0 += 1
+            elif op == "func_end":
+                depth -= 1
+                out.append(line)
+            elif inside:
+                out.append(line)
+            elif op == "store" and str_list_contains(local_names, mir_arg_of(line)):
+                if not owned_next:
+                    out.append("retain")
+                out.append("load " + mir_arg_of(line))
+                out.append("release")
+                out.append(line)
+            elif op == "store" and str_list_contains(param_names, mir_arg_of(line)):
+                if not owned_next:
+                    out.append("retain")
+                out.append(line)
+            elif op == "store_global" and str_list_contains(global_names, mir_arg_of(line)):
+                if not owned_next:
+                    out.append("retain")
+                out.append(line)
+            elif op == "return" and not top_level:
+                k1: int = 0
+                while k1 < len(local_names):
+                    out.append("load " + local_names[k1])
+                    out.append("release")
+                    k1 += 1
+                out.append(line)
+            else:
+                out.append(line)
+            owned_next = False
+        i += 1
+    return out
+
+def m8_exit_globals(drop_info: DropInfo, instrs: list[str]) -> list[str]:
+    """Return counted module bindings in metadata order, including imported globals."""
+    names: list[str] = drop_info.counted_names(0, False)
+    if len(names) == 0:
+        return names
+    top: list[str] = []
+    depth: int = 0
+    i: int = 0
+    while i < len(instrs):
+        op: str = mir_op_of(instrs[i])
+        if op == "func_begin":
+            depth += 1
+        elif op == "func_end":
+            depth -= 1
+        # Module initialisers are flattened into the entry stream.  Bindings
+        # declared by the entry module use `store`, while bindings declared by
+        # an imported module retain their qualified name and use `store_global`.
+        # The exit walk must see both forms, otherwise an imported counted
+        # singleton (for example tigr_net's Windows state holder) survives
+        # until process teardown and its `__del__` is never reached.
+        elif depth == 0 and (op == "store" or op == "store_global"):
+            top.append(mir_arg_of(instrs[i]))
+        i += 1
+    counted: list[str] = []
+    for name in names:
+        if str_list_contains(top, name):
+            counted.append(name)
+    return counted
 
 def mir_emit_release_global(name: str, instrs: list[str]) -> None:
     """Release the count held by a global and clear its owning slot first."""
