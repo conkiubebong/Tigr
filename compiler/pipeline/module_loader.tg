@@ -6,6 +6,7 @@ from ast_kind import *
 from ast_model import *
 from lexer_core import *
 from module_names import *
+from module_loader_state import LoadedModules, ModuleImports, ModuleInputs
 from module_paths import *
 from parser_core import Parser, call_has_kwargs, str_list_contains
 from runtime_contract import RT_CONTRACT, rt_folder_matches
@@ -250,86 +251,36 @@ def ffi_windows_list_storage() -> bool:
     return PIPELINE_RUNTIME_CONFIG.target == "windows"
 
 class ModuleLoader:
-    """Loads a program from its files (see the comment above).
+    """Load source and imports. The caller supplies the search paths.
 
-    Add the search folders to `paths`, call `load(path)`: it returns the root of the
-    merged tree in `parser.ast`, or -1 with one `file:line: message` per problem in
-    `errors`. `sources` says which file each node came from."""
+    The merged tree is in parser.ast and the node locations are in sources.
+    A failed load returns -1 with source diagnostics in errors.
+    """
 
     parser: Parser
     sources: SourceMap
     paths: list[str]
     errors: list[str]
-    # Per loaded module, 0 = the program's own file: name, file, N_MODULE node, and
-    # 1 while its imports are being loaded / 2 when it is complete.
-    mod_names: list[str]
-    mod_files: list[str]
-    mod_roots: list[int]
-    mod_state: list[int]
-    # The modules, each one after the modules it imports.
-    order: list[int]
-    # ONO-0429 (for ONO-0416): the modules load_rt loaded, the files they import included,
-    # and True while it loads one.
-    rt_mods: list[int]
-    rt_loading: bool
-    # --- ONO-0438: modules ---
-    # The folder of the program's own file (searched after the importing file's folder).
-    entry_dir: str
-    # The modules being loaded, the program's own file first (for the cycle message).
-    stack: list[int]
-    # Per module: the prefix of its top-level names: "" for the program's own file and the
-    # rt files, `pkg::inner::` for the module `pkg.inner`.
-    mod_quals: list[str]
-    # One row per imported module: the node that names it (the N_FROM_IMPORT statement,
-    # or the N_PARAM of an `import` statement), the module the node is in, and the module
-    # it names (-1: a built-in module).
-    imp_nodes: list[int]
-    imp_owner: list[int]
-    imp_mods: list[int]
-    # How many of those are inside a function or another block, or have an `as`.
-    imp_special: int
-    # The built-in modules the program imports, and one N_IMPORT node for each.
-    mod_builtins: list[str]
-    mod_builtin_nodes: list[int]
-    # For the MIR cache (native/mir_cache.tg): the text read for each of mod_files, and
-    # the paths that were looked for and not found.
-    mod_texts: list[str]
-    absent: list[str]
-    # A run-time folder rt_support_path passed over for its RT_CONTRACT ("": none).
-    rt_stale: str
+    modules: LoadedModules
+    imports: ModuleImports
+    inputs: ModuleInputs
 
     def __init__(self) -> None:
         self.parser = Parser()
         self.sources = SourceMap()
         self.paths = []
         self.errors = []
-        self.mod_names = []
-        self.mod_files = []
-        self.mod_roots = []
-        self.mod_state = []
-        self.order = []
-        self.rt_mods = []
-        self.rt_loading = False
-        self.entry_dir = ""
-        self.stack = []
-        self.mod_quals = []
-        self.imp_nodes = []
-        self.imp_owner = []
-        self.imp_mods = []
-        self.imp_special = 0
-        self.mod_builtins = []
-        self.mod_builtin_nodes = []
-        self.mod_texts = []
-        self.absent = []
-        self.rt_stale = ""
+        self.modules = LoadedModules()
+        self.imports = ModuleImports()
+        self.inputs = ModuleInputs()
 
     def fail(self, file: str, line: int, message: str) -> None:
         self.errors.append(file + ":" + int_to_str(line) + ": " + mod_display(message))  # ONO-0438
 
     def find_module(self, name: str) -> int:
         i: int = 0
-        while i < len(self.mod_names):
-            if self.mod_names[i] == name:
+        while i < len(self.modules.names):
+            if self.modules.names[i] == name:
                 return i
             i += 1
         return -1
@@ -341,27 +292,27 @@ class ModuleLoader:
         candidate: str = path_join(folder, file_name)
         if fs.exists(candidate):
             return candidate
-        self.absent.append(candidate)
+        self.inputs.absent.append(candidate)
         k: int = 0
         while k < len(self.paths):
             search: str = self.paths[k]
             candidate = path_join(search, file_name)
             if fs.exists(candidate):
                 return candidate
-            self.absent.append(candidate)
+            self.inputs.absent.append(candidate)
             k += 1
         return ""
 
     def load_module(self, path: str, name: str) -> int:
         """Reads and parses the file of module `name`, then the modules it imports.
         Returns the index of the module."""
-        mi: int = len(self.mod_names)
-        self.mod_names.append(name)
-        self.mod_files.append(path)
-        self.mod_roots.append(-1)
-        self.mod_state.append(1)
-        self.mod_quals.append(self.mod_new_qual(mi, name))  # ONO-0438
-        self.stack.append(mi)
+        mi: int = len(self.modules.names)
+        self.modules.names.append(name)
+        self.modules.files.append(path)
+        self.modules.roots.append(-1)
+        self.modules.state.append(1)
+        self.modules.qualifiers.append(self.mod_new_qual(mi, name))  # ONO-0438
+        self.imports.stack.append(mi)
         first_node: int = len(self.parser.ast.nodes)
         self.sources.add(path, first_node)
         text: str = fs.read_text(path)
@@ -371,26 +322,26 @@ class ModuleLoader:
             if bad_line > 0:
                 self.fail(path, bad_line, "source is not valid UTF-8")
                 text = ""
-        self.mod_texts.append(text)
+        self.inputs.texts.append(text)
         root: int = self.mod_parse_file(path, pipeline_conditional_source(text))  # ONO-0438: with the lexer's and the parser's errors
-        if not self.rt_loading:
+        if not self.modules.loading_runtime:
             nc_prepare_module(self.parser.ast, root, path, self.errors)  # ONO-0485: nested classes, map / filter
-        self.mod_roots[mi] = root
+        self.modules.roots[mi] = root
         folder: str = path_dir(path)
         k: int = 0
         while k < self.parser.ast.nodes[root].n2:
             stmt: int = self.parser.ast.kid2(root, k)
-            if not self.rt_loading:
+            if not self.modules.loading_runtime:
                 self.mod_scan(path, folder, stmt, mi, 0)  # ONO-0438: every import form, nested ones too
             elif self.parser.ast.nodes[stmt].kind == N_FROM_IMPORT:
                 self.load_import(path, folder, stmt)
             k += 1
-        self.stack.pop()  # ONO-0438
-        if len(self.stack) == 0:
+        self.imports.stack.pop()  # ONO-0438
+        if len(self.imports.stack) == 0:
             # Parsing already cleared the elements. Release the last backing store.
             self.parser.tokens = []
-        self.mod_state[mi] = 2
-        self.order.append(mi)
+        self.modules.state[mi] = 2
+        self.modules.order.append(mi)
         return mi
 
     def load_import(self, file: str, folder: str, stmt: int) -> None:
@@ -401,7 +352,7 @@ class ModuleLoader:
             self.load_typing(file, stmt)
             return
         di: int = self.find_module(name)
-        if di < 0 and self.rt_loading:
+        if di < 0 and self.modules.loading_runtime:
             # ONO-0429: an rt file names another rt file by its feature.
             di = self.find_module("__rt_" + name)
         if di < 0:
@@ -410,14 +361,14 @@ class ModuleLoader:
                 self.fail(file, line, "module `" + name + "` not found: no " + name + ".tg next to this file or in a search folder")
                 return
             di = self.load_module(found, name)
-        elif self.mod_state[di] == 1:
+        elif self.modules.state[di] == 1:
             self.fail(file, line, "circular import of module `" + name + "`")
             return
         k: int = 0
         while k < self.parser.ast.nodes[stmt].n1:
             wanted: int = self.parser.ast.kid1(stmt, k)
             wanted_name: str = self.parser.ast.nodes[wanted].text
-            if not module_defines(self.parser.ast, self.mod_roots[di], wanted_name):
+            if not module_defines(self.parser.ast, self.modules.roots[di], wanted_name):
                 self.fail(file, self.parser.ast.nodes[wanted].line, "module `" + name + "` has no top-level name `" + wanted_name + "`")
             k += 1
 
@@ -456,12 +407,12 @@ class ModuleLoader:
 
     def mod_new_qual(self, mi: int, name: str) -> str:
         """The prefix of the top-level names of module `mi`, loaded as `name`."""
-        if mi == 0 or self.rt_loading:
+        if mi == 0 or self.modules.loading_runtime:
             return ""
         q: str = mod_replace_dots(name, "::")
         k: int = 0
-        while k < len(self.mod_quals):
-            if self.mod_quals[k] == q + "::":
+        while k < len(self.modules.qualifiers):
+            if self.modules.qualifiers[k] == q + "::":
                 # Another file with the same module name (found from another folder).
                 return q + "~" + int_to_str(mi) + "::"
             k += 1
@@ -470,8 +421,8 @@ class ModuleLoader:
     def mod_find_file(self, path: str) -> int:
         """Index of the module loaded from the file `path`, or -1."""
         k: int = 0
-        while k < len(self.mod_files):
-            if mod_same_file(self.mod_files[k], path):
+        while k < len(self.modules.files):
+            if mod_same_file(self.modules.files[k], path):
                 return k
             k += 1
         return -1
@@ -480,17 +431,17 @@ class ModuleLoader:
         """The source or package initializer for `name`: below `folder` (the directory
         of the importing file), else below the folder of the program's own file, else
         below the first search folder that has it; "" when there is none."""
-        candidate: str = mod_file_in(folder, name, self.absent)
+        candidate: str = mod_file_in(folder, name, self.inputs.absent)
         if candidate != "":
             return candidate
-        if self.entry_dir != folder:
-            candidate = mod_file_in(self.entry_dir, name, self.absent)
+        if self.inputs.entry_dir != folder:
+            candidate = mod_file_in(self.inputs.entry_dir, name, self.inputs.absent)
             if candidate != "":
                 return candidate
         k: int = 0
         while k < len(self.paths):
             search: str = self.paths[k]
-            candidate = mod_file_in(search, name, self.absent)
+            candidate = mod_file_in(search, name, self.inputs.absent)
             if candidate != "":
                 return candidate
             k += 1
@@ -501,13 +452,13 @@ class ModuleLoader:
         text: str = ""
         started: bool = False
         k: int = 0
-        while k < len(self.stack):
-            if self.stack[k] == di:
+        while k < len(self.imports.stack):
+            if self.imports.stack[k] == di:
                 started = True
             if started:
-                text = text + "`" + self.mod_names[self.stack[k]] + "` -> "
+                text = text + "`" + self.modules.names[self.imports.stack[k]] + "` -> "
             k += 1
-        return text + "`" + self.mod_names[di] + "`"
+        return text + "`" + self.modules.names[di] + "`"
 
     def mod_resolve(self, file: str, folder: str, name: str, line: int, plain: bool) -> int:
         """The module `name` that `file` imports (`plain`: with `import name`, else with
@@ -524,7 +475,7 @@ class ModuleLoader:
             while up < dots:
                 base = mod_parent_dir(base)
                 up += 1
-            found = mod_file_in(base, rest, self.absent)
+            found = mod_file_in(base, rest, self.inputs.absent)
         else:
             # --- ONO-0459: `from <built-in module> import name [as alias]` is accepted (ModNames.bind_from) ---
             if mod_is_builtin(name):
@@ -546,29 +497,29 @@ class ModuleLoader:
         di: int = self.mod_find_file(found)
         if di < 0:
             return self.load_module(found, name)
-        if self.mod_state[di] == 1:
+        if self.modules.state[di] == 1:
             self.fail(file, line, "circular import of module `" + name + "`: " + self.mod_chain(di))
             return -2
         return di
 
     def mod_note(self, node: int, owner: int, di: int) -> None:
-        self.imp_nodes.append(node)
-        self.imp_owner.append(owner)
-        self.imp_mods.append(di)
+        self.imports.nodes.append(node)
+        self.imports.owner.append(owner)
+        self.imports.targets.append(di)
 
     def mod_scan_package_members(self, file: str, stmt: int, owner: int, package: int) -> None:
         """When an initializer leaves a requested name unbound, locate its child module."""
-        package_file: str = self.mod_files[package]
+        package_file: str = self.modules.files[package]
         if path_module_name(package_file) != "__init__":
             return
         ast: Ast = self.parser.ast
         for index in range(ast.nodes[stmt].n1):
             member: int = ast.kid1(stmt, index)
             name: str = ast.nodes[member].text
-            if name != "*" and not mod_package_declares(ast, self.mod_roots[package], name):
-                found: str = mod_file_in(path_dir(package_file), name, self.absent)
+            if name != "*" and not mod_package_declares(ast, self.modules.roots[package], name):
+                found: str = mod_file_in(path_dir(package_file), name, self.inputs.absent)
                 if found != "":
-                    child: int = self.mod_load_resolved(file, found, self.mod_names[package] + "." + name, ast.nodes[member].line)
+                    child: int = self.mod_load_resolved(file, found, self.modules.names[package] + "." + name, ast.nodes[member].line)
                     if child >= 0:
                         ast.set_c(member, IMPORT_SUBMODULE)
                         self.mod_note(member, owner, child)
@@ -580,15 +531,15 @@ class ModuleLoader:
         line: int = self.parser.ast.nodes[node].line
         if kind == N_FROM_IMPORT:
             if depth > 0:
-                self.imp_special += 1
+                self.imports.special += 1
             mname: str = self.parser.ast.nodes[node].text
             if mname == "typing":
                 self.load_typing(file, node)
-                self.imp_special += 1
+                self.imports.special += 1
                 self.mod_note(node, mi, -3)
                 return
             if mname != "" and mod_relative_count(mname) == len(mname):
-                self.imp_special += 1
+                self.imports.special += 1
                 for index in range(self.parser.ast.nodes[node].n1):
                     member: int = self.parser.ast.kid1(node, index)
                     submodule: str = self.parser.ast.nodes[member].text
@@ -601,7 +552,7 @@ class ModuleLoader:
                 return
             di: int = self.mod_resolve(file, folder, mname, line, False)
             if di == -1:
-                self.imp_special += 1  # ONO-0459: a built-in module's names are bound by ModNames
+                self.imports.special += 1  # ONO-0459: a built-in module's names are bound by ModNames
             if di >= 0:
                 self.mod_scan_package_members(file, node, mi, di)
             if di >= 0 or di == -1:
@@ -609,12 +560,12 @@ class ModuleLoader:
             return
         if kind == N_IMPORT:
             if depth > 0:
-                self.imp_special += 1
+                self.imports.special += 1
             p: int = 0
             while p < self.parser.ast.nodes[node].n1:
                 pnode: int = self.parser.ast.kid1(node, p)
                 if self.parser.ast.nodes[pnode].a >= 0:
-                    self.imp_special += 1
+                    self.imports.special += 1
                 pname: str = self.parser.ast.nodes[pnode].text
                 pi: int = self.mod_resolve(file, folder, pname, line, True)
                 if pi >= -1:
@@ -642,9 +593,9 @@ class ModuleLoader:
         """The built-in modules of the program: `merge` puts one `import` of each first."""
         k: int = 0
         while k < len(names):
-            if not str_list_contains(self.mod_builtins, names[k]):
-                self.mod_builtins.append(names[k])
-                self.mod_builtin_nodes.append(self.parser.ast.add(N_IMPORT, names[k], -1, -1, -1, 1))
+            if not str_list_contains(self.imports.builtins, names[k]):
+                self.imports.builtins.append(names[k])
+                self.imports.builtin_nodes.append(self.parser.ast.add(N_IMPORT, names[k], -1, -1, -1, 1))
             k += 1
 
     def mod_is_foreign(self, name: str, mi: int) -> bool:
@@ -652,7 +603,7 @@ class ModuleLoader:
         assignment `m.x = v` stores into it: that is not a definition)."""
         if not ("::" in name):
             return False
-        q: str = self.mod_quals[mi]
+        q: str = self.modules.qualifiers[mi]
         n: int = len(q)
         if n == 0 or len(name) < n:
             return True
@@ -670,9 +621,9 @@ class ModuleLoader:
         cand_used: list[int] = []
         work: list[int] = []
         o: int = 0
-        while o < len(self.order):
-            mi: int = self.order[o]
-            root: int = self.mod_roots[mi]
+        while o < len(self.modules.order):
+            mi: int = self.modules.order[o]
+            root: int = self.modules.roots[mi]
             k: int = 0
             while k < self.parser.ast.nodes[root].n2:
                 stmt: int = self.parser.ast.kid2(root, k)
@@ -704,15 +655,15 @@ class ModuleLoader:
         # ONO-0438: the built-in modules, once each (the `import` statements of the
         # files are left out below: they may have several names, an `as`, or be nested).
         bi: int = 0
-        while bi < len(self.mod_builtin_nodes):
-            stmts.append(self.mod_builtin_nodes[bi])
+        while bi < len(self.imports.builtin_nodes):
+            stmts.append(self.imports.builtin_nodes[bi])
             bi += 1
         while phase < 2:
             ci: int = 0
             o = 0
-            while o < len(self.order):
-                mi = self.order[o]
-                root = self.mod_roots[mi]
+            while o < len(self.modules.order):
+                mi = self.modules.order[o]
+                root = self.modules.roots[mi]
                 k = 0
                 while k < self.parser.ast.nodes[root].n2:
                     stmt = self.parser.ast.kid2(root, k)
@@ -745,7 +696,7 @@ class ModuleLoader:
                                 # Runtime support files share the global namespace.
                                 # Check their extern redeclarations with the other signatures.
                                 if other != mi and not (mod_is_extern(self.parser.ast, first) and mod_is_extern(self.parser.ast, stmt)):
-                                    self.fail(self.mod_files[mi], self.parser.ast.nodes[stmt].line, "`" + defined + "` is also defined in module `" + self.mod_names[other] + "` (" + self.mod_files[other] + "); names are global to the program")
+                                    self.fail(self.modules.files[mi], self.parser.ast.nodes[stmt].line, "`" + defined + "` is also defined in module `" + self.modules.names[other] + "` (" + self.modules.files[other] + "); names are global to the program")
                             else:
                                 owner[defined] = stmt
                     k += 1
@@ -760,7 +711,7 @@ class ModuleLoader:
         if not fs.exists(path):
             self.errors.append(path + ": file not found")
             return -1
-        self.entry_dir = path_dir(path)  # ONO-0438
+        self.inputs.entry_dir = path_dir(path)  # ONO-0438
         self.load_module(path, path_module_name(path))
         if len(self.errors) > 0:
             return -1
@@ -777,13 +728,13 @@ class ModuleLoader:
     def is_rt(self, mi: int) -> bool:
         """True for a run-time support module (`rt/<feature>.tg`, named `__rt_<feature>`):
         it is merged in full; the reachability pass of the MIR drops what is unused."""
-        name: str = self.mod_names[mi]
+        name: str = self.modules.names[mi]
         if len(name) > 5 and name[0:5] == "__rt_":
             return True
         # ONO-0429: a module an rt file imports (rt/float_big.tg) is one too.
         k: int = 0
-        while k < len(self.rt_mods):
-            if self.rt_mods[k] == mi:
+        while k < len(self.modules.runtime_modules):
+            if self.modules.runtime_modules[k] == mi:
                 return True
             k += 1
         return False
@@ -810,11 +761,11 @@ class ModuleLoader:
                 while j < 2:
                     candidate: str = path_join(folder, names[j])
                     if not fs.exists(candidate):
-                        self.absent.append(candidate)
+                        self.inputs.absent.append(candidate)
                     elif rt_folder_matches(path_dir(candidate)):
                         return candidate
                     else:
-                        self.rt_stale = path_dir(candidate)
+                        self.inputs.stale_runtime = path_dir(candidate)
                     j += 1
                 going = folder != ""
                 folder = path_dir(folder)
@@ -825,20 +776,20 @@ class ModuleLoader:
         """Load a compiler support feature, or record a diagnostic if absent."""
         had: int = self.find_module(feature)
         if had >= 0 and self.is_rt(had):
-            return self.mod_files[had]
+            return self.modules.files[had]
         candidate: str = self.rt_support_path(feature, bases)
         if candidate == "":
             why: str = ""
-            if self.rt_stale != "":
-                why = " (skipped " + self.rt_stale + ": it belongs to another compiler version)"
+            if self.inputs.stale_runtime != "":
+                why = " (skipped " + self.inputs.stale_runtime + ": it belongs to another compiler version)"
             self.errors.append(file + ":1: the run-time support file rt/" + feature + ".tg was not found in a folder above the compiler or a search folder" + why)
             return ""
-        first: int = len(self.mod_names)
-        self.rt_loading = True
+        first: int = len(self.modules.names)
+        self.modules.loading_runtime = True
         self.load_module(candidate, "__rt_" + feature)
-        self.rt_loading = False
-        while first < len(self.mod_names):
-            self.rt_mods.append(first)
+        self.modules.loading_runtime = False
+        while first < len(self.modules.names):
+            self.modules.runtime_modules.append(first)
             first += 1
         if len(self.errors) > 0:
             return ""
@@ -853,7 +804,7 @@ class ModNames:
     module binds itself; 2. what its imports bind, the imported modules first; 3. every
     reference in its tree gets the internal name it denotes."""
 
-    # Per module: name, file and prefix of its top-level names (ModuleLoader.mod_quals).
+    # Per module: name, file and prefix of its top-level names (ModuleLoader.modules.qualifiers).
     names: list[str]
     files: list[str]
     quals: list[str]
@@ -1552,16 +1503,16 @@ def mod_resolve_names(loader: ModuleLoader) -> None:
     imports name and rewrites the trees (see ModNames). Problems go to loader.errors."""
     names: ModNames = ModNames()
     k: int = 0
-    while k < len(loader.mod_names):
-        names.add_module(loader.mod_names[k], loader.mod_files[k], loader.mod_quals[k])
+    while k < len(loader.modules.names):
+        names.add_module(loader.modules.names[k], loader.modules.files[k], loader.modules.qualifiers[k])
         k += 1
-    simple: bool = len(loader.mod_names) == 1 and loader.imp_special == 0
+    simple: bool = len(loader.modules.names) == 1 and loader.imports.special == 0
     # 1. The names every module binds itself.
     o: int = 0
-    while o < len(loader.order) and not simple:
-        mi: int = loader.order[o]
+    while o < len(loader.modules.order) and not simple:
+        mi: int = loader.modules.order[o]
         names.enter_module(mi)
-        root: int = loader.mod_roots[mi]
+        root: int = loader.modules.roots[mi]
         s: int = 0
         while s < loader.parser.ast.nodes[root].n2:
             names.collect_top(loader.parser.ast, loader.parser.ast.kid2(root, s))
@@ -1570,21 +1521,21 @@ def mod_resolve_names(loader: ModuleLoader) -> None:
     # 2. What the imports bind: the rows are in loading order, an imported module's
     # own imports before the import of it.
     r: int = 0
-    while r < len(loader.imp_nodes):
-        names.enter_module(loader.imp_owner[r])
-        node: int = loader.imp_nodes[r]
+    while r < len(loader.imports.nodes):
+        names.enter_module(loader.imports.owner[r])
+        node: int = loader.imports.nodes[r]
         if loader.parser.ast.nodes[node].kind == N_FROM_IMPORT:
-            names.bind_from(loader.parser.ast, node, loader.imp_mods[r])
+            names.bind_from(loader.parser.ast, node, loader.imports.targets[r])
         else:
-            names.bind_plain(loader.parser.ast, node, loader.imp_mods[r])
+            names.bind_plain(loader.parser.ast, node, loader.imports.targets[r])
         r += 1
     # 3. The trees. (A program of one file whose imports are plain top-level imports
     # of built-in modules has nothing to rewrite.)
     o = 0
-    while o < len(loader.order) and not simple:
-        mi = loader.order[o]
+    while o < len(loader.modules.order) and not simple:
+        mi = loader.modules.order[o]
         names.enter_module(mi)
-        root = loader.mod_roots[mi]
+        root = loader.modules.roots[mi]
         s = 0
         while s < loader.parser.ast.nodes[root].n2:
             names.rewrite_top(loader.parser.ast, loader.parser.ast.kid2(root, s))
