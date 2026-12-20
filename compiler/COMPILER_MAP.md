@@ -210,7 +210,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/win_runtime.tg` → `native/win_runtime_memory.tg`: `win_rt_emit_alloc`, `win_rt_emit_heap`, `win_rt_grow`, `win_rt_collection_new`; Windows strict self-build and native memory ownership fixtures passed.
 - `native/win_memstats.tg`, `native/win_runtime_memory.tg`: common-heap allocation sites by caller RVA and physical frees. `check_win_alloc_profile.ps1` covers thread concurrency, debug quarantine, table exhaustion, trap behavior and plain memstats.
 - `native/win_ffi.tg` → `native/win_ffi_thread.tg`: Windows native thread creation and join emission. The SSA and stack fixtures matched the previous compiler.
-- `native/win_codegen.tg` → `native/win_codegen_calls.tg`: Windows x64 argument register selection and register/stack call emission (`win_arg_reg`, `win_emit_stack_call`, `win_emit_register_call`).
+- `native/win_codegen.tg` → `native/win_codegen_calls.tg`: Windows x64 argument register selection and register/stack call emission (`win_arg_reg`, `win_emit_stack_call`, `win_emit_register_call`, `win_emit_stack_closure_call`).
 - `native/win_codegen.tg` → `native/win_codegen_model.tg`: `WinProgram`, program indexes and scanner input functions. Seven class fixtures passed in both stack and SSA backends with identical executables.
 - `native/win_codegen.tg` → `native/win_codegen_layout.tg`: class field layout, inheritance numbering and method resolution order.
 - `native/compile_driver.tg`: retires the build driver's private MIR after the final emitter or diagnostic. The native and WASM retirement probe passed; Windows output matched the baseline byte-for-byte, and the Android shared-library matrix passed structural checks.
