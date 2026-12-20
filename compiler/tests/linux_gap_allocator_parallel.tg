@@ -1,0 +1,142 @@
+# Native pthreads keep managed containers private and transfer raw allocations.
+import mem
+
+THREADS: int = 8
+ROUNDS: int = 256
+BATCH: int = 16
+ROW_BYTES: int = 64
+
+
+@extern("C", dll="libc.so.6", name="pthread_create")
+def create_thread(slot: int, attributes: int, entry: int, arg: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6", name="pthread_join")
+def join_thread(thread: int, status: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6", name="pthread_barrier_init")
+def init_barrier(barrier: int, attributes: int, threads: u32) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6", name="pthread_barrier_wait")
+def wait_barrier(barrier: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6", name="pthread_barrier_destroy")
+def destroy_barrier(barrier: int) -> i32:
+    pass
+
+
+@extern("C", dll="libc.so.6", name="usleep")
+def sleep_us(microseconds: u32) -> i32:
+    pass
+
+
+def local_churn(id: int) -> int:
+    sizes: list[int] = [16, 128, 8192, 65536, 65537]
+    pointers: int = mem.alloc(BATCH * 8)
+    checksum: int = 0
+    for round in range(ROUNDS):
+        for slot in range(BATCH):
+            index: int = round * BATCH + slot
+            size: int = sizes[index % len(sizes)]
+            block: int = mem.alloc(size)
+            assert mem.read_u8(block) == 0
+            assert mem.read_u8(block + size // 2) == 0
+            assert mem.read_u8(block + size - 1) == 0
+            mem.fill(block, 77, size)
+            mem.write_i64(block, id + 1)
+            mem.write_i64(block + size - 8, index)
+            mem.write_i64(pointers + slot * 8, block)
+        for slot in range(BATCH):
+            index: int = round * BATCH + slot
+            size: int = sizes[index % len(sizes)]
+            block: int = mem.read_i64(pointers + slot * 8)
+            assert mem.read_i64(block) == id + 1
+            assert mem.read_i64(block + size - 8) == index
+            checksum += mem.read_i64(block) + mem.read_i64(block + size - 8)
+            mem.free(block)
+        # Empty containers, growth, ownership and null public frees also run
+        # concurrently, without sharing any managed container between threads.
+        words: list[str] = []
+        words.append(str(id))
+        words.append(str(round))
+        lookup: dict[str, str] = {}
+        lookup["owner"] = words[0]
+        lookup["round"] = words[1]
+        assert lookup["owner"] == str(id)
+        assert lookup["round"] == str(round)
+        mem.free(0)
+    mem.free(pointers)
+    return checksum
+
+
+def transfer_churn(id: int, rows: int) -> int:
+    incoming: int = rows + id * ROW_BYTES + 32
+    outgoing: int = rows + ((id + 1) % THREADS) * ROW_BYTES + 32
+    predecessor: int = (id + THREADS - 1) % THREADS
+    checksum: int = 0
+    for round in range(ROUNDS):
+        block: int = mem.alloc(8192)
+        assert mem.read_i64(block) == 0 and mem.read_i64(block + 8184) == 0
+        mem.write_i64(block, id + 1)
+        mem.write_i64(block + 8184, round)
+        while int(mem.atomic_load(outgoing)) != 0:
+            sleep_us(u32(1))
+        mem.atomic_store(outgoing, block)
+        received: int = 0
+        while received == 0:
+            received = int(mem.atomic_load(incoming))
+            if received == 0:
+                sleep_us(u32(1))
+        assert mem.read_i64(received) == predecessor + 1
+        assert mem.read_i64(received + 8184) == round
+        checksum += mem.read_i64(received) + mem.read_i64(received + 8184)
+        mem.free(received)
+        mem.atomic_store(incoming, 0)
+    return checksum
+
+
+@callback("C")
+def worker(row: int) -> int:
+    barrier: int = mem.read_i64(row)
+    id: int = mem.read_i64(row + 8)
+    rows: int = row - id * ROW_BYTES
+    wait_barrier(barrier)
+    mem.write_i64(row + 16, local_churn(id))
+    wait_barrier(barrier)
+    mem.write_i64(row + 24, transfer_churn(id, rows))
+    return 0
+
+
+def main() -> None:
+    rows: int = mem.alloc(THREADS * ROW_BYTES)
+    handles: int = mem.alloc(THREADS * 8)
+    barrier: int = mem.alloc(128)
+    assert init_barrier(barrier, 0, u32(THREADS)) == i32(0)
+    for id in range(THREADS):
+        row: int = rows + id * ROW_BYTES
+        mem.write_i64(row, barrier)
+        mem.write_i64(row + 8, id)
+        assert create_thread(handles + id * 8, 0, callback_address(worker), row) == i32(0)
+    for id in range(THREADS):
+        assert join_thread(mem.read_i64(handles + id * 8), 0) == i32(0)
+        row: int = rows + id * ROW_BYTES
+        count: int = ROUNDS * BATCH
+        assert mem.read_i64(row + 16) == count * (id + 1) + count * (count - 1) // 2
+        predecessor: int = (id + THREADS - 1) % THREADS
+        assert mem.read_i64(row + 24) == ROUNDS * (predecessor + 1) + ROUNDS * (ROUNDS - 1) // 2
+        assert int(mem.atomic_load(row + 32)) == 0
+    assert destroy_barrier(barrier) == i32(0)
+    mem.free(barrier)
+    mem.free(handles)
+    mem.free(rows)
+    print("linux allocator parallel OK")
+
+
+main()
