@@ -21,9 +21,10 @@ from ast_kind import *
 from ast_model import *
 from token_kind import *
 from lexer_core import *
-from parser_statements import ParserImportStatements
-from parser_expressions import expression_comprehension
+from parser_statements import ParserImportStatements, statement_global, statement_nonlocal
+from parser_expressions import expression_at_compare, expression_compare, expression_comprehension
 from parser_patterns import pattern_parse, pattern_atom, pattern_case, pattern_sequence
+from parser_patterns import pattern_at_match, pattern_case_clause
 
 
 class Parser(ParserImportStatements):
@@ -129,7 +130,7 @@ class Parser(ParserImportStatements):
         if self.at("AT"):
             return True
         if self.peek_kind() != "KEYWORD":
-            return self.at_match()
+            return pattern_at_match(self)
         v: str = self.peek_value()
         return v == "if" or v == "while" or v == "for" or v == "def" or v == "class" or v == "try" or v == "with" or v == "async"
 
@@ -339,10 +340,10 @@ class Parser(ParserImportStatements):
         if self.at_kw("global") or self.at_kw("del"):
             return self.parse_global_or_del()
         # ONO-0421: `match` (a soft keyword), `nonlocal` / `global`
-        if self.at_match():
+        if pattern_at_match(self):
             return self.parse_match()
         if self.at_kw("nonlocal"):
-            return self.parse_nonlocal()
+            return statement_nonlocal(self)
 
         # --- ONO-0419: exceptions ---
         if self.at_kw("try"):
@@ -1050,31 +1051,9 @@ class Parser(ParserImportStatements):
             operand: int = self.parse_not_expr()
             self.nest -= 1
             return self.mk(N_UNARYOP, "not", operand, -1, -1)
-        return self.parse_compare()
-
-    def parse_compare(self) -> int:
         left: int = self.parse_bit_expr()
-        # Handle comparison chains: a == b, a != b, a < b, a in b, etc.
-        if self.at("EQ") or self.at("NEQ") or self.at("LT") or self.at("GT") or self.at("LE") or self.at("GE"):
-            op: str = self.advance()
-            right: int = self.parse_bit_expr()
-            first: int = self.mk(N_COMPARE, op, left, right, -1)
-            if self.at_compare_op():
-                return self.parse_chain(first, right)
-            return first
-        if self.at_kw("is"):
-            return self.parse_chain(-1, left)
-        # 'in' operator
-        if self.at_kw("in"):
-            self.advance()
-            right = self.parse_bit_expr()
-            return self.mk(N_COMPARE, "in", left, right, -1)
-        # 'not in' operator (ONO-0438: a `not` that no `in` follows is not consumed)
-        if self.at_kw("not") and self.kind_at(1) == "KEYWORD" and self.value_at(1) == "in":
-            self.advance()
-            self.advance()
-            right = self.parse_bit_expr()
-            return self.mk(N_COMPARE, "not in", left, right, -1)
+        if expression_at_compare(self):
+            return expression_compare(self, left, self.parse_bit_expr)
         return left
 
     def parse_bit_expr(self) -> int:
@@ -1468,42 +1447,6 @@ class Parser(ParserImportStatements):
         other: int = self.parse_expr()
         return self.mk(N_IFEXP, "", then, cond, other)
 
-    def at_compare_op(self) -> bool:
-        if self.at("EQ") or self.at("NEQ") or self.at("LT") or self.at("GT") or self.at("LE") or self.at("GE"):
-            return True
-        if self.at_kw("in") or self.at_kw("is"):
-            return True
-        return self.at_kw("not") and self.kind_at(1) == "KEYWORD" and self.value_at(1) == "in"
-
-    def take_compare_op(self) -> str:
-        if self.at_kw("is"):
-            self.advance()
-            if self.at_kw("not"):
-                self.advance()
-                return "is not"
-            return "is"
-        if self.at_kw("not"):
-            self.advance()
-            self.advance()
-            return "not in"
-        return self.advance()
-
-    def parse_chain(self, first: int, right: int) -> int:
-        """Further comparisons after `first` (-1: none yet) whose right operand is
-        `right`. One comparison is an N_COMPARE, several an N_CHAIN."""
-        compares: list[int] = []
-        if first >= 0:
-            compares.append(first)
-        left: int = right
-        while self.at_compare_op():
-            op: str = self.take_compare_op()
-            operand: int = self.parse_bit_expr()
-            compares.append(self.mk(N_COMPARE, op, left, operand, -1))
-            left = operand
-        if len(compares) == 1:
-            return compares[0]
-        return self.mk_list1(N_CHAIN, "", -1, compares)
-
     # --- ONO-0456: print with any number of arguments ---
     def print_desugar(self, call: int) -> int:
         """print(a, b, sep=S, end=E) (anything but one plain argument) becomes
@@ -1569,18 +1512,7 @@ class Parser(ParserImportStatements):
 
     def parse_global_or_del(self) -> int:
         if self.at_kw("global"):
-            self.advance()
-            names: list[int] = []
-            # ONO-0438: names with a comma between them (one may follow the last name).
-            if not self.at("IDENT"):
-                self.error("expected a name after `global`, found " + self.describe_tok())
-            while self.at("IDENT"):
-                gname: str = self.advance()
-                names.append(self.mk(N_PARAM, gname, -1, -1, -1))
-                if not self.at("COMMA"):
-                    break
-                self.advance()
-            return self.mk_list1(N_GLOBAL, "", -1, names)
+            return statement_global(self)
         self.advance()  # consume 'del'
         target: int = self.parse_expr()
         return self.del_targets(target)
@@ -1720,21 +1652,6 @@ class Parser(ParserImportStatements):
         none: list[int] = []
         return self.mk_lists(N_LAMBDA, "", -1, body, -1, params, none)
 
-    def at_match(self) -> bool:
-        """`match` starts a match statement when its line ends with `:` and the next
-        line is an indented `case` (`match` is a soft keyword, as in Python)."""
-        if not self.at("IDENT") or self.peek_value() != "match":
-            return False
-        j: int = self.pos + 1
-        n: int = len(self.tokens)
-        while j < n and self.tokens[j].kind != "NEWLINE" and self.tokens[j].kind != "EOF":
-            j += 1
-        if j + 2 >= n or j == self.pos + 1:
-            return False
-        if self.tokens[j - 1].kind != "COLON" or self.tokens[j + 1].kind != "INDENT":
-            return False
-        return self.tokens[j + 2].kind == "IDENT" and self.tokens[j + 2].value == "case"
-
     def parse_match(self) -> int:
         self.advance()  # consume 'match'
         subject: int = self.parse_expr()
@@ -1746,16 +1663,8 @@ class Parser(ParserImportStatements):
             self.skip_newlines()
             while not self.at("DEDENT") and not self.at("EOF"):
                 if self.at("IDENT") and self.peek_value() == "case":
-                    self.advance()
-                    pat: int = self.seqpat_case()  # ONO-0484: `case a, *b:` too
-                    guard: int = -1
-                    if self.at_kw("if"):
-                        self.advance()
-                        guard = self.parse_expr()
-                    self.need("COLON", ":")
-                    body: list[int] = self.parse_block()
-                    none: list[int] = []
-                    cases.append(self.mk_lists(N_CASE, "", pat, guard, -1, none, body))
+                    clause: int = pattern_case_clause(self, self.seqpat_case, self.parse_expr, self.parse_block)
+                    cases.append(clause)
                 else:
                     # Anything but `case` directly inside `match`.
                     bad: int = self.parse_stmt()
@@ -1789,12 +1698,6 @@ class Parser(ParserImportStatements):
         self.nest -= 1
         return self.mk(N_STARRED, "", operand, -1, -1)
     # --- end ONO-0484 ---
-
-    def parse_nonlocal(self) -> int:
-        kw: str = self.advance()
-        while self.at("IDENT") or self.at("COMMA"):
-            self.advance()
-        return self.mk(N_NONLOCAL, kw, -1, -1, -1)
 
     # --- end ONO-0421 ---
 
