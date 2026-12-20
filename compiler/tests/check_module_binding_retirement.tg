@@ -1,0 +1,181 @@
+"""Windows module binding retention fixture.
+
+Create an empty scratch directory, then run this file with daomai run
+--native --no-cache and the module paths below, passing setup SCRATCH.
+Use the same fixture source when building the before and after executables.
+
+From each compiler source snapshot, build the probe with:
+  daomai build PROBE --strict --release --no-cache --mem-stats-table
+    --path cli --path compiler --path compiler/native
+    --path compiler/pipeline --path compiler/interp --path compiler/wasm
+    --path compiler/rt --path vendor/tigr_pe --path vendor/tigr_bytesutil
+    --path vendor/tigr_sha256 --path vendor/tigr_checksums -o PROBE_EXE
+
+For each LABEL and RUNS (before/after and 1/11), run these argv from the
+same repository root, redirecting streams to the indicated files:
+  PROBE_EXE build SCRATCH LABEL RUNS    stderr -> SCRATCH/LABEL-RUNS.mem
+  SCRATCH/LABEL-RUNS.exe                stdout -> SCRATCH/LABEL-RUNS.out
+For each LABEL, run the failing build with stdout captured:
+  PROBE_EXE error SCRATCH LABEL         stdout -> SCRATCH/LABEL.diag
+
+Run this file again through daomai run with check SCRATCH, then cleanup
+SCRATCH. Cleanup removes the named fixture files and leaves the caller's
+scratch directory in place.
+"""
+
+import fs
+import sys
+from build_reporting import BuildReporting
+from compile_driver import BuildInvocation, compile_native_product
+from pipeline import path_join
+
+MARKER: str = ".module-binding-retirement-fixture"
+MODULES: int = 16
+FUNCTIONS: int = 24
+DIAGNOSTIC: str = "module `symbols_0` has no top-level name `missing`"
+
+
+def fixture_file(folder: str, name: str) -> str:
+    return path_join(folder, name)
+
+
+def module_file(folder: str, index: int) -> str:
+    return fixture_file(folder, "symbols_" + str(index) + ".tg")
+
+
+def setup(folder: str) -> None:
+    assert fs.exists(folder)
+    contents: list[str] = fs.list_dir(folder)
+    assert len(contents) == 0
+    fs.write_text(fixture_file(folder, MARKER), MARKER)
+    imports: list[str] = ["from typing import List"]
+    calls: list[str] = []
+    for index in range(MODULES):
+        names: list[str] = []
+        for fi in range(FUNCTIONS):
+            names.append("def value_" + str(fi) + "(x: int) -> int:\n    return x + " + str(fi))
+        fs.write_text(module_file(folder, index), "\n\n".join(names) + "\n")
+        imports.append("from symbols_" + str(index) + " import value_0 as entry_" + str(index))
+        calls.append("entry_" + str(index) + "(" + str(index) + ")")
+    entry: str = "\n".join(imports) + "\nvalues: List[int] = [" + ", ".join(calls) + "]\nprint(values[15])\n"
+    fs.write_text(fixture_file(folder, "main.tg"), entry)
+    fs.write_text(fixture_file(folder, "broken.tg"), "from symbols_0 import missing\n")
+
+
+def output_base(folder: str, label: str, runs: int) -> str:
+    return fixture_file(folder, label + "-" + str(runs))
+
+
+def build(folder: str, label: str, runs: int, broken: bool) -> None:
+    invocation: BuildInvocation = BuildInvocation()
+    invocation.no_cache = True
+    invocation.quiet = True
+    invocation.strict = True
+    reporting: BuildReporting = BuildReporting()
+    paths: list[str] = ["compiler", "compiler/pipeline", "compiler/rt"]
+    flags: list[str] = []
+    source: str = fixture_file(folder, "broken.tg" if broken else "main.tg")
+    output: str = fixture_file(folder, label + "-bad.exe") if broken else output_base(folder, label, runs) + ".exe"
+    assert not fs.exists(output)
+    for _ in range(runs):
+        status: int = compile_native_product(source, output, paths, flags, "windows", "windows-x64", "release", invocation, reporting)
+        if broken:
+            assert status == 1 and not fs.exists(output)
+        else:
+            assert status == 0 and fs.exists(output)
+
+
+def counter(report: str, prefix: str, key: str) -> int:
+    lines: list[str] = report.split("\n")
+    for line in lines:
+        if line.startswith(prefix):
+            fields: list[str] = line.strip().split(" ")
+            for field in fields:
+                if field.startswith(key):
+                    return int(field[len(key):])
+    assert False
+    return 0
+
+
+def slope(folder: str, label: str, prefix: str, key: str) -> int:
+    first: str = fs.read_text(output_base(folder, label, 1) + ".mem")
+    last: str = fs.read_text(output_base(folder, label, 11) + ".mem")
+    return (counter(last, prefix, key) - counter(first, prefix, key)) // 10
+
+
+def check(folder: str) -> None:
+    reference: list[int] = fs.read_bytes(output_base(folder, "before", 1) + ".exe")
+    assert len(reference) > 2 and reference[0] == 77 and reference[1] == 90
+    labels: list[str] = ["before", "after"]
+    build_counts: list[int] = [1, 11]
+    for label in labels:
+        for runs in build_counts:
+            base: str = output_base(folder, label, runs)
+            image: list[int] = fs.read_bytes(base + ".exe")
+            assert image == reference
+            assert fs.read_text(base + ".out").strip() == "15"
+        assert not fs.exists(fixture_file(folder, label + "-bad.exe"))
+    before_diag: str = fs.read_text(fixture_file(folder, "before.diag"))
+    after_diag: str = fs.read_text(fixture_file(folder, "after.diag"))
+    assert DIAGNOSTIC in before_diag and before_diag == after_diag
+    blocks: int = slope(folder, "before", "mem: alloc=", "live=") - slope(folder, "after", "mem: alloc=", "live=")
+    requested: int = slope(folder, "before", "mem: heap-model ", "live-requested=") - slope(folder, "after", "mem: heap-model ", "live-requested=")
+    print("Saved " + str(blocks) + " blocks and " + str(requested) + " requested-live bytes/build")
+    assert blocks >= 384 and requested >= 32768
+    print("PASS native bytes, stdout, diagnostics, and module binding retention")
+
+
+def remove_file(path: str) -> None:
+    if fs.exists(path):
+        fs.remove(path)
+
+
+def cleanup(folder: str) -> None:
+    for index in range(MODULES):
+        remove_file(module_file(folder, index))
+    labels: list[str] = ["before", "after"]
+    build_counts: list[int] = [1, 11]
+    for label in labels:
+        for runs in build_counts:
+            base: str = output_base(folder, label, runs)
+            suffixes: list[str] = [".exe", ".mem", ".out"]
+            for suffix in suffixes:
+                remove_file(base + suffix)
+        remove_file(fixture_file(folder, label + ".diag"))
+        remove_file(fixture_file(folder, label + "-bad.exe"))
+    names: list[str] = ["main.tg", "broken.tg", MARKER]
+    for name in names:
+        remove_file(fixture_file(folder, name))
+
+
+def main() -> None:
+    args: list[str] = sys.argv
+    assert len(args) >= 3
+    action: str = args[1]
+    folder: str = args[2]
+    if action == "setup":
+        assert len(args) == 3
+        setup(folder)
+        return
+    assert fs.read_text(fixture_file(folder, MARKER)) == MARKER
+    if action == "check":
+        assert len(args) == 3
+        check(folder)
+    elif action == "cleanup":
+        assert len(args) == 3
+        cleanup(folder)
+    else:
+        assert len(args) >= 4
+        label: str = args[3]
+        assert label == "before" or label == "after"
+        if action == "build":
+            assert len(args) == 5
+            runs: int = int(args[4])
+            assert runs == 1 or runs == 11
+            build(folder, label, runs, False)
+        else:
+            assert action == "error" and len(args) == 4
+            build(folder, label, 1, True)
+
+
+main()
