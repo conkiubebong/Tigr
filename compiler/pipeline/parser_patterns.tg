@@ -1,0 +1,160 @@
+"""Grammar for match case patterns.
+
+The literal reader lets pattern atoms share expression literal parsing, including
+adjacent and formatted strings, through the current parser and its AST arena.
+"""
+
+from ast_kind import N_NAME, N_PAT_BAD, N_PAT_CLASS, N_PAT_KW, N_PAT_OR, N_PAT_SEQ, N_UNARYOP
+from parser_cursor import ParserCursor
+
+
+def pattern_parse(cursor: ParserCursor, parse_literal: Callable[[], int]) -> int:
+    """pattern: alternative { '|' alternative } [ 'as' NAME ]"""
+    first: int = pattern_atom(cursor, parse_literal)
+    if not cursor.at("PIPE"):
+        if cursor.at_kw("as"):
+            cursor.advance()
+            cursor.eat("IDENT")
+            return cursor.mk(N_PAT_BAD, "`as` patterns", -1, -1, -1)
+        return first
+    alts: list[int] = [first]
+    while cursor.at("PIPE"):
+        cursor.advance()
+        more: int = pattern_atom(cursor, parse_literal)
+        alts.append(more)
+    if cursor.at_kw("as"):
+        cursor.advance()
+        cursor.eat("IDENT")
+        return cursor.mk(N_PAT_BAD, "`as` patterns", -1, -1, -1)
+    return cursor.mk_list1(N_PAT_OR, "", -1, alts)
+
+def pattern_atom(cursor: ParserCursor, parse_literal: Callable[[], int]) -> int:
+    """Parse one literal, capture, class or bracketed pattern."""
+    t_kind: str = cursor.peek_kind()
+    t_value: str = cursor.peek_value()
+    if t_kind == "INT" or t_kind == "STR":
+        return parse_literal()
+    if t_kind == "MINUS":
+        cursor.advance()
+        if cursor.at("INT"):
+            lit: int = parse_literal()
+            return cursor.mk(N_UNARYOP, "-", lit, -1, -1)
+        return cursor.mk(N_PAT_BAD, "`-` before something that is not an integer", -1, -1, -1)
+    if t_kind == "KEYWORD" and (t_value == "True" or t_value == "False" or t_value == "None"):
+        return parse_literal()
+    if t_kind == "IDENT":
+        cursor.advance()
+        if cursor.at("DOT"):
+            # ONO-0438: `case m.C(...)` is a class pattern with the class of a module.
+            t_value = cursor.mod_parse_dotted_rest(t_value)
+            if not cursor.at("LPAREN"):
+                while cursor.at("DOT"):
+                    cursor.advance()
+                    cursor.eat("IDENT")
+                return cursor.mk(N_PAT_BAD, "value patterns (`a.b`)", -1, -1, -1)
+        if cursor.at("LPAREN"):
+            cursor.advance()
+            subs: list[int] = []
+            positional: int = 0
+            while not cursor.at("RPAREN") and not cursor.at("EOF") and not cursor.at("NEWLINE"):
+                if cursor.at("COMMA"):
+                    cursor.advance()
+                    continue
+                if cursor.at("IDENT") and cursor.kind_at(1) == "ASSIGN":
+                    field: str = cursor.advance()
+                    cursor.advance()
+                    sub: int = pattern_parse(cursor, parse_literal)
+                    subs.append(cursor.mk(N_PAT_KW, field, sub, -1, -1))
+                else:
+                    pos_pat: int = pattern_parse(cursor, parse_literal)
+                    subs.append(pos_pat)
+                    positional += 1
+            cursor.eat("RPAREN")
+            # `a` holds -1 - (number of positional sub-patterns), so that tree
+            # walkers (which follow a >= 0) do not take it for a node.
+            return cursor.mk_list1(N_PAT_CLASS, t_value, -1 - positional, subs)
+        return cursor.mk(N_NAME, t_value, -1, -1, -1)
+    if t_kind == "LPAREN":
+        cursor.advance()
+        # --- ONO-0484: `()`, `(p,)`, `(p, q, *r)` are sequence patterns, `(p)` a group ---
+        none_yet: list[int] = []
+        if cursor.at("RPAREN") or cursor.at("STAR"):
+            return pattern_sequence(cursor, parse_literal, none_yet, "RPAREN", "(")
+        inner: int = pattern_parse(cursor, parse_literal)
+        if cursor.at("COMMA"):
+            first_only: list[int] = [inner]
+            return pattern_sequence(cursor, parse_literal, first_only, "RPAREN", "(")
+        cursor.eat("RPAREN")
+        return inner
+    if t_kind == "LBRACK":
+        cursor.advance()
+        items0: list[int] = []
+        return pattern_sequence(cursor, parse_literal, items0, "RBRACK", "[")  # ONO-0484
+    if t_kind == "LBRACE":
+        cursor.skip_balanced()
+        return cursor.mk(N_PAT_BAD, "mapping patterns", -1, -1, -1)
+    if t_kind == "STAR":
+        cursor.advance()
+        cursor.eat("IDENT")
+        return cursor.mk(N_PAT_BAD, "star patterns", -1, -1, -1)
+    cursor.advance()
+    return cursor.mk(N_PAT_BAD, "this pattern (`" + t_value + "`)", -1, -1, -1)
+
+# --- ONO-0484: sequence patterns ---
+def pattern_case(cursor: ParserCursor, parse_literal: Callable[[], int]) -> int:
+    """The pattern of a `case`: one pattern, or an open sequence `a, *b` (no brackets)."""
+    if cursor.at("STAR"):
+        none_yet: list[int] = []
+        return pattern_sequence(cursor, parse_literal, none_yet, "", "")
+    first: int = pattern_parse(cursor, parse_literal)
+    if not cursor.at("COMMA"):
+        return first
+    items: list[int] = [first]
+    return pattern_sequence(cursor, parse_literal, items, "", "")
+
+def pattern_sequence(cursor: ParserCursor, parse_literal: Callable[[], int], items: list[int], close: str, text: str) -> int:
+    """The rest of a sequence pattern after `items` (already parsed; the parser is at
+    the `,` after them, or at the first item when there is none), up to the token
+    `close` ("" for an open sequence: up to `:` or `if`)."""
+    star: int = -1
+    bad: str = ""
+    commas: int = 0
+    while True:
+        if len(items) > 0:
+            if not cursor.at("COMMA"):
+                break
+            cursor.advance()
+            commas += 1
+        if close == "":
+            if cursor.at("COLON") or cursor.at_kw("if") or cursor.at("NEWLINE") or cursor.at("EOF"):
+                break
+        elif cursor.at(close) or cursor.at("NEWLINE") or cursor.at("EOF"):
+            break
+        if cursor.at("STAR"):
+            cursor.advance()
+            name: str = "_"
+            if cursor.at("IDENT"):
+                name = cursor.advance()
+            else:
+                bad = "`*` before something that is not a name in a sequence pattern"
+            if star >= 0:
+                bad = "more than one starred name in a sequence pattern"
+            star = len(items)
+            items.append(cursor.mk(N_NAME, name, -1, -1, -1))
+        else:
+            items.append(pattern_parse(cursor, parse_literal))
+    if close != "":
+        if close == "RPAREN":
+            cursor.need("RPAREN", ")")
+        else:
+            cursor.need("RBRACK", "]")
+    elif commas == 0:
+        bad = "a starred name alone (`case *x:`); write `case [*x]:`"
+    if bad != "":
+        return cursor.mk(N_PAT_BAD, bad, -1, -1, -1)
+    if close == "RPAREN" and len(items) == 1 and commas == 0 and star < 0:
+        return items[0]
+    a: int = -1
+    if star >= 0:
+        a = -2 - star
+    return cursor.mk_list1(N_PAT_SEQ, text, a, items)
