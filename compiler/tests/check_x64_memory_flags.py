@@ -25,7 +25,7 @@ CASE_TRAPS = {
 
 def build(compiler, path, output, *flags, fixture="x64_memory_flags.tg"):
     fixture = Path(__file__).with_name(fixture)
-    result = subprocess.run([compiler, "build", fixture, "--path", path, "--strict", "--release",
+    result = subprocess.run([compiler, "build", "--path", path, fixture, "--strict", "--release",
                              "--no-cache", *flags, "-o", output], capture_output=True, text=True, timeout=120)
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr)

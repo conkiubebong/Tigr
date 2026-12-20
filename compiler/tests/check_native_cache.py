@@ -55,7 +55,7 @@ def main() -> None:
 
         def build(*flags: str, hit: bool = False, fail: bool = False) -> None:
             result = subprocess.run(
-                [compiler, "build", app, "--incremental", "--message-format=json", *flags, "-o", output],
+                [compiler, "build", "--incremental", app, "--message-format=json", *flags, "-o", output],
                 cwd=root, capture_output=True, text=True, timeout=45,
             )
             if (result.returncode != 0) != fail:

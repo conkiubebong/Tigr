@@ -27,7 +27,7 @@ if [ "$out" != "smoke 10" ]; then
     echo "SMOKE-ERROR: interpreter output mismatch: [$out]" >&2
     exit 2
 fi
-"$home/daomai" build app.tg --path "$home" -o app >/dev/null
+"$home/daomai" build --path "$home" app.tg -o app >/dev/null
 out=$(./app)
 echo "built: $out"
 if [ "$out" != "smoke 10" ]; then
