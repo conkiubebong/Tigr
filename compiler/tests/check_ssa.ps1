@@ -62,8 +62,6 @@ $ssaArgs = @("--backend=ssa") + $SsaOptions
 $testsDir = $PSScriptRoot
 $selfHosting = Split-Path $testsDir -Parent
 $repo = Split-Path $selfHosting -Parent
-$control = Split-Path (Split-Path $repo -Parent) -Parent
-$newRepos = Join-Path $control ".scratch\new-repos"
 $scratch = Join-Path $repo (".scratch\" + $ScratchName)
 $outDir = Join-Path $scratch "out"
 New-Item -ItemType Directory -Force $outDir | Out-Null
@@ -78,14 +76,7 @@ $Compiler = (Resolve-Path $Compiler).Path
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
 # program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
-$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"))
-# Prefer the staged test repos, but keep the suite runnable from a clean checkout
-# when the staged copies have not been materialized yet. These are the same
-# locked module sources used by the router native build.
-foreach ($fallback in @('tigr_bytesutil', 'tigr_sha256', 'tigr_checksums')) {
-    $fallbackPath = Join-Path (Split-Path $repo -Parent) $fallback
-    if (Test-Path $fallbackPath) { $modulePaths += $fallbackPath }
-}
+$modulePaths = Get-ModulePaths (Get-RepoPaths $testsDir)
 
 $pathArgs = @()
 foreach ($p in $modulePaths) { $pathArgs += @("--path", (Quote-Arg $p)) }
@@ -201,7 +192,7 @@ if ($SelfCompile) {
     }
     $same = 0; $different = 0
     if ($problem -eq "") {
-        $libArgs = @("--path", (Quote-Arg (Join-Path $newRepos "tigr-bytesutil")))
+        $libArgs = $pathArgs
         foreach ($n in $names) {
             $src = Join-Path $testsDir "$n.tg"
             $ok = $true
