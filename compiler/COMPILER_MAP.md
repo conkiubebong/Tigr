@@ -54,6 +54,7 @@ wrapper.
 | `pipeline/pipeline.tg` | checker state and semantic analysis | `pipeline/type_checker_core.tg` (`TypeChecker`); Windows strict self-build passed | front end | moved |
 | `pipeline/pipeline.tg` | built-in protocols and C struct synthesis | `pipeline/type_checker_protocols.tg`; Windows class and C struct fixtures passed | checker, MIR | moved |
 | `pipeline/pipeline.tg` | argument binding, parameter rules and defaults | `pipeline/type_checker_calls.tg` | checker, MIR | moved |
+| `pipeline/type_checker_core.tg` | keyword signature matching for function values | `pipeline/type_checker_calls.tg` | `TypeChecker.kw_callee` | verified |
 | `pipeline/pipeline.tg` | ownership decisions consumed during lowering | `pipeline/ownership_bridge.tg` (`DropInfo`) | ownership checker, MIR | moved |
 | `pipeline/pipeline.tg` | FFI declaration records | `pipeline/ffi_types.tg` | type model, checker, MIR | moved |
 | `pipeline/pipeline.tg` | C ABI mapping and packing widths | `pipeline/ffi_abi.tg` | checker, MIR, ownership FFI | moved |
@@ -105,6 +106,7 @@ wrapper.
 | `parser_patterns.tg` | `pattern_case` and pattern production rules | `parser_core.tg` | parser contract, sequence and match pattern fixtures, strict Windows self-build | moved |
 | `parser_expressions.tg` | `expression_comprehension` | `parser_core.tg` | `parser_comprehensions_probe.tg` in native and interpreted modes, strict Windows self-build | moved |
 | `type_checker_core.tg` | `TypeChecker` | pipeline facade, MIR lowerer | strict Windows self-build, kwargs and class protocol fixtures | moved |
+| `type_checker_calls.tg` | `bind_call_args`, `calls_next_keyword_candidate`, `calls_same_parameter_names` | `type_checker_core.tg`, MIR lowerer | Windows/Linux strict self-build, kwargs and function-value native parity, `win_reject_funcval_keyword_names.tg` | verified |
 | `ownership_bridge.tg` | `DropInfo` | ownership checker, MIR lowerer | strict Windows self-build, kwargs and module fixtures | moved |
 | `stdmod_registry.tg` | `mod_is_builtin`, `mod_is_reserved`, `mod_from_ok`, `mod_builtin_provides`, `stdmod_pick` | `module_loader.tg`, `pipeline.tg` | `win_test_stdmods_import.tg`, Windows strict self-build | moved |
 | `mir_model.tg` | `Mir`, `mir_text_line` | lowering, pipeline, compiler driver | byte literal and FFI module fixtures, Windows strict self-build | moved |
@@ -162,7 +164,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/mir_interp.tg` | MIR operand resolution and label fixups | `interp/mir_decoder.tg`; Windows and Linux decoder checks | moved |
 | `interp/mir_decoder.tg`, `interp/mir_loader.tg` | decoder symbol and class scratch ownership | owned decoder records released on returning decode paths; Windows metadata, invalid MIR and repeated decoder-only checks | moved |
 | `interp/mir_interp.tg` | arena slot initialization, reuse and iterative reference release | `interp/value_arenas.tg` (`mi_arenas_init`, `mi_*_new`, `mi_arena_*`); Windows memory and Linux mixed-arena checks | moved |
-| `interp/ffi_callbacks.tg` | returning-session arena release after DLL detach | `interp/arena_lifetime.tg`; Windows and WSL 100-session and returning-error probes | string, list and object backing storage moved |
+| `interp/ffi_callbacks.tg` | returning-session release of string, list and object arena owners after DLL detach | `interp/arena_lifetime.tg`; Windows and WSL 1/10/100-session, returning-error and callback probes | verified |
 | `interp/ffi_callbacks.tg`, `interp/string_interner.tg` | retire per-session string and character-cache storage after DLL detach | `interp/string_interner.tg`; returning success and decoder-failure fixture, Windows and WSL repeated-session memory comparisons | moved |
 | `interp/ffi_callbacks.tg`, `interp/value_arenas.tg` | retire the guest list arena after DLL detach | `interp/value_arenas.tg`; Windows and WSL 1/10/100-session tests on success and caught exceptions | moved |
 | `interp/ffi_callbacks.tg` | retire the object rows, reference counts and free slots after DLL detach | Windows and WSL 1/10/100-session object workload and nested-arena lifetime checks | moved |
