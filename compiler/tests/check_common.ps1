@@ -67,13 +67,13 @@ function Get-GitState([string]$git, [string]$dir) {
 }
 
 function Get-ModulePaths([hashtable]$paths) {
-    $roots = @((Join-Path $paths.SelfHosting "pipeline"), (Join-Path $paths.SelfHosting "native"),
+    $roots = @($paths.SelfHosting, (Join-Path $paths.SelfHosting "pipeline"), (Join-Path $paths.SelfHosting "native"),
                (Join-Path $paths.SelfHosting "interp"), (Join-Path $paths.SelfHosting "wasm"),
                (Join-Path $paths.Repo "cli"))
     foreach ($name in @("tigr-pe", "tigr-bytesutil", "tigr-sha256", "tigr-checksums")) {
-        $dependency = Join-Path $paths.NewRepos $name
+        $dependency = Join-Path $paths.Repo ("vendor/" + $name.Replace('-', '_'))
         if (-not (Test-Path -LiteralPath $dependency -PathType Container)) {
-            $dependency = Join-Path $paths.Repo ("vendor/" + $name.Replace('-', '_'))
+            $dependency = Join-Path $paths.NewRepos $name
         }
         $roots += $dependency
     }
