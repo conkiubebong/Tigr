@@ -69,6 +69,8 @@ tigr-example/
 
 Keep `update.json` in the repository. Build the ZIP from the package sources and applicable licenses, upload it to the GitHub Release, and record its digest in `update.json`. List only targets checked against the release. DaoMai resolves imports from the source paths. On Windows x64 and Linux x64, `daomai install` accepts a package ID or its exact HTTPS GitHub Release ZIP URL under `conkiubebong`. DaoMai reads `update.json` at the selected tag, verifies the registered URL and SHA-256, and checks the archive for a README, license and declared import entry points before installing it.
 
+For a pinned dependency, run `daomai install --locked tigr_base64-0.0.1` from the project directory, using the exact package ID and version from `tigr.modules.lock`. DaoMai requires one complete matching package record and verifies the resolved release metadata and ZIP against its SHA-256. The installer leaves the lockfile byte-for-byte intact and can fetch the same verified asset through the API or browser download URL.
+
 - Use `example.tg` for a single file and `example/__init__.tg` for a package. Both expose the same import name. A package initializer can re-export public functions with `from ._codec import encode`.
 - The loader checks the flat file before the initializer within each search directory. Ship one of those two entry points for a given import name.
 - Introduce internal files when a responsibility grows. Keep command entry points, tests, examples and benchmarks outside the public API. Use explicit calls for initialization that opens files, sockets or windows.
