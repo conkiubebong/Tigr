@@ -490,9 +490,7 @@ def rt_tigr_db_free_rows_put(rows: list[TigrDbFreeRow], page_id: int, ready_at_t
 # =========================================================================================
 
 class TigrDbTableUpdate:
-    """One touched table's complete new (decoded, sorted, unique-keyed) row set for a commit.
-    Used both by the single-table `rt_tigr_db_commit_table` (a one-element list) and by the
-    batched-transaction commit below (one element per table touched by the whole batch)."""
+    """A batched transaction's owned, sorted rows for one touched table."""
     name: str
     rows: list[TigrDbKV]
 
@@ -502,16 +500,25 @@ class TigrDbTableUpdate:
 
 def rt_tigr_db_commit_tables(w: TigrDbWriter, updates: list[TigrDbTableUpdate],
                               simulate_crash_before_meta: bool) -> bool:
-    """The one and only commit path (ADR-0024 item 2, literally): build a brand-new tree (at
-    freshly allocated page ids) for every table in `updates`, then ONE new catalog tree folding
-    in all of those tables' new roots, write every new page, fsync once, write the alternate
-    meta slot with a single incremented `txn_id` covering the WHOLE list, fsync again. Whether
-    `updates` has one element (a single `rt_tigr_db_insert`) or many (a batched
-    `rt_tigr_db_txn_commit`), this is the exact same whole-batch-as-one-commit code path -- a
-    batch is never multiple commits glued together, it is literally one call to this function
-    with more than one `TigrDbTableUpdate`. Returns False (and leaves `w` and the file's
-    *committed* state untouched) when `simulate_crash_before_meta` stops the transaction right
-    after the first fsync, before any meta-page write."""
+    """Commit all touched tables as one transaction."""
+    no_single_rows: list[TigrDbKV] = []
+    return rt_tigr_db_commit_rows(w, updates, "", no_single_rows, False, simulate_crash_before_meta)
+
+def rt_tigr_db_commit_table_entry(w: TigrDbWriter, rows: list[TigrDbKV], txn_id: int,
+                                  next_page: list[int], pool: list[int], pages: list[TigrDbPage]) -> CatalogEntry:
+    """Build a catalog entry from the caller's sorted rows."""
+    built: tuple[int, int] = rt_tigr_db_bulk_build_tree(w.crc_table, w.page_size, rows, txn_id, next_page, pool, pages)
+    return CatalogEntry(built[0], built[1], len(rows), CATALOG_CODEC_BYTES, CATALOG_CODEC_BYTES)
+
+def rt_tigr_db_commit_rows(w: TigrDbWriter, updates: list[TigrDbTableUpdate],
+                           table_name: str, single_rows: list[TigrDbKV], single_table: bool,
+                           simulate_crash_before_meta: bool) -> bool:
+    """Rebuild the touched tables and publish all roots in a single meta-page update.
+
+    Borrow single_rows for a single-table commit or borrow the rows in updates
+    for a batch. Page builders copy data into new pages. Return False without
+    changing the committed state when stopped before the meta-page write.
+    """
     reader: TigrDb = rt_tigr_db_writer_as_reader(w)
     rows: list[TigrDbCatalogRow] = rt_tigr_db_catalog_rows(reader)
     new_txn_id: int = w.txn_id + 1
@@ -523,9 +530,11 @@ def rt_tigr_db_commit_tables(w: TigrDbWriter, updates: list[TigrDbTableUpdate],
     # this same commit draws from.
     retired: list[int] = []
     rt_tigr_db_collect_pages(reader, reader.catalog_root, retired)
+    count: int = 1 if single_table else len(updates)
     ui0: int = 0
-    while ui0 < len(updates):
-        lookup = rt_tigr_db_catalog_lookup(reader, updates[ui0].name)
+    while ui0 < count:
+        name: str = table_name if single_table else updates[ui0].name
+        lookup = rt_tigr_db_catalog_lookup(reader, name)
         if lookup.found and lookup.entry.root != 0:
             rt_tigr_db_collect_pages(reader, lookup.entry.root, retired)
         ui0 += 1
@@ -549,13 +558,16 @@ def rt_tigr_db_commit_tables(w: TigrDbWriter, updates: list[TigrDbTableUpdate],
     # tigr_db_btree.tg) -- a batch of N tables is still exactly one pool, consumed sequentially
     # across N+1 `rt_tigr_db_bulk_build_tree` calls, never N separate free-list epochs.
     i: int = 0
-    while i < len(updates):
-        upd: TigrDbTableUpdate = updates[i]
-        built: tuple[int, int] = rt_tigr_db_bulk_build_tree(w.crc_table, w.page_size, upd.rows, new_txn_id, next_page_ref, pool, pages_out)
-        table_root: int = built[0]
-        table_height: int = built[1]
-        new_entry: CatalogEntry = CatalogEntry(table_root, table_height, len(upd.rows), CATALOG_CODEC_BYTES, CATALOG_CODEC_BYTES)
-        rows = rt_tigr_db_catalog_rows_put(rows, upd.name, new_entry)
+    while i < count:
+        name: str = table_name
+        new_entry: CatalogEntry
+        if single_table:
+            new_entry = rt_tigr_db_commit_table_entry(w, single_rows, new_txn_id, next_page_ref, pool, pages_out)
+        else:
+            upd: TigrDbTableUpdate = updates[i]
+            name = upd.name
+            new_entry = rt_tigr_db_commit_table_entry(w, upd.rows, new_txn_id, next_page_ref, pool, pages_out)
+        rows = rt_tigr_db_catalog_rows_put(rows, name, new_entry)
         i += 1
     catalog_pairs: list[TigrDbKV] = rt_tigr_db_catalog_rows_to_pairs(rows)
     built2: tuple[int, int] = rt_tigr_db_bulk_build_tree(w.crc_table, w.page_size, catalog_pairs, new_txn_id, next_page_ref, pool, pages_out)
@@ -639,10 +651,9 @@ def rt_tigr_db_commit_tables(w: TigrDbWriter, updates: list[TigrDbTableUpdate],
 
 def rt_tigr_db_commit_table(w: TigrDbWriter, table_name: str, new_rows: list[TigrDbKV],
                              simulate_crash_before_meta: bool) -> bool:
-    """Single-table commit: a thin one-element wrapper over `rt_tigr_db_commit_tables` (kept so
-    existing callers/tests of this exact name keep working unchanged)."""
-    updates: list[TigrDbTableUpdate] = [TigrDbTableUpdate(table_name, new_rows.copy())]
-    return rt_tigr_db_commit_tables(w, updates, simulate_crash_before_meta)
+    """Commit one table while its caller retains ownership of the sorted rows."""
+    no_updates: list[TigrDbTableUpdate] = []
+    return rt_tigr_db_commit_rows(w, no_updates, table_name, new_rows, True, simulate_crash_before_meta)
 
 def rt_tigr_db_insert(w: TigrDbWriter, table_name: str, key: list[u8], value: list[u8]) -> None:
     """Inserts (or overwrites) one key/value in `table_name` (creating the table if it does not
