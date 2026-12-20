@@ -177,6 +177,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/machine_state.tg`, `interp/ffi_library_cache.tg` | returning-session release of `MachineNativeCallNames` | `interp/arena_lifetime.tg`; Windows and WSL self-host, DLL detach and nested callback parity | verified |
 | `interp/ffi_callbacks.tg`, `interp/string_interner.tg` | retire per-session string and character-cache storage after DLL detach | `interp/string_interner.tg`; returning success and decoder-failure fixture, Windows and WSL repeated-session memory comparisons | moved |
 | `interp/ffi_callbacks.tg`, `interp/value_arenas.tg` | retire the guest list arena after DLL detach | `interp/value_arenas.tg`; Windows and WSL 1/10/100-session tests on success and caught exceptions | moved |
+| `interp/value_arenas.tg`, `interp/mir_decoder.tg` | ownership of guest tuple descriptors, tuple payload rows and closure captures on returning sessions | `interp/value_arenas.tg`, `interp/arena_lifetime.tg`; consumed by the decoder, opcode handlers and session teardown; `mir_interp_tuple_sessions.tg`, Windows and WSL 1/10/50/100 rounds | verified |
 | `interp/ffi_callbacks.tg` | retire the object rows, reference counts and free slots after DLL detach | Windows and WSL 1/10/100-session object workload and nested-arena lifetime checks | moved |
 | `interp/value_arenas.tg` | string slots, interning, recycling and indexed-character caching | `interp/string_interner.tg` (`mi_str_new`, `mi_str_recycle`, `mi_str_index`); strict arena probe, Windows parity and WSL smoke | moved |
 | `interp/mir_interp.tg` | C word call dispatch and result widths | `interp/ffi_dispatch.tg` (`interp_ffi_dispatch`, `interp_ffi_truncate`, `interp_ffi_ret_code`); Windows nested FFI fixture | moved |
@@ -216,6 +217,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/x64_regalloc_assign.tg` → `native/x64_regalloc_frame.tg`: spill-frame layout separated from register assignment.
 - The Web capability workflow builds DaoMai from checkout, then runs `daomai install` for the pinned `tigr_daomaiui` release before Web tests.
 - The Windows release runs `daomai install` in its source export and builds the Web MCP bridge from the installed DaoMaiUI example.
+- `native/arm64_codegen.tg` shares the AAPCS64 export entry between native callback addresses and ELF export values. The ARM64 shared-library callback fixture passed with API 21 and API 33 loaders on physical Android API 33.
 - `tigr.modules.lock` records the DaoMaiUI version, asset URL and SHA-256. Release packaging checks that installation preserves the lock bytes.
 
 ## Refactor gates
