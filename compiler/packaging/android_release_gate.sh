@@ -23,10 +23,11 @@ command -v "$adb_bin" >/dev/null 2>&1 || fail "adb not found; use a self-hosted 
 [[ -d $dist ]] || fail "asset directory does not exist: $dist"
 
 if command -v sha256sum >/dev/null 2>&1; then
-  (cd "$dist" && sha256sum -c SHA256SUMS)
+  sha256=(sha256sum)
 else
-  (cd "$dist" && shasum -a 256 -c SHA256SUMS)
+  sha256=(shasum -a 256)
 fi
+(cd "$dist" && "${sha256[@]}" -c SHA256SUMS)
 
 adb=("$adb_bin")
 if [[ -n ${ADB_PORT:-} ]]; then adb+=( -P "$ADB_PORT" ); fi
@@ -57,8 +58,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-archive="$dist/tigr-v${version}-${target}.tar.gz"
+archive_name="tigr-v${version}-${target}.tar.gz"
+archive="$dist/$archive_name"
 [[ -f $archive ]] || fail "missing archive for device ABI: $archive"
+archive_sha256=$("${sha256[@]}" < "$archive")
 tar -xzf "$archive" -C "$work"
 home="$work/tigr-v${version}-${target}"
 [[ -x "$home/daomai" ]] || fail "$target archive has no executable daomai"
@@ -66,6 +69,7 @@ read -r magic1 magic2 magic3 magic4 class byte_order <<<"$(od -An -t u1 -N 6 "$h
 read -r machine_low machine_high <<<"$(od -An -t u1 -j 18 -N 2 "$home/daomai")"
 [[ "$magic1 $magic2 $magic3 $magic4 $class $byte_order" == "127 69 76 70 $elf_class 1" &&
    "$machine_low $machine_high" == "$machine 0" ]] || fail "$target archive contains an executable for the wrong ELF architecture"
+daomai_sha256=$("${sha256[@]}" < "$home/daomai")
 remote=/data/local/tmp/tigr-release-${RANDOM}-${RANDOM}
 "${adb[@]}" shell mkdir -p "$remote"
 "${adb[@]}" push "$home/daomai" "$remote/daomai" >/dev/null
@@ -102,4 +106,5 @@ result=$("${adb[@]}" shell "cd '$remote' && ./bionic" | tr -d '\r')
 [[ $result == $'4294967338\n-1' ]] || fail "$target native Bionic FFI probe returned: $result"
 echo "ANDROID-ARCHIVE-PASS target=$target api=$api abi=$abi"
 
-echo "ANDROID-RELEASE-GATE-PASS target=$target api=$api abi=$abi commit=$source_commit"
+printf 'ANDROID-RELEASE-GATE-PASS target=%s api=%s abi=%s commit=%s archive=%s archive_sha256=%s daomai_sha256=%s\n' \
+  "$target" "$api" "$abi" "$source_commit" "$archive_name" "${archive_sha256%% *}" "${daomai_sha256%% *}"

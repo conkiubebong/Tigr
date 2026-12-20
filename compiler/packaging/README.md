@@ -75,7 +75,10 @@ program built on-device. Use the selected revision's lowercase SHA as
 `android-arm64` and `armeabi-v7a` for `android-armv7`. A device that reports both
 ABIs can run both archives. Pass its serial for both inputs.
 Record the two `ANDROID-RELEASE-GATE-PASS` lines before manually promoting the
-pre-release to latest.
+pre-release to latest. Each line identifies the target, device API, ABI and
+validated source commit. It also records the archive filename in `archive`, its
+SHA-256 in `archive_sha256`, and the SHA-256 of the extracted executable pushed
+to the device in `daomai_sha256`.
 
 Each release must contain exactly these 11 files: the Windows installer and embeddable ZIP; Linux x64 executable and archive; macOS x64 and ARM64 archives; Android ARM64 and ARMv7 archives; gzip and xz source archives; and `SHA256SUMS` covering the other 10 files. The release workflow checks this set before publishing and again after downloading the GitHub Release.
 
