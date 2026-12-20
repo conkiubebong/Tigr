@@ -208,10 +208,9 @@ facade until its target files, importer list and focused tests are verified.
 - `native/win_pe.tg`: PE construction retires its private read-only data buffer after use. EXE and DLL parity checks passed.
 - `native/x64_regalloc.tg` → `x64_regalloc_state.tg`, `x64_regalloc_liveness.tg`, `x64_regalloc_assign.tg`: allocator state, intervals, register assignment and spill slots; Windows SSA parity and Linux inline-depth fixture passed.
 - `native/x64_regalloc_assign.tg` → `native/x64_regalloc_frame.tg`: spill-frame layout separated from register assignment.
-- Do not copy DaomaiUI sources into the compiler refactor.
 - The Web capability workflow builds DaoMai from checkout, then runs `daomai install` for the pinned `tigr_daomaiui` release before Web tests.
-- Keep the DaomaiUI version and SHA in `tigr.modules.lock`; update it through a tested PR.
-- DaomaiUI build failures are dependency-gate failures, not compiler module moves.
+- The Windows release runs `daomai install` in its source export and builds the Web MCP bridge from the installed DaoMaiUI example.
+- `tigr.modules.lock` records the DaoMaiUI version, asset URL and SHA-256. Release packaging checks that installation preserves the lock bytes.
 
 ## Refactor gates
 

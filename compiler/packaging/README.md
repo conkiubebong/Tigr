@@ -48,6 +48,11 @@ commit for a runtime check.
 
 Git writes the ZIP and `.tar.gz` archives, which records the execute bit of the POSIX command. The installer payload also holds `windows/user-path.ps1` and the NSIS notice in `LICENSES/NSIS-COPYING.txt`, and the uninstaller lists the payload files and directories explicitly.
 
+The Windows package builds its Web MCP bridge from the DaoMaiUI release pinned
+in `tigr.modules.lock`. The packager runs `daomai install` in the source export,
+checks that the lock bytes match the selected commit, and builds the installed
+`examples/web_mcp_project/bridge.tg`.
+
 ## Android gate
 
 GitHub-hosted runners do not provide adb devices, so the tag workflow does not pretend
