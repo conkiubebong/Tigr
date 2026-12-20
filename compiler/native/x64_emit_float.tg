@@ -1,0 +1,125 @@
+"""Emit scalar binary64 operations for allocated x64 MIR values.
+
+Operands borrow the virtual register assignments and their frame slots. The
+caller owns integer result placement and supplies the floating-point trap label.
+"""
+
+from win_x64 import X64Asm, X64_RBP, X64_R11, X64_CC_E, X64_I_AND, X64_S_SHL
+from x64_mir import XmFn, XM_FDIV, XM_FMUL, XM_FSUB
+
+# Floats use an XMM register or a frame slot. The emitter reserves xmm5,
+# as it reserves r11 for words. All these encodings use SSE2.
+
+XE_XS: int = 5
+
+def xe_x_rr(a: X64Asm, prefix: int, op: int, reg: int, rm: int) -> None:
+    """An SSE instruction `op xmm, xmm` (prefix 0 means no legacy prefix)."""
+    if prefix != 0:
+        a.b(prefix)
+    if reg >= 8 or rm >= 8:
+        a.rex(0, reg, 0, rm)
+    a.b(0x0F)
+    a.b(op)
+    a.modrm_rr(reg, rm)
+
+def xe_x_rm(a: X64Asm, prefix: int, op: int, reg: int, disp: int) -> None:
+    """An SSE instruction `op xmm, qword [rbp + disp]` (or the store form)."""
+    if prefix != 0:
+        a.b(prefix)
+    if reg >= 8:
+        a.rex(0, reg, 0, X64_RBP)
+    a.b(0x0F)
+    a.b(op)
+    a.mem(reg, X64_RBP, disp)
+
+def xe_xreg(m: XmFn, o: int) -> int:
+    """XMM register of f64 virtual register `o`, or -1 when it lives in a slot."""
+    if m.v_reg[o] >= 16:
+        return m.v_reg[o] - 16
+    return -1
+
+def xe_x_load(a: X64Asm, m: XmFn, x: int, o: int) -> None:
+    """xmm x <- f64 operand o."""
+    r: int = xe_xreg(m, o)
+    if r < 0:
+        xe_x_rm(a, 0xF2, 0x10, x, m.v_disp[o])
+    elif r != x:
+        xe_x_rr(a, 0, 0x28, x, r)
+
+def xe_x_op(a: X64Asm, m: XmFn, op: int, x: int, o: int) -> None:
+    """`op xmm x, operand o` for a scalar-double instruction (prefix F2)."""
+    r: int = xe_xreg(m, o)
+    if r < 0:
+        xe_x_rm(a, 0xF2, op, x, m.v_disp[o])
+    else:
+        xe_x_rr(a, 0xF2, op, x, r)
+
+def xe_x_dreg(m: XmFn, d: int) -> int:
+    """The XMM register an f64 result is computed in: its own, else the scratch one."""
+    r: int = xe_xreg(m, d)
+    if r >= 0:
+        return r
+    return XE_XS
+
+def xe_x_dfin(a: X64Asm, m: XmFn, d: int, x: int) -> None:
+    """f64 virtual register d <- xmm x."""
+    r: int = xe_xreg(m, d)
+    if r < 0:
+        xe_x_rm(a, 0xF2, 0x11, x, m.v_disp[d])
+    elif r != x:
+        xe_x_rr(a, 0, 0x28, r, x)
+
+def xe_float_arith(a: X64Asm, m: XmFn, i: int, zero_divisor: int) -> None:
+    """addsd / subsd / mulsd / divsd; a zero divisor (either sign) is the run-time
+    error of win_cg_float."""
+    op: int = m.op[i]
+    d: int = m.d[i]
+    x: int = m.a[i]
+    y: int = m.b[i]
+    code: int = 0x58
+    if op == XM_FSUB:
+        code = 0x5C
+    elif op == XM_FMUL:
+        code = 0x59
+    elif op == XM_FDIV:
+        code = 0x5E
+        ry: int = xe_xreg(m, y)
+        if ry >= 0:
+            a.movq_rx(X64_R11, ry)
+        else:
+            a.load(X64_R11, X64_RBP, m.v_disp[y])
+        a.shift_ri(X64_S_SHL, X64_R11, 1)
+        a.jcc(X64_CC_E, zero_divisor)
+    dx: int = xe_x_dreg(m, d)
+    if dx != XE_XS and xe_xreg(m, y) == dx and xe_xreg(m, x) != dx:
+        # The result register holds the right operand: compute in the scratch register.
+        dx = XE_XS
+    xe_x_load(a, m, dx, x)
+    xe_x_op(a, m, code, dx, y)
+    xe_x_dfin(a, m, d, dx)
+
+def xe_float_compare(a: X64Asm, m: XmFn, i: int, dr: int) -> None:
+    """d = x pred y as 0 / 1 (cmpsd gives all ones or zero; NaN: only `ne` holds)."""
+    x: int = m.a[i]
+    y: int = m.b[i]
+    pred: int = m.imm[i]
+    code: int = 0
+    if pred == 1:
+        code = 4
+    elif pred == 2:
+        code = 1
+    elif pred == 3:
+        code = 2
+    elif pred >= 4:
+        # left > right is right < left.
+        swap: int = x
+        x = y
+        y = swap
+        code = 1
+        if pred == 5:
+            code = 2
+    xe_x_load(a, m, XE_XS, x)
+    xe_x_op(a, m, 0xC2, XE_XS, y)
+    a.b(code)
+    a.movq_rx(dr, XE_XS)
+    a.alu_ri(X64_I_AND, dr, 1)

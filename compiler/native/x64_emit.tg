@@ -56,6 +56,8 @@ from win_trace import win_trace_field
 from ssa_ir import SsaBackend, SSA_OFF_THREAD
 from x64_list_add import x64_emit_list_add
 from x64_list_dot import x64_emit_list_dot
+from x64_emit_float import XE_XS, xe_x_rr, xe_x_rm, xe_xreg, xe_x_load, xe_x_op, xe_x_dreg, xe_x_dfin
+from x64_emit_float import xe_float_arith, xe_float_compare
 from x64_emit_frame import xe_frame_uses_rbp, xe_frame_size, xe_frame_prologue, xe_frame_return
 from x64_mir import XmFn, XM_UNDEF, xm_const_value, xm_arg_reg, xm_shift_is_plain
 from x64_mir import XM_ENTRY, XM_MOVI, XM_LEASTR, XM_LEAFN, XM_GLOAD, XM_GSTORE
@@ -931,68 +933,6 @@ def xe_result_condition(m: XmFn, i: int, block: int) -> int:
     return -1
 
 # --- ONO-0441: coverage ---
-# Floats use an XMM register or a frame slot. The emitter reserves xmm5,
-# as it reserves r11 for words. All these encodings use SSE2.
-
-XE_XS: int = 5
-
-def xe_x_rr(a: X64Asm, prefix: int, op: int, reg: int, rm: int) -> None:
-    """An SSE instruction `op xmm, xmm` (prefix 0 means no legacy prefix)."""
-    if prefix != 0:
-        a.b(prefix)
-    if reg >= 8 or rm >= 8:
-        a.rex(0, reg, 0, rm)
-    a.b(0x0F)
-    a.b(op)
-    a.modrm_rr(reg, rm)
-
-def xe_x_rm(a: X64Asm, prefix: int, op: int, reg: int, disp: int) -> None:
-    """An SSE instruction `op xmm, qword [rbp + disp]` (or the store form)."""
-    if prefix != 0:
-        a.b(prefix)
-    if reg >= 8:
-        a.rex(0, reg, 0, X64_RBP)
-    a.b(0x0F)
-    a.b(op)
-    a.mem(reg, X64_RBP, disp)
-
-def xe_xreg(m: XmFn, o: int) -> int:
-    """XMM register of f64 virtual register `o`, or -1 when it lives in a slot."""
-    if m.v_reg[o] >= 16:
-        return m.v_reg[o] - 16
-    return -1
-
-def xe_x_load(a: X64Asm, m: XmFn, x: int, o: int) -> None:
-    """xmm x <- f64 operand o."""
-    r: int = xe_xreg(m, o)
-    if r < 0:
-        xe_x_rm(a, 0xF2, 0x10, x, m.v_disp[o])
-    elif r != x:
-        xe_x_rr(a, 0, 0x28, x, r)
-
-def xe_x_op(a: X64Asm, m: XmFn, op: int, x: int, o: int) -> None:
-    """`op xmm x, operand o` for a scalar-double instruction (prefix F2)."""
-    r: int = xe_xreg(m, o)
-    if r < 0:
-        xe_x_rm(a, 0xF2, op, x, m.v_disp[o])
-    else:
-        xe_x_rr(a, 0xF2, op, x, r)
-
-def xe_x_dreg(m: XmFn, d: int) -> int:
-    """The XMM register an f64 result is computed in: its own, else the scratch one."""
-    r: int = xe_xreg(m, d)
-    if r >= 0:
-        return r
-    return XE_XS
-
-def xe_x_dfin(a: X64Asm, m: XmFn, d: int, x: int) -> None:
-    """f64 virtual register d <- xmm x."""
-    r: int = xe_xreg(m, d)
-    if r < 0:
-        xe_x_rm(a, 0xF2, 0x11, x, m.v_disp[d])
-    elif r != x:
-        xe_x_rr(a, 0, 0x28, r, x)
-
 def xe_read_slot(a: X64Asm, m: XmFn, st: XeState, d: int, base: int, ix: int, disp: int) -> None:
     """Read an 8-byte slot into its register class. Use -1 for a nonindexed address."""
     if m.v_cls[d] != 0:
@@ -1015,61 +955,15 @@ def xe_read_slot(a: X64Asm, m: XmFn, st: XeState, d: int, base: int, ix: int, di
         xe_dfin(a, m, st, d, dr)
 
 def xe_farith(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:
-    """addsd / subsd / mulsd / divsd; a zero divisor (either sign) is the run-time
-    error of win_cg_float."""
-    op: int = m.op[i]
-    d: int = m.d[i]
-    x: int = m.a[i]
-    y: int = m.b[i]
-    code: int = 0x58
-    if op == XM_FSUB:
-        code = 0x5C
-    elif op == XM_FMUL:
-        code = 0x59
-    elif op == XM_FDIV:
-        code = 0x5E
-        ry: int = xe_xreg(m, y)
-        if ry >= 0:
-            a.movq_rx(X64_R11, ry)
-        else:
-            a.load(X64_R11, X64_RBP, m.v_disp[y])
-        a.shift_ri(X64_S_SHL, X64_R11, 1)
-        a.jcc(X64_CC_E, xe_trap(a, st, XE_T_FDIV))
-    dx: int = xe_x_dreg(m, d)
-    if dx != XE_XS and xe_xreg(m, y) == dx and xe_xreg(m, x) != dx:
-        # The result register holds the right operand: compute in the scratch register.
-        dx = XE_XS
-    xe_x_load(a, m, dx, x)
-    xe_x_op(a, m, code, dx, y)
-    xe_x_dfin(a, m, d, dx)
+    zero_divisor: int = -1
+    if m.op[i] == XM_FDIV:
+        zero_divisor = xe_trap(a, st, XE_T_FDIV)
+    xe_float_arith(a, m, i, zero_divisor)
 
 def xe_fcmp(a: X64Asm, m: XmFn, st: XeState, i: int) -> None:
-    """d = x pred y as 0 / 1 (cmpsd gives all ones or zero; NaN: only `ne` holds)."""
     d: int = m.d[i]
-    x: int = m.a[i]
-    y: int = m.b[i]
-    pred: int = m.imm[i]
-    code: int = 0
-    if pred == 1:
-        code = 4
-    elif pred == 2:
-        code = 1
-    elif pred == 3:
-        code = 2
-    elif pred >= 4:
-        # left > right is right < left.
-        swap: int = x
-        x = y
-        y = swap
-        code = 1
-        if pred == 5:
-            code = 2
-    xe_x_load(a, m, XE_XS, x)
-    xe_x_op(a, m, 0xC2, XE_XS, y)
-    a.b(code)
     dr: int = xe_dreg(m, d)
-    a.movq_rx(dr, XE_XS)
-    a.alu_ri(X64_I_AND, dr, 1)
+    xe_float_compare(a, m, i, dr)
     xe_dfin(a, m, st, d, dr)
 
 def xe_wshift(a: X64Asm, st: XeState, m: XmFn, i: int) -> None:

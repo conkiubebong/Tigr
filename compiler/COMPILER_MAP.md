@@ -248,6 +248,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/x64_regalloc_assign.tg` → `native/x64_regalloc_frame.tg`: spill-frame layout separated from register assignment.
 - `native/win_runtime_files.tg` → `native/win_runtime_file_transfer.tg`: `win_rt_emit_file_transfer` handles whole-file text and byte-list transfers. Windows SSA/stack PE parity and Linux shared helper parity passed.
 - `native/x64_emit.tg` → `native/x64_emit_frame.tg`: shared SSA frame sizing, stack probing, register save/restore and depth-guard entry/exit; Windows PE and WSL ELF parity.
+- `native/x64_emit.tg` → `native/x64_emit_float.tg`: SSE2 scalar binary64 slot and register encodings, arithmetic and comparisons (`xe_float_arith`, `xe_float_compare`). The emitter borrows allocated MIR operands and receives the division trap label from the caller. Verified with Windows and WSL Linux float fixture parity and strict self-host.
 - The Web capability workflow builds DaoMai from checkout, then runs `daomai install` for the pinned `tigr_daomaiui` release before Web tests.
 - The Windows release runs `daomai install` in its source export and builds the Web MCP bridge from the installed DaoMaiUI example.
 - `native/arm64_codegen.tg` shares the AAPCS64 export entry between native callback addresses and ELF export values. The ARM64 shared-library callback fixture passed with API 21 and API 33 loaders on physical Android API 33.
