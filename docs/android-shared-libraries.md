@@ -19,7 +19,10 @@ The supported ABI metadata is:
 
 Functions exposed to native Android code must be declared with
 `@callback("C")`. The ARMv7 emitter adapts C 32-bit scalar arguments to the
-compiler's internal 64-bit integer-pair convention. The output contains Bionic
+compiler's internal 64-bit integer-pair convention. Use `u32` for an ARMv7
+`uintptr_t` argument so addresses with bit 31 set remain positive when widened.
+Callback signatures accept fixed-width integers. Use `u8` and `uint8_t` on the
+respective sides for an explicit 0/1 boolean transport. The output contains Bionic
 `DT_NEEDED`, dynamic symbol/relocation tables, `DT_INIT`/`DT_FINI`, and the
 section metadata required by the Android linker.
 
@@ -38,12 +41,16 @@ powershell -File compiler/tests/check_android_shared_elf32.ps1 ...
 ```
 
 The optional archive preserves the ABI directories and `SHA256SUMS`; its own
-digest is written to the adjacent `.sha256` file for release attachment.
+digest is written to the adjacent `.sha256` file for release attachment. To
+smoke the staged ZIP, verify `SHA256SUMS` after extraction and run an
+ABI-matching NDK loader binary against the extracted library. The Android
+CLI archive gate exercises the packaged compiler separately.
 
 For a device smoke test, build the NDK loader
 `compiler/tests/android_shared_load_probe.c` for the device ABI, push it and
 the `.so` with `adb`, then invoke the loader. The probe resolves `sum_six`,
-`adjust`, and `adjust16` with `dlsym` and checks signed i8 and i16 endpoints.
+`adjust`, `adjust16`, and `check_u32_slots` with `dlsym`. It checks signed
+i8/i16 endpoints and full-width u32 arguments in registers and on the stack.
 Pass `i8-overflow` or `i16-overflow` after the library path to test the
 corresponding range trap, which exits with status 70. The repository has
 completed this runtime smoke test for `arm64-v8a` and `armeabi-v7a` on a physical Android device, and for

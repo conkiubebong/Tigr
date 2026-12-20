@@ -18,9 +18,9 @@ function Build-Probe([string]$target) {
 }
 
 $arm64 = Build-Probe "android-arm64"
-& $checker64 -Path $arm64 -ExpectedExport @("sum_six", "adjust", "adjust16")
+& $checker64 -Path $arm64 -ExpectedExport @("sum_six", "adjust", "adjust16", "check_u32_slots")
 $armv7 = Build-Probe "android-armv7"
-& $checker32 -Path $armv7 -ExpectedExport @("sum_six", "adjust", "adjust16")
+& $checker32 -Path $armv7 -ExpectedExport @("sum_six", "adjust", "adjust16", "check_u32_slots")
 $x86 = Build-Probe "android-x86_64"
-& $checker64 -Path $x86 -ExpectedMachine 62 -ExpectedMachineName "EM_X86_64" -ExpectedExport @("sum_six", "adjust", "adjust16")
+& $checker64 -Path $x86 -ExpectedMachine 62 -ExpectedMachineName "EM_X86_64" -ExpectedExport @("sum_six", "adjust", "adjust16", "check_u32_slots")
 Write-Output "ANDROID-SHARED-MATRIX OK arm64,armv7,x86_64"

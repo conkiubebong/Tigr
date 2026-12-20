@@ -13,6 +13,7 @@ typedef tigr_c_int (*sum_six_fn)(tigr_c_int, tigr_c_int, tigr_c_int,
                                 tigr_c_int, tigr_c_int, tigr_c_int);
 typedef int8_t (*adjust_fn)(int8_t);
 typedef int16_t (*adjust16_fn)(int16_t);
+typedef int32_t (*check_u32_fn)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return 2;
@@ -25,8 +26,9 @@ int main(int argc, char **argv) {
     sum_six_fn sum_six = (sum_six_fn)dlsym(handle, "sum_six");
     adjust_fn adjust = (adjust_fn)dlsym(handle, "adjust");
     adjust16_fn adjust16 = (adjust16_fn)dlsym(handle, "adjust16");
+    check_u32_fn check_u32 = (check_u32_fn)dlsym(handle, "check_u32_slots");
     const char *error = dlerror();
-    if (error != NULL || sum_six == NULL || adjust == NULL || adjust16 == NULL) {
+    if (error != NULL || sum_six == NULL || adjust == NULL || adjust16 == NULL || check_u32 == NULL) {
         fprintf(stderr, "dlsym: %s\n", error == NULL ? "missing symbol" : error);
         dlclose(handle);
         return 4;
@@ -55,7 +57,13 @@ int main(int argc, char **argv) {
         dlclose(handle);
         return 5;
     }
+    if (check_u32(UINT32_MAX, 0x80000000u, 0xfedcba98u, 0x87654321u, 0xfffffffeu, 0x80000001u) != 1) {
+        fputs("callback did not preserve all six unsigned 32-bit arguments\n", stderr);
+        dlclose(handle);
+        return 7;
+    }
     if (dlclose(handle) != 0) return 6;
+    puts("ANDROID-U32-SLOTS OK");
     printf("ANDROID-SIGNED-ENDPOINTS OK i8=%d,%d i16=%d,%d\n", low8, high8, low16, high16);
     puts("ANDROID-SHARED-DLOPEN OK sum_six=21 adjust=42");
     return 0;
