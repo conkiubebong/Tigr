@@ -73,7 +73,7 @@ wrapper.
 | `pipeline/pipeline_driver.tg` | scalar-list field lifetime and scoped loop storage reuse | `pipeline/mir_list_storage.tg` | compiler driver and pipeline facade | moved |
 | `pipeline/pipeline_driver.tg` | source-text compilation and JSON result formatting | `pipeline/pipeline_source_ir.tg` | canonical pipeline entry and compatibility facade | moved |
 | `pipeline/pipeline_driver.tg` | file loading, runtime support discovery and front-end diagnostics | `pipeline/pipeline_frontend.tg` | `pipeline_driver.tg`, ownership checking via `compile_front` | verified |
-| `pipeline/mir_lowering.tg` | static drop and exit-walk emission | `pipeline/mir_drop.tg` | MIR lowerer | moved |
+| `pipeline/mir_lowering.tg` | static drop, tracked drop and exit-walk emission | `pipeline/mir_drop.tg` | MIR lowerer | moved |
 | `pipeline/pipeline.tg` | MIR reachability and class pruning | `pipeline/mir_reachability.tg` (`prune_unreachable`) | native, wasm | moved |
 | `pipeline/pipeline.tg`, `pipeline/mir_lowering.tg` | FFI declarations, argument conversion, call emission and packed-list cleanup | `pipeline/ffi_lowering.tg` | MIR, native | emission moved, expression evaluation stays in the lowerer |
 | `pipeline/pipeline.tg` | Cranelift IR JSON emission | `pipeline/codegen_ir.tg` | pipeline source evaluation | moved |
@@ -108,9 +108,9 @@ wrapper.
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
 | `parser_statements.tg` | `ParserImportStatements`, `statement_global`, `statement_nonlocal` | `parser_core.tg` | parser import and scope declaration probes, loader token lifetime probe | moved |
 | `parser_patterns.tg` | `pattern_case`, `pattern_at_match`, `pattern_case_clause` | `parser_core.tg` | parser contract, sequence and match pattern fixtures, strict Windows and Linux self-host | moved |
-| `parser_expressions.tg` | `expression_comprehension`, `expression_at_compare`, `expression_compare` | `parser_core.tg` | comprehension and comparison contract probes, strict Windows and Linux self-host | moved |
+| `parser_expressions.tg` | `expression_comprehension`, `expression_at_compare`, `expression_compare`, `expression_at_infix`, `expression_infix` | `parser_core.tg` | comprehension and comparison contract probes, strict Windows and Linux self-host | moved |
 | `type_checker_core.tg` | `TypeChecker` | pipeline facade, MIR lowerer | strict Windows self-build, kwargs and class protocol fixtures | moved |
-| `type_checker_calls.tg` | `bind_call_args`, `calls_next_keyword_candidate`, `calls_same_parameter_names` | `type_checker_core.tg`, MIR lowerer | Windows/Linux strict self-build, kwargs and function-value native parity, `win_reject_funcval_keyword_names.tg` | verified |
+| `type_checker_calls.tg` | `bind_call_args`, `calls_next_keyword_candidate`, `calls_same_parameter_names`, `calls_keyword_conflict` | `type_checker_core.tg`, MIR lowerer | Windows/Linux strict self-build, kwargs and function-value native parity, `win_reject_funcval_keyword_names.tg` | verified |
 | `exception_rules.tg`, `type_checker_protocols.tg` | `exc_builtin_names`, `exc_builtin_index`, `exc_has_mark`, `exc_is_stmt`, `exc_int`, `exc_mir_raises`, `exc_mir_faults`, `exc_is_super_call`, `exc_is_super_init`, `is_init_delegate` | `type_checker_core.tg`, ownership and MIR through the pipeline facade | Windows/Linux strict self-host, exception and inheritance native parity | verified |
 | `ownership_bridge.tg` | `DropInfo` | ownership checker, MIR lowerer | strict Windows self-build, kwargs and module fixtures | moved |
 | `stdmod_registry.tg` | `mod_is_builtin`, `mod_is_reserved`, `mod_from_ok`, `mod_builtin_provides`, `stdmod_pick` | `module_loader.tg`, `pipeline.tg` | `win_test_stdmods_import.tg`, Windows strict self-build | moved |
@@ -120,7 +120,7 @@ wrapper.
 | `mir_lower_stmt.tg` | `mir_enumerate_literal`, `mir_iterable_len_op`, `mir_iterable_index_op`, `mir_release_cut_iterators`, `mir_emit_iterator_unwind` | `mir_lowering.tg`, ownership checker through the pipeline facade | strict Windows/Linux self-host, `win_test_tuple_ext.tg`, `win_mem9_enumerate_literal.tg` | verified |
 | `mir_dict_lowering.tg` | `hd_uses_dicts`, `hd_rewrite`, `hd_guarded_read` | `pipeline_driver.tg` and facade exports | strict Windows/Linux self-build, guarded-read probe and dictionary native byte parity | moved |
 | `ffi_lowering.tg` | `ffi_lower_def`, `ffi_emit_callback_address`, `ffi_emit_direct_argument`, `ffi_emit_pack`, `ffi_emit_call`, `ffi_lower_unpack`, `ffi_emit_mem_float` | `mir_lowering.tg` | Windows and Linux strict self-build, FFI call and packed-buffer parity | moved |
-| `mir_drop.tg` | `mir_emit_destroy_names`, `mir_emit_exit_walk_function` | `mir_lowering.tg` | Windows strict self-build, ownership flags and memory-debug fixture | moved |
+| `mir_drop.tg` | `mir_emit_destroy_names`, `mir_emit_exit_walk_function`, `trk_is`, `mir_emit_tracked_drop` | `mir_lowering.tg` | strict Windows/Linux self-host, tracked drop MIR and native parity | verified |
 | `compilation.tg`, `pipeline_driver.tg` | `Compilation`, `compile_front`, `compile_lower`, `compile_program` | pipeline facade, CLI, ownership | strict Windows/Linux self-build and 104 Windows negative front-end cases | moved |
 | `codegen_ir.tg` | `Codegen.emit` | pipeline source evaluation | Cranelift IR JSON smoke | moved |
 | `ffi_checker.tg` | `ffi_convention_is_c`, `ffi_mem_width`, `ffi_plain_name` | `type_checker_core.tg` | Windows FFI fixture parity, strict self-build | moved |
@@ -194,6 +194,7 @@ facade until its target files, importer list and focused tests are verified.
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
 - Split native runtime/codegen only; keep Windows, Linux and Android backends separate and share ABI/model code.
+- `native/arm64_ssa.tg`: `arm64_c_export_needs_adapter` and `arm64_emit_c_export_adapter` share the AAPCS64 emitter with outbound calls. Default and release .so parity and API 21/33 Bionic loader checks passed.
 - `native/linux_codegen.tg` → `native/linux_ffi_callback.tg`: `linux_ffi_emit_thunk`; SysV x64 callback argument mapping; Linux qsort, eight-argument ABI tests and Linux self-host passed.
 - `native/linux_codegen.tg` → `native/linux_ffi_calls.tg`: discover native FFI call metadata for the Linux x64 backend.
 - `native/linux_codegen.tg` → `native/linux_codegen_rodata.tg`: encode read-only strings and byte constants. Linux ELF parity and the three locked Android shared-library outputs matched.
