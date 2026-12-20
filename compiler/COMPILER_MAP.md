@@ -263,6 +263,7 @@ The Resource Inspector checkout still uses the historical module name. Keep
 - `native/compile_driver.tg`: retires the build driver's private MIR after the final emitter or diagnostic. The native and WASM retirement probe passed; Windows output matched the baseline byte-for-byte, and the Android shared-library matrix passed structural checks.
 - `native/win_pe.tg`: PE construction retires its private read-only data buffer after use. EXE and DLL parity checks passed.
 - `native/x64_regalloc.tg` → `x64_regalloc_state.tg`, `x64_regalloc_liveness.tg`, `x64_regalloc_assign.tg`: allocator state, intervals, register assignment and spill slots; Windows SSA parity and Linux inline-depth fixture passed.
+- `native/ssa_ir.tg` → `native/ssa_function_tables.tg`: `SsaFn` owns `SsaInstructions` and `SsaBlocks` through lowering, optimization, and native emission. The Windows release allocation probe and the SSA verifier cover their lifetime and layout.
 - `native/x64_regalloc_assign.tg` → `native/x64_regalloc_frame.tg`: spill-frame layout separated from register assignment.
 - `native/win_runtime_files.tg` → `native/win_runtime_file_transfer.tg`: `win_rt_emit_file_transfer` handles whole-file text and byte-list transfers. Windows SSA/stack PE parity and Linux shared helper parity passed.
 - `native/x64_emit.tg` → `native/x64_emit_frame.tg`: shared SSA frame sizing, stack probing, register save/restore and depth-guard entry/exit; Windows PE and WSL ELF parity.
