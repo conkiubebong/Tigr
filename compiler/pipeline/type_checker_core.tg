@@ -25,6 +25,8 @@ from text_utils import *
 from token import Token
 from token_kind import *
 from type_checker_calls import *
+from type_checker_patterns import pattern_assigns, pattern_binds, pattern_bool_mask, pattern_irrefutable
+from type_checker_patterns import pattern_sequence_element, pattern_tuple_rest
 from type_checker_protocols import *
 from type_checker_state import DeclaredTypes, RuntimeRequirements, TypeCheckerPosition
 from type_literals import bytes_literal_hex, hex_byte_text
@@ -102,7 +104,6 @@ class TypeChecker(TypeCheckerPosition):
         self.declared = DeclaredTypes()
         self.store_value = -1
         self.runtime = RuntimeRequirements()
-        self.match_ci = -1
         self.no_args = []
 
     def check(self, ast: Ast, root: int) -> int:
@@ -6421,67 +6422,6 @@ class TypeChecker(TypeCheckerPosition):
                     self.collect_pattern_names(ast, sub, fi)
                 j += 1
 
-    def pattern_binds(self, ast: Ast, p: int) -> bool:
-        k: int = ast.nodes[p].kind
-        if k == N_NAME:
-            return ast.nodes[p].text != "_"
-        if k == N_PAT_OR or k == N_PAT_CLASS or k == N_PAT_SEQ:  # ONO-0484: N_PAT_SEQ
-            j: int = 0
-            while j < ast.nodes[p].n1:
-                sub: int = ast.kid1(p, j)
-                if ast.nodes[sub].kind == N_PAT_KW:
-                    sub = ast.nodes[sub].a
-                if self.pattern_binds(ast, sub):
-                    return True
-                j += 1
-        return False
-
-    def pattern_irrefutable(self, ast: Ast, p: int) -> bool:
-        k: int = ast.nodes[p].kind
-        if k == N_NAME:
-            return True
-        if k == N_PAT_OR:
-            j: int = 0
-            while j < ast.nodes[p].n1:
-                if self.pattern_irrefutable(ast, ast.kid1(p, j)):
-                    return True
-                j += 1
-        if k == N_PAT_CLASS:
-            # As in the Rust-hosted compiler: a class pattern whose sub-patterns all
-            # match everything matches every object of the class (None, which is not
-            # an object, matches no class pattern at run time).
-            # ONO-0427: of the class of the subject or of one of its base classes
-            # (ONO-0420); a pattern of a subclass leaves the other objects unmatched.
-            pci: int = self.info.find_class(ast.nodes[p].text)
-            if pci < 0 or self.match_ci < 0 or not self.info.is_subclass(self.match_ci, pci):
-                return False
-            s: int = 0
-            while s < ast.nodes[p].n1:
-                sub: int = ast.kid1(p, s)
-                if ast.nodes[sub].kind != N_PAT_KW:
-                    return False
-                if not self.pattern_irrefutable(ast, ast.nodes[sub].a):
-                    return False
-                s += 1
-            return True
-        return False
-
-    def bool_mask(self, ast: Ast, p: int) -> int:
-        """1 when the pattern covers True, 2 for False, 3 for both."""
-        k: int = ast.nodes[p].kind
-        if k == N_BOOL:
-            if ast.nodes[p].text == "True":
-                return 1
-            return 2
-        if k == N_PAT_OR:
-            mask: int = 0
-            j: int = 0
-            while j < ast.nodes[p].n1:
-                mask = mask | self.bool_mask(ast, ast.kid1(p, j))
-                j += 1
-            return mask
-        return 0
-
     def check_match(self, ast: Ast, stmt: int) -> None:
         subject: int = ast.nodes[stmt].a
         st: int = self.expr(ast, subject)
@@ -6493,8 +6433,6 @@ class TypeChecker(TypeCheckerPosition):
         c: int = 0
         while c < ast.nodes[stmt].n2:
             case_node: int = ast.kid2(stmt, c)
-            # (Set for every case: a `match` in the body of a case changes it.)
-            self.match_ci = subject_ci
             if ast.nodes[case_node].kind != N_CASE:
                 self.err(ast, case_node, "unsupported in `match`: " + ast.nodes[case_node].text)
                 c += 1
@@ -6507,9 +6445,9 @@ class TypeChecker(TypeCheckerPosition):
             if guard >= 0:
                 self.check_cond(ast, guard)
             else:
-                if self.pattern_irrefutable(ast, pat):
+                if pattern_irrefutable(ast, self.info, pat, subject_ci):
                     final_seen = True
-                mask = mask | self.bool_mask(ast, pat)
+                mask = mask | pattern_bool_mask(ast, pat)
             self.check_body(ast, case_node)
             c += 1
         if st == T_BOOL and not final_seen and mask != 3:
@@ -6534,7 +6472,7 @@ class TypeChecker(TypeCheckerPosition):
             j: int = 0
             while j < ast.nodes[p].n1:
                 alt: int = ast.kid1(p, j)
-                if self.pattern_binds(ast, alt):
+                if pattern_binds(ast, alt):
                     self.err(ast, alt, "the alternatives of an or-pattern cannot bind names")
                 self.check_pattern(ast, alt, st)
                 j += 1
@@ -6594,17 +6532,11 @@ class TypeChecker(TypeCheckerPosition):
         (as in CPython); the captures get the element type all the same."""
         n: int = ast.nodes[p].n1
         star: int = seqpat_star(ast, p)
-        et: int = T_UNKNOWN
-        if st == T_STR:
-            et = T_STR
-        elif st == T_BYTES:
-            et = T_INT
-        elif st >= T_FIRST_COMPOUND and self.info.kind(st) == TK_LIST:
-            et = self.info.elem(st)
-        elif st >= T_FIRST_COMPOUND and self.info.kind(st) == TK_TUPLE:
+        if st >= T_FIRST_COMPOUND and self.info.kind(st) == TK_TUPLE:
             self.seqpat_check_tuple(ast, p, st)
             return
-        else:
+        et: int = pattern_sequence_element(self.info, st)
+        if et < 0:
             self.err(ast, p, "a sequence pattern cannot match a value of type " + self.tn(st) + " (a list or a tuple)")
             return
         if et == T_UNKNOWN:
@@ -6632,15 +6564,10 @@ class TypeChecker(TypeCheckerPosition):
         while j < n:
             sub: int = ast.kid1(p, j)
             if j == star:
-                rest: int = T_UNKNOWN
-                e: int = star
-                while e < star + tl - fixed:
-                    merged: int = self.info.unify(rest, self.info.tuple_elem(st, e))
-                    if merged < 0:
-                        self.err(ast, sub, "the starred name `" + ast.nodes[sub].text + "` would take elements of different types from " + self.tn(st))
-                        return
-                    rest = merged
-                    e += 1
+                rest: int = pattern_tuple_rest(self.info, st, star, tl - fixed)
+                if rest < 0:
+                    self.err(ast, sub, "the starred name `" + ast.nodes[sub].text + "` would take elements of different types from " + self.tn(st))
+                    return
                 if ast.nodes[sub].text != "_" and rest != T_UNKNOWN:
                     self.set_var_type(ast, sub, ast.nodes[sub].text, self.info.list_of(rest))
             else:
@@ -6741,7 +6668,7 @@ class TypeChecker(TypeCheckerPosition):
             while c < ast.nodes[stmt].n2:
                 case_node: int = ast.kid2(stmt, c)
                 if ast.nodes[case_node].kind == N_CASE:
-                    self.pattern_assigns(ast, ast.nodes[case_node].a, v, assigns)
+                    pattern_assigns(ast, ast.nodes[case_node].a, v, assigns)
                     self.assigns_in_body(ast, case_node, v, assigns, loops)
                 c += 1
         # --- ONO-0419: `try`; `except C as v` assigns v before the clause body (the
@@ -6794,20 +6721,6 @@ class TypeChecker(TypeCheckerPosition):
             elif kind == N_LISTCOMP or kind == N_DICTCOMP:
                 loops.append(node)
             node -= 1
-
-    def pattern_assigns(self, ast: Ast, p: int, v: str, assigns: list[int]) -> None:
-        k: int = ast.nodes[p].kind
-        if k == N_NAME:
-            if ast.nodes[p].text == v:
-                assigns.append(p)
-        elif k == N_PAT_OR or k == N_PAT_CLASS or k == N_PAT_SEQ:  # ONO-0484: N_PAT_SEQ
-            j: int = 0
-            while j < ast.nodes[p].n1:
-                sub: int = ast.kid1(p, j)
-                if ast.nodes[sub].kind == N_PAT_KW:
-                    sub = ast.nodes[sub].a
-                self.pattern_assigns(ast, sub, v, assigns)
-                j += 1
 
     def check_captures(self, ast: Ast) -> None:
         """A closure copies the variables it captures when it is created. That equals

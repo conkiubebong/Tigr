@@ -56,6 +56,7 @@ wrapper.
 | `pipeline/pipeline.tg` | built-in protocols and C struct synthesis | `pipeline/type_checker_protocols.tg`; Windows class and C struct fixtures passed | checker, MIR | moved |
 | `pipeline/pipeline.tg` | argument binding, parameter rules and defaults | `pipeline/type_checker_calls.tg` | checker, MIR | moved |
 | `pipeline/type_checker_core.tg` | keyword signature matching for function values | `pipeline/type_checker_calls.tg` | `TypeChecker.kw_callee` | verified |
+| `pipeline/type_checker_core.tg` | match coverage, capture sites and sequence pattern types | `pipeline/type_checker_patterns.tg` (`pattern_binds`, `pattern_irrefutable`, `pattern_bool_mask`, `pattern_assigns`, `pattern_sequence_element`, `pattern_tuple_rest`) | type checker borrows AST and type data and keeps the subject class local to each `match`; positive fixtures and exact rejection diagnostics on Windows/Linux | verified |
 | `pipeline/type_checker_core.tg` | exception classification and constructor delegation recognition | `pipeline/exception_rules.tg`, `pipeline/type_checker_protocols.tg` | type checker, ownership, MIR | verified |
 | `pipeline/pipeline.tg` | ownership decisions consumed during lowering | `pipeline/ownership_bridge.tg` (`DropInfo`) | ownership checker, MIR | moved |
 | `pipeline/pipeline.tg` | FFI declaration records | `pipeline/ffi_types.tg` | type model, checker, MIR | moved |
