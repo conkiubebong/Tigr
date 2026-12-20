@@ -50,7 +50,8 @@ wrapper.
 | `pipeline/pipeline.tg` | FFI syntax and memory-width checks | `pipeline/ffi_checker.tg` | type checker | moved; stateful checks pending |
 | `pipeline/module_loader.tg`, `pipeline/pipeline.tg` | standard-module imports and runtime calls | `pipeline/stdmod_registry.tg` | loader, checker, MIR | moved |
 | `pipeline/pipeline.tg` | lowered MIR data and text encoding | `pipeline/mir_model.tg` | compiler CLI, codegen | moved |
-| `pipeline/pipeline.tg` | MIR lowering | `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | pending |
+| `pipeline/pipeline.tg` | stateful typed MIR lowering | `pipeline/mir_lowering.tg` (`MirLowerer`) | codegen, interpreter | moved |
+| `pipeline/mir_lowering.tg` | expression, statement and call lowering | `pipeline/mir_lower_expr.tg`, `pipeline/mir_lower_stmt.tg`, `pipeline/mir_lower_calls.tg` | codegen, interpreter | further split pending |
 | `pipeline/pipeline.tg` | drop emission | `pipeline/mir_drop.tg` | native, wasm | pending |
 | `pipeline/pipeline.tg` | MIR reachability and class pruning | `pipeline/mir_reachability.tg` (`prune_unreachable`) | native, wasm | moved |
 | `pipeline/pipeline.tg` | FFI declarations and argument unpacking | `pipeline/ffi_lowering.tg` | MIR, native | moved; expression lowering pending |
