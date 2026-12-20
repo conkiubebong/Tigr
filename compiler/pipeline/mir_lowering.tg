@@ -10,8 +10,9 @@ from ffi_types import *
 from float_literals import *
 from mir_model import *
 from mir_drop import *
+from mir_exception_flow import MirExceptionFlow
 from mir_lower_calls import mir_is_closure_node, mir_is_bound_method, mir_is_field_call, mir_emit_name_value, mir_emit_closure_prologue
-from mir_lower_calls import mir_exception_call_targets, mir_emit_call_adapter, mir_emit_function_values, mir_method_needs_dispatch, mir_method_text_impl, mir_special_call_line
+from mir_lower_calls import mir_emit_call_adapter, mir_emit_function_values, mir_method_needs_dispatch, mir_method_text_impl, mir_special_call_line
 from mir_lower_expr import mir_float_node, mir_float_cast, mir_float_binop_instr, mir_float_unary
 from mir_lower_expr import mir_fx_lower_literal, mir_fx_binop_code, mir_fx_lower_ctor
 from mir_lower_expr import mir_wide_emit_limbs, mir_wide_lower_literal, mir_wide_binop_code, mir_wide_unary_code, mir_wide_compare_code
@@ -191,7 +192,6 @@ class MirLowerer:
     # the number of loops, `exc_open` and the length of `exc_cur` when it was entered.
     # ONO-0429: the entries below `exc_fin_base` / `exc_cur_base` belong to an
     # enclosing function (a closure is lowered while its enclosing function is).
-    # `exc_any`: the functions a `fn_make` names; `exc_grp_*`: see exc_group.
     exc_used: bool
     exc_open: int
     exc_cur: list[str]
@@ -203,10 +203,6 @@ class MirLowerer:
     exc_fin_cur: list[int]
     exc_fin_base: int
     exc_cur_base: int
-    exc_any: list[int]
-    exc_grp_start: list[int]
-    exc_grp_count: list[int]
-    exc_grp_fn: list[int]
     # variant-16 CL_UNIQUE (lot 5): latches True the first time lower_stmt emits an
     # @exc_unwind_stmt marker for a non-empty drops.unwind_at(stmt) - from then on (for
     # the rest of the program) exc_finish is guaranteed to run (the non-empty row itself
@@ -258,10 +254,6 @@ class MirLowerer:
         self.exc_fin_cur = []
         self.exc_fin_base = 0
         self.exc_cur_base = 0
-        self.exc_any = []
-        self.exc_grp_start = []
-        self.exc_grp_count = []
-        self.exc_grp_fn = []
         self.cur_fi = 0
         self.error = ""
         self.file = "<input>"
@@ -5255,161 +5247,10 @@ class MirLowerer:
             out.append("@raise " + pending)
             out.append("label " + tail)
 
-    def exc_group(self, info: TypeInfo, line: str, op: str, fn_index: dict[str, int], groups: dict[str, int]) -> int:
-        """The functions of the program that the call instruction `line` (`call`,
-        `call_virtual` or `fn_call`) can run, as a group: its functions are
-        exc_grp_fn[exc_grp_start[g] ...][: exc_grp_count[g]]. -1 when it runs none.
-        `groups` remembers the group of every instruction text seen."""
-        key: str = op
-        target: str = ""
-        if op != "fn_call":
-            target = mir_op_of(mir_arg_of(line))
-            key = op + " " + target
-        if key in groups:
-            known: int = groups[key]
-            return known
-        start: int = len(self.exc_grp_fn)
-        mir_exception_call_targets(info, op, target, fn_index, self.exc_any, self.exc_grp_fn)
-        g: int = -1
-        if len(self.exc_grp_fn) > start:
-            g = len(self.exc_grp_start)
-            self.exc_grp_start.append(start)
-            self.exc_grp_count.append(len(self.exc_grp_fn) - start)
-        groups[key] = g
-        return g
-
     def exc_finish(self, info: TypeInfo, instrs: list[str]) -> list[str]:
-        """Resolves the markers. Function 0 is the module level, function k the k-th
-        `func_begin`. Two properties are computed for every function, to a fixed point:
-
-          under[f]  f may run while a `try` is open somewhere up the call chain: it is
-                    called inside a region, or from a function that is `under`.
-          can[f]    f may return with the pending slot set: outside its own regions it
-                    raises while `under` or while holding a temporary argument, or calls
-                    a function that `can`.
-
-        A raise goes to the innermost pad of its function, through the function's
-        unwind pad when the caller checks for an exception, or directly to the terminal
-        reporter. Calling with live argument temporaries also enables unwinding.
-
-        ONO-0429: a call is `call F` (F a function, or a class: its nearest
-        `__init__`), `call_virtual C.m` (the `m` of C and of every subclass) or
-        `fn_call` (every function a `fn_make` names): see exc_group."""
-        n: int = len(instrs)
-        fn_index: dict[str, int] = {}
-        under: list[bool] = [False]
-        can: list[bool] = [False]
-        i: int = 0
-        while i < n:
-            if mir_op_of(instrs[i]) == "func_begin":
-                fn_index[mir_op_of(mir_arg_of(instrs[i]))] = len(under)
-                under.append(False)
-                can.append(False)
-            i += 1
-        i = 0
-        while i < n:
-            if mir_op_of(instrs[i]) == "fn_make":
-                made: str = mir_op_of(mir_arg_of(instrs[i]))
-                if made in fn_index:
-                    made_fn: int = fn_index[made]
-                    seen: bool = False
-                    q: int = 0
-                    while q < len(self.exc_any):
-                        if self.exc_any[q] == made_fn:
-                            seen = True
-                        q += 1
-                    if not seen:
-                        self.exc_any.append(made_fn)
-            i += 1
-        # The instructions that matter, as numbers: 1 func_begin f, 2 func_end, 3 @try,
-        # 4 @endtry, 5 @cut d, 6 @uncut, 7 a raise, 8 a call of group g,
-        # 9 a temporary call argument acquired, 10 a temporary call argument released.
-        ev_kind: list[int] = []
-        ev_arg: list[int] = []
-        groups: dict[str, int] = {}
-        i = 0
-        while i < n:
-            line: str = instrs[i]
-            op: str = mir_op_of(line)
-            kind: int = 0
-            arg: int = 0
-            if op == "call" or op == "call_virtual" or op == "fn_call":
-                arg = self.exc_group(info, line, op, fn_index, groups)
-                if arg >= 0:
-                    kind = 8
-            elif op == "func_begin":
-                kind = 1
-                arg = fn_index[mir_op_of(mir_arg_of(line))]
-            elif op == "func_end":
-                kind = 2
-            elif op == "@try":
-                kind = 3
-            elif op == "@endtry":
-                kind = 4
-            elif op == "@cut":
-                kind = 5
-                arg = exc_int(mir_arg_of(line))
-            elif op == "@uncut":
-                kind = 6
-            elif op == "@arg_hold":
-                kind = 9
-            elif op == "@arg_drop":
-                kind = 10
-            elif op == "@raise" or op == "@reraise" or exc_mir_raises(op) or (self.library and exc_mir_faults(op)):
-                kind = 7
-            if kind != 0:
-                ev_kind.append(kind)
-                ev_arg.append(arg)
-            i += 1
-        events: int = len(ev_kind)
-        changed: bool = True
-        while changed:
-            changed = False
-            cur: int = 0
-            depth: int = 0
-            arg_depth: int = 0
-            cuts: list[int] = []
-            j: int = 0
-            while j < events:
-                k: int = ev_kind[j]
-                a: int = ev_arg[j]
-                if k == 1:
-                    cur = a
-                    depth = 0
-                elif k == 2:
-                    cur = 0
-                    depth = 0
-                elif k == 3:
-                    depth += 1
-                elif k == 4:
-                    depth -= 1
-                elif k == 5:
-                    cuts.append(depth)
-                    depth = a
-                elif k == 6:
-                    depth = cuts.pop()
-                elif k == 7:
-                    if depth == 0 and cur != 0 and (under[cur] or arg_depth > 0) and not can[cur]:
-                        can[cur] = True
-                        changed = True
-                elif k == 9:
-                    arg_depth += 1
-                elif k == 10:
-                    arg_depth -= 1
-                else:
-                    x: int = self.exc_grp_start[a]
-                    x_end: int = x + self.exc_grp_count[a]
-                    while x < x_end:
-                        callee: int = self.exc_grp_fn[x]
-                        if (depth > 0 or under[cur] or arg_depth > 0) and not under[callee]:
-                            under[callee] = True
-                            changed = True
-                        if depth == 0 and cur != 0 and can[callee] and not can[cur]:
-                            can[cur] = True
-                            changed = True
-                        x += 1
-                j += 1
-        return self.exc_rewrite(info, instrs, fn_index, groups, under, can)
+        flow: MirExceptionFlow = MirExceptionFlow()
+        flow.analyze(info, instrs, self.library)
+        return self.exc_rewrite(info, instrs, flow)
 
     def exc_push_fresh(self, owner: str, out: list[str]) -> None:
         """Push the discard eligibility of a raised exception."""
@@ -5470,7 +5311,7 @@ class MirLowerer:
             return self.exc_unwind_redirect(cur_unwind, target, local_pad, pads, arg_drops, transferred)
         return self.exc_unwind_redirect(cur_unwind, target, site_pads, pads, arg_drops, transferred)
 
-    def exc_rewrite(self, info: TypeInfo, instrs: list[str], fn_index: dict[str, int], groups: dict[str, int], under: list[bool], can: list[bool]) -> list[str]:
+    def exc_rewrite(self, info: TypeInfo, instrs: list[str], flow: MirExceptionFlow) -> list[str]:
         """The instruction list without markers (see exc_finish)."""
         out: list[str] = []
         if self.exc_discards:
@@ -5505,7 +5346,7 @@ class MirLowerer:
                 target = pads[len(pads) - 1]
             elif cur != 0:
                 target = "exc_unwind_" + int_to_str(cur)
-            pending: bool = len(pads) > 0 or under[cur] or len(arg_drops) > 0
+            pending: bool = len(pads) > 0 or flow.under[cur] or len(arg_drops) > 0
             # A try's cleanup must reach its local handler from the protected site.
             use_local_redirect: bool = len(pads) > 0 and not structured
             outside: bool = False
@@ -5513,7 +5354,7 @@ class MirLowerer:
                 # variant-16 CL_UNIQUE (lot 5): flush any pads the module-level code just
                 # before this function queued - here, not inside this function's own span.
                 self.exc_flush_site_pads(out, site_pads)
-                cur = fn_index[mir_op_of(mir_arg_of(line))]
+                cur = flow.fn_index[mir_op_of(mir_arg_of(line))]
                 cur_name = mir_op_of(mir_arg_of(line))
                 need_unwind = False
                 cur_unwind = []
@@ -5623,13 +5464,13 @@ class MirLowerer:
                     need_report = True
             elif op == "call" or op == "call_virtual" or op == "fn_call":
                 out.append(line)
-                g: int = self.exc_group(info, line, op, fn_index, groups)
+                g: int = flow.group_for(info, line, op)
                 if g >= 0:
                     raising: bool = False
-                    x: int = self.exc_grp_start[g]
-                    x_end: int = x + self.exc_grp_count[g]
+                    x: int = flow.group_start[g]
+                    x_end: int = x + flow.group_count[g]
                     while x < x_end:
-                        if can[self.exc_grp_fn[x]]:
+                        if flow.can_raise[flow.group_targets[x]]:
                             raising = True
                         x += 1
                     if raising:
