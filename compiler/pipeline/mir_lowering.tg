@@ -591,6 +591,9 @@ class MirLowerer:
         if t == T_STR or t == T_BYTES:
             if self.m9_str_fresh(ast, info, e):
                 return True
+        elif k == N_SUBSCRIPT:
+            # The index operation already retained this result for its consumer.
+            return self.temp_list_element(ast, info, e)
         if self.m8_counted(info, t) and self.m8_copy_expr(ast, info, e):
             return self.m8_fresh_builtin(ast, info, e)
         return False
@@ -617,7 +620,7 @@ class MirLowerer:
         of gap for `xs.pop()`."""
         k: int = ast.nodes[e].kind
         if k == N_SUBSCRIPT:
-            return info.node_type[ast.nodes[e].a] == T_STR or self.temp_list_text_element(ast, info, e)
+            return info.node_type[ast.nodes[e].a] == T_STR or self.temp_list_element(ast, info, e)
         if k == N_CALL:
             func: int = ast.nodes[e].a
             if ast.nodes[func].kind == N_ATTR:
@@ -840,10 +843,12 @@ class MirLowerer:
         return True
 
     def m8_temp_field(self, ast: Ast, info: TypeInfo, e: int) -> int:
-        """A scalar or text field read from a counted temporary receiver."""
+        """A scalar or counted field read from a counted temporary receiver."""
         obj: int = ast.nodes[e].a
         receiver_t: int = self.typed(ast, info, obj)
-        if not self.m8_counted(info, receiver_t) or not self.temp_obj(ast, info, obj):
+        if info.kind(receiver_t) != TK_CLASS or not self.m8_counted(info, receiver_t):
+            return -1
+        if not self.temp_obj(ast, info, obj) and not self.temp_list_element(ast, info, obj):
             return -1
         field: int = info.find_field(info.elem(receiver_t), ast.nodes[e].text)
         if field < 0:
@@ -929,16 +934,26 @@ class MirLowerer:
         # (e.g. a call argument built inline: `f([a(), b()])`).
         return self.m8_ptr(info, et)
 
-    def temp_list_text_element(self, ast: Ast, info: TypeInfo, e: int) -> bool:
-        """An indexed counted temporary list can transfer one count to a text element."""
+    def temp_list_element(self, ast: Ast, info: TypeInfo, e: int) -> bool:
+        """Indexing an owned temporary list transfers one count to the result."""
+        if ast.nodes[e].kind != N_SUBSCRIPT:
+            return False
         source: int = ast.nodes[e].a
         result: int = info.node_type[e]
         # The fresh argv list owns counted strings even if the list is unique.
         if self.m8_argv_expr(ast, info, source):
             return result == T_STR and self.m8_counted(info, result)
-        if info.kind(info.node_type[source]) != TK_LIST or not self.m8_counted(info, info.node_type[source]):
+        t: int = info.node_type[source]
+        if info.kind(t) != TK_LIST or not self.m8_counted(info, t):
             return False
-        return (result == T_STR or result == T_BYTES) and self.temp_list(ast, info, source)
+        if result != T_STR and result != T_BYTES:
+            # The REFS walk releases each child. Only transfer a list or object
+            # whose consumers participate in the same counting protocol.
+            if result != info.elem(t) or not self.m8_refs_list(info, t):
+                return False
+            if info.kind(result) != TK_LIST and info.kind(result) != TK_CLASS:
+                return False
+        return self.temp_list(ast, info, source)
 
     def temp_save(self, out: list[str]) -> str:
         """Keeps the value on top of the stack reachable while a consumer borrows it."""
@@ -2471,16 +2486,20 @@ class MirLowerer:
             out.append("tuple_get " + int_literal_text(ast.nodes[ast.nodes[expr].b].text))
 
         elif kind == N_SUBSCRIPT:
-            self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
-            owned_element: bool = self.temp_list_text_element(ast, info, expr)
-            indexed: str = self.temp_save(out) if owned_element else self.save_temp_list(ast, info, ast.nodes[expr].a, out)
+            source: int = ast.nodes[expr].a
+            ct: int = self.typed(ast, info, source)
+            self.lower_expr(ast, info, source, out, imports)
+            owned_element: bool = self.temp_list_element(ast, info, expr)
+            # In rows()[i][j] the selected row can still have other owners.
+            # Release its count after a scalar read, never destroy it outright.
+            release_list: bool = owned_element or (info.kind(ct) == TK_LIST
+                and self.scalar_type(info, info.elem(ct)) and self.temp_list_element(ast, info, source))
+            indexed: str = self.temp_save(out) if release_list else self.save_temp_list(ast, info, source, out)
             if indexed == "":
-                indexed = self.save_temp_str(ast, info, ast.nodes[expr].a, out)
-            argv_unwind: bool = info.exc_on and owned_element and self.m8_argv_expr(ast, info, ast.nodes[expr].a)
-            if argv_unwind:
+                indexed = self.save_temp_str(ast, info, source, out)
+            if info.exc_on and release_list:
                 out.append("@arg_hold " + indexed + " release")
-            self.lower_array_index(ast, info, self.typed(ast, info, ast.nodes[expr].a), ast.nodes[expr].b, out, imports)  # ONO-0463, ONO-0472
-            ct: int = self.typed(ast, info, ast.nodes[expr].a)
+            self.lower_array_index(ast, info, ct, ast.nodes[expr].b, out, imports)  # ONO-0463, ONO-0472
             if info.kind(ct) == TK_CLASS:
                 # ONO-0420: obj[i] is obj.__getitem__(i).
                 self.call_special(info, info.elem(ct), "__getitem__", 2, out)
@@ -2494,10 +2513,11 @@ class MirLowerer:
                 self.temp_free(indexed, "release", out)
             elif info.kind(ct) == TK_LIST:
                 out.append("list_index")
-                if argv_unwind:
+                if info.exc_on and release_list:
                     out.append("@arg_drop")
                 if owned_element:
                     out.append("retain")
+                if release_list:
                     self.temp_free(indexed, "release", out)
                 else:
                     self.temp_free(indexed, "destroy", out)
@@ -8309,7 +8329,7 @@ class MirLowerer:
                 owner = self.temp_save(out)
             out.append("get_attr " + info.cls_name[info.fld_class[fx]] + "." + fname)
             if owner != "":
-                # Protect a borrowed string before dropping the last receiver owner.
+                # Protect the selected field before dropping the receiver's count.
                 if self.m8_counted(info, info.fld_type[fx]):
                     out.append("retain")
                 self.temp_free(owner, "release", out)
