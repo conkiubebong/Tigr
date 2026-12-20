@@ -77,6 +77,16 @@ mutexes. Each invocation has a 15-second timeout. A pass covers the Bionic
 loader and exported calls under QEMU user mode. Use the device smoke test to
 verify the runtime on a booted Android system.
 
+For an ARMv7 callback round trip, build
+`compiler/tests/android_armv7_shared_callback/tigr.toml` with
+`--locked --lib --target android-armv7`. Build that fixture's `loader.c` with an
+ARMv7 Android NDK compiler and `-ldl`, then run it against the shared object.
+The fixture checks `Tigr → libc qsort → Tigr` and verifies that
+`callback_address(f)` and `dlsym` return the same C entry point. Cast the
+callback address to `usize` when the C import takes a pointer-sized argument.
+For QEMU, pass the fixture's success line as the optional fifth argument to
+`check_android_shared_qemu.sh`.
+
 Android `x86` (32-bit) is not registered: this compiler has no x86 32-bit
 machine-code backend, so it must not be advertised as supported until one is
 implemented and device-tested.

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 4 ]]; then
-    echo "Usage: bash $0 {arm64-v8a|armeabi-v7a|x86_64} BIONIC_ROOT LOADER LIBRARY" >&2
+if [[ $# != 4 && $# != 5 ]]; then
+    echo "Usage: bash $0 {arm64-v8a|armeabi-v7a|x86_64} BIONIC_ROOT LOADER LIBRARY [EXPECTED_OUTPUT]" >&2
     exit 2
 fi
 
 abi=$1
+expected_output=${5-'ANDROID-SHARED-DLOPEN OK sum_six=21 adjust=42'}
 namespace=()
 case "$abi" in
     arm64-v8a)
@@ -53,7 +54,7 @@ else
     exit "$status"
 fi
 
-if ! grep -Fxq 'ANDROID-SHARED-DLOPEN OK sum_six=21 adjust=42' <<< "$output"; then
+if ! grep -Fxq -- "$expected_output" <<< "$output"; then
     echo "Android Bionic probe under QEMU ($abi) did not report success" >&2
     exit 1
 fi
