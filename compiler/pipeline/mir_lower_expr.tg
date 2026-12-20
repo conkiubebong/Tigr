@@ -1,7 +1,7 @@
-"""Emit MIR for scalar numeric literals, conversions and operations.
+"""Emit MIR for scalar numeric and collection expressions.
 
 These functions borrow AST and type metadata. They append the operations
-that consume existing stack operands or push a numeric value.
+that consume existing stack operands or push an expression value.
 """
 
 from ast_kind import N_INT, N_UNARYOP
@@ -9,7 +9,9 @@ from ast_model import Ast
 from float_literals import float_literal_bits, float_op_instr
 from numeric_literals import int_literal_text
 from text_utils import int_to_str
-from type_checker_core import int_binop_instr
+from type_checker_core import int_binop_instr, set_cmp_code
+from type_checker_core import KC_BOOL, KC_DICT, KC_FLOAT, KC_INT, KC_LIST, KC_SET, KC_STR, KC_WORD
+from type_model import T_BOOL, T_NONE, T_STR, T_UNKNOWN, TK_CLASS, TK_DICT, TK_LIST, TK_SET
 from type_model import T_BYTES, T_INT, T_U32, T_U64, TypeInfo, fx_contains, fx_literal_instrs, fx_name, fx_op_instr, fx_type_named, is_fixed_width, is_int_min_literal, is_wide, wide_binop_fn, wide_literal_limbs, wide_negate_limbs, wide_s
 
 
@@ -173,3 +175,130 @@ def mir_wide_compare_code(op: str, t: int, out: list[str]) -> None:
         out.append("cmp_gt")
     else:
         out.append("cmp_ge")
+
+def mir_rt_call(name: str, argc: int) -> str:
+    """A call of a routine of rt/collections.tg (the type checker has asked for the
+    file with require_rt; the reachability pass keeps the routines that are called)."""
+    return "call " + name + " " + int_to_str(argc)
+
+def mir_collection_minmax_helper(info: TypeInfo, elem_t: int) -> str:
+    """Return the two-word min/max helper for a statically known element type."""
+    if elem_t == T_INT or elem_t == T_BOOL or is_fixed_width(elem_t):
+        return "rt_coll_list_minmax_int"
+    if elem_t == T_STR:
+        return "rt_coll_list_minmax_str"
+    if elem_t == info.t_float:
+        return "rt_coll_list_minmax_float"
+    return ""
+
+def mir_dict_key_op(base: str, key_t: int) -> str:
+    """`dict_get` / `dict_set` / ... for str keys, `<op>_int` for int and bool keys."""
+    if key_t == T_STR:
+        return base
+    return base + "_int"
+
+def mir_collection_kind_code(info: TypeInfo, t: int) -> int:
+    """The element kind of type `t` (see KC_*). Objects compare by identity; a class
+    with `__eq__` (ONO-0420) would get a kind of its own here."""
+    if t == T_STR:
+        return KC_STR
+    if t == T_BOOL:
+        return KC_BOOL
+    if t == T_NONE:
+        return KC_WORD
+    if t == info.t_float:
+        return KC_FLOAT  # ONO-0489
+    k: int = info.kind(t)
+    if k == TK_LIST:
+        return KC_LIST + 8 * mir_collection_kind_code(info, info.elem(t))
+    if k == TK_DICT:
+        str_keys: int = 0
+        if info.elem(t) == T_STR:
+            str_keys = 1
+        return KC_DICT + 8 * str_keys + 16 * mir_collection_kind_code(info, info.value(t))
+    if k == TK_SET:
+        return KC_SET + 8 * mir_collection_kind_code(info, info.elem(t))  # ONO-0440
+    if k == TK_CLASS:
+        return KC_WORD
+    return KC_INT
+
+def mir_emit_collection_truth(info: TypeInfo, t: int, out: list[str]) -> None:
+    """Replaces the value of type `t` on top of the stack by its truth value (an
+    object: lower_truth, ONO-0420)."""
+    if t == T_BOOL or t == T_UNKNOWN:
+        return
+    k: int = info.kind(t)
+    if t == T_STR:
+        out.append("str_len")
+    elif k == TK_LIST:
+        out.append("list_len")
+    elif k == TK_DICT or k == TK_SET:  # ONO-0440: TK_SET
+        out.append("dict_len")
+    elif t == T_NONE or k == TK_CLASS:
+        out.append("none")
+        out.append("cmp_ne")
+        return
+    out.append("iconst 0")
+    out.append("cmp_ne")
+
+def mir_emit_collection_compare(info: TypeInfo, op: str, lt: int, rt: int, out: list[str]) -> bool:
+    """The comparisons of collections that the instructions of lower_compare do not
+    cover; both operands are on the stack."""
+    lk: int = info.kind(lt)
+    rk: int = info.kind(rt)
+    if op == "in" or op == "not in":
+        handled: bool = False
+        if (rk == TK_DICT or rk == TK_SET) and info.elem(rt) != T_STR:  # ONO-0440: TK_SET
+            out.append("dict_contains_int")
+            handled = True
+        elif rk == TK_LIST and lt != T_STR:
+            kc: int = mir_collection_kind_code(info, lt)
+            if kc % 8 == KC_LIST or kc % 8 == KC_DICT:
+                out.append("iconst " + int_to_str(kc))
+                out.append(mir_rt_call("rt_coll_list_contains", 3))
+                handled = True
+        if handled and op == "not in":
+            out.append("bool_not")
+        return handled
+    if lk == TK_SET and rk == TK_SET and op != "==" and op != "!=":
+        # ONO-0440: subset / superset tests
+        out.append("iconst " + int_to_str(set_cmp_code(op)))
+        out.append("iconst " + mir_collection_str_flag(info.elem(lt)))
+        out.append(mir_rt_call("rt_coll_set_cmp", 4))
+        return True
+    if op != "==" and op != "!=":
+        return False
+    t: int = lt
+    if lk != TK_LIST and lk != TK_DICT and lk != TK_SET:  # ONO-0440: TK_SET
+        t = rt
+    if info.kind(t) != TK_LIST and info.kind(t) != TK_DICT and info.kind(t) != TK_SET:
+        return False
+    out.append("iconst " + int_to_str(mir_collection_kind_code(info, t)))
+    out.append(mir_rt_call("rt_coll_eq", 3))
+    if op == "!=":
+        out.append("bool_not")
+    return True
+
+def mir_collection_repr_code(info: TypeInfo, t: int) -> int:
+    """The kind code of rt_coll_pyrepr: 0 int, 1 str, 3 bool, 4 None, 2 + 8 * E
+    list, 5 + 8 * K + 64 * V dict, 6 + 8 * E set (TypeChecker.pyrepr_ok)."""
+    if t == T_STR:
+        return 1
+    if t == T_BOOL:
+        return 3
+    if t == T_NONE:
+        return 4
+    k: int = info.kind(t)
+    if k == TK_LIST:
+        return 2 + 8 * mir_collection_repr_code(info, info.elem(t))
+    if k == TK_DICT:
+        return 5 + 8 * mir_collection_repr_code(info, info.elem(t)) + 64 * mir_collection_repr_code(info, info.value(t))
+    if k == TK_SET:
+        return 6 + 8 * mir_collection_repr_code(info, info.elem(t))
+    return 0
+
+def mir_collection_str_flag(et: int) -> str:
+    """"1" when the keys / elements are strs, else "0"."""
+    if et == T_STR:
+        return "1"
+    return "0"
