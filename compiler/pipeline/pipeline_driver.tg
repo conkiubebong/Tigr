@@ -1,0 +1,915 @@
+"""Coordinate source loading, type checking, MIR lowering and output."""
+
+import sys
+from ast_kind import *
+from ast_model import Ast, ast_limit_text
+from codegen_ir import Codegen
+from compilation import Compilation, retire_loader_ast
+from lexer_core import Lexer, lex_errors
+from mir_lowering import MirLowerer
+from mir_model import Mir
+from mir_reachability import mir_arg_of, mir_op_of, prune_unreachable
+from module_loader import ModuleLoader, copy_errors, mod_display, mod_same_file
+from module_names import mod_bare_name
+from module_paths import path_dir, path_join
+from parser_core import Parser, str_list_contains
+from source_map import SourceMap
+from text_utils import int_to_str
+from type_checker_core import TypeChecker
+from type_model import T_FIRST_COMPOUND, T_INT, TK_DICT, TK_LIST, TK_SET, TypeInfo
+
+
+def dump_ast(ast: Ast, node: int, indent: int) -> str:
+    """Pretty-print an AST node."""
+    if node < 0:
+        return "  " * indent + "(empty)"
+    kind: int = ast.nodes[node].kind
+    prefix: str = "  " * indent
+    result: str = prefix + kind_name(kind)
+
+    if kind == N_NAME:
+        result = result + "(" + ast.nodes[node].text + ")"
+    elif kind == N_INT:
+        result = result + "(" + ast.nodes[node].text + ")"
+    elif kind == N_STR:
+        result = result + '("' + ast.nodes[node].text + '")'
+    elif kind == N_BOOL:
+        result = result + "(" + ast.nodes[node].text + ")"
+    elif kind == N_BINOP or kind == N_BOOLOP:
+        result = result + "(" + ast.nodes[node].text + ")\n"
+        result = result + dump_ast(ast, ast.nodes[node].a, indent + 1) + "\n"
+        result = result + dump_ast(ast, ast.nodes[node].b, indent + 1)
+    elif kind == N_COMPARE:
+        result = result + "(" + ast.nodes[node].text + ")\n"
+        result = result + dump_ast(ast, ast.nodes[node].a, indent + 1) + "\n"
+        result = result + dump_ast(ast, ast.nodes[node].b, indent + 1)
+    elif kind == N_UNARYOP:
+        result = result + "(" + ast.nodes[node].text + ")\n"
+        result = result + dump_ast(ast, ast.nodes[node].a, indent + 1)
+    elif kind == N_CALL:
+        result = result + "\n" + dump_ast(ast, ast.nodes[node].a, indent + 1)
+        i: int = 0
+        while i < ast.nodes[node].n1:
+            result = result + "\n" + dump_ast(ast, ast.kid1(node, i), indent + 1)
+            i += 1
+    elif kind == N_ATTR:
+        result = result + "(." + ast.nodes[node].text + ")\n"
+        result = result + dump_ast(ast, ast.nodes[node].a, indent + 1)
+    elif kind == N_SUBSCRIPT:
+        result = result + "\n" + dump_ast(ast, ast.nodes[node].a, indent + 1) + "\n"
+        result = result + dump_ast(ast, ast.nodes[node].b, indent + 1)
+    elif kind == N_ASSIGN:
+        result = result + "\n" + dump_ast(ast, ast.nodes[node].a, indent + 1) + "\n"
+        result = result + dump_ast(ast, ast.nodes[node].b, indent + 1)
+    elif kind == N_FUNCDEF:
+        result = result + "(" + ast.nodes[node].text + ", params=" + int_to_str(ast.nodes[node].n1) + ")"
+        i = 0
+        while i < ast.nodes[node].n2:
+            result = result + "\n" + dump_ast(ast, ast.kid2(node, i), indent + 1)
+            i += 1
+    elif kind == N_CLASSDEF:
+        result = result + "(" + ast.nodes[node].text + ")"
+        i = 0
+        while i < ast.nodes[node].n2:
+            result = result + "\n" + dump_ast(ast, ast.kid2(node, i), indent + 1)
+            i += 1
+    elif kind == N_WHILE:
+        result = result + "\n" + prefix + "  cond:\n" + dump_ast(ast, ast.nodes[node].a, indent + 2)
+        i = 0
+        while i < ast.nodes[node].n2:
+            result = result + "\n" + dump_ast(ast, ast.kid2(node, i), indent + 1)
+            i += 1
+    elif kind == N_IF:
+        result = result + "\n" + prefix + "  cond:\n" + dump_ast(ast, ast.nodes[node].a, indent + 2)
+        i = 0
+        while i < ast.nodes[node].n2:
+            result = result + "\n" + dump_ast(ast, ast.kid2(node, i), indent + 1)
+            i += 1
+    elif kind == N_RETURN:
+        if ast.nodes[node].a >= 0:
+            result = result + "\n" + dump_ast(ast, ast.nodes[node].a, indent + 1)
+    elif kind == N_EXPR:
+        result = result + "\n" + dump_ast(ast, ast.nodes[node].a, indent + 1)
+
+    return result
+
+def dump_stmts(ast: Ast, root: int) -> str:
+    """Pretty-print every top-level statement of the N_MODULE node `root`."""
+    result: str = ""
+    i: int = 0
+    while i < ast.nodes[root].n2:
+        if i > 0:
+            result = result + "\n"
+        result = result + dump_ast(ast, ast.kid2(root, i), 0)
+        i += 1
+    return result
+
+
+class CompileResult:
+    """Cranelift IR or the first diagnostic from compiling a source string."""
+
+    cranelift_ir: str
+    error: str
+
+    def __init__(self, cranelift_ir: str, error: str) -> None:
+        self.cranelift_ir = cranelift_ir
+        self.error = error
+
+# ---------------------------------------------------------------------------
+# Pipeline — chains all stages
+# ---------------------------------------------------------------------------
+
+class Pipeline:
+    """Compile standalone source strings through Cranelift IR emission."""
+
+    def compile(self, source: str) -> CompileResult:
+        lexer: Lexer = Lexer()
+        parser: Parser = Parser()
+        parser.tokens = lexer.tokenize(source)
+        # --- ONO-0438: strict front end ---
+        problems: list[str] = lex_errors(parser.tokens, parser.file)
+        if len(problems) > 0:
+            return CompileResult("", problems[0])
+        root: int = parser.parse()
+        if len(parser.errors) > 0:
+            return CompileResult("", parser.errors[0])
+        # --- end ONO-0438 ---
+
+        tc: TypeChecker = TypeChecker()
+        failed: int = tc.check(parser.ast, root)
+        if failed > 0:
+            return CompileResult("", tc.errors[0])
+
+        mir_lower: MirLowerer = MirLowerer()
+        mir: Mir = mir_lower.lower(parser.ast, root, tc.info)
+        if mir_lower.error != "":
+            return CompileResult("", mir_lower.error)
+
+        codegen: Codegen = Codegen()
+        ir: str = codegen.emit(mir)
+
+        return CompileResult(ir, "")
+
+def compile_program(path: str, paths: list[str]) -> Compilation:
+    """The front end for a program in files: loads `path` and the modules it imports
+    (searched in the importing file's directory, then in the folders `paths`),
+    type-checks the merged program and lowers it to MIR."""
+    # --- ONO-0442: `compile_front` + `compile_lower`; own_compile runs the ownership check between ---
+    out: Compilation = compile_front(path, paths)
+    if len(out.errors) == 0:
+        compile_lower(out)
+    return out
+
+def compile_front_failure(loader: ModuleLoader, path: str, files: int, errors: list[str]) -> Compilation:
+    """Report front-end errors with the default, empty session."""
+    out: Compilation = Compilation()
+    out.path = path
+    out.files = files
+    copy_errors(errors, out.errors)
+    retire_loader_ast(loader)
+    return out
+
+
+def compile_front(path: str, paths: list[str]) -> Compilation:
+    """ONO-0442: `compile_program` up to type checking. With no errors, the result holds the
+    type-checked program (ast, root, info, sources) for `compile_lower`."""
+    loader: ModuleLoader = ModuleLoader()
+    errors: list[str] = []
+    k: int = 0
+    while k < len(paths):
+        loader.paths.append(paths[k])
+        k += 1
+    root: int = loader.load(path)
+    if front_too_large(loader, path, errors):
+        return compile_front_failure(loader, path, 0, errors)
+    if root < 0:
+        return compile_front_failure(loader, path, 0, loader.errors)
+    files: int = len(loader.mod_names)
+    # --- ONO-0418: the rt files the program needs are loaded, then it is checked again ---
+    bases: list[str] = []
+    args: list[str] = sys.argv
+    if len(args) > 0:
+        bases.append(path_dir(args[0]))
+    k = 0
+    while k < len(paths):
+        bases.append(paths[k])
+        k += 1
+    loaded: list[str] = []
+    # The database support module is imported explicitly. Grant its retain
+    # primitive only if the resolved import is the configured runtime file.
+    db_retain_file: str = ""
+    db_module: int = loader.find_module("rt.tigr_db_write")
+    if db_module >= 0:
+        db_file: str = loader.mod_files[db_module]
+        rt_db: str = loader.rt_support_path("tigr_db_write", bases)
+        if rt_db != "" and db_file.replace("\\", "/") == rt_db.replace("\\", "/"):
+            db_retain_file = db_file
+    checker: TypeChecker = check_program(loader, root, path, loaded, db_retain_file)
+    while checker.rt_missing():
+        k = 0
+        while k < len(checker.rt_wanted):
+            feature: str = checker.rt_wanted[k]
+            if not str_list_contains(loaded, feature):
+                if loader.load_rt(feature, bases, path) == "":
+                    if front_too_large(loader, path, errors):
+                        return compile_front_failure(loader, path, files, errors)
+                    return compile_front_failure(loader, path, files, loader.errors)
+                loaded.append(feature)
+            k += 1
+        root = loader.merge()
+        if front_too_large(loader, path, errors):
+            return compile_front_failure(loader, path, files, errors)
+        if len(loader.errors) > 0:
+            return compile_front_failure(loader, path, files, loader.errors)
+        checker = check_program(loader, root, path, loaded, db_retain_file)
+    if front_too_large(loader, path, errors):
+        return compile_front_failure(loader, path, files, errors)
+    if len(checker.errors) > 0:
+        return compile_front_failure(loader, path, files, checker.errors)
+    out: Compilation = Compilation(loader, checker)
+    out.path = path
+    out.files = files
+    out.root = root
+    return out
+
+def front_too_large(loader: ModuleLoader, path: str, errors: list[str]) -> bool:
+    """True when the program reached AST_NODE_LIMIT while it was loaded or checked; then
+    `errors` gets the loader's errors up to the parser's located limit error, or, when
+    the limit was reached after parsing (nodes the later passes make), one error for the
+    program (line 1 of its file): what the passes did with the stand-in nodes after the
+    limit is not reported."""
+    if loader.parser.ast.full_line == 0:
+        return False
+    if loader.parser.limit_message == "":
+        errors.append(path + ":1: " + ast_limit_text())
+        return True
+    k: int = 0
+    while k < len(loader.errors):
+        errors.append(loader.errors[k])
+        if loader.errors[k] == loader.parser.limit_message:
+            return True
+        k += 1
+    errors.append(loader.parser.limit_message)
+    return True
+
+def mir_close_scalar_list_fields(lines: list[str], info: TypeInfo, rewritten: list[str]) -> bool:
+    """Release displaced scalar lists whose ownership never leaves their field.
+
+    A qualifying field is only initialized or replaced with a fresh empty
+    list. Every read consumes the list immediately through a built-in
+    operation which neither runs user code nor exposes its reference.
+    Return false without publishing a new instruction list when skipped.
+    """
+    # Do not reason about fields shared by different class layouts.
+    if len(info.class_mi) > 0:
+        return False
+    inherited: dict[str, int] = {}
+    for class_name in info.cls_name:
+        if class_name in info.class_parent:
+            inherited[class_name] = 1
+            inherited[info.class_parent[class_name]] = 1
+    fields: dict[str, int] = {}
+    for fx in range(len(info.fld_name)):
+        ty: int = info.fld_type[fx]
+        owner: str = info.cls_name[info.fld_class[fx]]
+        if owner not in inherited and info.kind(ty) == TK_LIST and not info.is_array(ty) and info.elem(ty) == T_INT:
+            field: str = owner + "." + info.fld_name[fx]
+            fields[field] = 1
+    if len(fields) == 0:
+        return False
+    for at in range(len(lines)):
+        instr: str = lines[at]
+        # A foreign callback may access Tigr state on another thread.
+        if instr[0:14] == "callback_addr ":
+            return False
+        if instr[0:9] == "get_attr ":
+            field = instr[9:]
+            if field in fields and fields[field] == 1:
+                if not mir_closed_list_use(lines, at):
+                    fields[field] = 0
+        elif instr[0:9] == "set_attr ":
+            field = instr[9:]
+            if field in fields and fields[field] == 1:
+                if not mir_empty_list_store(lines, at):
+                    fields[field] = 0
+        elif instr[0:10] == "swap_attr ":
+            field = instr[10:]
+            if field in fields:
+                fields[field] = 0
+    for line in lines:
+        if line[0:9] == "set_attr ":
+            field = line[9:]
+            if field in fields and fields[field] == 1:
+                rewritten.append("swap_attr " + field)
+                rewritten.append("release")
+                continue
+        rewritten.append(line)
+    return True
+
+
+def mir_closed_list_use(lines: list[str], at: int, scalar: bool = False) -> bool:
+    """Check the operand stack above this borrowed field until it is consumed."""
+    depth: int = 0
+    i: int = at + 1
+    while i < len(lines):
+        line: str = lines[i]
+        if line[0:5] == "load " or line[0:7] == "iconst ":
+            depth += 1
+        elif line == "list_len" or line == "list_clear":
+            return depth == 0
+        elif line == "list_index" or line == "list_append":
+            if depth == 1:
+                return True
+            if depth < 2 or line == "list_append":
+                return False
+            depth -= 1
+        elif scalar and (line == "ineg" or line == "inot"):
+            if depth < 1:
+                return False
+        elif (line == "iadd" or line == "isub" or line == "ishl" or line == "ishr"
+              or (scalar and (line == "ixor" or line == "iand" or line == "ior" or line == "imul" or line == "imod"))):
+            if depth < 2:
+                return False
+            depth -= 1
+        else:
+            return False
+        i += 1
+    return False
+
+def mir_empty_list_store(lines: list[str], at: int) -> bool:
+    """Recognize a fresh empty list followed by evaluation of its receiver."""
+    i: int = at - 1
+    while i >= 0 and lines[i][0:9] == "get_attr ":
+        i -= 1
+    return i >= 1 and lines[i][0:5] == "load " and lines[i - 1] == "list_new 0"
+
+
+def mir_reuse_loop_body(lines: list[str], labels: dict[str, int], first: int, last: int, head: int, allocation: int, tail: int, name: str) -> bool:
+    """Prove that one loop owns a scalar list and has one entry and exit.
+
+    `head` is the header label, `allocation` the fresh allocation in
+    the body, and `tail` the backedge following the unique drop.
+    """
+    load: str = "load " + name
+    store: str = "store " + name
+    for at in range(first, last):
+        line: str = lines[at]
+        within: bool = at >= head and at <= tail
+        if line == load and at != tail - 2:
+            if at <= allocation + 1 or at >= tail - 2 or not mir_closed_list_use(lines, at, True):
+                return False
+        elif line == store and at != allocation + 1:
+            return False
+        op: str = mir_op_of(line)
+        if op == "jump" or op == "branch_false" or op == "branch_true":
+            label: str = mir_arg_of(line)
+            if label not in labels:
+                return False
+            dest: int = labels[label]
+            if at == allocation - 1 or at == tail:
+                continue
+            if within:
+                if dest <= allocation + 1 or dest >= tail - 2:
+                    return False
+            elif dest >= head and dest <= tail + 1:
+                return False
+        elif within:
+            if at == allocation or at == tail - 1:
+                continue
+            if not (op == "label" or op == "load" or op == "store" or op == "iconst"
+                    or op == "pop" or op == "list_len" or op == "list_index" or op == "list_append"
+                    or op == "cmp_lt" or op == "cmp_le" or op == "cmp_ne" or op == "cmp_eq"
+                    or op == "cmp_gt" or op == "cmp_ge" or op == "iadd" or op == "isub"
+                    or op == "imul" or op == "imod" or op == "iand" or op == "ior" or op == "ixor"
+                    or op == "ineg" or op == "inot"):
+                return False
+    return True
+
+
+def mir_reuse_scalar_loops(lines: list[str], info: TypeInfo, rewritten: list[str]) -> bool:
+    """Retain a nonescaping list across iterations and release it at loop exit.
+
+    The conditional allocation remains inside the loop, including for
+    zero-trip loops. The pass requires a unique destruction point and no
+    alternate entry, exit, escape, or rebind. A scalar clear changes only
+    the length and makes the backing storage reusable.
+    """
+    labels: dict[str, int] = {}
+    for at in range(len(lines)):
+        if lines[at][0:6] == "label ":
+            labels[lines[at][6:]] = at
+    before: dict[str, str] = {}
+    init: dict[str, str] = {}
+    drop: dict[str, str] = {}
+    done: dict[str, str] = {}
+    first: int = 0
+    fi: int = -1
+    for at in range(len(lines) - 4):
+        line: str = lines[at]
+        if line[0:11] == "func_begin ":
+            fi = info.find_fn(mir_op_of(line[11:]))
+            first = at + 1
+            continue
+        if line[0:9] == "func_end ":
+            fi = -1
+            continue
+        if fi < 0 or line != "list_new 0" or lines[at + 1][0:6] != "store ":
+            continue
+        guard: str = lines[at - 1]
+        if guard[0:22] != "branch_false endwhile_":
+            continue
+        end_name: str = guard[13:]
+        if end_name not in labels:
+            continue
+        last: int = at + 2
+        while last < len(lines) and lines[last][0:9] != "func_end ":
+            last += 1
+        tail: int = labels[end_name] - 1
+        if tail <= at + 3 or tail >= last or lines[tail][0:11] != "jump while_":
+            continue
+        head_name: str = lines[tail][5:]
+        if head_name not in labels:
+            continue
+        head: int = labels[head_name]
+        if head < first or head >= at - 1:
+            continue
+        name: str = lines[at + 1][6:]
+        if lines[tail - 1] != "destroy" or lines[tail - 2] != "load " + name:
+            continue
+        slot: int = info.resolve_name(fi, name)
+        local_start: int = info.fn_var_start[fi] + info.fn_param_count[fi]
+        if slot < local_start or info.var_fn[slot] != fi or info.is_global_in(fi, name):
+            continue
+        ty: int = info.var_type[slot]
+        if info.kind(ty) != TK_LIST or info.is_array(ty) or info.elem(ty) != T_INT:
+            continue
+        if not mir_reuse_loop_body(lines, labels, first, last, head, at, tail, name):
+            continue
+        before[str(head)] = name
+        init[str(at)] = name
+        drop[str(tail - 2)] = name
+        done[str(tail + 2)] = name
+        # Only one transformation per function. This avoids overlapping
+        # candidate lifetimes and keeps the outer control proof local.
+        fi = -1
+    if len(init) == 0:
+        return False
+    index: int = 0
+    while index < len(lines):
+        key: str = str(index)
+        if key in before:
+            rewritten.append("none")
+            rewritten.append("store " + before[key])
+        if key in done:
+            rewritten.append("load " + done[key])
+            rewritten.append("destroy")
+        if key in init:
+            name = init[key]
+            reuse: str = "__loop_storage_reuse_" + str(index)
+            ready: str = "__loop_storage_ready_" + str(index)
+            rewritten.append("load " + name)
+            rewritten.append("none")
+            rewritten.append("cmp_eq")
+            rewritten.append("branch_false " + reuse)
+            rewritten.append(lines[index])
+            rewritten.append(lines[index + 1])
+            rewritten.append("jump " + ready)
+            rewritten.append("label " + reuse)
+            rewritten.append("load " + name)
+            rewritten.append("list_clear")
+            rewritten.append("pop")
+            rewritten.append("label " + ready)
+            index += 2
+        elif key in drop:
+            index += 2
+        else:
+            rewritten.append(lines[index])
+            index += 1
+    return True
+
+
+def compile_runtime_exit_lists(out: Compilation) -> list[str]:
+    """Find owned runtime lists that need an explicit process-exit release.
+
+    Runtime modules are flattened into the entry MIR. Their globals do not
+    necessarily appear in the user module's ownership table, so a reachable
+    function can introduce a counted runtime list without a corresponding
+    module-end row. Keep this list restricted to compiler-owned singleton
+    names; releasing an uninitialised slot is a no-op.
+    """
+    names: list[str] = []
+    if not out.drops.m8_on:
+        return names
+    float_module: int = out.loader.find_module("__rt_float")
+    case_module: int = out.loader.find_module("__rt_str_case")
+    big: str = ""
+    formatter: str = ""
+    if float_module >= 0:
+        folder: str = path_dir(out.loader.mod_files[float_module])
+        big = path_join(folder, "float_big.tg")
+        formatter = path_join(folder, "float_text.tg")
+    cases: str = out.loader.mod_files[case_module] if case_module >= 0 else ""
+    ast: Ast = out.loader.parser.ast
+    info: TypeInfo = out.checker.info
+    for index in range(ast.nodes[out.root].n2):
+        stmt: int = ast.kid2(out.root, index)
+        if ast.nodes[stmt].kind != N_ANNASSIGN:
+            continue
+        target: int = ast.nodes[stmt].a
+        if ast.nodes[target].kind != N_NAME:
+            continue
+        name: str = ast.nodes[target].text
+        if name[0:9] != "RT_FLOAT_" and name[0:12] != "RT_STR_CASE_":
+            continue
+        slot: int = info.resolve_name(0, name)
+        if slot < 0 or info.kind(info.var_type[slot]) != TK_LIST:
+            continue
+        if name[0:9] == "RT_FLOAT_":
+            file: str = out.loader.sources.name_of(stmt, out.path)
+            if float_module >= 0 and (mod_same_file(file, big) or mod_same_file(file, formatter)):
+                names.append(name)
+        else:
+            if case_module >= 0 and mod_same_file(out.loader.sources.name_of(stmt, out.path), cases):
+                names.append(name)
+    # ``time`` keeps its monotonic origin in a one-element counted list. It is
+    # pulled into a program only when a reachable time function is compiled
+    # (for example tigr_net.Conn's deadline helpers), which is why import-only
+    # fixtures do not expose this leak. Windows and POSIX use this same name.
+    time_slot: int = info.resolve_name(0, "rt_time_base")
+    if time_slot >= 0 and info.kind(info.var_type[time_slot]) == TK_LIST and not str_list_contains(names, "rt_time_base"):
+        names.append("rt_time_base")
+    # Winsock keeps a one-element startup guard in the native `net` runtime.
+    # It is a counted list just like the time origin; leaving it out of the
+    # exit walk makes even a socket-open/close probe report two live blocks
+    # (the list header and its slots) after normal exit.
+    net_slot: int = info.resolve_name(0, "rt_net_started")
+    if net_slot >= 0 and info.kind(info.var_type[net_slot]) == TK_LIST and not str_list_contains(names, "rt_net_started"):
+        names.append("rt_net_started")
+    return names
+
+
+def compile_lower(out: Compilation) -> None:
+    """ONO-0442: lowers the program `compile_front` type-checked to MIR (into `out.mir`, or
+    an error into `out.errors`)."""
+    lowerer: MirLowerer = MirLowerer()
+    lowerer.file = out.path
+    lowerer.hd_on = True  # ONO-0440
+    lowerer.library = out.library
+    lowerer.drops = out.drops.own_clone()  # ONO-0504 (M5): a copy, not the same object (E0407)
+    lowerer.runtime_exit_lists = compile_runtime_exit_lists(out)
+    str_module: int = out.loader.find_module("__rt_str")
+    str_count: int = out.checker.info.find_fn("rt_str_m_count")
+    if str_module >= 0 and str_count >= 0:
+        count_node: int = out.checker.info.fn_node[str_count]
+        if out.loader.sources.name_of(count_node, out.path) == out.loader.mod_files[str_module]:
+            lowerer.native_str_count_node = count_node
+    collections: int = out.loader.find_module("__rt_collections")
+    dict_hash: int = out.checker.info.find_fn("rt_coll_hash_s")
+    if collections >= 0 and dict_hash >= 0:
+        hash_node: int = out.checker.info.fn_node[dict_hash]
+        if out.loader.sources.name_of(hash_node, out.path) == out.loader.mod_files[collections]:
+            lowerer.native_dict_hash_node = hash_node
+    dict_probe: int = out.checker.info.find_fn("rt_coll_hd_index_probe")
+    if collections >= 0 and dict_probe >= 0:
+        probe_node: int = out.checker.info.fn_node[dict_probe]
+        if out.loader.sources.name_of(probe_node, out.path) == out.loader.mod_files[collections]:
+            lowerer.native_dict_probe_node = probe_node
+    dict_find_word: int = out.checker.info.find_fn("rt_coll_hd_find_word_index")
+    if collections >= 0 and dict_find_word >= 0:
+        word_node: int = out.checker.info.fn_node[dict_find_word]
+        if out.loader.sources.name_of(word_node, out.path) == out.loader.mod_files[collections]:
+            lowerer.native_dict_find_word_node = word_node
+    dict_new_index: int = out.checker.info.find_fn("rt_coll_hd_new_index")
+    if collections >= 0 and dict_new_index >= 0:
+        new_index_node: int = out.checker.info.fn_node[dict_new_index]
+        if out.loader.sources.name_of(new_index_node, out.path) == out.loader.mod_files[collections]:
+            lowerer.native_dict_new_index_node = new_index_node
+    index_insert: int = out.checker.info.find_fn("rt_coll_hd_index_insert")
+    if collections >= 0 and index_insert >= 0:
+        insert_node: int = out.checker.info.fn_node[index_insert]
+        if out.loader.sources.name_of(insert_node, out.path) == out.loader.mod_files[collections]:
+            lowerer.native_dict_index_insert_node = insert_node
+    k: int = 0
+    while k < len(out.loader.sources.names):
+        lowerer.sources.add(out.loader.sources.names[k], out.loader.sources.starts[k])
+        k += 1
+    mir: Mir = lowerer.lower(out.loader.parser.ast, out.root, out.checker.info)
+    if lowerer.error != "":
+        out.errors.append(lowerer.error)
+        return
+    mir.instrs = hd_rewrite(mir.instrs)  # ONO-0440: dicts are rt hash tables
+    # --- ONO-0418: only what the module level reaches is emitted ---
+    mir.instrs = prune_unreachable(mir.instrs, out.library, out.entry_symbol)
+    if out.drops.m8_on:
+        rewritten: list[str] = []
+        if mir_close_scalar_list_fields(mir.instrs, out.checker.info, rewritten):
+            mir.instrs = rewritten
+        reused: list[str] = []
+        if mir_reuse_scalar_loops(mir.instrs, out.checker.info, reused):
+            mir.instrs = reused
+    out.mir = mir
+
+# --- ONO-0439: a file:line for the errors of the back ends ---
+# The back ends report a few errors about programs the front end let through, as
+# `message (in function F)` / `message (in module level)` without a line. The tree
+# is searched for the place: the first use of the name (`undefined name: x`) or of
+# the callee (`wrong number of arguments in a call of C.m`) in that function or in
+# the module-level statements, else the definition of the callee, else the function.
+
+def locate_last_part(qualified: str) -> str:
+    """`m` of `C.m`; `name` itself when it has no dot. ONO-0454: a module member's
+    internal name (`a::b::C.m`) loses its module prefix first (`mod_bare_name`)."""
+    name: str = mod_bare_name(qualified)
+    i: int = len(name) - 1
+    while i >= 0:
+        if name[i] == ".":
+            return name[i + 1:len(name)]
+        i -= 1
+    return name
+
+def locate_def(ast: Ast, name: str) -> int:
+    """The `def` node of the function `name` (`f`, `C.m`), or -1."""
+    short: str = locate_last_part(name)
+    k: int = 0
+    while k < len(ast.nodes):
+        if ast.nodes[k].kind == N_FUNCDEF and mod_bare_name(ast.nodes[k].text) == short:
+            return k
+        k += 1
+    return -1
+
+def locate_first_line(ast: Ast, node: int) -> int:
+    """The first line of statement `node`: a compound statement's node is made when its
+    body has been read, so it may carry a later line than its children."""
+    best: int = ast.nodes[node].line
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        kid: int = ast.kid1(node, k)
+        if ast.nodes[kid].line > 0 and ast.nodes[kid].line < best:
+            best = ast.nodes[kid].line
+        k += 1
+    k = 0
+    while k < ast.nodes[node].n2:
+        kid2: int = ast.kid2(node, k)
+        if ast.nodes[kid2].line > 0 and ast.nodes[kid2].line < best:
+            best = ast.nodes[kid2].line
+        k += 1
+    a: int = ast.nodes[node].a
+    if a >= 0 and a < len(ast.nodes) and ast.nodes[a].line > 0 and ast.nodes[a].line < best:
+        best = ast.nodes[a].line
+    return best
+
+def locate_next_line(ast: Ast, owner: int, stmt: int) -> int:
+    """The line of the statement after `stmt` in `owner`'s body; a huge line when
+    it is the last one."""
+    k: int = 0
+    while k < ast.nodes[owner].n2:
+        if ast.kid2(owner, k) == stmt and k + 1 < ast.nodes[owner].n2:
+            nxt: int = ast.kid2(owner, k + 1)
+            return locate_first_line(ast, nxt)
+        k += 1
+    return 1000000000
+
+def locate_scope(ast: Ast, root: int, d: int, los: list[int], his: list[int], files: list[int], sources: SourceMap) -> None:
+    """The line ranges of function node `d` (-1: of the module-level statements)."""
+    k: int = 0
+    while k < ast.nodes[root].n2:
+        s: int = ast.kid2(root, k)
+        kind: int = ast.nodes[s].kind
+        if d < 0 and kind != N_FUNCDEF and kind != N_CLASSDEF:
+            los.append(locate_first_line(ast, s))
+            his.append(locate_next_line(ast, root, s) - 1)
+            files.append(sources.index_of(s))
+        if d >= 0 and s == d:
+            los.append(locate_first_line(ast, s))
+            his.append(locate_next_line(ast, root, s) - 1)
+            files.append(sources.index_of(s))
+        if d >= 0 and kind == N_CLASSDEF:
+            j: int = 0
+            while j < ast.nodes[s].n2:
+                if ast.kid2(s, j) == d:
+                    los.append(locate_first_line(ast, d))
+                    his.append(locate_next_line(ast, s, d) - 1)
+                    files.append(sources.index_of(d))
+                j += 1
+        k += 1
+
+def compile_locate(comp: Compilation, error: str) -> str:
+    """`file:line: error` for an error of a back end (see above); "" when no line is found."""
+    if comp.root < 0:
+        return ""
+    return locate_in(comp.loader.parser.ast, comp.loader.sources, comp.root, error)
+
+def locate_in(ast: Ast, sources: SourceMap, root: int, error: str) -> str:
+    if len(ast.nodes) == 0:
+        return ""
+    message: str = error
+    where: str = ""
+    i: int = len(error) - 1
+    while i >= 4:
+        if error[i - 4:i + 1] == " (in ":
+            message = error[0:i - 4]
+            where = error[i + 1:len(error) - 1]
+            i = 0
+        i -= 1
+    key: str = ""
+    callee: str = ""
+    lead1: str = "undefined name: "
+    lead2: str = "wrong number of arguments in a call of "
+    if message[0:len(lead1)] == lead1:
+        key = mod_bare_name(message[len(lead1):len(message)])  # ONO-0454
+    elif message[0:len(lead2)] == lead2:
+        callee = message[len(lead2):len(message)]
+        key = locate_last_part(callee)
+    d: int = -1
+    if where[0:9] == "function ":
+        d = locate_def(ast, where[9:len(where)])
+    los: list[int] = []
+    his: list[int] = []
+    files: list[int] = []
+    locate_scope(ast, root, d, los, his, files, sources)
+    best: int = -1
+    if key != "":
+        k: int = 0
+        while k < len(ast.nodes):
+            kind: int = ast.nodes[k].kind
+            if (kind == N_NAME or kind == N_ATTR) and mod_bare_name(ast.nodes[k].text) == key:
+                line: int = ast.nodes[k].line
+                fi: int = sources.index_of(k)
+                r: int = 0
+                while r < len(los):
+                    if files[r] == fi and line >= los[r] and line <= his[r]:
+                        if best < 0 or line < ast.nodes[best].line:
+                            best = k
+                    r += 1
+            k += 1
+    if best < 0 and callee != "":
+        best = locate_def(ast, callee)
+    if best < 0:
+        best = d
+    if best < 0:
+        return ""
+    line_of: int = ast.nodes[best].line
+    if ast.nodes[best].kind == N_FUNCDEF:
+        line_of = locate_first_line(ast, best)
+    return sources.name_of(best, "<input>") + ":" + int_to_str(line_of) + ": " + mod_display(error)
+# --- end ONO-0439 ---
+
+def check_program(loader: ModuleLoader, root: int, path: str, loaded: list[str], db_retain_file: str = "") -> TypeChecker:
+    """Type-checks the merged program at `root`; `loaded` are the rt features in it."""
+    checker: TypeChecker = TypeChecker()
+    checker.file = path
+    checker.rt_db_retain_file = db_retain_file
+    k: int = 0
+    while k < len(loader.sources.names):
+        checker.sources.add(loader.sources.names[k], loader.sources.starts[k])
+        k += 1
+    k = 0
+    while k < len(loaded):
+        checker.rt_loaded.append(loaded[k])
+        k += 1
+    k = 0
+    while k < len(loader.mod_names):
+        if loader.is_rt(k):
+            checker.rt_files.append(loader.mod_files[k])
+        k += 1
+    checker.check(loader.parser.ast, root)
+    if hd_uses_dicts(checker.info):  # ONO-0440: a dict is an RtCollDict of rt/collections.tg
+        checker.require_rt("collections")
+    return checker
+
+# --- ONO-0440: dicts as hash tables (rt/collections.tg, RtCollDict) ---
+
+def hd_uses_dicts(info: TypeInfo) -> bool:
+    """The program has a dict or set type (and so needs rt/collections.tg)."""
+    t: int = T_FIRST_COMPOUND
+    while t < len(info.t_kind):
+        if info.t_kind[t] == TK_DICT or info.t_kind[t] == TK_SET:
+            return True
+        t += 1
+    return False
+
+def hd_call(name: str, argc: int, out: list[str]) -> None:
+    out.append("call " + name + " " + int_to_str(argc))
+
+def hd_guarded_read(instrs: list[str], i: int, out: list[str], word_key: bool) -> int:
+    """Reuse a dict entry when the hit branch immediately reads the same key."""
+    if i < 2 or i + 4 >= len(instrs):
+        return i
+    key: str = instrs[i - 2]
+    table: str = instrs[i - 1]
+    branch: str = instrs[i + 1]
+    if not key.startswith("load ") or not table.startswith("load ") or not branch.startswith("branch_false "):
+        return i
+    # Only local loads may precede the read in the branch. A call, store, or
+    # label could change the table, the operands, or the entry's dominance.
+    first: int = i + 2
+    read: int = first
+    while read < len(instrs) and instrs[read].startswith("load "):
+        read += 1
+    get: str = "dict_get"
+    if word_key:
+        get = "dict_get_int"
+    if read - first < 2 or read >= len(instrs) or instrs[read] != get:
+        return i
+    if instrs[read - 2] != table or instrs[read - 1] != key:
+        return i
+    entry: str = "@dict_entry_" + int_to_str(i)
+    if word_key:
+        hd_call("rt_coll_hd_find_for_has_w", 2, out)
+    else:
+        hd_call("rt_coll_hd_find_for_has_s", 2, out)
+    out.append("store " + entry)
+    out.append("load " + entry)
+    out.append("iconst 0")
+    out.append("cmp_ge")
+    out.append(branch)
+    while first < read - 1:
+        out.append(instrs[first])
+        first += 1
+    out.append("load " + entry)
+    hd_call("rt_coll_hd_entry_value", 2, out)
+    return read
+
+def hd_rewrite(instrs: list[str]) -> list[str]:
+    """Every dict instruction of MIR.md becomes the call of the rt_coll_hd_* routine
+    with the same operands (in the same order) and result; `call` always pushes a
+    value, so a `pop` follows where the instruction pushes nothing."""
+    out: list[str] = []
+    i: int = 0
+    n: int = len(instrs)
+    while i < n:
+        line: str = instrs[i]
+        if len(line) < 8 or (line[0] != "d" and line[0] != "n"):
+            out.append(line)
+        elif line == "new_dict 0":
+            hd_call("rt_coll_hd_new", 0, out)
+        elif line == "dict_len":
+            hd_call("rt_coll_hd_len", 1, out)
+        elif line == "dict_get":
+            hd_call("rt_coll_hd_get_s", 2, out)
+        elif line == "dict_get_int":
+            hd_call("rt_coll_hd_get_w", 2, out)
+        elif line == "dict_set":
+            hd_call("rt_coll_hd_set_s", 3, out)
+            out.append("pop")
+        elif line == "dict_set_int":
+            hd_call("rt_coll_hd_set_w", 3, out)
+            out.append("pop")
+        elif line == "dict_contains":
+            read: int = hd_guarded_read(instrs, i, out, False)
+            if read == i:
+                hd_call("rt_coll_hd_has_s", 2, out)
+            i = read
+        elif line == "dict_contains_int":
+            read_word: int = hd_guarded_read(instrs, i, out, True)
+            if read_word == i:
+                hd_call("rt_coll_hd_has_w", 2, out)
+            i = read_word
+        elif line == "dict_del":
+            hd_call("rt_coll_hd_del_s", 2, out)
+            out.append("pop")
+        elif line == "dict_del_int":
+            hd_call("rt_coll_hd_del_w", 2, out)
+            out.append("pop")
+        elif line == "dict_key_at":
+            hd_call("rt_coll_hd_key_at", 2, out)
+        elif line == "dict_value_at":
+            hd_call("rt_coll_hd_value_at", 2, out)
+        elif line == "dict_clear":
+            hd_call("rt_coll_hd_clear", 1, out)
+        else:
+            out.append(line)
+        i += 1
+    return out
+
+def escape_str(s: str) -> str:
+    out: str = ""
+    i: int = 0
+    n: int = len(s)
+    while i < n:
+        c: str = s[i]
+        if c == '"':
+            out = out + '\\"'
+        elif c == "\\":
+            out = out + "\\\\"
+        elif c == "\n":
+            out = out + "\\n"
+        elif c == "\r":
+            out = out + "\\r"
+        elif c == "\t":
+            out = out + "\\t"
+        else:
+            out = out + c
+        i += 1
+    return out
+
+
+def format_result(result: CompileResult) -> str:
+    err: str = result.error
+    ir: str = result.cranelift_ir
+    if err != "":
+        escaped: str = escape_str(err)
+        return '{"cranelift_ir": null, "error": "' + escaped + '"}'
+    if ir == "":
+        return '{"cranelift_ir": null, "error": null}'
+    return '{"cranelift_ir": ' + ir + ', "error": null}'
