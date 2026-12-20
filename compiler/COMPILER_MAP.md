@@ -55,6 +55,7 @@ wrapper.
 | `pipeline/pipeline.tg` | built-in protocols and C struct synthesis | `pipeline/type_checker_protocols.tg`; Windows class and C struct fixtures passed | checker, MIR | moved |
 | `pipeline/pipeline.tg` | argument binding, parameter rules and defaults | `pipeline/type_checker_calls.tg` | checker, MIR | moved |
 | `pipeline/type_checker_core.tg` | keyword signature matching for function values | `pipeline/type_checker_calls.tg` | `TypeChecker.kw_callee` | verified |
+| `pipeline/type_checker_core.tg` | exception classification and constructor delegation recognition | `pipeline/exception_rules.tg`, `pipeline/type_checker_protocols.tg` | type checker, ownership, MIR | verified |
 | `pipeline/pipeline.tg` | ownership decisions consumed during lowering | `pipeline/ownership_bridge.tg` (`DropInfo`) | ownership checker, MIR | moved |
 | `pipeline/pipeline.tg` | FFI declaration records | `pipeline/ffi_types.tg` | type model, checker, MIR | moved |
 | `pipeline/pipeline.tg` | C ABI mapping and packing widths | `pipeline/ffi_abi.tg` | checker, MIR, ownership FFI | moved |
@@ -110,6 +111,7 @@ wrapper.
 | `parser_expressions.tg` | `expression_comprehension` | `parser_core.tg` | `parser_comprehensions_probe.tg` in native and interpreted modes, strict Windows self-build | moved |
 | `type_checker_core.tg` | `TypeChecker` | pipeline facade, MIR lowerer | strict Windows self-build, kwargs and class protocol fixtures | moved |
 | `type_checker_calls.tg` | `bind_call_args`, `calls_next_keyword_candidate`, `calls_same_parameter_names` | `type_checker_core.tg`, MIR lowerer | Windows/Linux strict self-build, kwargs and function-value native parity, `win_reject_funcval_keyword_names.tg` | verified |
+| `exception_rules.tg`, `type_checker_protocols.tg` | `exc_builtin_names`, `exc_builtin_index`, `exc_has_mark`, `exc_is_stmt`, `exc_int`, `exc_mir_raises`, `exc_mir_faults`, `exc_is_super_call`, `exc_is_super_init`, `is_init_delegate` | `type_checker_core.tg`, ownership and MIR through the pipeline facade | Windows/Linux strict self-host, exception and inheritance native parity | verified |
 | `ownership_bridge.tg` | `DropInfo` | ownership checker, MIR lowerer | strict Windows self-build, kwargs and module fixtures | moved |
 | `stdmod_registry.tg` | `mod_is_builtin`, `mod_is_reserved`, `mod_from_ok`, `mod_builtin_provides`, `stdmod_pick` | `module_loader.tg`, `pipeline.tg` | `win_test_stdmods_import.tg`, Windows strict self-build | moved |
 | `mir_model.tg` | `Mir`, `mir_text_line` | lowering, pipeline, compiler driver | byte literal and FFI module fixtures, Windows strict self-build | moved |
