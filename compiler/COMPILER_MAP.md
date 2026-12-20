@@ -151,6 +151,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/mir_interp.tg` | source compilation, run options and MIR session preparation | `interp/compile_session.tg`; Windows cache and invalid-input fixtures | moved |
 | `interp/mir_interp.tg` | MIR declaration indexing, class layouts and virtual tables | `interp/mir_loader.tg`; Windows metadata and decoder probes and WSL dispatch and isinstance comparisons | moved |
 | `interp/mir_interp.tg` | MIR operand resolution and label fixups | `interp/mir_decoder.tg`; Windows and Linux decoder checks | moved |
+| `interp/mir_decoder.tg`, `interp/mir_loader.tg` | decoder symbol and class scratch ownership | owned decoder records released on returning decode paths; Windows metadata, invalid MIR and repeated decoder-only checks | moved |
 | `interp/mir_interp.tg` | arena slot initialization, reuse and iterative reference release | `interp/value_arenas.tg` (`mi_arenas_init`, `mi_*_new`, `mi_arena_*`); Windows memory and Linux mixed-arena checks | moved |
 | `interp/ffi_callbacks.tg` | returning-session arena release after DLL detach | `interp/arena_lifetime.tg`; Windows and WSL 100-session and returning-error probes | string, list and object backing storage moved |
 | `interp/ffi_callbacks.tg`, `interp/string_interner.tg` | retire per-session string and character-cache storage after DLL detach | `interp/string_interner.tg`; returning success and decoder-failure fixture, Windows and WSL repeated-session memory comparisons | moved |
@@ -178,6 +179,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/linux_ffi_call.tg` → `native/linux_ffi_call_frame.tg`: prepare and restore x64 foreign call frames. Linux ELF byte parity covers up to eight arguments, stack alignment, and preservation of older operands.
 - `native/win_runtime.tg` → `native/win_runtime_model.tg`: `TargetEnv`, `WinFloat`, `WinRtFix` and object layout; Windows strict self-build and Linux callback fixture passed.
 - `native/win_runtime.tg` → `native/win_runtime_abi.tg`, `win_runtime_files.tg` and `win_runtime_process.tg`: framed ABI helpers, file operations, argv and process exit; Windows argv and file fixture parity passed.
+- `native/win_runtime_process.tg`: Windows EXE and DLL entry emission and stack guarantee setup.
 - `native/win_runtime.tg` → `native/win_runtime_memory.tg`: `win_rt_emit_alloc`, `win_rt_emit_heap`, `win_rt_grow`, `win_rt_collection_new`; Windows strict self-build and native memory ownership fixtures passed.
 - `native/win_memstats.tg`, `native/win_runtime_memory.tg`: common-heap allocation sites by caller RVA and physical frees. `check_win_alloc_profile.ps1` covers thread concurrency, debug quarantine, table exhaustion, trap behavior and plain memstats.
 - `native/win_ffi.tg` → `native/win_ffi_thread.tg`: Windows native thread creation and join emission. The SSA and stack fixtures matched the previous compiler.
