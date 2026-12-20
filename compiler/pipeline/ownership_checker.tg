@@ -29,14 +29,14 @@ from pipeline import DropInfo, mir_enumerate_literal, mir_join_sorted_set_source
 from pipeline import N_MODULE, N_FUNCDEF, N_CLASSDEF, N_PASS, N_TUPLE, N_IFEXP, N_KWARG, N_GLOBAL, N_DEL, N_CHAIN
 from pipeline import N_FORMAT, N_LAMBDA, N_MATCH, N_CASE, N_NONLOCAL, N_TRY, N_EXCEPT, N_FINALLY, N_RAISE
 from pipeline import N_ASSERT, N_WITH, N_LISTCOMP, N_DICTCOMP, N_COMPFOR, N_COMPIF, N_FLOAT, N_BYTES
-from pipeline import TK_TUPLE, TK_FUNC, TK_PRIM, N_PAT_OR, N_PAT_CLASS, N_PAT_KW, FK_PLAIN
+from pipeline import TK_TUPLE, TK_FUNC, TK_PRIM, FK_PLAIN
 from pipeline import TK_NULLABLE, exc_builtin_index
 # --- ONO-0457: the classifier ---
 from pipeline import mod_display
 # --- ONO-0468: the rt function a member call of a built-in module runs ---
 from pipeline import stdmod_pick
 # --- ONO-0484: sequence patterns and starred expressions ---
-from pipeline import N_PAT_SEQ, N_STARRED
+from pipeline import N_STARRED
 from ownership_dataflow import own_diff_lines  # ONO-0461 follow-up: `--own-diff`, observe-only
 from ownership_model import *
 from ownership_state_dataflow import own_state_is_borrow_slot, own_state_touch, own_state_set
@@ -50,6 +50,10 @@ from ownership_drops import own_register_declared_counts, own_register_m9_counts
 from ownership_scan import own_scan_first_line, own_scan_sub_blocks, own_scan_block_head
 from ownership_scan import own_scan_expr_children, own_scan_stmt_exprs
 from ownership_scan import own_scan_assignment, own_scan_list_mutation, own_scan_expr_mutation
+from ownership_scan import own_scan_tail_line, own_scan_is_code, own_scan_call_args, own_scan_call_ops
+from ownership_scan import own_scan_names_in_block, own_scan_names_in_expr, own_scan_first_jump_line
+from ownership_scan import own_scan_except_binds, own_scan_pattern_names, own_scan_root_name
+from ownership_scan import own_scan_code_stmts, own_scan_expr_nodes, own_scan_first_bind
 
 def own_commas(items: list[str]) -> str:
     text: str = ""
@@ -533,7 +537,7 @@ class OwnershipChecker:
         else:
             flow = self.check_block(ast, info, node, state)
         if flow:
-            line: int = self.tail_line(ast, node)
+            line: int = own_scan_tail_line(ast, node)
             if fi == 0:
                 self.module_exit(info, node, line, state)
             else:
@@ -756,30 +760,6 @@ class OwnershipChecker:
     def first_line(self, ast: Ast, node: int) -> int:
         return own_scan_first_line(ast, node)
 
-    def tail_line(self, ast: Ast, owner: int) -> int:
-        """Line of the last executable statement of the block of `owner` (where a
-        fall-through scope exit is reported), or the line of `owner` for an empty block."""
-        k: int = ast.nodes[owner].n2 - 1
-        while k >= 0:
-            stmt: int = ast.kid2(owner, k)
-            if self.is_code(ast, stmt):
-                return self.first_line(ast, stmt)
-            k -= 1
-        return ast.nodes[owner].line
-
-    def is_code(self, ast: Ast, stmt: int) -> bool:
-        """False for the statements that produce no code in the enclosing body (function
-        and class definitions, imports)."""
-        kind: int = ast.nodes[stmt].kind
-        if kind == N_IF or kind == N_WHILE or kind == N_FOR or kind == N_RETURN:
-            return True
-        if kind == N_ASSIGN or kind == N_AUGASSIGN or kind == N_ANNASSIGN or kind == N_EXPR:
-            return True
-        # --- ONO-0442 ---
-        if kind == N_TRY or kind == N_RAISE or kind == N_ASSERT or kind == N_DEL or kind == N_MATCH or kind == N_WITH:
-            return True
-        return kind == N_BREAK or kind == N_CONTINUE
-
     # --- ONO-0442: the statement lists inside a compound statement ---
 
     def sub_blocks(self, ast: Ast, stmt: int) -> list[int]:
@@ -940,28 +920,6 @@ class OwnershipChecker:
             k -= 1
         return -1
 
-    def call_args(self, ast: Ast, node: int) -> list[int]:
-        """The argument nodes of the call `node`."""
-        out: list[int] = []
-        k: int = 0
-        while k < ast.nodes[node].n1:
-            out.append(ast.kid1(node, k))
-            k += 1
-        return out
-
-    def call_ops(self, ast: Ast, node: int) -> list[int]:
-        """The operands of the call `node` in evaluation order: the receiver of a method
-        call, then the arguments."""
-        out: list[int] = []
-        func: int = ast.nodes[node].a
-        if ast.nodes[func].kind == N_ATTR:
-            out.append(ast.nodes[func].a)
-        k: int = 0
-        while k < ast.nodes[node].n1:
-            out.append(ast.kid1(node, k))
-            k += 1
-        return out
-
     def kids(self, ast: Ast, node: int) -> list[int]:
         return own_scan_expr_children(ast, node)
 
@@ -1063,45 +1021,18 @@ class OwnershipChecker:
         """True when the body of function `init` mentions its parameter number `param`."""
         name: str = info.bindings.var_name[info.functions.fn_var_start[init] + param]
         names: list[int] = []
-        self.names_in_block(ast, info.functions.fn_node[init], names)
+        own_scan_names_in_block(ast, info.functions.fn_node[init], names)
         for n in names:
             if ast.nodes[n].text == name:
                 return True
         return False
-
-    def names_in_block(self, ast: Ast, owner: int, out: list[int]) -> None:
-        """Appends to `out` every N_NAME node read or assigned in the block of `owner`."""
-        k: int = 0
-        while k < ast.nodes[owner].n2:
-            stmt: int = ast.kid2(owner, k)
-            kind: int = ast.nodes[stmt].kind
-            roots: list[int] = self.stmt_exprs(ast, stmt)
-            for root in roots:
-                self.names_in_expr(ast, root, out)
-            # ONO-0442: every nested statement list (and the conditions of its arms).
-            if kind != N_FUNCDEF and kind != N_CLASSDEF:
-                subs: list[int] = self.sub_blocks(ast, stmt)
-                for sub in subs:
-                    head: int = self.block_head(ast, sub)
-                    if head >= 0:
-                        self.names_in_expr(ast, head, out)
-                    self.names_in_block(ast, sub, out)
-            k += 1
-
-    def names_in_expr(self, ast: Ast, node: int, out: list[int]) -> None:
-        if ast.nodes[node].kind == N_NAME:
-            out.append(node)
-            return
-        ks: list[int] = self.kids(ast, node)
-        for child in ks:
-            self.names_in_expr(ast, child, out)
 
     def find_global_reads(self, ast: Ast, info: TypeInfo) -> None:
         """Fills `glob_read`: the module-level variables that some function mentions."""
         fi: int = 1
         while fi < len(info.functions.fn_name):
             names: list[int] = []
-            self.names_in_block(ast, info.functions.fn_node[fi], names)
+            own_scan_names_in_block(ast, info.functions.fn_node[fi], names)
             for n in names:
                 name: str = ast.nodes[n].text
                 if info.find_var(fi, name) < 0:
@@ -1197,10 +1128,10 @@ class OwnershipChecker:
             return
         ek: int = self.classify(ast, info, node)
         if ek == EK_CALL:
-            ops: list[int] = self.call_ops(ast, node)
+            ops: list[int] = own_scan_call_ops(ast, node)
             self.hoist_operands(ast, info, ops, out, depth)
         elif ek == EK_HOSTCALL or ek == EK_PRINT:
-            args: list[int] = self.call_args(ast, node)
+            args: list[int] = own_scan_call_args(ast, node)
             self.hoist_operands(ast, info, args, out, depth)
             if ek == EK_PRINT and len(args) == 1:
                 name: str = ast.nodes[ast.nodes[node].a].text
@@ -1445,7 +1376,7 @@ class OwnershipChecker:
         first_local: int = info.functions.fn_param_count[self.cur_fn] if self.unwind_on else 0
         while k < n:
             stmt: int = ast.kid2(owner, k)
-            if self.unwind_on and self.is_code(ast, stmt):
+            if self.unwind_on and own_scan_is_code(ast, stmt):
                 sk: int = ast.nodes[stmt].kind
                 if sk != N_BREAK and sk != N_CONTINUE:
                     u: int = first_local
@@ -1508,7 +1439,7 @@ class OwnershipChecker:
             k += 1
 
     def check_stmt(self, ast: Ast, info: TypeInfo, stmt: int, state: list[int]) -> bool:
-        if not self.is_code(ast, stmt):
+        if not own_scan_is_code(ast, stmt):
             return True
         self.file = self.file_of(stmt)  # ONO-0442
         # ONO-0442: inside a `try` body an exception may come before and after every statement.
@@ -1676,24 +1607,6 @@ class OwnershipChecker:
         self.clock = own_join_handler_entry(self.try_acc, state, self.nslots, self.borrow_only,
                                             self.brw_root, self.brw_gen, self.brw_steps, self.clock)
 
-    def has_jump(self, ast: Ast, owner: int) -> int:
-        """Line of the first `return` / `break` / `continue` / `raise` in the statements of
-        `owner` (recursively, not in nested functions), or 0."""
-        k: int = 0
-        while k < ast.nodes[owner].n2:
-            stmt: int = ast.kid2(owner, k)
-            kind: int = ast.nodes[stmt].kind
-            if kind == N_RETURN or kind == N_BREAK or kind == N_CONTINUE or kind == N_RAISE:
-                return self.first_line(ast, stmt)
-            if kind != N_FUNCDEF and kind != N_CLASSDEF:
-                subs: list[int] = self.sub_blocks(ast, stmt)
-                for sub in subs:
-                    found: int = self.has_jump(ast, sub)
-                    if found > 0:
-                        return found
-            k += 1
-        return 0
-
     def stmt_try(self, ast: Ast, info: TypeInfo, stmt: int, state: list[int]) -> bool:
         """`try` / `except` / `else` / `finally`. The body is checked from the entry state;
         every state it may raise from (before and after each of its statements, and at a
@@ -1768,7 +1681,7 @@ class OwnershipChecker:
             hflow: bool = self.check_block(ast, info, handler, hs)
             if hflow and eslot >= 0 and hs[eslot] == OWN_OWNED:
                 # `except E as e`: the name is unbound at the end of the handler.
-                self.add_drop(DK_END, handler, eslot, self.tail_line(ast, handler), 0)
+                self.add_drop(DK_END, handler, eslot, own_scan_tail_line(ast, handler), 0)
                 self.st_set(hs, eslot, OWN_MOVED)
             arms.append(hs)
             live.append(own_flag(hflow))
@@ -1782,10 +1695,10 @@ class OwnershipChecker:
         fin: int = ast.nodes[stmt].c
         if fin < 0:
             return any_live
-        jump: int = self.has_jump(ast, stmt)
+        jump: int = own_scan_first_jump_line(ast, stmt)
         hk: int = 0
         while hk < ast.nodes[stmt].n1 and jump == 0:
-            jump = self.has_jump(ast, ast.kid1(stmt, hk))
+            jump = own_scan_first_jump_line(ast, ast.kid1(stmt, hk))
             hk += 1
         if jump > 0:
             self.note_at(jump, "a jump out of `try` / `finally`", ": the drops of the jump are computed as if `finally` ran after them")
@@ -1908,7 +1821,7 @@ class OwnershipChecker:
         s: int = 0
         while s < self.nslots:
             # The exception an `except ... as e` binds is dropped by the handler itself.
-            if self.slot_ty[s] != 0 and not self.is_borrow_slot(s) and not self.is_except_name(ast, node, self.slot_nm[s]):
+            if self.slot_ty[s] != 0 and not self.is_borrow_slot(s) and not own_scan_except_binds(ast, node, self.slot_nm[s]):
                 any_owned = True
             s += 1
         if not any_owned:
@@ -1927,35 +1840,13 @@ class OwnershipChecker:
         self.exc_scan(ast, info, node, False, counts, inloop, deleted, hazard)
         s = 0
         while s < n:
-            if self.slot_ty[s] != 0 and not self.is_borrow_slot(s) and not self.is_except_name(ast, node, self.slot_nm[s]):
+            if self.slot_ty[s] != 0 and not self.is_borrow_slot(s) and not own_scan_except_binds(ast, node, self.slot_nm[s]):
                 if counts[s] > 1 or inloop[s] == 1 or deleted[s] == 1 or hazard[s] == 1:
                     self.hint_all = True  # ONO-0457: the function's unwinding drops
                     self.hint_local = True
                     self.err_at(line, "E0390", "'raise'/'try' in a function that also uses an owned value (a list or a class instance) whose ownership is reassigned, 'del'eted, or bound in a loop ('" + self.slot_nm[s] + "') is not supported yet (only a value bound once and dropped at the function's normal exit gets unwinding drops; drop flags for the general case are planned for G2)")
                     return
             s += 1
-
-    def is_except_name(self, ast: Ast, owner: int, name: str) -> bool:
-        """True when `name` is bound by an `except ... as name` in the statements of
-        `owner` (recursively)."""
-        k: int = 0
-        while k < ast.nodes[owner].n2:
-            stmt: int = ast.kid2(owner, k)
-            kind: int = ast.nodes[stmt].kind
-            if kind == N_TRY:
-                h: int = 0
-                while h < ast.nodes[stmt].n1:
-                    hnode: int = ast.kid1(stmt, h)
-                    if ast.nodes[hnode].text == name:
-                        return True
-                    h += 1
-            if kind != N_FUNCDEF and kind != N_CLASSDEF:
-                subs: list[int] = self.sub_blocks(ast, stmt)
-                for sub in subs:
-                    if self.is_except_name(ast, sub, name):
-                        return True
-            k += 1
-        return False
 
     def check_captures(self, ast: Ast, info: TypeInfo) -> None:
         """Share countable captures before choosing static drops for their bindings."""
@@ -1974,9 +1865,9 @@ class OwnershipChecker:
                 line: int = ast.nodes[fnode].line
                 uses: list[int] = []
                 if ast.nodes[fnode].kind == N_LAMBDA:
-                    self.names_in_expr(ast, ast.nodes[fnode].b, uses)
+                    own_scan_names_in_expr(ast, ast.nodes[fnode].b, uses)
                 else:
-                    self.names_in_block(ast, fnode, uses)
+                    own_scan_names_in_block(ast, fnode, uses)
                 found: bool = False
                 for u in uses:
                     if not found and ast.nodes[u].text == name:
@@ -1986,22 +1877,6 @@ class OwnershipChecker:
                 self.cur_fn = cf
                 self.err_at(line, "E0390", "capturing a value of the owned type '" + info.type_name(info.bindings.var_type[vi]) + "' in a closure is not supported yet (a closure copies what it captures); pass it as an argument instead")
             i += 1
-
-    def pattern_names(self, ast: Ast, pat: int, out: list[int]) -> None:
-        """The N_NAME nodes a `case` pattern binds (captures; `_` binds nothing)."""
-        if pat < 0:
-            return
-        kind: int = ast.nodes[pat].kind
-        if kind == N_NAME:
-            if ast.nodes[pat].text != "_":
-                out.append(pat)
-        elif kind == N_PAT_OR or kind == N_PAT_CLASS or kind == N_PAT_SEQ:  # ONO-0484: N_PAT_SEQ
-            k: int = 0
-            while k < ast.nodes[pat].n1:
-                self.pattern_names(ast, ast.kid1(pat, k), out)
-                k += 1
-        elif kind == N_PAT_KW:
-            self.pattern_names(ast, ast.nodes[pat].a, out)
 
     def stmt_match(self, ast: Ast, info: TypeInfo, stmt: int, state: list[int]) -> bool:
         """`match` is an `if` chain: every case is an arm checked from the entry state (its
@@ -2020,7 +1895,7 @@ class OwnershipChecker:
             cs: list[int] = own_copy(entry)
             pat: int = ast.nodes[arm_node].a
             names: list[int] = []
-            self.pattern_names(ast, pat, names)
+            own_scan_pattern_names(ast, pat, names)
             bound: list[int] = []
             for nm in names:
                 slot: int = self.name_slot(info, ast.nodes[nm].text)
@@ -2358,7 +2233,7 @@ class OwnershipChecker:
                     while k < len(arms):
                         if live[k] == 1 and arms[k][slot] == OWN_OWNED:
                             if anchors[k] >= 0:
-                                self.add_drop(DK_END, anchors[k], slot, self.tail_line(ast, anchors[k]), 0)
+                                self.add_drop(DK_END, anchors[k], slot, own_scan_tail_line(ast, anchors[k]), 0)
                             else:
                                 self.add_drop(DK_ELSE, stmt, slot, self.first_line(ast, stmt), 0)
                             arms[k][slot] = OWN_MOVED
@@ -2473,7 +2348,7 @@ class OwnershipChecker:
         self.loop_stable.append(stable)
         flow: bool = self.check_block(ast, info, stmt, body_state)
         if flow:
-            self.end_iteration(stmt, DK_END, line, self.tail_line(ast, stmt), body_state)
+            self.end_iteration(stmt, DK_END, line, own_scan_tail_line(ast, stmt), body_state)
             self.check_loop_stable(line, body_state)
         self.loop_scoped.pop()
         self.loop_stable.pop()
@@ -2815,7 +2690,7 @@ class OwnershipChecker:
         elif ek == EK_CALL:
             # The owned result of a call: ownership passes to the new owner; the
             # arguments are borrowed for the call.
-            ops: list[int] = self.call_ops(ast, value)
+            ops: list[int] = own_scan_call_ops(ast, value)
             self.check_passed_borrows(ast, info, self.callee_fn(ast, info, value), ops)
             self.check_call_ops(ast, info, ops, state)
         elif ek == EK_NEW:
@@ -2871,9 +2746,9 @@ class OwnershipChecker:
                     return self.rhs(ast, info, projection, state)
             # A built-in or host call returning an owned value: a fresh value; its operands
             # are borrowed for the call.
-            bops: list[int] = self.call_ops(ast, value)
+            bops: list[int] = own_scan_call_ops(ast, value)
             if ek == EK_HOSTCALL:
-                bops = self.call_args(ast, value)
+                bops = own_scan_call_args(ast, value)
                 # --- ONO-0468: the manual contract of the rt function (rt_random_choice) ---
                 hf: int = self.hostcall_fn(ast, info, value)
                 if hf >= 0 and own_manual_kind(info.functions.fn_name[hf]) == MC_RET_ELEM:
@@ -2925,13 +2800,13 @@ class OwnershipChecker:
     def check_iter(self, ast: Ast, info: TypeInfo, node: int, state: list[int]) -> None:
         """The iterable of a `for` or of a comprehension clause, read in place."""
         if self.iter_builtin(ast, info, node):
-            ops: list[int] = self.call_ops(ast, node)
+            ops: list[int] = own_scan_call_ops(ast, node)
             self.check_call_ops(ast, info, ops, state)
             return
         ek: int = self.classify(ast, info, node)
         if ek == EK_BUILTIN and self.node_owned(info, node):
             self.err_at(self.first_line(ast, node), "E0406", "the list iterated here is an unbound temporary; bind it to a variable first")
-            bops: list[int] = self.call_ops(ast, node)
+            bops: list[int] = own_scan_call_ops(ast, node)
             self.check_call_ops(ast, info, bops, state)
             return
         self.check_value(ast, info, node, state)
@@ -3002,7 +2877,7 @@ class OwnershipChecker:
         if init >= 0:
             # ONO-0432: here `__init__` is a function (the reference inlines it and allows
             # only field stores): a field or element it is handed must outlive it.
-            args0: list[int] = self.call_args(ast, node)
+            args0: list[int] = own_scan_call_args(ast, node)
             self.check_passed_borrows(ast, info, init, args0)
         k: int = 0
         while k < ast.nodes[node].n1:
@@ -3152,7 +3027,7 @@ class OwnershipChecker:
                 if state[slot] == OWN_MOVED or state[slot] == OWN_CONFLICT:
                     self.use_after_move(info, slot, line)
         elif ek == EK_CALL:
-            ops: list[int] = self.call_ops(ast, node)
+            ops: list[int] = own_scan_call_ops(ast, node)
             if is_owned:
                 self.err_at(line, "E0406", "the owned value returned here is an unbound temporary; bind it to a variable first")
                 for op in ops:
@@ -3163,11 +3038,11 @@ class OwnershipChecker:
         elif ek == EK_PRINT:
             # ONO-0432: the arguments of `print` are borrowed until it runs, like those of
             # a call (an owned field or element may be printed in place).
-            pargs: list[int] = self.call_args(ast, node)
+            pargs: list[int] = own_scan_call_args(ast, node)
             self.check_call_ops(ast, info, pargs, state)
         elif ek == EK_NEW:
             self.err_at(line, "E0406", "the owned value constructed here is an unbound temporary; bind it to a variable first")
-            args: list[int] = self.call_args(ast, node)
+            args: list[int] = own_scan_call_args(ast, node)
             for arg in args:
                 self.check_value(ast, info, arg, state)
         elif ek == EK_FIELD:
@@ -3231,7 +3106,7 @@ class OwnershipChecker:
             # ONO-0442: only an owned one (`sys.argv`); `math.pi` is a plain value.
             self.err_at(line, "E0406", "the list returned here is an unbound temporary; bind it to a variable first")
         elif ek == EK_HOSTCALL:
-            hargs: list[int] = self.call_args(ast, node)
+            hargs: list[int] = own_scan_call_args(ast, node)
             # ONO-0468: an element its list still owns (`random.choice(xs)`) is read in place.
             if is_owned and self.hostcall_contract(ast, info, node) != MC_RET_ELEM:
                 self.err_at(line, "E0406", "the list returned here is an unbound temporary; bind it to a variable first")
@@ -3245,7 +3120,7 @@ class OwnershipChecker:
                 self.check_value(ast, info, receiver, state)
                 self.check_value(ast, info, source, state)
             else:
-                bops: list[int] = self.call_ops(ast, node)
+                bops: list[int] = own_scan_call_ops(ast, node)
                 if is_owned:
                     self.err_at(line, "E0406", "the list built here is an unbound temporary; bind it to a variable first")
                 self.check_call_ops(ast, info, bops, state)
@@ -3629,19 +3504,6 @@ class OwnershipChecker:
                 fi += 1
             rounds += 1
 
-    def rt_root(self, ast: Ast, node: int) -> str:
-        """The variable an access path `v.f[i].g` starts from ("" for anything else)."""
-        cur: int = node
-        while cur >= 0:
-            kind: int = ast.nodes[cur].kind
-            if kind == N_NAME:
-                return ast.nodes[cur].text
-            if kind == N_ATTR or kind == N_SUBSCRIPT or kind == N_SLICE:
-                cur = ast.nodes[cur].a
-            else:
-                return ""
-        return ""
-
     def rt_param_bit(self, info: TypeInfo, fi: int, alias: list[int], name: str) -> int:
         """The bit of the parameter variable `name` names (directly or as a local bound to a
         part of it), 0 for anything else."""
@@ -3670,7 +3532,7 @@ class OwnershipChecker:
                 alias.append(-1)
             k += 1
         stmts: list[int] = []
-        self.rt_stmts(ast, info.functions.fn_node[fi], stmts)
+        own_scan_code_stmts(ast, info.functions.fn_node[fi], stmts)
         grew: bool = True
         while grew:
             grew = False
@@ -3682,7 +3544,7 @@ class OwnershipChecker:
                     vk: int = ast.nodes[value].kind
                     if ast.nodes[target].kind == N_NAME and (vk == N_ATTR or vk == N_SUBSCRIPT):
                         tv: int = info.find_var(fi, ast.nodes[target].text) - start
-                        rb: int = self.rt_param_bit(info, fi, alias, self.rt_root(ast, value))
+                        rb: int = self.rt_param_bit(info, fi, alias, own_scan_root_name(ast, value))
                         if tv >= 0 and tv < count and alias[tv] < 0 and rb != 0 and self.owned(info, info.bindings.var_type[start + tv]):
                             p: int = 0
                             while ((rb >> p) & 1) == 0:
@@ -3697,7 +3559,7 @@ class OwnershipChecker:
                 if target2 >= 0:
                     tk: int = ast.nodes[target2].kind
                     if tk == N_SUBSCRIPT or tk == N_SLICE or tk == N_ATTR or (kind2 == N_AUGASSIGN and tk == N_NAME):
-                        bits = bits | self.rt_param_bit(info, fi, alias, self.rt_root(ast, target2))
+                        bits = bits | self.rt_param_bit(info, fi, alias, own_scan_root_name(ast, target2))
             roots: list[int] = self.stmt_exprs(ast, st2)
             subs: list[int] = self.sub_blocks(ast, st2)
             for sub in subs:
@@ -3707,7 +3569,7 @@ class OwnershipChecker:
             nodes: list[int] = []
             for root in roots:
                 if root >= 0:
-                    self.cl_walk(ast, root, nodes)
+                    own_scan_expr_nodes(ast, root, nodes)
             for nd in nodes:
                 if ast.nodes[nd].kind == N_CALL:
                     bits = bits | self.rt_call_changes(ast, info, fi, alias, nd)
@@ -3725,7 +3587,7 @@ class OwnershipChecker:
             if rt0 >= 0 and info.kind(rt0) == TK_LIST:
                 m: str = ast.nodes[func].text
                 if m == "append" or m == "pop" or m == "insert" or m == "extend" or m == "remove" or m == "clear" or m == "sort" or m == "reverse":
-                    return self.rt_param_bit(info, fi, alias, self.rt_root(ast, recv))
+                    return self.rt_param_bit(info, fi, alias, own_scan_root_name(ast, recv))
                 return 0
             offset = 1
         callee: int = self.callee_fn(ast, info, node)
@@ -3735,25 +3597,13 @@ class OwnershipChecker:
         if cbits == 0:
             return 0
         if offset == 1 and (cbits & 1) == 1:
-            bits = bits | self.rt_param_bit(info, fi, alias, self.rt_root(ast, ast.nodes[func].a))
+            bits = bits | self.rt_param_bit(info, fi, alias, own_scan_root_name(ast, ast.nodes[func].a))
         k: int = 0
         while k < ast.nodes[node].n1:
             if ((cbits >> (k + offset)) & 1) == 1:
-                bits = bits | self.rt_param_bit(info, fi, alias, self.rt_root(ast, ast.kid1(node, k)))
+                bits = bits | self.rt_param_bit(info, fi, alias, own_scan_root_name(ast, ast.kid1(node, k)))
             k += 1
         return bits
-
-    def rt_stmts(self, ast: Ast, owner: int, out: list[int]) -> None:
-        """Every statement in the block of `owner`, nested blocks included."""
-        k: int = 0
-        while k < ast.nodes[owner].n2:
-            stmt: int = ast.kid2(owner, k)
-            if self.is_code(ast, stmt):
-                out.append(stmt)
-                subs: list[int] = self.sub_blocks(ast, stmt)
-                for sub in subs:
-                    self.rt_stmts(ast, sub, out)
-            k += 1
 
     def hostcall_fn(self, ast: Ast, info: TypeInfo, node: int) -> int:
         """The rt function a member call of a built-in module runs (`random.choice(xs)` is
@@ -4062,7 +3912,7 @@ class OwnershipChecker:
         k: int = 0
         while k < ast.nodes[owner].n2:
             stmt: int = ast.kid2(owner, k)
-            if self.is_code(ast, stmt):
+            if own_scan_is_code(ast, stmt):
                 self.fx_walk_stmt(ast, info, fi, stmt, keys, edges, False, in_init)
             k += 1
 
@@ -4256,7 +4106,7 @@ class OwnershipChecker:
         if slot < 0 or node < 0:
             return
         names: list[int] = []
-        self.names_in_expr(ast, node, names)
+        own_scan_names_in_expr(ast, node, names)
         for nm in names:
             self.cl_edge(slot, self.name_slot(info, ast.nodes[nm].text))
 
@@ -4294,7 +4144,7 @@ class OwnershipChecker:
         names: list[int] = []
         for root in roots:
             if root >= 0:
-                self.names_in_expr(ast, root, names)
+                own_scan_names_in_expr(ast, root, names)
         for nm in names:
             s: int = self.name_slot(info, ast.nodes[nm].text)
             if s >= 0 and not (s in out):
@@ -4311,15 +4161,6 @@ class OwnershipChecker:
                 if ts >= 0 and ts < self.nslots and self.slot_ty[ts] != 0 and not (ts in out):
                     out.append(ts)
             r += 1
-
-    def cl_walk(self, ast: Ast, node: int, out: list[int]) -> None:
-        """Every expression node under `node` (itself first)."""
-        if node < 0:
-            return
-        out.append(node)
-        ks: list[int] = self.kids(ast, node)
-        for child in ks:
-            self.cl_walk(ast, child, out)
 
     def cl_find(self, parent: list[int], k: int) -> int:
         cur: int = k
@@ -4366,7 +4207,7 @@ class OwnershipChecker:
             if stmt >= 0:
                 roots: list[int] = self.stmt_exprs(ast, stmt)
                 for root in roots:
-                    self.cl_walk(ast, root, nodes)
+                    own_scan_expr_nodes(ast, root, nodes)
             if flags % 4 >= 2:
                 # E0406: the owned temporaries of the statement that nobody binds.
                 for nd in nodes:
@@ -4676,32 +4517,10 @@ class OwnershipChecker:
                 return self.tmp_node[tn]
         owner: int = info.functions.fn_node[fi]
         if slot >= info.functions.fn_param_count[fi] or fi == 0:
-            found: int = self.cl_first_bind(ast, owner, name)
+            found: int = own_scan_first_bind(ast, owner, name)
             if found >= 0:
                 return found
         return owner
-
-    def cl_first_bind(self, ast: Ast, owner: int, name: str) -> int:
-        """The first statement in the block of `owner` (recursively) that binds `name`
-        (an assignment, or a `for` over it), or -1."""
-        k: int = 0
-        while k < ast.nodes[owner].n2:
-            stmt: int = ast.kid2(owner, k)
-            kind: int = ast.nodes[stmt].kind
-            if kind == N_ASSIGN or kind == N_ANNASSIGN:
-                target: int = ast.nodes[stmt].a
-                if ast.nodes[target].kind == N_NAME and ast.nodes[target].text == name:
-                    return stmt
-            if kind == N_FOR and ast.nodes[stmt].text == name:
-                return stmt
-            if kind != N_FUNCDEF and kind != N_CLASSDEF:
-                subs: list[int] = self.sub_blocks(ast, stmt)
-                for sub in subs:
-                    inner: int = self.cl_first_bind(ast, sub, name)
-                    if inner >= 0:
-                        return inner
-            k += 1
-        return -1
 
     def explain_lines(self, ast: Ast, info: TypeInfo) -> list[str]:
         """`--explain-shared`: one line per shared value, `file:line: shared: <what>:

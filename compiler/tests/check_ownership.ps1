@@ -127,17 +127,19 @@ if ($SelfCheck) {
     [IO.File]::WriteAllText($selfFront, "# expect: accept`n" + $frontText, $utf8)
     $cut = $frontText.LastIndexOf("`nmain()")
     if ($cut -lt 0) { $cut = $frontText.Length }
-    # Concatenate the observer before the checker and compile stage so the
+    # Concatenate the observer and scans before the checker and compile stage so the
     # self-check covers the implementations and keeps one definition of own_diff_lines.
     $dataflowText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_dataflow.tg"))
     # pipeline.tg now owns the shared str_list_contains helper.  Keep the
     # standalone ownership_dataflow module self-contained, but remove its duplicate
     # definition when constructing the concatenated self-checker program.
     $dataflowText = $dataflowText -replace '(?ms)^def str_list_contains\(.*?\r?\n\r?\ndef candidate_locals', 'def candidate_locals'
-    $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_checker.tg")) -replace '(?m)^from (pipeline|ownership_dataflow) import [^\r\n]*', ''
+    # The concatenated front end already provides the AST symbols.
+    $scanText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_scan.tg")) -replace '(?m)^from (ast_kind|ast_model) import [^\r\n]*', ''
+    $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_checker.tg")) -replace '(?m)^from (pipeline|ownership_dataflow|ownership_scan) import [^\r\n]*', ''
     $compileText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_compile.tg")) -replace '(?m)^from (pipeline|ownership_checker|ownership_dataflow) import [^\r\n]*', ''
     $selfChecker = Join-Path $scratch "own_test_self_checker.tg"
-    [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $dataflowText + "`n" + $checkerText + "`n" + $compileText, $utf8)
+    [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $dataflowText + "`n" + $scanText + "`n" + $checkerText + "`n" + $compileText, $utf8)
     $tests += @((Get-Item $selfFront), (Get-Item $selfChecker))
 }
 
