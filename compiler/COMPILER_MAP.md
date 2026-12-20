@@ -66,6 +66,7 @@ wrapper.
 | `pipeline/mir_lowering.tg` | float, fixed-width, and 128-bit scalar numeric MIR emission | `pipeline/mir_lower_expr.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | range step emission and loop control transfers | `pipeline/mir_lower_stmt.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/pipeline_driver.tg` | hash-table runtime selection and dictionary MIR rewriting | `pipeline/mir_dict_lowering.tg` | front end and MIR pipeline | moved |
+| `pipeline/pipeline_driver.tg` | AST inspection output and backend source diagnostic attribution | `pipeline/ast_dump.tg`, `pipeline/source_diagnostics.tg` | pipeline facade and native build driver | moved |
 | `pipeline/mir_lowering.tg` | static drop and exit-walk emission | `pipeline/mir_drop.tg` | MIR lowerer | moved |
 | `pipeline/pipeline.tg` | MIR reachability and class pruning | `pipeline/mir_reachability.tg` (`prune_unreachable`) | native, wasm | moved |
 | `pipeline/pipeline.tg`, `pipeline/mir_lowering.tg` | FFI declarations, argument conversion, call emission and packed-list cleanup | `pipeline/ffi_lowering.tg` | MIR, native | emission moved, expression evaluation stays in the lowerer |
@@ -91,6 +92,8 @@ wrapper.
 | `ast_model.tg` | `Node`, `Ast`, `AST_NODE_LIMIT`, `ast_limit_text`, `seqpat_star`, `star_count`, `pattern_capture_names`, `comp_targets` | `pipeline.tg`, parser, module resolution, type checker, ownership, MIR | `compiler/tests/ast_contract_probe.tg`, compiler strict build | verified |
 | `parser_core.tg` | `Parser`, `call_has_kwargs`, `str_list_contains` | `pipeline.tg`, parser tests, module loader | `parser_contract_probe.tg`, strict/self-built compiler build | verified |
 | `type_literals.tg` | `bytes_literal_hex`, `hex_byte_text` | `pipeline.tg` (type checker and MIR lowering) | Windows strict release build, `win_test_bytes_lit.tg`, `win_test_bytes_high.tg` | moved |
+| `format_spec.tg` | `FormatSpec`, `parse_format_spec`, `format_spec_problem` | `type_checker_core.tg`, MIR expression lowering | strict Windows and Linux self-build, f-string golden output and malformed format parity | moved |
+| `ast_dump.tg`, `source_diagnostics.tg` | `dump_ast`, `dump_stmts`, `compile_locate`, `locate_in` | pipeline facade and native build driver | exact AST/diagnostic output parity, native/WASM retirement fixture and Windows/Linux strict self-build | moved |
 | `type_model.tg` | `TypeInfo`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
@@ -191,6 +194,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/compile_driver.tg`: retires the build driver's private MIR after the final emitter or diagnostic. The native and WASM retirement probe passed; Windows output matched the baseline byte-for-byte, and the Android shared-library matrix passed structural checks.
 - `native/win_pe.tg`: PE construction retires its private read-only data buffer after use. EXE and DLL parity checks passed.
 - `native/x64_regalloc.tg` → `x64_regalloc_state.tg`, `x64_regalloc_liveness.tg`, `x64_regalloc_assign.tg`: allocator state, intervals, register assignment and spill slots; Windows SSA parity and Linux inline-depth fixture passed.
+- `native/x64_regalloc_assign.tg` → `native/x64_regalloc_frame.tg`: spill-frame layout separated from register assignment.
 - Do not copy DaomaiUI sources into the compiler refactor.
 - The Web capability workflow builds DaoMai from checkout, then runs `daomai install` for the pinned `tigr_daomaiui` release before Web tests.
 - Keep the DaomaiUI version and SHA in `tigr.modules.lock`; update it through a tested PR.
