@@ -50,6 +50,24 @@ test for `arm64-v8a` and `armeabi-v7a` on a physical Android device, and for
 `compiler/tests/check_android_shared_device.ps1`, which pushes the NDK loader
 and library and checks the `dlopen`/`dlsym` result.
 
+On Linux or WSL, the same NDK probe can run against Bionic using
+`compiler/tests/check_android_shared_qemu.sh`. Stage a scratch root with the
+matching Bionic linker and libraries. For a built AOSP `com.android.runtime`
+APEX, copy `bin/linker` and `bin/linker64` into `system/bin` and copy
+`lib/bionic/*.so` and `lib64/bionic/*.so` into `system/lib` and
+`system/lib64`, respectively. Use runtime files from the same build.
+
+```bash
+bash compiler/tests/check_android_shared_qemu.sh arm64-v8a "$root" "$loader64" "$library64"
+bash compiler/tests/check_android_shared_qemu.sh armeabi-v7a "$root" "$loader32" "$library32"
+```
+
+ARMv7 requires `unshare` with user and PID namespaces enabled. The fresh PID
+namespace keeps process IDs within the range supported by 32-bit Bionic
+mutexes. Each invocation has a 15-second timeout. A pass covers the Bionic
+loader and exported calls under QEMU user mode. Use the device smoke test to
+verify the runtime on a booted Android system.
+
 Android `x86` (32-bit) is not registered: this compiler has no x86 32-bit
 machine-code backend, so it must not be advertised as supported until one is
 implemented and device-tested.
