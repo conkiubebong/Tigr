@@ -23,6 +23,7 @@ from mir_lower_expr import mir_rt_call, mir_collection_minmax_helper, mir_dict_k
 from mir_lower_expr import mir_emit_collection_truth, mir_emit_collection_compare, mir_collection_repr_code, mir_collection_str_flag
 from mir_lower_stmt import CollLoop, coll_range_call, mir_emit_loop_close, mir_emit_loop_jump, mir_emit_range_loop, mir_range_step_literal, mir_release_loop_iterators
 from mir_lower_stmt import mir_emit_iterator_unwind, mir_enumerate_literal, mir_iterable_index_op, mir_iterable_len_op, mir_release_cut_iterators, mir_rewrite_strbuild_loop
+from mir_lower_stmt import mir_pattern_borrows_sequence
 from mir_reachability import *
 from module_loader import *
 from module_names import *
@@ -913,7 +914,7 @@ class MirLowerer(MirLowererScalars):
     # A temporary is released after the call only when every callee provably keeps the
     # parameter alive if it keeps it at all: each use is a read, or a store that retains
     # (m8_keep, the binding protocol), or a pass to another such parameter. Anything this
-    # walk does not know (nested def, lambda, comprehension, match, function value,
+    # walk does not know (lambda, comprehension, opaque calls, function values,
     # external code, ...) is unsafe, and the temporary leaks as before.
     def held_arg_type(self, ast: Ast, info: TypeInfo, e: int, targets: list[int], j: int) -> int:
         """`info.syntax.node_type[e]`, corrected for an empty `[]` literal argument: its own
@@ -990,6 +991,8 @@ class MirLowerer(MirLowererScalars):
         op: str = ""
         if self.temp_str(ast, info, e) or (mir_m8_callable(info, self.drops, self.cur_fi, t) and self.m8_owned_expr(ast, info, e)):
             op = "release"
+        elif self.drops.m8_on and not self.drops.rt_fn(self.cur_fi) and ast.nodes[e].kind == N_TUPLE and star_count(ast, e) == 0 and self.scalar_tuple(info, t):
+            op = "destroy"
         elif self.temp_list(ast, info, e) or self.temp_obj(ast, info, e) or self.temp_dict(ast, info, e):
             op = "release" if self.drops.counted_type(t) else "destroy"
         elif mir_m8_pointer(info, self.drops, t) and self.m8_owned_expr(ast, info, e):
@@ -1032,8 +1035,11 @@ class MirLowerer(MirLowererScalars):
                     holds.append(self.hold_callable(True, out))
                     ops.append("clear")
                 else:
-                    holds.append(self.temp_save(out))
+                    slot: str = self.temp_save(out)
+                    holds.append(slot)
                     ops.append(op)
+                    if info.exc_on:
+                        out.append("@arg_hold " + slot + " " + op)
             k += 1
 
     def free_held(self, holds: list[str], ops: list[str], out: list[str], unwind: bool = False) -> None:
@@ -1149,6 +1155,8 @@ class MirLowerer(MirLowererScalars):
             if c >= 0 and not self.body_safe(ast, info, fi, c, p, counted, seen):
                 return False
             return self.body_safe(ast, info, fi, s, p, counted, seen)
+        if k == N_MATCH:
+            return self.match_safe(ast, info, fi, s, p, counted, seen)
         if k == N_AUGASSIGN:
             # `+=` / `*=` copy their operand; an object's special method is a call.
             tk: int = ast.nodes[a].kind
@@ -1197,6 +1205,45 @@ class MirLowerer(MirLowererScalars):
                     return False
                 return self.use_safe(ast, info, fi, base, p, 1, counted, seen) and self.use_safe(ast, info, fi, b, p, 0, counted, seen)
         return self.use_safe(ast, info, fi, a, p, 2, counted, seen) and self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+
+    def match_safe(self, ast: Ast, info: TypeInfo, fi: int, stmt: int, p: str, counted: bool, seen: list[str]) -> bool:
+        """Check that a match only borrows a parameter used as its subject."""
+        subject: int = ast.nodes[stmt].a
+        borrows_param: bool = not self.use_safe(ast, info, fi, subject, p, 2, counted, seen)
+        if borrows_param:
+            if ast.nodes[subject].kind != N_NAME or ast.nodes[subject].text != p:
+                return False
+            st: int = info.syntax.node_type[subject]
+            scalar_list: bool = info.kind(st) == TK_LIST and not info.is_array(st) and self.scalar_type(info, info.elem(st))
+            if not scalar_list and not self.scalar_tuple(info, st):
+                return False
+        captures: list[str] = []
+        for i in range(ast.nodes[stmt].n2):
+            case_node: int = ast.kid2(stmt, i)
+            if ast.nodes[case_node].kind != N_CASE:
+                return False
+            pattern: int = ast.nodes[case_node].a
+            if borrows_param and not mir_pattern_borrows_sequence(ast, pattern):
+                return False
+            pattern_capture_names(ast, pattern, captures)
+            if str_list_contains(captures, p):
+                return False
+            if not self.use_safe(ast, info, fi, ast.nodes[case_node].b, p, 1, counted, seen):
+                return False
+            if not self.body_safe(ast, info, fi, case_node, p, counted, seen):
+                return False
+        return True
+
+    def scalar_tuple(self, info: TypeInfo, t: int) -> bool:
+        """A tuple whose slots do not carry any owned references."""
+        if info.kind(t) != TK_TUPLE:
+            return False
+        cell: int = t
+        while cell >= 0:
+            if not self.scalar_type(info, info.types.t_a[cell]):
+                return False
+            cell = info.types.t_b[cell]
+        return True
 
     def scalar_type(self, info: TypeInfo, t: int) -> bool:
         return t == T_INT or t == T_BOOL or t == info.t_float
@@ -2500,13 +2547,13 @@ class MirLowerer(MirLowererScalars):
                 else:
                     extra = self.lower_defaults(ast, info, info.find_fn(name), argc, out, imports)
                 out.append("call " + name + " " + int_to_str(argc + extra))
-                self.free_held(holds, ops, out)
+                self.free_held(holds, ops, out, info.exc_on)
                 return
             if name == "__rt_db_retain_writer":
                 # Retain leaves the owned result on the stack. Drop any
                 # temporary operand owner after acquiring the result.
                 out.append("retain")
-                self.free_held(holds, ops, out)
+                self.free_held(holds, ops, out, info.exc_on)
                 return
             # --- ONO-0418: strings ---
             if self.lower_builtin_str(ast, info, expr, name, out, imports):
@@ -7309,7 +7356,7 @@ class MirLowerer(MirLowererScalars):
             out.append("call_virtual " + info.classes.cls_name[ci] + "." + mname + " " + int_to_str(count))
         else:
             out.append("call " + info.functions.fn_name[fi] + " " + int_to_str(count))
-        self.free_held(holds, ops, out, info.exc_on and call_has_kwargs(ast, expr))
+        self.free_held(holds, ops, out, info.exc_on)
         return True
 
     # --- ONO-0487: super() follows the MRO of the object's class ---
