@@ -112,6 +112,7 @@ wrapper.
 | `compiler/pipeline/pipeline_v2.tg` | compatibility facade only | re-export of `pipeline` | legacy external callers | compatibility import check | verified/facade |
 | `compiler/pipeline/ownership.tg` | ownership analysis stage | `own_compile`, `own_build_drops`, `own_build_counts` | pipeline, ownership driver | `check_ownership.ps1 -SelfCheck` | pending split |
 | `compiler/pipeline/ownership_model.tg` | value states, expression shapes and drop kinds | `OWN_*`, `DK_*`, `CL_*`, `EK_*`, `own_join` | ownership checker, diagnostics | Windows strict self-build, ownership 197/197 | moved |
+| `compiler/pipeline/ownership_scan.tg` | stateless AST traversal and mutation searches | `own_scan_*` | `ownership.tg` | ownership regression and Windows self-host | moved |
 | `compiler/pipeline/ownership_paths.tg` | effect sets, links and runtime source paths | `STEP_*`, `fx_has`, `fx_add`, `fx_hits`, `fx_first_hit`, `own_runtime_file` | ownership checker | ownership 197/197 | moved |
 | `compiler/pipeline/ownership_diagnostics.tg` | diagnostic labels and ordering | `own_class_name`, `own_reason_code`, `own_kind_name`, `own_sort*` | ownership checker and harnesses via facade | ownership 197/197 | moved |
 | `compiler/pipeline/ownership_ffi.tg` | FFI packed-list ownership rule | `own_is_ffi_packed` | ownership checker | Windows packed-list lifetime and interpreter FFI width fixtures | moved |
@@ -148,7 +149,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/mir_interp.tg` | C word call dispatch and result widths | `interp/ffi_dispatch.tg` (`interp_ffi_dispatch`, `interp_ffi_truncate`, `interp_ffi_ret_code`); Windows nested FFI fixture | moved |
 | `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
 | `interp/ffi_buffers.tg`, `interp/mir_interp.tg` | per-call ownership of transient FFI argument buffers; Windows callback re-entry and trap fixtures | `interp/ffi_buffers.tg` | moved |
-| `interp/mir_interp.tg` | active session stack in `interp_run_mir_mem` and `interp_cb_dispatch`; Windows repeated-run probe `check_interp_multi_run.ps1` | `interp/machine_state.tg`, `interp/ffi_callbacks.tg` | pending split |
+| `interp/mir_interp.tg` | active callback roots, thunk dispatch and DLL detach ordering; nested sessions and Windows/Linux callback fixtures | `interp/ffi_callbacks.tg` (`interp_run_callback_session`, `interp_cb_dispatch`), `interp/compile_session.tg` | moved |
 | `interp/mir_interp.tg` | DLL lookup and per-session loader references | `interp/ffi_library_cache.tg` (`interp_ffi_load_library`, `interp_ffi_get_proc`, session release); Windows private DLL and Linux empty-cache fixtures | moved |
 | `interp/mir_interp.tg` | opcode dispatch, fast path and callback re-entry loop | `interp/opcode_dispatch.tg`, `interp/opcode_handlers.tg`; Windows parity and WSL Linux smoke | moved |
 | `interp/mir_interp.tg` | exception landing-pad transfers and discarded FFI operand release | `interp/exception_unwind.tg`; Windows exception/memory and Linux smoke passed | moved |
