@@ -133,10 +133,12 @@ wrapper.
 | `compiler/main.tg` | compiler CLI coordination | `tigrc_entry` | release bootstrap, canonical self-host gates | `check_version_provenance.ps1`, fixed-point gate | verified |
 | `compiler/pipeline/pipeline.tg` | front-end compilation pipeline | `compile_front`, `compile_program`, `compile_lower` | `main.tg`, ownership driver, native/SSA tests | ownership 197/197, Windows native 436/436 | verified |
 | `compiler/pipeline/pipeline_v2.tg` | compatibility facade only | re-export of `pipeline` | legacy external callers | compatibility import check | verified/facade |
-| `compiler/pipeline/ownership.tg` | ownership analysis stage | `own_compile`, `own_build_drops`, `own_build_counts` | pipeline, ownership driver | `check_ownership.ps1 -SelfCheck` | pending split |
-| `compiler/pipeline/ownership_model.tg` | value states, expression shapes and drop kinds | `OWN_*`, `DK_*`, `CL_*`, `EK_*`, `own_join` | ownership checker, diagnostics | Windows strict self-build, ownership 197/197 | moved |
-| `compiler/pipeline/ownership_scan.tg` | stateless AST traversal and mutation searches | `own_scan_*` | `ownership.tg` | ownership regression and Windows self-host | moved |
-| `compiler/pipeline/ownership_drops.tg` | unique-value drop filtering and emission | `own_drop_observable`, `own_emit_unique_drop` | `ownership.tg` | `ownership_drops_probe.tg` | moved |
+| `compiler/pipeline/ownership.tg` | public ownership facade | `OwnOptions`, `OwnershipChecker`, `own_compile`, `own_build_drops`, `own_build_counts` | DaoMai, native compile driver, ownership runner | `check_ownership.ps1` | verified |
+| `compiler/pipeline/ownership_checker.tg` | AST ownership analysis, binding state and finding collection | `OwnershipChecker`, `own_m8_countable` | ownership compile stage and runner | strict self-host and ownership fixtures | verified |
+| `compiler/pipeline/ownership_compile.tg` | front-end integration and publication of drop, swap and count plans | `own_compile`, `own_build_drops`, `own_build_swaps`, `own_build_counts` | native compile driver and CLI through the facade | ownership fixtures and native memory checks | verified |
+| `compiler/pipeline/ownership_model.tg` | stage options, value states, expression shapes and drop kinds | `OwnOptions`, `OWN_*`, `DK_*`, `CL_*`, `EK_*`, `own_join` | ownership checker, compile stage, diagnostics | Windows strict self-build and ownership fixtures | moved |
+| `compiler/pipeline/ownership_scan.tg` | stateless AST traversal and mutation searches | `own_scan_*` | `ownership_checker.tg` | ownership regression and Windows self-host | moved |
+| `compiler/pipeline/ownership_drops.tg` | unique-value drop filtering and emission | `own_drop_observable`, `own_emit_unique_drop` | checker and compile stage | `ownership_drops_probe.tg` | moved |
 | `compiler/pipeline/ownership_paths.tg` | effect sets, links and runtime source paths | `STEP_*`, `fx_has`, `fx_add`, `fx_hits`, `fx_first_hit`, `own_runtime_file` | ownership checker | ownership 197/197 | moved |
 | `compiler/pipeline/ownership_diagnostics.tg` | diagnostic labels and ordering | `own_class_name`, `own_reason_code`, `own_kind_name`, `own_sort*` | ownership checker and harnesses via facade | ownership 197/197 | moved |
 | `compiler/pipeline/ownership_ffi.tg` | FFI packed-list storage and drop eligibility | `own_is_ffi_packed`, `own_ffi_preserve_list_header`, `own_ffi_excludes_counting` | ownership checker and drop planner | Windows packed-list lifetime and Linux packed copy-back fixture | moved |
@@ -154,9 +156,9 @@ facade until its target files, importer list and focused tests are verified.
 | Current source | Target responsibility | Planned file(s) | Status |
 | --- | --- | --- | --- |
 | `pipeline/ownership.tg` | value states and state joins | `pipeline/ownership_model.tg`, `pipeline/ownership_state_dataflow.tg` | moved |
-| `pipeline/ownership.tg` | expression/use traversal and transfer orchestration | `pipeline/ownership_state_dataflow.tg`, `pipeline/ownership.tg` | transfer primitives moved, traversal pending |
+| `pipeline/ownership.tg` | expression/use traversal and transfer orchestration | `pipeline/ownership_state_dataflow.tg`, `pipeline/ownership_checker.tg` | transfer primitives moved, stateful traversal in checker |
 | `pipeline/ownership.tg` | path, branch and loop analysis | `pipeline/ownership_paths.tg` | fallthrough and handler-entry joins moved, drop scheduling stays in the checker |
-| `pipeline/ownership.tg` | drop/count generation | `pipeline/ownership_drops.tg` | unique drop emission moved, count planning pending |
+| `pipeline/ownership.tg` | drop/count generation | `pipeline/ownership_drops.tg`, `pipeline/ownership_compile.tg` | unique drop emission and count planning moved |
 | `pipeline/ownership.tg` | FFI and manual ownership rules | `pipeline/ownership_ffi.tg` | packed FFI rules moved, manual rules pending |
 | `pipeline/ownership.tg` | diagnostics and public entry point | `pipeline/ownership_diagnostics.tg`, `pipeline/ownership.tg` | facade |
 

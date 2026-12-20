@@ -29,7 +29,7 @@
 #   The default imports the working-tree pipeline. `-FrontEnd frozen` selects commit aa6d0f6.
 # -NoRust: steps 2 and 3 are skipped.
 # -SelfCheck: two more cases, the compiler's own sources - the front end, and the front end
-#   with ownership.tg appended - which must be accepted with the same drops as the Rust-hosted
+#   with the checker and ownership compile stage - which must be accepted with the same drops as the Rust-hosted
 #   checker inserts. This takes minutes (the interpreter indexes a string in linear time).
 #
 # 4. (ONO-0457, ADR-0023; only with -Compiler <tigrc.exe>, the native compiler of check_all L0) the
@@ -127,18 +127,17 @@ if ($SelfCheck) {
     [IO.File]::WriteAllText($selfFront, "# expect: accept`n" + $frontText, $utf8)
     $cut = $frontText.LastIndexOf("`nmain()")
     if ($cut -lt 0) { $cut = $frontText.Length }
-    # ownership_dataflow is a standalone dependency of ownership.tg. The self-check is
-    # concatenated into one program, so include it explicitly before stripping the
-    # import lines from ownership.tg; otherwise the import removal also removes the
-    # definition of own_diff_lines and the checker cannot build itself.
+    # Concatenate the observer before the checker and compile stage so the
+    # self-check covers the implementations and keeps one definition of own_diff_lines.
     $dataflowText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_dataflow.tg"))
     # pipeline.tg now owns the shared str_list_contains helper.  Keep the
     # standalone ownership_dataflow module self-contained, but remove its duplicate
     # definition when constructing the concatenated self-checker program.
     $dataflowText = $dataflowText -replace '(?ms)^def str_list_contains\(.*?\r?\n\r?\ndef candidate_locals', 'def candidate_locals'
-    $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership.tg")) -replace '(?m)^from (pipeline|ownership_dataflow) import [^\r\n]*', ''
+    $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_checker.tg")) -replace '(?m)^from (pipeline|ownership_dataflow) import [^\r\n]*', ''
+    $compileText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_compile.tg")) -replace '(?m)^from (pipeline|ownership_checker|ownership_dataflow) import [^\r\n]*', ''
     $selfChecker = Join-Path $scratch "own_test_self_checker.tg"
-    [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $dataflowText + "`n" + $checkerText, $utf8)
+    [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $dataflowText + "`n" + $checkerText + "`n" + $compileText, $utf8)
     $tests += @((Get-Item $selfFront), (Get-Item $selfChecker))
 }
 
@@ -461,7 +460,7 @@ try {
     } else {
         $program = Join-Path $scratch "own_program.tg"
         if (Test-Path -LiteralPath $program) { Remove-Item -LiteralPath $program -Force }
-        $checker = Join-Path $selfHosting "pipeline\ownership.tg"
+        $checker = Join-Path $selfHosting "pipeline\ownership_checker.tg"
         $job = "frontend=$FrontEnd`nchecker=$checker`nrunner=$runner`nout=$program`n"
         [IO.File]::WriteAllText((Join-Path $scratch "own_driver.job"), $job, $utf8)
         $driver = Invoke-Tigr @("run", (Quote-Arg (Join-Path $testsDir "own_driver.tg")))
