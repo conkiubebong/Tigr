@@ -145,14 +145,15 @@ wrapper.
 | `compiler/pipeline/ownership_compile.tg` | front-end integration and publication of drop, swap and count plans | `own_compile`, `own_build_drops`, `own_build_swaps`, `own_build_counts` | native compile driver and CLI through the facade | ownership fixtures and native memory checks | verified |
 | `compiler/pipeline/ownership_model.tg` | stage options, value states, expression shapes and drop kinds | `OwnOptions`, `OWN_*`, `DK_*`, `CL_*`, `EK_*`, `own_join` | ownership checker, compile stage, diagnostics | Windows strict self-build and ownership fixtures | moved |
 | `compiler/pipeline/ownership_scan.tg` | stateless AST traversal and mutation searches | `own_scan_*` | `ownership_checker.tg` | ownership regression and Windows self-host | moved |
-| `compiler/pipeline/ownership_drops.tg` | unique-value drop filtering and emission | `own_drop_observable`, `own_emit_unique_drop` | checker and compile stage | `ownership_drops_probe.tg` | moved |
+| `compiler/pipeline/ownership_drops.tg` | unique-value drop filtering and emission | `own_drop_observable`, `own_emit_unique_drop`, `own_counted_list_dict` | checker, compile stage and MIR | `ownership_drops_probe.tg` | moved |
 | `compiler/pipeline/ownership_paths.tg` | effect sets, links and runtime source paths | `STEP_*`, `fx_has`, `fx_add`, `fx_hits`, `fx_first_hit`, `own_runtime_file` | ownership checker | ownership 197/197 | moved |
 | `compiler/pipeline/ownership_diagnostics.tg` | diagnostic labels and ordering | `own_class_name`, `own_reason_code`, `own_kind_name`, `own_sort*` | ownership checker and harnesses through direct imports | ownership 197/197 | moved |
-| `compiler/pipeline/ownership_ffi.tg` | FFI packed-list storage and drop eligibility | `own_is_ffi_packed`, `own_ffi_preserve_list_header`, `own_ffi_excludes_counting` | ownership checker and drop planner | Windows packed-list lifetime and Linux packed copy-back fixture | moved |
+| `compiler/pipeline/ownership_ffi.tg` | FFI packed-list storage and drop eligibility | `own_is_ffi_packed`, `own_ffi_preserve_list_header` | ownership checker and drop planner | Windows packed-list lifetime and Linux packed copy-back fixture | moved |
 | `compiler/pipeline/ownership_dataflow.tg` | post-MIR control flow and ownership observer | `build_cfg`, `find_leak_candidates`, `own_diff_lines` | ownership checker, `--own-diff` | standalone CFG 9/9 and multi-module build | moved |
 | `compiler/pipeline/ownership_state_dataflow.tg` | AST ownership state transfers, joins and borrow liveness | `own_state_*` | `ownership.tg` | `ownership_state_dataflow_probe.tg` | moved |
-| `compiler/interp/mir_interp.tg` | interpreter/session runtime | interpreter entry and MIR execution | CLI, memory and self-host gates | memory/leak gates | pending split |
-| `compiler/native/win_codegen.tg` | Windows native code generation | Windows backend entrypoints | Windows native driver | `check_native_win.ps1` | pending split |
+| `compiler/interp/mir_interp.tg` | interpreter entry facade | `interp_run_mir`, `interp_run_mir_mem`, `interp_main` | CLI and interpreter regression drivers | Windows/WSL session lifetime and callback cleanup checks | verified |
+| `compiler/native/win_codegen.tg` | Windows native emission coordinator | `win_cg_program` and compatibility exports | Windows PE writer and existing native consumers | stack and SSA PE byte parity, Windows/WSL self-host | moved |
+| `compiler/native/win_codegen_stack.tg` | function-local stack, labels and frame operands | `WinCg`, `win_cg_label_at`, `win_cg_call`, `win_cg_load_name`, `win_cg_store_name` | Windows emission coordinator | MIR driver stack parity for arithmetic, branches, class dispatch and callbacks; invalid stack diagnostic parity | verified |
 
 The `Status` column describes the current implementation boundary, not a plan
 to delete a facade. A `pending split` row remains buildable through its current
