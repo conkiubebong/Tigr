@@ -1,59 +1,13 @@
-# compiler/tests/check_selfhost_fixedpoint_linux.ps1  (LINUXSSA-FP)
-#
-# The Linux counterpart of check_selfhost_fixedpoint.ps1: an attempt at the same
-# three-stage, byte-identical fixed point, but for the Linux native back end
-# (compiler/native/linux_*.tg) instead of the Windows one.
-#
-#   stage 1   tigr run main.tg -- main.tg --target=linux -o tigrc1.elf     the interpreter runs the
-#             compiler, asking it to build a Linux ELF of itself
-#   stage 2   (runs tigrc1.elf under WSL2) main.tg --target=linux -o tigrc2.elf
-#   stage 3   (runs tigrc2.elf under WSL2) main.tg --target=linux -o tigrc3.elf
-#
-# Required, if stage 1 succeeds: tigrc2.elf and tigrc3.elf byte-identical; tigrc1.elf reported
-# the same way check_selfhost_fixedpoint.ps1 reports stage 1 (interpreter vs. native agreement).
-#
-# This port (branch sh/linux-fixedpoint-continue) brought this script over from the
-# never-merged sh/linuxssa-fp branch, where it was written against main as of LINUXSSA-09
-# (before LINUXSSA-FILEIO-1 and LINUXSSA-10 landed). As of this port, main (and this branch,
-# which additionally cherry-picks LINUXSSA-10's str_len/str_byte routines, unmerged on main)
-# has real Linux file I/O (open/read/close/lseek, LINUXSSA-FILEIO-1) and real Linux str_len/
-# str_byte (UTF-8 code points, LINUXSSA-10) -- see linux_codegen.tg's own header and
-# LINUX_SSA_OPS comment for the exact, current, verified allow-list. Whether stage 1 now
-# succeeds, and if not what the next missing op is, is for this script's own run to report --
-# see this task's completion report for the actual result instead of trusting this comment.
-#
-# Because stage 1 may still not succeed, this script also runs a SECOND, independent check that
-# does not depend on it: a small corpus of Linux-SSA-eligible .tg programs (arithmetic, control
-# flow, recursion, single-inheritance classes, sys.exit -- deliberately nothing that needs fs.*,
-# str/list/dict, or multi-level dispatch) is compiled to Linux ELF64 by
-# compiler/tests/linux_codegen_driver.tg (the same driver LINUXSSA-06 verified with) and
-# then ACTUALLY EXECUTED under WSL2 (if available on this machine), with stdout and exit code
-# compared byte-for-byte against `tigr run <program.tg>` (the Rust-hosted evaluator, the known-
-# correct reference). This is real execution-based verification of the Linux native back end
-# end to end (ELF loader, entry stub, runtime routines, SSA codegen) -- just not necessarily of
-# main.tg compiling itself, which depends on stage 1 above.
-#
-# One line says how it went:
-#   FIXEDPOINT-OK        stage1 == stage2 == stage3: <bytes> bytes, sha256 <hash>; ...
-#   FIXEDPOINT-BLOCKED   stage 1 could not even be attempted/completed (see message); corpus: ...
-#   FIXEDPOINT-FAIL      a real failure (a corpus program's native output disagreed with the
-#                        interpreter, or stage2 != stage3 once stage 1 does succeed)
-#
-# Exit code: 0 for FIXEDPOINT-OK or FIXEDPOINT-BLOCKED (a documented, known, non-regressing
-# limitation with every corpus program still verified correct); 1 for FIXEDPOINT-FAIL.
-#
-#   powershell -NoProfile -ExecutionPolicy Bypass -File check_selfhost_fixedpoint_linux.ps1 [-Tigr <tigr.exe>]
-#                                                                       [-Wsl <distro>] [-NoCorpus] [-NoWsl]
-#
-# -Wsl <distro>: the WSL2 distribution to execute ELF images with (default: the first one `wsl
-#   --list` reports, typically "Debian" on this machine). -NoWsl: skip real execution even if
-#   WSL2 is available, and only compile the corpus (a much weaker, structural-only check).
-# -NoCorpus: skip the corpus check entirely (only attempt the main.tg fixed point).
-#
-# Output: repos\tigr\.scratch\linux-native\fixedpoint\ (git-ignored).
+# Cross-build compiler/main.tg with a Windows DaoMai seed, then build it
+# twice with the resulting Linux compiler under WSL. Require stages 2 and 3
+# to match byte-for-byte. A Windows seed may produce a different stage 1.
+# The optional corpus compares Windows interpreter and Linux native behavior.
+# -NoWsl reports a compile-only result. -OutputDirectory selects the parent
+# directory for the run's executables and logs.
 
 param(
-    [string]$Tigr = "",
+    [Alias("Tigr")][string]$Compiler = "",
+    [string]$OutputDirectory = "",
     [string]$Wsl = "",
     [switch]$NoCorpus,
     [switch]$NoWsl
@@ -63,33 +17,26 @@ $ErrorActionPreference = 'Stop'
 $testsDir = $PSScriptRoot
 $selfHosting = Split-Path $testsDir -Parent
 $repo = Split-Path $selfHosting -Parent
-$control = Split-Path (Split-Path $repo -Parent) -Parent
-if ($Tigr -eq "") { $Tigr = Join-Path $control ".scratch\bin-pe\tigr.exe" }
-if (-not (Test-Path $Tigr)) { Write-Host "FIXEDPOINT-FAIL tigr.exe not found: $Tigr"; exit 1 }
-$Tigr = (Resolve-Path $Tigr).Path
-$newRepos = Join-Path $control ".scratch\new-repos"
-$peRepo = Join-Path $newRepos "tigr-pe"
-$bytesRepo = Join-Path $newRepos "tigr-bytesutil"
-$shaRepo = Join-Path $newRepos "tigr-sha256"
-$checksumsRepo = Join-Path $newRepos "tigr-checksums"
-if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "vendor\tigr_pe" }
-if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "vendor\tigr_bytesutil" }
-if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "vendor\tigr_sha256" }
-if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "vendor\tigr_checksums" }
-$work = Join-Path $repo ".scratch\linux-native\fixedpoint"
-New-Item -ItemType Directory -Force $work | Out-Null
-$interpOverlay = Join-Path $work "interp-overlay"
-New-Item -ItemType Directory -Force $interpOverlay | Out-Null
-Copy-Item -LiteralPath (Join-Path $repo "compiler\packaging\mir_interp_v025_baseline.tg") -Destination (Join-Path $interpOverlay "mir_interp.tg") -Force
-if (Test-Path "C:\tigr-target\tmp") { $env:TMP = "C:\tigr-target\tmp"; $env:TEMP = "C:\tigr-target\tmp" }
-elseif (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }
+if ($Compiler -eq "") { $Compiler = (Get-Command daomai.exe -ErrorAction Stop).Source }
+$Compiler = (Resolve-Path -LiteralPath $Compiler).Path
+if ($OutputDirectory -eq "") { $OutputDirectory = Join-Path $repo ".scratch/linux-native" }
+$work = Join-Path $OutputDirectory ("fixedpoint-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Force -Path $work | Out-Null
+$work = (Resolve-Path -LiteralPath $work).Path
+Write-Host "Linux self-host logs: $work"
 
-$cliRepo = Join-Path $repo "cli"
-$modulePaths = @($interpOverlay, $selfHosting, $cliRepo, (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
-$env:TIGR_PATH = $modulePaths -join ";"
+$modulePaths = @(
+    "cli", "compiler", "compiler/pipeline", "compiler/native", "compiler/interp",
+    "compiler/wasm", "compiler/wasm/lib", "compiler/rt", "vendor/tigr_pe",
+    "vendor/tigr_bytesutil", "vendor/tigr_sha256", "vendor/tigr_checksums"
+) | ForEach-Object { Join-Path $repo $_ }
 $source = Join-Path $selfHosting "main.tg"
+$windowsModules = foreach ($path in $modulePaths) { "--path"; $path }
 
-function Quote-Arg([string]$s) { return $s }
+function Quote-ProcessArg([string]$value) {
+    if ($value -match '\s') { return '"' + $value + '"' }
+    return $value
+}
 
 # --------------------------------------------------------------------- WSL2 detection
 #
@@ -118,59 +65,28 @@ function ToWslPath([string]$winPath) {
     return ($p -join "").Trim()
 }
 
-function Invoke-WslElf([string]$winElfPath, [string[]]$progArgs, [switch]$Tigrc) {
-    # Copies the image to an ASCII-only path under a per-process ASCII directory first: the control repo's
-    # own path contains spaces and an em dash, which upstream `wsl.exe` argument handling does
-    # not always round-trip cleanly (seen directly while developing this script -- quoting
-    # that path through wsl.exe's own argv, as opposed to through an interactive bash -c
-    # string, was unreliable; copying avoids depending on that quoting at all).
-    $asciiDir = Join-Path $env:SystemDrive "tigr-linux-fp-$PID"
-    New-Item -ItemType Directory -Force $asciiDir | Out-Null
-    $asciiPath = Join-Path $asciiDir (Split-Path $winElfPath -Leaf)
-    Copy-Item $winElfPath $asciiPath -Force
-    $wslPath = ToWslPath $asciiPath
+function Invoke-WslElf([string]$winElfPath, [string]$workingDirectory, [string[]]$progArgs) {
+    $wslPath = ToWslPath $winElfPath
     & wsl.exe -d $wslDistro -- chmod +x $wslPath
-    $stdoutFile = "$asciiPath.stdout"
-    $stderrFile = "$asciiPath.stderr"
-    foreach ($capture in @($stdoutFile, $stderrFile)) {
-        if (Test-Path $capture) { Remove-Item $capture -Force }
-    }
-    if ($Tigrc) {
-        # Linux native sys.argv omits argv[0], but the compiler CLI expects it.
-        $progArgs = @($wslPath) + $progArgs
-    }
-    $wslArgs = @('-d', $wslDistro)
-    if (-not $Tigrc) {
-        $wslArgs += @('--cd', (ToWslPath $asciiDir))
-    }
-    # Start-Process owns both native handles. Calling `& wsl.exe` makes
-    # Windows PowerShell wrap guest stderr as a NativeCommandError and write
-    # the diagnostic wrapper into the capture file, which breaks exact
-    # stdout/stderr comparison for programs that intentionally use eprint().
-    $allArgs = @($wslArgs + @('--', $wslPath) + $progArgs)
-    $proc = Start-Process -FilePath 'wsl.exe' -ArgumentList $allArgs -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -NoNewWindow -Wait -PassThru
-    $code = $proc.ExitCode
-    # Keep the same comparison order as the interpreter reference: stdout
-    # followed by stderr. Capturing streams separately avoids PowerShell
-    # converting WSL stderr into RemoteException text.
-    $stdout = if (Test-Path $stdoutFile) { [IO.File]::ReadAllText($stdoutFile) } else { "" }
-    $stderr = if (Test-Path $stderrFile) { [IO.File]::ReadAllText($stderrFile) } else { "" }
-    return @{ Code = $code; Text = ($stdout + $stderr) }
+    if ($LASTEXITCODE -ne 0) { throw "Could not make the ELF executable: $winElfPath" }
+    $stdoutFile = "$winElfPath.stdout"
+    $stderrFile = "$winElfPath.stderr"
+    $allArgs = @('-d', $wslDistro, '--cd', (ToWslPath $workingDirectory), '--', $wslPath) + $progArgs
+    $quoted = $allArgs | ForEach-Object { Quote-ProcessArg $_ }
+    $proc = Start-Process -FilePath 'wsl.exe' -ArgumentList $quoted -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -NoNewWindow -Wait -PassThru
+    $stdout = [IO.File]::ReadAllText($stdoutFile)
+    $stderr = [IO.File]::ReadAllText($stderrFile)
+    return @{ Code = $proc.ExitCode; Text = ($stdout + $stderr) }
 }
 
-# --------------------------------------------------------------------- stage 1: main.tg -> main.tg, --target=linux
-Write-Host "stage 1: tigr run main.tg -- main.tg --target=linux -o tigrc1.elf (the interpreter; real self-compile attempt) ..."
-$exe1 = Join-Path $work "tigrc1.elf"
-if (Test-Path $exe1) { Remove-Item $exe1 -Force }
-$stage1Args = @("run")
-foreach ($p in $modulePaths) { $stage1Args += @("--path", (Quote-Arg $p)) }
-$stage1Args += @((Quote-Arg $source), "--", (Quote-Arg $source), "-o", (Quote-Arg $exe1), "--target=linux")
-foreach ($p in $modulePaths) { $stage1Args += @("--path", (Quote-Arg $p)) }
+Write-Host "stage 1: build compiler/main.tg for Linux x64 with the Windows seed"
+$exe1 = Join-Path $work "daomai1"
+$stage1Args = @("build", $source, "--target=linux-x64", "--strict", "--release", "--no-cache", "-o", $exe1) + $windowsModules
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $oldLocation = Get-Location
 try {
     Set-Location $work
-    & $Tigr @stage1Args > (Join-Path $work "stage1.out") 2> (Join-Path $work "stage1.err")
+    & $Compiler @stage1Args > (Join-Path $work "stage1.out") 2> (Join-Path $work "stage1.err")
     $stage1Code = $LASTEXITCODE
 } finally {
     Set-Location $oldLocation
@@ -180,23 +96,21 @@ $stage1Text = ([IO.File]::ReadAllText((Join-Path $work "stage1.out")) + [IO.File
 $stage1Ok = ($stage1Code -eq 0 -and (Test-Path $exe1))
 Write-Host ("stage 1: exit={0} in {1:N1} s" -f $stage1Code, $stage1Seconds)
 if (-not $stage1Ok) {
-    Write-Host ("stage 1 did not produce tigrc1.elf: " + ($stage1Text -replace "`r?`n", " | "))
+    Write-Host ("stage 1 did not produce daomai1: " + ($stage1Text -replace "`r?`n", " | "))
 }
 
-$stages = "stage 1 blocked, stages 2/3 not attempted"
-$stageFailure = ""
-$h2 = ""
+$stages = "stage 1 failed, stages 2/3 not attempted"
+$stageFailure = if ($stage1Ok) { "" } else { $stages }
 if ($stage1Ok -and $wslOk) {
     $linuxSource = ToWslPath $source
     $linuxWork = ToWslPath $work
     $linuxModules = foreach ($path in $modulePaths) { "--path"; (ToWslPath $path) }
     $previous = $exe1
     foreach ($stage in 2, 3) {
-        $leaf = "tigrc$stage.elf"
+        $leaf = "daomai$stage"
         $output = Join-Path $work $leaf
-        if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output -Force }
-        $buildArgs = @($linuxSource, "-o", "$linuxWork/$leaf", "--target=linux", "--backend=ssa") + $linuxModules
-        $result = Invoke-WslElf -winElfPath $previous -progArgs $buildArgs -Tigrc
+        $buildArgs = @("build", $linuxSource, "--target=linux-x64", "--strict", "--release", "--no-cache", "-o", "$linuxWork/$leaf") + $linuxModules
+        $result = Invoke-WslElf -winElfPath $previous -workingDirectory $work -progArgs $buildArgs
         if ($result.Code -ne 0 -or -not (Test-Path -LiteralPath $output)) {
             $details = $result.Text -replace '\r?\n', ' | '
             $stageFailure = "stage $stage failed, exit=$($result.Code): $details"
@@ -208,7 +122,7 @@ if ($stage1Ok -and $wslOk) {
     }
     if ($stageFailure -eq "") {
         $h1 = (Get-FileHash -LiteralPath $exe1 -Algorithm SHA256).Hash.ToLower()
-        $h2 = (Get-FileHash -LiteralPath (Join-Path $work "tigrc2.elf") -Algorithm SHA256).Hash.ToLower()
+        $h2 = (Get-FileHash -LiteralPath (Join-Path $work "daomai2") -Algorithm SHA256).Hash.ToLower()
         $h3 = (Get-FileHash -LiteralPath $previous -Algorithm SHA256).Hash.ToLower()
         if ($h2 -ne $h3) {
             $stageFailure = "stage 2 and stage 3 hashes differ"
@@ -218,13 +132,24 @@ if ($stage1Ok -and $wslOk) {
             $stages = "stage1 == stage2 == stage3"
         }
     }
+    if ($stageFailure -eq "") {
+        $probe = ToWslPath (Join-Path $testsDir "mir_interp_pop_nested_list.tg")
+        $result = Invoke-WslElf -winElfPath $previous -workingDirectory $work -progArgs @(
+            "run", "--no-cache", "--mem-stats", "--mem-debug", $probe
+        )
+        if ($result.Code -ne 0 -or $result.Text -notmatch '(?m)^pop ownership: PASS\r?$') {
+            $stageFailure = "stage 3 interpreter failed, exit=$($result.Code): $($result.Text.Trim())"
+        } else {
+            Write-Host "stage 3 interpreter: pop ownership PASS"
+        }
+    }
     if ($stageFailure -ne "") { $stages = $stageFailure }
 } elseif ($stage1Ok) {
-    $stages = "stage 1 produced tigrc1.elf, but stages 2/3 need WSL2"
+    $stages = "stage 1 produced daomai1, but stages 2/3 need WSL2"
 }
 
 # --------------------------------------------------------------------- corpus: real-execution
-# verification of what IS compilable today (deliberately nothing needing fs.*/str/list/dict).
+# verification against the Windows interpreter.
 $corpusResult = "corpus not run (-NoCorpus)"
 $corpusOk = $true
 if (-not $NoCorpus) {
@@ -413,36 +338,26 @@ eprint("line")
     }
     $programs["wrapping_add64"] = Get-Content -LiteralPath (Join-Path $testsDir "win_test_ssa_wadd64.tg") -Raw
     $programs["packed_file_unrolled"] = Get-Content -LiteralPath (Join-Path $testsDir "win_test_ssa_packed_file_unrolled.tg") -Raw
-    $driver = Join-Path $testsDir "linux_codegen_driver.tg"
+    $nativeCorpus = Join-Path $work "native-corpus"
+    New-Item -ItemType Directory -Path $nativeCorpus | Out-Null
     $verdicts = @()
     foreach ($name in $programs.Keys) {
         $srcFile = Join-Path $corpusDir "$name.tg"
         Set-Content -Path $srcFile -Value $programs[$name] -Encoding ascii -NoNewline
         $elfFile = Join-Path $corpusDir "$name.elf"
-        if (Test-Path $elfFile) { Remove-Item $elfFile -Force }
 
-        # Reference: the Rust-hosted evaluator (`tigr run`), known correct.
+        # Reference: run the same source with the Windows seed interpreter.
         $refOut = Join-Path $corpusDir "$name.ref.out"
-        $pr = Start-Process -FilePath $Tigr -ArgumentList @("run", (Quote-Arg $srcFile)) -WorkingDirectory $corpusDir -NoNewWindow -Wait -PassThru -RedirectStandardOutput $refOut -RedirectStandardError "$refOut.err"
+        $pr = Start-Process -FilePath $Compiler -ArgumentList @("run", "--no-cache", (Quote-ProcessArg $srcFile)) -WorkingDirectory $corpusDir -NoNewWindow -Wait -PassThru -RedirectStandardOutput $refOut -RedirectStandardError "$refOut.err"
         $refText = ([IO.File]::ReadAllText($refOut) + [IO.File]::ReadAllText("$refOut.err")).TrimEnd("`r", "`n")
         $refCode = $pr.ExitCode
 
-        # Compile: linux_codegen_driver.tg (LINUXSSA-06's own verification tool), through the
-        # interpreter (tigr run), producing a real Linux ELF64.
         $compOut = Join-Path $corpusDir "$name.comp.out"
-        $compArgs = @("run")
-        foreach ($p in $modulePaths) { $compArgs += @("--path", (Quote-Arg $p)) }
-        $compArgs += @((Quote-Arg $driver), "--", (Quote-Arg $srcFile), (Quote-Arg $elfFile))
-        $oldCorpusLocation = Get-Location
-        try {
-            Set-Location $corpusDir
-            & $Tigr @compArgs > $compOut 2> "$compOut.err"
-            $compCode = $LASTEXITCODE
-        } finally {
-            Set-Location $oldCorpusLocation
-        }
+        $compArgs = @("build", $srcFile, "--target=linux-x64", "--release", "--no-cache", "-o", $elfFile) + $windowsModules
+        & $Compiler @compArgs > $compOut 2> "$compOut.err"
+        $compCode = $LASTEXITCODE
         $compText = ([IO.File]::ReadAllText($compOut) + [IO.File]::ReadAllText("$compOut.err")).Trim()
-        if ($compCode -ne 0 -or -not (Test-Path $elfFile) -or $compText -notmatch "^linux-codegen: OK ") {
+        if ($compCode -ne 0 -or -not (Test-Path $elfFile)) {
             $verdicts += "FAIL $name  compile: $compText"
             $corpusOk = $false
             continue
@@ -452,9 +367,9 @@ eprint("line")
             $verdicts += "SKIP $name  compiled OK ($compText), no WSL2 to execute"
             continue
         }
-        $run = Invoke-WslElf $elfFile @()
+        $run = Invoke-WslElf -winElfPath $elfFile -workingDirectory $nativeCorpus -progArgs @()
         $runText = $run.Text.TrimEnd("`r", "`n")
-        if ($runText -eq $refText -and $run.Code -eq $refCode) {
+        if (($runText -replace "`r`n", "`n") -ceq ($refText -replace "`r`n", "`n") -and $run.Code -eq $refCode) {
             $verdicts += "PASS $name  native(wsl2)==interp, exit=$($run.Code)"
         } else {
             $verdicts += ("FAIL $name  native(wsl2)!=interp: native=[{0}] exit={1}; interp=[{2}] exit={3}" -f ($runText -replace "`n", "\n"), $run.Code, ($refText -replace "`n", "\n"), $refCode)
@@ -466,15 +381,9 @@ eprint("line")
     $failCount = @($verdicts | Where-Object { $_ -match "^FAIL " }).Count
     $skipCount = @($verdicts | Where-Object { $_ -match "^SKIP " }).Count
     $corpusResult = "corpus pass=$passCount fail=$failCount skip=$skipCount (of $($verdicts.Count))"
-    if (-not $corpusOk) { $corpusResult = $corpusResult + " -- REAL FAILURE, not the known fs.* blocker" }
 }
 
-$blockedNote = ""
-if (-not $stage1Ok) {
-    $blockedNote = " [see this file's header and the branch's completion report for the current known blocker]"
-}
-
-$line = "{0}; {1}{2}" -f $stages, $corpusResult, $blockedNote
+$line = "$stages; $corpusResult"
 if (-not $corpusOk -or $stageFailure -ne "") {
     Write-Host "FIXEDPOINT-FAIL $line"
     exit 1

@@ -218,6 +218,7 @@ The Resource Inspector checkout still uses the historical module name. Keep
 ## Native backend and DaomaiUI build integration
 
 - `packaging/release_stage.tg` stages the current interpreter on macOS and Android through the portable host capability boundary. `check_macos_packaged_interp.sh` exercises each native Mac archive after checksum and provenance validation.
+- `tests/check_selfhost_fixedpoint_linux.ps1` cross-builds the canonical compiler from a Windows DaoMai seed. WSL verifies the Linux fixed point, runs the current stage 3 interpreter with memory diagnostics, and compares the native corpus against the Windows interpreter.
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
 - `native/win_codegen.tg` → `native/win_codegen_scan.tg`. `win_scan` indexes flat MIR and returns the program and diagnostics. Windows, Linux and Android native consumers retain their existing entry points. Self-host and FFI, class, MRO and Android shared-library bytes matched.
