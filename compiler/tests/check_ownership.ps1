@@ -206,6 +206,8 @@ if ($Compiler -ne "") {
     $Compiler = (Resolve-Path $Compiler).Path
 }
 $newRepos = Join-Path $control ".scratch\new-repos"
+$parentScratchRepos = Join-Path (Split-Path $control -Parent) ".scratch\new-repos"
+if (-not (Test-Path $newRepos) -and (Test-Path $parentScratchRepos)) { $newRepos = $parentScratchRepos }
 # TDB-2: $selfHosting itself (NOT compiler/rt) added so a win_test_*.tg program (tests/) can
 # `from rt.tigr_db_btree import ...` (a dotted import, resolved as rt/tigr_db_btree.tg below a
 # search folder) across directories. compiler/rt is deliberately not added directly: its
@@ -214,7 +216,15 @@ $newRepos = Join-Path $control ".scratch\new-repos"
 # program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
 $compilerRoots = @($selfHosting, (Join-Path $repo "cli"), (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), (Join-Path $repo "vendor\tigr_pe"), (Join-Path $repo "vendor\tigr_bytesutil"), (Join-Path $repo "vendor\tigr_sha256"), (Join-Path $repo "vendor\tigr_checksums"))
-$libPaths = @((Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"), $selfHosting)
+$peRepo = Join-Path $newRepos "tigr-pe"
+$bytesRepo = Join-Path $newRepos "tigr-bytesutil"
+$shaRepo = Join-Path $newRepos "tigr-sha256"
+$checksumsRepo = Join-Path $newRepos "tigr-checksums"
+if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "vendor\tigr_pe" }
+if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "vendor\tigr_bytesutil" }
+if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "vendor\tigr_sha256" }
+if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "vendor\tigr_checksums" }
+$libPaths = @($peRepo, $bytesRepo, $shaRepo, $checksumsRepo, $selfHosting)
 $ownershipModuleRoots = @($compilerRoots + $libPaths | Select-Object -Unique)
 # The ownership driver starts a second `tigr run` for the concatenated checker
 # program. Pass the same module roots to that child; inheriting only the parent
