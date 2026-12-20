@@ -58,7 +58,7 @@ if ($b.Code -ne 0 -or -not (Test-Path $testExe)) {
     $rn = Invoke-Captured $testExe @() (Join-Path $scratch "unit.native") $scratch $RunTimeoutSeconds
     $savedPath = $env:TIGR_PATH
     $env:TIGR_PATH = ($modules -join ";")
-    $ri = Invoke-Captured $Tigr @("run", (Quote-Arg $testSrc)) (Join-Path $scratch "unit.interp") $scratch $RunTimeoutSeconds
+    $ri = Invoke-Captured $Tigr (@("run") + $pathArgs + @((Quote-Arg $testSrc))) (Join-Path $scratch "unit.interp") $scratch $RunTimeoutSeconds
     $env:TIGR_PATH = $savedPath
     $last = @($rn.Text -split "`r?`n" | Where-Object { $_ -match "^ssa-verify-test: " }) | Select-Object -Last 1
     foreach ($line in @($rn.Text -split "`r?`n" | Where-Object { $_ -match "^FAIL " })) { Write-Host "    $line" }
