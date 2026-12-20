@@ -42,6 +42,7 @@ commit for a runtime check.
 | [release_host.tg](release_host.tg) | The Windows file and process calls. |
 | [verify_release_assets.sh](verify_release_assets.sh) | Enforces the exact 11-file manifest, checksums, source archive prefix/content and source revision. |
 | [verify_version_provenance.ps1](verify_version_provenance.ps1) / [`.sh`](verify_version_provenance.sh) | Requires version, full source commit and clean/dirty state in `--version`. |
+| [verify_windows_package.ps1](verify_windows_package.ps1) | Checks the exact `Build commit` line and compares the ZIP and installed `rt/` file sets and SHA-256 hashes with the selected revision. Windows smoke checks both asset digests before use and requires matching executable hashes for the installed and ZIP copies. |
 | [verify_posix_package.sh](verify_posix_package.sh) | Checks Linux and macOS native architecture, the exact `Build commit` line, and the packaged `rt/` file set and bytes against `compiler/rt` exported from the selected revision. |
 | [android_release_gate.sh](android_release_gate.sh) | Tests the exact Android archive on an ABI-matching self-hosted device. |
 

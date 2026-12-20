@@ -4,15 +4,18 @@ param(
     [Parameter(Mandatory = $true)][string]$SourceCommit
 )
 
-$output = (& $Binary --version 2>&1 | Out-String).Trim()
+if ($SourceCommit -cnotmatch '^[0-9a-f]{40}$') { throw 'Expected a full lowercase source SHA' }
+$output = @(& $Binary --version 2>&1)
 if ($LASTEXITCODE -ne 0) { throw "--version failed for $Binary" }
-if ($output -notmatch [regex]::Escape($Version)) {
-    throw "--version does not contain release version $Version`: $output"
+$details = $output -join [Environment]::NewLine
+if ("DaoMai $Version" -cnotin $output) {
+    throw "--version does not report DaoMai $Version`: $details"
 }
-if ($output -notmatch [regex]::Escape($SourceCommit)) {
-    throw "--version does not contain source commit $SourceCommit`: $output"
+$commitLines = @($output -cmatch '^Build commit: ')
+if ($commitLines.Count -ne 1 -or $commitLines[0] -cne "Build commit: $SourceCommit") {
+    throw "--version does not report Build commit: $SourceCommit`: $details"
 }
-if ($output -notmatch '(?i)\b(clean|dirty)\b') {
-    throw "--version does not declare clean/dirty source state`: $output"
+if (-not ($output -cmatch '^Build source: (clean|dirty)$')) {
+    throw "--version does not declare clean/dirty source state`: $details"
 }
 Write-Output "VERSION-PROVENANCE-OK version=$Version commit=$SourceCommit"
