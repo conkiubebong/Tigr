@@ -1,86 +1,20 @@
 """Load textual MIR into the interpreter's instruction and descriptor tables.
 
-The decoder owns temporary name and kind maps. Machine owns the decoded
-instructions and arena entries. Execution, callback thunks and source caching
-belong to their existing modules.
+The loader indexes declarations and resolves class metadata. This module
+turns the instruction stream into Machine opcodes, operands, and fixups.
 """
 
 import sys
 from ffi_dispatch import INTERP_FFI_MAX_ARGC, interp_ffi_find_int, interp_ffi_find_name, interp_ffi_ret_code
 from ffi_library_cache import interp_ffi_get_proc, interp_ffi_load_library
 from machine_state import Machine
+from mir_loader import Decoder, mi_op, mi_arg, mi_words, mi_word_end, mi_put
+from mir_loader import mi_class_extra, mi_find_method, mi_hex_value, mi_is_sub
+from mir_loader import mi_mark_methods, mi_note_field, mi_piece, mi_scan, mi_virtual_slot
 from pipeline import int_to_str
 from value_arenas import mi_str_new
 
-class Decoder:
-    fidx: dict[str, int]
-    cidx: dict[str, int]
-    fnid: dict[str, int]
-    gidx: dict[str, int]
-    lmap: dict[str, int]
-    lbl: dict[str, int]
-    fx_pc: list[int]
-    fx_key: list[str]
-    cls_ftext: list[str]
-    cls_names: list[str]
-    # --- ONO-0420: classes ---
-    cls_base: list[str]
-    cls_mtext: list[str]
-    vkey: dict[str, int]
-    # --- ONO-0495: decode-time kind tracking (MEMORY.md step M3; see mi_kind_* below) ---
-    ks: list[int]           # kinds of the values on top of the operand stack (see mi_ks_plain)
-    kv_loc: dict[str, int]  # kind of each local, keyed "function:name"
-    kv_glob: dict[str, int] # kind of each global by name
-    # --- end ONO-0495 ---
-
-    def __init__(self) -> None:
-        self.fidx = {}
-        self.cidx = {}
-        self.fnid = {}
-        self.gidx = {}
-        self.lmap = {}
-        self.lbl = {}
-        self.fx_pc = []
-        self.fx_key = []
-        self.cls_ftext = []
-        self.cls_names = []
-        self.cls_base = []
-        self.cls_mtext = []
-        self.vkey = {}
-        self.ks = []
-        self.kv_loc = {}
-        self.kv_glob = {}
-
 # ---------------------------------------------------------------- text helpers
-
-def mi_word_end(s: str, start: int) -> int:
-    i: int = start
-    n: int = len(s)
-    while i < n and ord(s[i]) != 32:
-        i += 1
-    return i
-
-def mi_op(s: str) -> str:
-    return s[:mi_word_end(s, 0)]
-
-def mi_arg(s: str) -> str:
-    e: int = mi_word_end(s, 0)
-    if e >= len(s):
-        return ""
-    return s[e + 1:]
-
-def mi_words(s: str, sep: int) -> list[str]:
-    out: list[str] = []
-    n: int = len(s)
-    start: int = 0
-    i: int = 0
-    while i <= n:
-        if i == n or ord(s[i]) == sep:
-            if i > start:
-                out.append(s[start:i])
-            start = i + 1
-        i += 1
-    return out
 
 def mi_int(s: str) -> int:
     # decimal, optional leading '-'; accumulated downwards so that the smallest int parses
@@ -308,10 +242,6 @@ def mi_registry() -> dict[str, int]:
 
 # ---------------------------------------------------------------- decoder
 
-def mi_put(d: dict[str, int], key: str, value: int) -> None:
-    """Write an entry into an interpreter name or index table."""
-    d[key] = value
-
 def mi_emit(m: Machine, op: int, a: int, b: int) -> None:
     m.c_op.append(op)
     m.c_a.append(a)
@@ -413,143 +343,6 @@ def mi_global(d: Decoder, name: str) -> int:
     mi_put(d.gidx, name, slot)
     return slot
 
-def mi_note_field(d: Decoder, name: str) -> None:
-    if name not in d.fnid:
-        mi_put(d.fnid, name, len(d.fnid))
-
-# --- ONO-0420: classes ---
-# `class_def C C.f1,C.f2 m1,m2 [Base]`: an object holds the fields of its base
-# first (the base's class_def comes first), then its own. A method is found by
-# walking up the base classes. `call C.m N` of an instance method becomes
-# call_method (the receiver must not be None); `call_virtual C.m N` looks the
-# function up in m.vtab by the run-time class id; `instance_of C` walks the bases.
-
-def mi_piece(s: str, k: int) -> str:
-    # the k-th piece of s between single spaces (a piece may be empty)
-    n: int = len(s)
-    i: int = 0
-    start: int = 0
-    idx: int = 0
-    while i <= n:
-        if i == n or ord(s[i]) == 32:
-            if idx == k:
-                return s[start:i]
-            idx += 1
-            start = i + 1
-        i += 1
-    return ""
-
-def mi_class_extra(m: Machine, d: Decoder, rest: str, own: str) -> None:
-    base: str = mi_piece(rest, 3)
-    full: str = own
-    parent: int = 0 - 1
-    # --- ONO-0487: `B,C,A` = the MRO after the class (more than one base) ---
-    order: list[str] = mi_words(base, 44)
-    if len(order) > 1:
-        m.cls_mi.append(len(m.mi_flat))
-        seen: dict[str, int] = {}
-        acc: list[str] = []
-        q: int = 0
-        while q < len(order):
-            if order[q] in d.cidx:
-                oc: int = d.cidx[order[q]]
-                m.mi_flat.append(oc)
-                if q == 0:
-                    parent = oc
-                inh: list[str] = mi_words(d.cls_ftext[oc], 44)
-                r: int = 0
-                while r < len(inh):
-                    if inh[r] != "" and inh[r] not in seen:
-                        mi_put(seen, inh[r], 1)
-                        acc.append(inh[r])
-                    r += 1
-            q += 1
-        m.cls_mi_n.append(len(m.mi_flat) - m.cls_mi[len(m.cls_mi) - 1])
-        mine: list[str] = mi_words(own, 44)
-        r2: int = 0
-        while r2 < len(mine):
-            if mine[r2] != "" and mine[r2] not in seen:
-                mi_put(seen, mine[r2], 1)
-                acc.append(mine[r2])
-            r2 += 1
-        full = ""
-        r3: int = 0
-        while r3 < len(acc):
-            if r3 > 0:
-                full = full + ","
-            full = full + acc[r3]
-            r3 += 1
-        d.cls_ftext.append(full)
-        d.cls_base.append(order[0])
-        d.cls_mtext.append(mi_piece(rest, 2))
-        m.cls_parent.append(parent)
-        return
-    m.cls_mi.append(0 - 1)
-    m.cls_mi_n.append(0)
-    # --- end ONO-0487 ---
-    if base != "" and base in d.cidx:
-        parent = d.cidx[base]
-        inherited: str = d.cls_ftext[parent]
-        if inherited != "" and own != "":
-            full = inherited + "," + own
-        elif inherited != "":
-            full = inherited
-    d.cls_ftext.append(full)
-    d.cls_base.append(base)
-    d.cls_mtext.append(mi_piece(rest, 2))
-    m.cls_parent.append(parent)
-
-def mi_find_method(m: Machine, d: Decoder, c: int, name: str) -> int:
-    k: int = c
-    while k >= 0:
-        key: str = d.cls_names[k] + "." + name
-        if key in d.fidx:
-            return d.fidx[key]
-        if m.cls_mi[k] >= 0:
-            # ONO-0487: the rest of the MRO
-            j: int = 0
-            while j < m.cls_mi_n[k]:
-                key2: str = d.cls_names[m.mi_flat[m.cls_mi[k] + j]] + "." + name
-                if key2 in d.fidx:
-                    return d.fidx[key2]
-                j += 1
-            return 0 - 1
-        k = m.cls_parent[k]
-    return 0 - 1
-
-def mi_is_sub(m: Machine, c: int, target: int) -> bool:
-    """Check the class ancestry recorded by the loader."""
-    k: int = c
-    while k >= 0:
-        if k == target:
-            return True
-        if m.cls_mi[k] >= 0:
-            # ONO-0487: the rest of the MRO
-            j: int = 0
-            while j < m.cls_mi_n[k]:
-                if m.mi_flat[m.cls_mi[k] + j] == target:
-                    return True
-                j += 1
-            return False
-        k = m.cls_parent[k]
-    return False
-
-def mi_mark_methods(m: Machine, d: Decoder) -> None:
-    k: int = 0
-    while k < len(m.f_entry):
-        m.f_inst.append(0)
-        k += 1
-    c: int = 0
-    while c < len(d.cls_names):
-        ms: list[str] = mi_words(d.cls_mtext[c], 44)
-        j: int = 0
-        while j < len(ms):
-            key: str = d.cls_names[c] + "." + ms[j]
-            if key in d.fidx:
-                m.f_inst[d.fidx[key]] = 1
-            j += 1
-        c += 1
-
 def mi_decode_class_op(m: Machine, d: Decoder, op: str, arg: str, reg: dict[str, int]) -> bool:
     if op == "instance_of":
         if arg not in d.cidx:
@@ -566,96 +359,11 @@ def mi_decode_class_op(m: Machine, d: Decoder, op: str, arg: str, reg: dict[str,
         dot += 1
     cname: str = key[:dot]
     meth: str = key[dot + 1:]
-    if cname not in d.cidx:
+    slot: int = mi_virtual_slot(m, d, key, cname, meth)
+    if slot < 0:
         return False
-    if key not in d.vkey:
-        mi_put(d.vkey, key, len(m.vtab))
-        target: int = d.cidx[cname]
-        c: int = 0
-        while c < len(d.cls_names):
-            fi: int = 0 - 1
-            if mi_is_sub(m, c, target):
-                fi = mi_find_method(m, d, c, meth)
-            m.vtab.append(fi)
-            c += 1
-    mi_emit(m, reg[op], d.vkey[key], argc)
+    mi_emit(m, reg[op], slot, argc)
     return True
-
-def mi_hex_value(text: str) -> int:
-    """ONO-0495: upper-case hexadecimal digits (mirrors win_cg_hex_value,
-    native/win_codegen.tg; duplicated rather than shared, same reasoning as every other
-    small textual helper in this file)."""
-    v: int = 0
-    i: int = 0
-    while i < len(text):
-        c: int = ord(text[i])
-        if c >= 65:
-            v = v * 16 + c - 55
-        else:
-            v = v * 16 + c - 48
-        i += 1
-    return v
-
-def mi_scan(m: Machine, d: Decoder, instrs: list[str]) -> None:
-    # pass 1: functions, classes, field names
-    refmask_raw: dict[str, int] = {}  # ONO-0495: class_refs, applied once nc is known
-    i: int = 0
-    n: int = len(instrs)
-    while i < n:
-        s: str = instrs[i]
-        op: str = mi_op(s)
-        if op == "func_begin":
-            words: list[str] = mi_words(mi_arg(s), 32)
-            mi_put(d.fidx, words[0], len(m.f_entry))
-            m.f_entry.append(0 - 1)
-            m.f_nloc.append(0)
-        elif op == "class_def":
-            rest: str = mi_arg(s)
-            cname: str = mi_piece(rest, 0)
-            ftext: str = mi_piece(rest, 1)
-            mi_put(d.cidx, cname, len(d.cls_names))
-            d.cls_names.append(cname)
-            mi_class_extra(m, d, rest, ftext)
-            fields: list[str] = mi_words(ftext, 44)
-            k: int = 0
-            while k < len(fields):
-                mi_note_field(d, fields[k])
-                k += 1
-        elif op == "class_refs":  # ONO-0495 (step M3 of MEMORY.md; MEMORY.md 5.1)
-            cr_pieces: list[str] = mi_words(mi_arg(s), 32)
-            if len(cr_pieces) == 2:
-                mi_put(refmask_raw, cr_pieces[0], mi_hex_value(cr_pieces[1]))
-        elif op == "get_attr" or op == "set_attr" or op == "swap_attr":
-            mi_note_field(d, mi_arg(s))
-        i += 1
-    # field slot table: class id * number of names + name id -> slot in the object
-    m.nfn = len(d.fnid)
-    nc: int = len(d.cls_names)
-    never: int = 1000000000
-    t: int = 0
-    while t < nc * m.nfn:
-        m.fslot.append(never)
-        t += 1
-    c: int = 0
-    while c < nc:
-        cf: list[str] = mi_words(d.cls_ftext[c], 44)
-        k2: int = 0
-        fieldnames: list[int] = []  # ONO-0495: field-name id per slot, slot order
-        while k2 < len(cf):
-            m.fslot[c * m.nfn + d.fnid[cf[k2]]] = k2 + 1
-            fieldnames.append(d.fnid[cf[k2]])
-            k2 += 1
-        m.cls_nf.append(len(cf))
-        m.cls_init.append(mi_find_method(m, d, c, "__init__"))
-        # --- ONO-0495 ---
-        m.cls_fieldname.append(fieldnames)
-        rm: int = 0
-        if d.cls_names[c] in refmask_raw:
-            rm = refmask_raw[d.cls_names[c]]
-        m.cls_refmask.append(rm)
-        # --- end ONO-0495 ---
-        c += 1
-    mi_mark_methods(m, d)
 
 def mi_kind_call_push(d: Decoder, fname: str) -> int:
     """ONO-0495: the kind a `call` instruction leaves on top, for the handful of
