@@ -106,7 +106,7 @@ wrapper.
 | `type_model.tg` | `TypeInfo`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
-| `parser_statements.tg` | `ParserImportStatements`, `statement_global`, `statement_nonlocal` | `parser_core.tg` | parser import and scope declaration probes, loader token lifetime probe | moved |
+| `parser_statements.tg` | `ParserImportStatements`, `statement_global`, `statement_nonlocal`, `statement_for`, `statement_while` | `parser_core.tg` | parser import and scope declaration probes, loader token lifetime probe | moved |
 | `parser_patterns.tg` | `pattern_case`, `pattern_at_match`, `pattern_case_clause` | `parser_core.tg` | parser contract, sequence and match pattern fixtures, strict Windows and Linux self-host | moved |
 | `parser_expressions.tg` | `expression_comprehension`, `expression_at_compare`, `expression_compare`, `expression_at_infix`, `expression_infix` | `parser_core.tg` | comprehension and comparison contract probes, strict Windows and Linux self-host | moved |
 | `type_checker_core.tg` | `TypeChecker` | pipeline facade, MIR lowerer | strict Windows self-build, kwargs and class protocol fixtures | moved |
@@ -174,7 +174,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/mir_decoder.tg`, `interp/mir_loader.tg` | decoder symbol and class scratch ownership | owned decoder records released on returning decode paths; Windows metadata, invalid MIR and repeated decoder-only checks | moved |
 | `interp/mir_interp.tg` | arena slot initialization, reuse and iterative reference release | `interp/value_arenas.tg` (`mi_arenas_init`, `mi_*_new`, `mi_arena_*`); Windows memory and Linux mixed-arena checks | moved |
 | `interp/ffi_callbacks.tg` | returning-session release of string, list and object arena owners after DLL detach | `interp/arena_lifetime.tg`; Windows and WSL 1/10/100-session, returning-error and callback probes | verified |
-| `interp/machine_state.tg`, `interp/ffi_callbacks.tg` | returning-session release of `MachineClassFieldNames` and `MachineCallbackArgumentWidths` | `interp/arena_lifetime.tg`; Windows and WSL 1/10/50/100-session loads, returning errors, nested callbacks and DLL detach | verified |
+| `interp/machine_state.tg`, `interp/ffi_callbacks.tg` | returning-session release of `MachineClassFields` and `MachineCallbackArgumentWidths` | `interp/arena_lifetime.tg`; Windows and WSL 1/10/50/100-session loads, returning errors, nested callbacks and DLL detach | verified |
 | `interp/machine_state.tg`, `interp/ffi_library_cache.tg` | returning-session release of `MachineNativeCallNames` | `interp/arena_lifetime.tg`; Windows and WSL self-host, DLL detach and nested callback parity | verified |
 | `interp/ffi_callbacks.tg`, `interp/string_interner.tg` | retire per-session string and character-cache storage after DLL detach | `interp/string_interner.tg`; returning success and decoder-failure fixture, Windows and WSL repeated-session memory comparisons | moved |
 | `interp/ffi_callbacks.tg`, `interp/value_arenas.tg` | retire the guest list arena after DLL detach | `interp/value_arenas.tg`; Windows and WSL 1/10/100-session tests on success and caught exceptions | moved |
@@ -183,6 +183,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/value_arenas.tg` | string slots, interning, recycling and indexed-character caching | `interp/string_interner.tg` (`mi_str_new`, `mi_str_recycle`, `mi_str_index`); strict arena probe, Windows parity and WSL smoke | moved |
 | `interp/mir_interp.tg` | C word call dispatch and result widths | `interp/ffi_dispatch.tg` (`interp_ffi_dispatch`, `interp_ffi_truncate`, `interp_ffi_ret_code`); Windows nested FFI fixture | moved |
 | `interp/machine_state.tg`, `interp/opcode_handlers.tg` | native C-string address and stack-slot tables | `MachineNativeCallRows`; native calls and exception unwind; 1/10/50/100 sessions, raw buffer accounting and callbacks | verified |
+| `interp/ffi_callbacks.tg`, `interp/ffi_library_cache.tg`, `interp/arena_lifetime.tg` | `interp_session_reset`, `interp_ffi_release_all`, `mi_arena_reset` | active callback session; DLL detach, pending raw buffer release and disposal of arena owners | verified |
 | `interp/ffi_buffers.tg` | transient `c_str_args` allocation, tracking and release; symbols `ffi_buffers_alloc_text`, `ffi_buffers_release`; tests `mir_interp.tg`, Windows FFI focused fixtures, `check_mem.ps1` | `ffi_buffers.tg` | verified |
 | `interp/ffi_buffers.tg`, `interp/mir_interp.tg` | per-call ownership of transient FFI argument buffers; Windows callback re-entry and trap fixtures | `interp/ffi_buffers.tg` | moved |
 | `interp/mir_interp.tg` | active callback roots, thunk dispatch and DLL detach ordering; nested sessions and Windows/Linux callback fixtures | `interp/ffi_callbacks.tg` (`interp_run_callback_session`, `interp_cb_dispatch`), `interp/compile_session.tg` | moved |
@@ -196,6 +197,7 @@ facade until its target files, importer list and focused tests are verified.
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
 - Split native runtime/codegen only; keep Windows, Linux and Android backends separate and share ABI/model code.
+- `native/armv7_ffi.tg`: owns C export validation, address recording and AAPCS32 argument normalization. ARMv7 shared-object and loader parity passed.
 - `native/arm64_ssa.tg`: `arm64_c_export_needs_adapter` and `arm64_emit_c_export_adapter` share the AAPCS64 emitter with outbound calls. Default and release .so parity and API 21/33 Bionic loader checks passed.
 - `native/linux_codegen.tg` → `native/linux_ffi_callback.tg`: `linux_ffi_emit_thunk`; SysV x64 callback argument mapping; Linux qsort, eight-argument ABI tests and Linux self-host passed.
 - `native/linux_codegen.tg` → `native/linux_ffi_calls.tg`: discover native FFI call metadata for the Linux x64 backend.
