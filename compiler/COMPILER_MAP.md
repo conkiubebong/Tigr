@@ -67,7 +67,7 @@ wrapper.
 | `pipeline/mir_lowering.tg` | range step emission and loop control transfers | `pipeline/mir_lower_stmt.tg` | MIR lowerer, codegen, interpreter | moved |
 | `pipeline/mir_lowering.tg` | static drop and exit-walk emission | `pipeline/mir_drop.tg` | MIR lowerer | moved |
 | `pipeline/pipeline.tg` | MIR reachability and class pruning | `pipeline/mir_reachability.tg` (`prune_unreachable`) | native, wasm | moved |
-| `pipeline/pipeline.tg` | FFI declarations and argument unpacking | `pipeline/ffi_lowering.tg` | MIR, native | moved; expression lowering pending |
+| `pipeline/pipeline.tg`, `pipeline/mir_lowering.tg` | FFI declarations, argument conversion, call emission and packed-list cleanup | `pipeline/ffi_lowering.tg` | MIR, native | emission moved, expression evaluation stays in the lowerer |
 | `pipeline/pipeline.tg` | Cranelift IR JSON emission | `pipeline/codegen_ir.tg` | pipeline source evaluation | moved |
 | `pipeline/pipeline.tg` | compilation session and orchestration | `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | moved |
 | `pipeline/pipeline.tg` | canonical implementation | `pipeline/pipeline.tg` | all compiler importers | verified |
@@ -102,6 +102,7 @@ wrapper.
 | `mir_model.tg` | `Mir`, `mir_text_line` | lowering, pipeline, compiler driver | byte literal and FFI module fixtures, Windows strict self-build | moved |
 | `mir_lower_expr.tg` | `mir_float_*`, `mir_fx_*`, `mir_wide_*` | `mir_lowering.tg` | strict Windows and Linux self-build, Windows numeric MIR/EXE parity, WSL float smoke | moved |
 | `mir_lower_stmt.tg` | `CollLoop`, `coll_range_call`, `mir_emit_range_loop`, `mir_emit_loop_close`, `mir_emit_loop_jump`, `mir_release_loop_iterators` | `mir_lowering.tg` | Windows and Linux strict self-build, native parity for range and collection loops, Windows trap parity | moved |
+| `ffi_lowering.tg` | `ffi_lower_def`, `ffi_emit_callback_address`, `ffi_emit_direct_argument`, `ffi_emit_pack`, `ffi_emit_call`, `ffi_lower_unpack`, `ffi_emit_mem_float` | `mir_lowering.tg` | Windows and Linux strict self-build, FFI call and packed-buffer parity | moved |
 | `mir_drop.tg` | `mir_emit_destroy_names`, `mir_emit_exit_walk_function` | `mir_lowering.tg` | Windows strict self-build, ownership flags and memory-debug fixture | moved |
 | `compilation.tg`, `pipeline_driver.tg` | `Compilation`, `compile_front`, `compile_lower`, `compile_program` | pipeline facade, CLI, ownership | strict Windows/Linux self-build and 104 Windows negative front-end cases | moved |
 | `codegen_ir.tg` | `Codegen.emit` | pipeline source evaluation | Cranelift IR JSON smoke | moved |
@@ -137,7 +138,7 @@ facade until its target files, importer list and focused tests are verified.
 | --- | --- | --- | --- |
 | `pipeline/ownership.tg` | value states and state joins | `pipeline/ownership_model.tg`, `pipeline/ownership_state_dataflow.tg` | moved |
 | `pipeline/ownership.tg` | expression/use traversal and transfer orchestration | `pipeline/ownership_state_dataflow.tg`, `pipeline/ownership.tg` | transfer primitives moved, traversal pending |
-| `pipeline/ownership.tg` | path, branch and loop analysis | `pipeline/ownership_paths.tg` | pending |
+| `pipeline/ownership.tg` | path, branch and loop analysis | `pipeline/ownership_paths.tg` | fallthrough and handler-entry joins moved, drop scheduling stays in the checker |
 | `pipeline/ownership.tg` | drop/count generation | `pipeline/ownership_drops.tg` | unique drop emission moved, count planning pending |
 | `pipeline/ownership.tg` | FFI and manual ownership rules | `pipeline/ownership_ffi.tg` | packed FFI rules moved, manual rules pending |
 | `pipeline/ownership.tg` | diagnostics and public entry point | `pipeline/ownership_diagnostics.tg`, `pipeline/ownership.tg` | facade |
@@ -151,7 +152,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/mir_interp.tg` | MIR declaration indexing, class layouts and virtual tables | `interp/mir_loader.tg`; Windows metadata and decoder probes and WSL dispatch and isinstance comparisons | moved |
 | `interp/mir_interp.tg` | MIR operand resolution and label fixups | `interp/mir_decoder.tg`; Windows and Linux decoder checks | moved |
 | `interp/mir_interp.tg` | arena slot initialization, reuse and iterative reference release | `interp/value_arenas.tg` (`mi_arenas_init`, `mi_*_new`, `mi_arena_*`); Windows memory and Linux mixed-arena checks | moved |
-| `interp/mir_interp.tg` | session reset and retained-cache limits | `interp/arena_lifetime.tg` | pending |
+| `interp/ffi_callbacks.tg` | returning-session arena release after DLL detach | `interp/arena_lifetime.tg`; Windows and WSL 100-session and returning-error probes | string, list and object backing storage moved |
 | `interp/ffi_callbacks.tg`, `interp/string_interner.tg` | retire per-session string and character-cache storage after DLL detach | `interp/string_interner.tg`; returning success and decoder-failure fixture, Windows and WSL repeated-session memory comparisons | moved |
 | `interp/ffi_callbacks.tg`, `interp/value_arenas.tg` | retire the guest list arena after DLL detach | `interp/value_arenas.tg`; Windows and WSL 1/10/100-session tests on success and caught exceptions | moved |
 | `interp/ffi_callbacks.tg` | retire the object rows, reference counts and free slots after DLL detach | Windows and WSL 1/10/100-session object workload and nested-arena lifetime checks | moved |
@@ -174,6 +175,7 @@ facade until its target files, importer list and focused tests are verified.
 - `native/linux_codegen.tg` → `native/linux_ffi_calls.tg`: discover native FFI call metadata for the Linux x64 backend.
 - `native/linux_codegen.tg` → `native/linux_codegen_rodata.tg`: encode read-only strings and byte constants. Linux ELF parity and the three locked Android shared-library outputs matched.
 - `native/x64_sysv_abi.tg`: share the SysV x64 integer argument register order between Linux outgoing calls, callback thunks and ELF exports. Native Linux arity fixtures, an eight-argument ELF export and Android shared-library parity passed.
+- `native/linux_ffi_call.tg` → `native/linux_ffi_call_frame.tg`: prepare and restore x64 foreign call frames. Linux ELF byte parity covers up to eight arguments, stack alignment, and preservation of older operands.
 - `native/win_runtime.tg` → `native/win_runtime_model.tg`: `TargetEnv`, `WinFloat`, `WinRtFix` and object layout; Windows strict self-build and Linux callback fixture passed.
 - `native/win_runtime.tg` → `native/win_runtime_abi.tg`, `win_runtime_files.tg` and `win_runtime_process.tg`: framed ABI helpers, file operations, argv and process exit; Windows argv and file fixture parity passed.
 - `native/win_runtime.tg` → `native/win_runtime_memory.tg`: `win_rt_emit_alloc`, `win_rt_emit_heap`, `win_rt_grow`, `win_rt_collection_new`; Windows strict self-build and native memory ownership fixtures passed.
