@@ -204,6 +204,39 @@ fixture_manifest() {
     "$package" "$version" "$package" "$version" "$package" "$version" "$checksum" >fixture-update.json
 }
 
+mkdir "$scratch/tag-fallback"
+(
+  cd "$scratch/tag-fallback"
+  cp "$scratch/valid.zip" fixture.zip
+  fixture_manifest v0.0.1 "$valid"
+  check_run 1 'cannot read update.json for v0.0.2' "$fixture" "$package-0.0.2"
+  check_stages ''
+  test ! -e tigr.modules.lock
+
+  fixture_manifest v0.0.2 "$malformed"
+  mv fixture-update.json fixture-registry.json
+  fixture_manifest v0.0.1 "$valid"
+  check_run 1 'release ZIP SHA-256 mismatch' "$fixture" "$package-0.0.2"
+  check_stages ''
+  test ! -e tigr.modules.lock
+
+  fixture_manifest v0.0.2 "$valid"
+  mv fixture-update.json fixture-registry.json
+  printf '{"name":"wrong_module","versions":{}}\n' >fixture-update.json
+  touch fixture-disallow-registry
+  check_run 1 'check the version and repository access' "$fixture" "$package-0.0.2"
+  check_stages ''
+  test ! -e tigr.modules.lock
+  rm fixture-disallow-registry
+
+  fixture_manifest v0.0.1 "$valid"
+  check_run 0 "Installed $package v0.0.2" "$fixture" "$package-0.0.2"
+  grep -Fxq 'version = "v0.0.2"' tigr.modules.lock
+  grep -Fxq "sha256 = \"$valid\"" tigr.modules.lock
+  check_stages "$package"
+  echo 'PASS tagged registry fallback, digest and module identity'
+)
+
 for round in 01 02 03; do
   mkdir "$scratch/round-$round"
   (
