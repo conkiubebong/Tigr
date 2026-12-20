@@ -60,7 +60,7 @@ wrapper.
 | `pipeline/pipeline.tg` | ownership decisions consumed during lowering | `pipeline/ownership_bridge.tg` (`DropInfo`) | ownership checker, MIR | moved |
 | `pipeline/pipeline.tg` | FFI declaration records | `pipeline/ffi_types.tg` | type model, checker, MIR | moved |
 | `pipeline/pipeline.tg` | C ABI mapping and packing widths | `pipeline/ffi_abi.tg` | checker, MIR, ownership FFI | moved |
-| `pipeline/pipeline.tg` | FFI syntax and memory-width checks | `pipeline/ffi_checker.tg` | type checker | moved; stateful checks pending |
+| `pipeline/pipeline.tg`, `pipeline/type_checker_core.tg` | C declaration syntax, ABI checks and redeclaration matching | `pipeline/ffi_checker.tg` | type checker owns diagnostics, registration and runtime requirements; Windows/Linux FFI and rejection fixtures | verified |
 | `pipeline/module_loader.tg`, `pipeline/pipeline.tg` | standard-module imports and runtime calls | `pipeline/stdmod_registry.tg` | loader, checker, MIR | moved |
 | `pipeline/pipeline.tg` | lowered MIR data and text encoding | `pipeline/mir_model.tg` | compiler CLI, codegen | moved |
 | `pipeline/pipeline.tg` | stateful typed MIR lowering | `pipeline/mir_lowering.tg` (`MirLowerer`) | codegen, interpreter | moved |
@@ -204,6 +204,7 @@ facade until its target files, importer list and focused tests are verified.
 
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
+- `native/win_codegen.tg` → `native/win_codegen_scan.tg`. `win_scan` indexes flat MIR and returns the program and diagnostics. Windows, Linux and Android native consumers retain their existing entry points. Self-host and FFI, class, MRO and Android shared-library bytes matched.
 - `native/x64_regalloc_frame.tg` → `native/x64_regalloc_spill_slots.tg`. `xra_spill_slots` assigns stack displacements and reuses spill slots. Windows SSA passed 0/3/5/13-slot cases with identical PE bytes and allocation dumps.
 - `native/ssa_inline.tg` preserves the original `rt.release` when it packs an exact fresh file-byte result. `check_ssa_packed_release.tg` verifies layout, output and shared lifetimes on Windows and Linux.
 - Split native runtime/codegen only; keep Windows, Linux and Android backends separate and share ABI/model code.
