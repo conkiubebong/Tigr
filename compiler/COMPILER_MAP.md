@@ -70,6 +70,7 @@ wrapper.
 | `pipeline/pipeline_driver.tg` | AST inspection output and backend source diagnostic attribution | `pipeline/ast_dump.tg`, `pipeline/source_diagnostics.tg` | pipeline facade and native build driver | moved |
 | `pipeline/pipeline_driver.tg` | scalar-list field lifetime and scoped loop storage reuse | `pipeline/mir_list_storage.tg` | compiler driver and pipeline facade | moved |
 | `pipeline/pipeline_driver.tg` | source-text compilation and JSON result formatting | `pipeline/pipeline_source_ir.tg` | canonical pipeline entry and compatibility facade | moved |
+| `pipeline/pipeline_driver.tg` | file loading, runtime support discovery and front-end diagnostics | `pipeline/pipeline_frontend.tg` | `pipeline_driver.tg`, ownership checking via `compile_front` | verified |
 | `pipeline/mir_lowering.tg` | static drop and exit-walk emission | `pipeline/mir_drop.tg` | MIR lowerer | moved |
 | `pipeline/pipeline.tg` | MIR reachability and class pruning | `pipeline/mir_reachability.tg` (`prune_unreachable`) | native, wasm | moved |
 | `pipeline/pipeline.tg`, `pipeline/mir_lowering.tg` | FFI declarations, argument conversion, call emission and packed-list cleanup | `pipeline/ffi_lowering.tg` | MIR, native | emission moved, expression evaluation stays in the lowerer |
@@ -99,6 +100,7 @@ wrapper.
 | `ast_dump.tg`, `source_diagnostics.tg` | `dump_ast`, `dump_stmts`, `compile_locate`, `locate_in` | pipeline facade and native build driver | exact AST/diagnostic output parity, native/WASM retirement fixture and Windows/Linux strict self-build | moved |
 | `mir_list_storage.tg` | `mir_close_scalar_list_fields`, `mir_closed_list_use`, `mir_empty_list_store`, `mir_reuse_loop_body`, `mir_reuse_scalar_loops` | `pipeline_driver.tg` and facade exports | strict Windows and Linux self-build, loop lifetime and field storage parity | moved |
 | `pipeline_source_ir.tg` | `CompileResult`, `Pipeline`, `escape_str`, `format_result` | `pipeline_driver.tg`, `pipeline.tg` and `pipeline_v2.tg` | exact JSON parity, compatibility import and strict Windows/Linux self-build | moved |
+| `pipeline_frontend.tg` | `compile_front`, `compile_front_failure`, `front_too_large`, `check_program` | `pipeline_driver.tg` and pipeline facade | `compilation_session_probe.tg` through both facades, strict Windows/Linux stage2/stage3, native parity and front-end rejects | verified |
 | `type_model.tg` | `TypeInfo`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
