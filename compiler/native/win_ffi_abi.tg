@@ -1,0 +1,164 @@
+"""Emit Win64 calls and callbacks, including C integer width normalization."""
+
+from win_x64 import X64Asm
+from win_x64 import X64_RAX, X64_RCX, X64_RDX, X64_RBX, X64_RSP, X64_RBP, X64_RSI, X64_RDI
+from win_x64 import X64_R8, X64_R9, X64_R12, X64_R13, X64_R14, X64_R15
+from win_x64 import X64_I_ADD, X64_I_SUB, X64_TEST, X64_CC_NE
+from win_runtime_abi import win_rt_fail_with
+from win_runtime_model import TargetEnv
+
+
+def win_ffi_arg_reg(j: int) -> int:
+    if j == 0:
+        return X64_RCX
+    if j == 1:
+        return X64_RDX
+    if j == 2:
+        return X64_R8
+    return X64_R9
+
+def win_ffi_call_reg(a: X64Asm, r: int) -> None:
+    """call r."""
+    if r >= 8:
+        a.b(0x41)
+    a.b(0xFF)
+    a.b(0xD0 + (r % 8))
+
+def win_ffi_lea_label(a: X64Asm, dst: int, label: int) -> None:
+    """lea dst, [rip + label]: the run-time address of a place in the code."""
+    a.rex(1, dst, 0, 0)
+    a.b(0x8D)
+    a.b((dst % 8) * 8 + 5)
+    a.rel32_to(label)
+
+def win_ffi_extend(a: X64Asm, r: int, width: str) -> None:
+    """Bring the low bits of `r` that C defines for a value of `width` to the
+    64-bit form generated code uses: zero-extended for `u8` `u16` `u32`,
+    sign-extended for `i8` `i16` `i32`, 0 or 1 for `bool` (C's one-byte bool).
+    `i64` `u64` use the whole register."""
+    if width == "u32":
+        a.rex(0, r, 0, r)
+        a.b(0x89)
+        a.modrm_rr(r, r)
+    elif width == "i32":
+        a.rex(1, r, 0, r)
+        a.b(0x63)
+        a.modrm_rr(r, r)
+    elif width == "u16" or width == "i16" or width == "u8" or width == "i8":
+        w: int = 0
+        if width == "i16" or width == "i8":
+            w = 1
+        op: int = 0xB6
+        if width == "u16":
+            op = 0xB7
+        elif width == "i16":
+            op = 0xBF
+        elif width == "i8":
+            op = 0xBE
+        a.rex(w, r, 0, r)
+        a.b(0x0F)
+        a.b(op)
+        a.modrm_rr(r, r)
+    elif width == "bool":
+        a.rex(0, r, 0, r)
+        a.b(0x84)
+        a.modrm_rr(r, r)
+        a.setcc(X64_CC_NE, r)
+
+def win_ffi_emit_call(a: X64Asm, e: TargetEnv, iat_rva: int, null_msg_rva: int, argc: int, ret: str, indirect: bool, depth: int) -> None:
+    """`call_c` / `call_c_indirect`. The top `argc` operands are the machine
+    words of the arguments, first argument deepest; for an indirect call the
+    code address lies below them. `depth` is the operand-stack depth before
+    the instruction. The operands are replaced by one result word."""
+    total: int = argc
+    if indirect:
+        total = argc + 1
+    rest: int = depth - total
+    slots: int = 4
+    if argc > 4:
+        slots = argc
+    area: int = slots * 8
+    if (rest + total + slots) % 2 == 1:
+        area += 8
+    a.alu_ri(X64_I_SUB, X64_RSP, area)
+    j: int = 0
+    while j < argc:
+        off: int = area + 8 * (argc - 1 - j)
+        if j < 4:
+            a.load(win_ffi_arg_reg(j), X64_RSP, off)
+        else:
+            a.load(X64_RAX, X64_RSP, off)
+            a.store(X64_RSP, 8 * j, X64_RAX)
+        j += 1
+    if indirect:
+        callable: int = a.new_label()
+        a.load(X64_RAX, X64_RSP, area + 8 * argc)
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        a.jcc(X64_CC_NE, callable)
+        win_rt_fail_with(a, e, null_msg_rva)
+        a.bind(callable)
+        win_ffi_call_reg(a, X64_RAX)
+    else:
+        a.call_rip(iat_rva)
+    if ret == "void":
+        a.mov_ri(X64_RAX, 0)
+    else:
+        win_ffi_extend(a, X64_RAX, ret)
+    a.alu_ri(X64_I_ADD, X64_RSP, area + 8 * total)
+    a.push(X64_RAX)
+
+def win_ffi_emit_thunk(a: X64Asm, label: int, target: int, widths: list[str]) -> None:
+    """The C entry point of a callback: a Win64 function that calls the Tigr
+    function at `target` with the same arguments.
+
+        push rbp ; mov rbp, rsp ; push rbx, rsi, rdi, r12, r13, r14, r15
+        sub rsp, <outgoing area>          rsp is 16-byte aligned again
+        <arguments: registers stay, stack words are copied, narrow ones extended>
+        call target
+        lea rsp, [rbp - 56] ; pop r15 .. rbx ; pop rbp ; ret
+
+    Generated code and the runtime keep rbx, rsi, rdi and r12-r14 intact
+    already; saving all seven callee-saved general registers here keeps the
+    promise to the C caller independent of what the code generator uses.
+    The runtime state generated code relies on (heap and stdout handles) is
+    in the image's data, set up before the program's first statement, so
+    there is nothing to load. The result is returned as it is: the 64-bit
+    form of a narrow value has the bits C reads."""
+    count: int = len(widths)
+    slots: int = 4
+    if count > 4:
+        slots = count
+    area: int = slots * 8
+    if slots % 2 == 0:
+        area += 8
+    a.bind(label)
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    a.push(X64_RBX)
+    a.push(X64_RSI)
+    a.push(X64_RDI)
+    a.push(X64_R12)
+    a.push(X64_R13)
+    a.push(X64_R14)
+    a.push(X64_R15)
+    a.alu_ri(X64_I_SUB, X64_RSP, area)
+    j: int = 0
+    while j < count:
+        if j < 4:
+            win_ffi_extend(a, win_ffi_arg_reg(j), widths[j])
+        else:
+            a.load(X64_RAX, X64_RBP, 16 + 8 * j)
+            win_ffi_extend(a, X64_RAX, widths[j])
+            a.store(X64_RSP, 8 * j, X64_RAX)
+        j += 1
+    a.call(target)
+    a.lea(X64_RSP, X64_RBP, -56)
+    a.pop(X64_R15)
+    a.pop(X64_R14)
+    a.pop(X64_R13)
+    a.pop(X64_R12)
+    a.pop(X64_RDI)
+    a.pop(X64_RSI)
+    a.pop(X64_RBX)
+    a.pop(X64_RBP)
+    a.ret()
