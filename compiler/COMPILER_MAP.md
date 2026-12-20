@@ -162,6 +162,8 @@ wrapper.
 The `Status` column describes the current implementation boundary, not a plan
 to delete a facade. A `pending split` row remains buildable through its current
 facade until its target files, importer list and focused tests are verified.
+The Resource Inspector checkout still uses the historical module name. Keep
+`pipeline_v2.tg` available until that caller uses the canonical facade.
 
 ## Ownership
 
@@ -214,6 +216,7 @@ facade until its target files, importer list and focused tests are verified.
 
 ## Native backend and DaomaiUI build integration
 
+- `packaging/release_stage.tg` stages the current interpreter on macOS and Android through the portable host capability boundary. `check_macos_packaged_interp.sh` exercises each native Mac archive after checksum and provenance validation.
 - Split `native/win_runtime.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win_codegen.tg`, `native/linux_codegen.tg` and register allocation by ABI, emit, calls and spills.
 - `native/win_codegen.tg` → `native/win_codegen_scan.tg`. `win_scan` indexes flat MIR and returns the program and diagnostics. Windows, Linux and Android native consumers retain their existing entry points. Self-host and FFI, class, MRO and Android shared-library bytes matched.
