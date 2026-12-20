@@ -45,6 +45,7 @@ wrapper.
 | `pipeline/pipeline.tg` | AST node kinds and storage | `pipeline/ast_kind.tg`, `pipeline/ast_model.tg` | parser, sema, MIR | verified |
 | `pipeline/pipeline.tg` | recursive-descent parsing | `pipeline/parser_core.tg` | front end, parser contract probe | verified |
 | `pipeline/parser_core.tg` | token position, diagnostics and import statements | `pipeline/parser_cursor.tg`, `pipeline/parser_statements.tg` | parser, module loader | moved |
+| `pipeline/parser_core.tg` | match-case patterns and comprehension clauses | `pipeline/parser_patterns.tg`, `pipeline/parser_expressions.tg` | parser | moved |
 | `pipeline/pipeline.tg` | source maps and module paths | `pipeline/source_map.tg`, `pipeline/module_paths.tg` | loader, diagnostics | moved |
 | `pipeline/pipeline.tg` | source discovery, import resolution and namespace binding | `pipeline/module_loader.tg` | front end | moved |
 | `pipeline/pipeline.tg` | pure module-name transforms | `pipeline/module_names.tg` | loader, diagnostics | moved |
@@ -65,7 +66,7 @@ wrapper.
 | `pipeline/pipeline.tg` | MIR reachability and class pruning | `pipeline/mir_reachability.tg` (`prune_unreachable`) | native, wasm | moved |
 | `pipeline/pipeline.tg` | FFI declarations and argument unpacking | `pipeline/ffi_lowering.tg` | MIR, native | moved; expression lowering pending |
 | `pipeline/pipeline.tg` | Cranelift IR JSON emission | `pipeline/codegen_ir.tg` | pipeline source evaluation | moved |
-| `pipeline/pipeline.tg` | compilation orchestration | `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | pending |
+| `pipeline/pipeline.tg` | compilation session and orchestration | `pipeline/compilation.tg`, `pipeline/pipeline_driver.tg` | CLI, build worker | moved |
 | `pipeline/pipeline.tg` | canonical implementation | `pipeline/pipeline.tg` | all compiler importers | verified |
 | `pipeline/pipeline_v2.tg` | compatibility re-export | `pipeline/pipeline_v2.tg` (shim) | legacy external importers | verified |
 
@@ -90,11 +91,14 @@ wrapper.
 | `ffi_types.tg` | `FfiInfo`, `FFI_*` | `type_model.tg`, `pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `module_loader.tg` | `ModuleLoader`, `ModNames`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
 | `parser_statements.tg` | import statement parsing | `parser_core.tg` | `parser_imports_probe.tg`, loader token lifetime probe | moved |
+| `parser_patterns.tg` | `pattern_case` and pattern production rules | `parser_core.tg` | parser contract, sequence and match pattern fixtures, strict Windows self-build | moved |
+| `parser_expressions.tg` | `expression_comprehension` | `parser_core.tg` | `parser_comprehensions_probe.tg` in native and interpreted modes, strict Windows self-build | moved |
 | `type_checker_core.tg` | `TypeChecker` | pipeline facade, MIR lowerer | strict Windows self-build, kwargs and class protocol fixtures | moved |
 | `ownership_bridge.tg` | `DropInfo` | ownership checker, MIR lowerer | strict Windows self-build, kwargs and module fixtures | moved |
 | `stdmod_registry.tg` | `mod_is_builtin`, `mod_is_reserved`, `mod_from_ok`, `mod_builtin_provides`, `stdmod_pick` | `module_loader.tg`, `pipeline.tg` | `win_test_stdmods_import.tg`, Windows strict self-build | moved |
 | `mir_model.tg` | `Mir`, `mir_text_line` | lowering, pipeline, compiler driver | byte literal and FFI module fixtures, Windows strict self-build | moved |
 | `mir_drop.tg` | `mir_emit_destroy_names`, `mir_emit_exit_walk_function` | `mir_lowering.tg` | Windows strict self-build, ownership flags and memory-debug fixture | moved |
+| `compilation.tg`, `pipeline_driver.tg` | `Compilation`, `compile_front`, `compile_lower`, `compile_program` | pipeline facade, CLI, ownership | strict Windows/Linux self-build and 104 Windows negative front-end cases | moved |
 | `codegen_ir.tg` | `Codegen.emit` | pipeline source evaluation | Cranelift IR JSON smoke | moved |
 | `ffi_checker.tg` | `ffi_convention_is_c`, `ffi_mem_width`, `ffi_plain_name` | `type_checker_core.tg` | Windows FFI fixture parity, strict self-build | moved |
 | `pipeline_v2.tg` | compatibility import/re-export shim | legacy external importers | focused import check | verified |
@@ -146,7 +150,7 @@ facade until its target files, importer list and focused tests are verified.
 | `interp/ffi_buffers.tg`, `interp/mir_interp.tg` | per-call ownership of transient FFI argument buffers; Windows callback re-entry and trap fixtures | `interp/ffi_buffers.tg` | moved |
 | `interp/mir_interp.tg` | active session stack in `interp_run_mir_mem` and `interp_cb_dispatch`; Windows repeated-run probe `check_interp_multi_run.ps1` | `interp/machine_state.tg`, `interp/ffi_callbacks.tg` | pending split |
 | `interp/mir_interp.tg` | DLL lookup and per-session loader references | `interp/ffi_library_cache.tg` (`interp_ffi_load_library`, `interp_ffi_get_proc`, session release); Windows private DLL and Linux empty-cache fixtures | moved |
-| `interp/mir_interp.tg` | opcode dispatch | `interp/opcode_dispatch.tg` | pending |
+| `interp/mir_interp.tg` | opcode dispatch, fast path and callback re-entry loop | `interp/opcode_dispatch.tg`, `interp/opcode_handlers.tg`; Windows parity and WSL Linux smoke | moved |
 | `interp/mir_interp.tg` | exception landing-pad transfers and discarded FFI operand release | `interp/exception_unwind.tg`; Windows exception/memory and Linux smoke passed | moved |
 | `interp/mir_interp.tg` | compatibility entry point | `interp/mir_interp.tg` | facade |
 
@@ -160,6 +164,8 @@ facade until its target files, importer list and focused tests are verified.
 - `native/win_runtime.tg` → `native/win_runtime_abi.tg`, `win_runtime_files.tg` and `win_runtime_process.tg`: framed ABI helpers, file operations, argv and process exit; Windows argv and file fixture parity passed.
 - `native/win_runtime.tg` → `native/win_runtime_memory.tg`: `win_rt_emit_alloc`, `win_rt_emit_heap`, `win_rt_grow`, `win_rt_collection_new`; Windows strict self-build and native memory ownership fixtures passed.
 - `native/win_ffi.tg` → `native/win_ffi_thread.tg`: Windows native thread creation and join emission. The SSA and stack fixtures matched the previous compiler.
+- `native/compile_driver.tg`: retires the build driver's private MIR after the final emitter or diagnostic. The native and WASM retirement probe passed; Windows output matched the baseline byte-for-byte, and the Android shared-library matrix passed structural checks.
+- `native/win_pe.tg`: PE construction retires its private read-only data buffer after use. EXE and DLL parity checks passed.
 - `native/x64_regalloc.tg` → `x64_regalloc_state.tg`, `x64_regalloc_liveness.tg`, `x64_regalloc_assign.tg`: allocator state, intervals, register assignment and spill slots; Windows SSA parity and Linux inline-depth fixture passed.
 - Do not copy DaomaiUI sources into the compiler refactor.
 - The Web capability workflow builds DaoMai from checkout, then runs `daomai install` for the pinned `tigr_daomaiui` release before Web tests.
