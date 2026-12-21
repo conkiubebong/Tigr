@@ -1,8 +1,12 @@
-"""Call graph and fixed-point exception propagation for marked MIR."""
+"""Analyze exception flow and finalize marked MIR."""
 
 from exception_rules import exc_int, exc_mir_faults, exc_mir_raises
+from mir_fault_guards import mir_emit_guarded_arithmetic, mir_emit_guarded_fault, mir_exception_emit_throw, mir_exception_push_fresh
 from mir_lower_calls import mir_exception_call_targets
 from mir_reachability import mir_arg_of, mir_op_of
+from module_loader import PIPELINE_RUNTIME_CONFIG
+from module_names import mod_bare_name
+from text_utils import int_to_str
 from type_model import TypeInfo
 
 
@@ -181,3 +185,395 @@ class MirExceptionFlow:
                             changed = True
                         x += 1
                 j += 1
+
+# Exception postpass. L borrows the current lowerer. The analysis and the
+# rewritten instruction stream belong to this invocation. Pad emitters append
+# to the supplied buffers and use the lowerer's existing labels and drop hooks.
+
+
+def mir_exc_die[L](self: L, status: int, out: list[str], owned: bool = False) -> None:
+    """(str ->) Writes the line on the stack to standard error and ends the program
+    with exit status `status`. ONO-0506 (M7): runs the module-exit walk first (a
+    trap/assert at 70, or `__exc_report`'s uncaught-exception path at 1, both end
+    the program through here), so a trap/an uncaught exception reports and frees
+    the module-level globals exactly as a `sys.exit` or the normal fall-through
+    path does."""
+    self.emit_exit_walk_call(out)
+    saved: str = ""
+    if owned:
+        saved = self.temp_save(out)
+    out.append("eprint_str")
+    out.append("pop")
+    self.temp_free(saved, "release", out)
+    out.append("iconst " + int_to_str(status))
+    out.append("call sys.exit 1")
+    out.append("pop")
+
+
+def mir_exc_finish[L](self: L, info: TypeInfo, instrs: list[str]) -> list[str]:
+    """Analyze the marked stream and return its rewritten instructions."""
+    flow: MirExceptionFlow = MirExceptionFlow()
+    flow.analyze(info, instrs, self.library)
+    return self.exc_rewrite(info, instrs, flow)
+
+
+def mir_exc_flush_site_pads[L](self: L, out: list[str], site_pads: list[str], fallthrough: bool = False) -> None:
+    """Emit queued cleanup pads in their owning context. Guard reachable module
+    boundaries so successful calls skip the exceptional argument cleanup."""
+    if len(site_pads) == 0:
+        return
+    resume: str = ""
+    if fallthrough:
+        resume = self.fresh_label("exc_resume")
+        out.append("jump " + resume)
+    spi: int = 0
+    while spi < len(site_pads):
+        out.append(site_pads[spi])
+        spi += 1
+    if fallthrough:
+        out.append("label " + resume)
+
+
+def mir_exc_flush_handler_pads[L](self: L, out: list[str], site_pads: list[str], target: str) -> None:
+    """Move cleanup islands immediately before their forward handler.
+
+    Handler entry is unreachable by fallthrough and has an empty operand
+    stack. Keep other handlers' and function-exit islands queued.
+    """
+    remaining: list[str] = []
+    start: int = 0
+    i: int = 0
+    while i < len(site_pads):
+        if mir_op_of(site_pads[i]) == "jump":
+            matched: bool = mir_arg_of(site_pads[i]) == target
+            j: int = start
+            while j <= i:
+                if matched:
+                    out.append(site_pads[j])
+                else:
+                    remaining.append(site_pads[j])
+                j += 1
+            start = i + 1
+        i += 1
+    site_pads.clear()
+    for line in remaining:
+        site_pads.append(line)
+
+
+def mir_exc_unwind_redirect[L](self: L, cur_unwind: list[str], target: str, site_pads: list[str], pads: list[str], arg_drops: list[str], transferred: str = "") -> str:
+    """Queue a pad for abandoned argument temporaries and, when leaving the
+    function, the statement's definitely owned locals. Then jump to `target`."""
+    if len(arg_drops) == 0 and (len(pads) > 0 or len(cur_unwind) == 0):
+        return target
+    site: str = self.fresh_label("exc_unwind_site")
+    site_pads.append("exc_label " + site)
+    # Abandoning an expression ends the argument temporaries even when a
+    # handler in this function can still read the statement's locals.
+    j: int = len(arg_drops) - 2
+    while j >= 0:
+        site_pads.append(arg_drops[j])
+        site_pads.append(arg_drops[j + 1])
+        j -= 2
+    if len(pads) == 0:
+        for local in cur_unwind:
+            if local != transferred:
+                site_pads.append("load " + local)
+                site_pads.append("destroy")
+    site_pads.append("jump " + target)
+    return site
+
+
+def mir_exc_unwind_redirect_current[L](self: L, cur_unwind: list[str], target: str, local_pad: list[str], site_pads: list[str], use_local: bool, pads: list[str], arg_drops: list[str], transferred: str = "") -> str:
+    """Queue into the active pad list without moving either owner.
+
+    `exc_unwind_redirect` mutates its pad argument; selecting a list through a
+    temporary alias would either violate ownership or silently lose queued labels.
+    Keep the selection explicit at this boundary.
+    """
+    if use_local:
+        return self.exc_unwind_redirect(cur_unwind, target, local_pad, pads, arg_drops, transferred)
+    return self.exc_unwind_redirect(cur_unwind, target, site_pads, pads, arg_drops, transferred)
+
+
+def mir_exc_rewrite[L](self: L, info: TypeInfo, instrs: list[str], flow: MirExceptionFlow) -> list[str]:
+    """The instruction list without markers (see exc_finish)."""
+    out: list[str] = []
+    if self.exc_discards:
+        # The pending exception is a program-wide runtime word. Only code on
+        # the exception path accesses its companion eligibility bit.
+        out.append("iconst 0")
+        out.append("store __exc_pending#fresh")
+    pads: list[str] = []
+    held: list[str] = []
+    held_counts: list[int] = []
+    cur: int = 0
+    cur_name: str = ""
+    # variant-16 CL_UNIQUE (lot 5): the live set of the statement `out` is currently
+    # inside (from the last @exc_unwind_stmt marker), and the per-call-site unwind pads
+    # exc_unwind_redirect queues, flushed once at this function's func_end.
+    cur_unwind: list[str] = []
+    site_pads: list[str] = []
+    local_pad: list[str] = []
+    arg_drops: list[str] = []
+    need_unwind: bool = False
+    need_top: bool = False
+    need_report: bool = False
+    structured: bool = PIPELINE_RUNTIME_CONFIG.target == "wasm"
+    n: int = len(instrs)
+    i: int = 0
+    while i < n:
+        line: str = instrs[i]
+        op: str = mir_op_of(line)
+        # Where an exception goes from here.
+        target: str = "exc_top"
+        if len(pads) > 0:
+            target = pads[len(pads) - 1]
+        elif cur != 0:
+            target = "exc_unwind_" + int_to_str(cur)
+        pending: bool = len(pads) > 0 or flow.under[cur] or len(arg_drops) > 0
+        # Native pads can be local to the protected instruction. Structured
+        # targets need islands at the empty-stack handler boundary instead.
+        use_local_redirect: bool = len(pads) > 0 and not structured
+        if structured and op == "exc_label":
+            self.exc_flush_handler_pads(out, site_pads, mir_arg_of(line))
+        outside: bool = False
+        if op == "func_begin":
+            # variant-16 CL_UNIQUE (lot 5): flush any pads the module-level code just
+            # before this function queued - here, not inside this function's own span.
+            self.exc_flush_site_pads(out, site_pads, True)
+            cur = flow.fn_index[mir_op_of(mir_arg_of(line))]
+            cur_name = mir_op_of(mir_arg_of(line))
+            need_unwind = False
+            cur_unwind = []
+            site_pads = []
+            out.append(line)
+        elif op == "@exc_unwind_stmt":  # variant-16 CL_UNIQUE (lot 5)
+            cur_unwind = self.drops.unwind_at(exc_int(mir_arg_of(line)))
+        elif op == "@arg_hold":
+            arg_drops.append("load " + mir_op_of(mir_arg_of(line)))
+            arg_drops.append(mir_arg_of(mir_arg_of(line)))
+        elif op == "@arg_drop":
+            arg_drops.pop()
+            arg_drops.pop()
+        elif op == "func_end":
+            # Put the per-call cleanup pads before their shared exit pad.
+            # The SSA builder must see their forward edges before binding
+            # the shared label, which can have no direct caller.
+            self.exc_flush_site_pads(out, site_pads)
+            if need_unwind:
+                out.append("exc_label exc_unwind_" + int_to_str(cur))
+                # ONO-0415/variant-16: release every counted LOCAL of the function
+                # here, the same unconditional release m8_rewrite already puts before
+                # a normal `return` (m8_rewrite runs before exc_finish, so it never
+                # sees this pad). Safe without knowing which call site raised or which
+                # locals are live there: every `store` of a counted binding already
+                # releases the old value first (m8_rewrite), and every local starts as
+                # None at func_begin, so at any point in the function each one is
+                # always either None or a currently owned value — releasing all of them
+                # can never double-release or miss one.
+                #
+                # Parameters are deliberately excluded: m8_rewrite's own `return` path
+                # never releases a counted parameter either — a parameter is borrowed
+                # (MEMORY.md D1: it never releases), so releasing it here would drop a
+                # reference this function never owned, corrupting the caller's object
+                # (confirmed: this caused STATUS_HEAP_CORRUPTION in DaoMaiViewPhone-
+                # Tigr's app_main.exe, reproducible even without M10's unrelated TK_SET
+                # change — see tests/probes/probe7_param_raise.tg).
+                if self.drops.m8_on or self.interpreter:
+                    own_fi: int = info.find_fn(cur_name)
+                    if own_fi >= 0:
+                        own_locals: list[str] = self.drops.counted_names(own_fi, False)
+                        oi: int = 0
+                        while oi < len(own_locals):
+                            out.append("load " + own_locals[oi])
+                            out.append("release")
+                            oi += 1
+                out.append("none")
+                out.append("return")
+            site_pads = []
+            cur_unwind = []
+            cur = 0
+            out.append(line)
+        elif op == "@try":
+            pads.append(mir_arg_of(line))
+        elif op == "@endtry":
+            pads.pop()
+        elif op == "@cut":
+            keep: int = exc_int(mir_arg_of(line))
+            moved: int = 0
+            while len(pads) > keep:
+                held.append(pads.pop())
+                moved += 1
+            held_counts.append(moved)
+        elif op == "@uncut":
+            back: int = held_counts.pop()
+            while back > 0:
+                pads.append(held.pop())
+                back -= 1
+        elif op == "@exc_take":
+            name: str = mir_arg_of(line)
+            out.append("exc_take")
+            out.append("store " + name)
+            if self.exc_discards:
+                out.append("load __exc_pending#fresh")
+                out.append("store " + name + "#fresh")
+        elif op == "@exc_escape":
+            if self.exc_discards:
+                out.append("iconst 0")
+                out.append("store " + mir_arg_of(line) + "#fresh")
+        elif op == "@exc_drop":
+            if self.exc_discards:
+                name2: str = mir_arg_of(line)
+                skip: str = self.fresh_label("exc_skip_drop")
+                out.append("load " + name2 + "#fresh")
+                out.append("branch_false " + skip)
+                out.append("load " + name2)
+                out.append("destroy")
+                out.append("label " + skip)
+        elif op == "@exc_keep":
+            pass
+        elif op == "@raise" or op == "@reraise":
+            owner: str = mir_arg_of(line)
+            transferred: str = ""
+            if owner.startswith("move:"):
+                transferred = owner[5:len(owner)]
+                owner = "fresh"
+            if pending:
+                mir_exception_emit_throw(owner, self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, arg_drops, transferred), self.exc_discards, out)
+                outside = len(pads) == 0
+            else:
+                if self.exc_discards:
+                    mir_exception_push_fresh(owner, out)
+                else:
+                    out.append("iconst 0")
+                out.append("call __exc_report 2")
+                out.append("pop")
+                need_report = True
+        elif op == "call" or op == "call_virtual" or op == "fn_call":
+            out.append(line)
+            g: int = flow.group_for(info, line, op)
+            if g >= 0:
+                raising: bool = False
+                x: int = flow.group_start[g]
+                x_end: int = x + flow.group_count[g]
+                while x < x_end:
+                    if flow.can_raise[flow.group_targets[x]]:
+                        raising = True
+                    x += 1
+                if raising:
+                    out.append("exc_check " + self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, arg_drops))
+                    outside = len(pads) == 0
+        elif pending and exc_mir_raises(op):
+            fault_target: str = self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, arg_drops)
+            self.label_counter = mir_emit_guarded_arithmetic(op, line, fault_target, self.library, self.exc_discards, self.label_counter, out)
+            outside = len(pads) == 0
+        elif pending and self.library and exc_mir_faults(op):
+            library_target: str = self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, arg_drops)
+            self.label_counter = mir_emit_guarded_fault(op, line, library_target, self.exc_discards, self.label_counter, out)
+            outside = len(pads) == 0
+        else:
+            out.append(line)
+        if len(local_pad) > 0:
+            resume: str = self.fresh_label("exc_resume")
+            out.append("jump " + resume)
+            self.exc_flush_site_pads(out, local_pad)
+            local_pad.clear()
+            out.append("label " + resume)
+        if outside:
+            if cur == 0:
+                need_top = True
+            else:
+                need_unwind = True
+        i += 1
+    # variant-16 CL_UNIQUE (lot 5): any site pads the trailing module-level code (after
+    # the last function in the stream) queued and no later func_begin flushed yet.
+    self.exc_flush_site_pads(out, site_pads, True)
+    site_pads = []
+    if need_top:
+        # An exception that reaches the module level was not caught.
+        out.append("jump exc_finished")
+        out.append("exc_label exc_top")
+        out.append("exc_take")
+        if self.exc_discards:
+            out.append("load __exc_pending#fresh")
+        else:
+            out.append("iconst 0")
+        out.append("call __exc_report 2")
+        out.append("pop")
+        out.append("label exc_finished")
+        need_report = True
+    if need_report:
+        self.exc_report_function(info, out)
+    return out
+
+
+def mir_exc_report_function[L](self: L, info: TypeInfo, out: list[str]) -> None:
+    """`__exc_report(exc, fresh)`: what happens to an exception nobody catches. Writes
+    `<Class>: <message>` (just `<Class>` for an empty message) to standard error
+    and ends the program with exit status 1, as the Rust-hosted compiler does.
+    The message is the `__str__` of the exception."""
+    out.append("func_begin __exc_report exc fresh")
+    out.append("sconst BaseException")
+    out.append("store name")
+    named: str = self.fresh_label("exc_named")
+    c: int = 0
+    while c < len(info.classes.cls_name):
+        cname: str = info.classes.cls_name[c]
+        if c != info.exc_root and info.exc_is_class(c):
+            other: str = self.fresh_label("exc_name")
+            out.append("load exc")
+            out.append("exc_match " + cname)
+            out.append("branch_false " + other)
+            out.append("sconst " + mod_bare_name(cname))  # ONO-0438: `Error`, not `m::Error`
+            out.append("store name")
+            out.append("jump " + named)
+            out.append("label " + other)
+        c += 1
+    out.append("label " + named)
+    bare: str = self.fresh_label("exc_bare")
+    out.append("load exc")
+    self.call_special(info, info.exc_root, "__str__", 1, out)
+    out.append("store text")
+    out.append("load text")
+    out.append("str_len")
+    out.append("iconst 0")
+    out.append("cmp_eq")
+    out.append("branch_true " + bare)
+    out.append("load name")
+    out.append("sconst : ")
+    out.append("str_concat")
+    out.append("store prefix")
+    out.append("load prefix")
+    out.append("load text")
+    out.append("str_concat")
+    out.append("store name")
+    report_owned: bool = self.drops.m8_on or self.interpreter
+    if report_owned:
+        out.append("load prefix")
+        out.append("release")
+    out.append("label " + bare)
+    if self.exc_discards:
+        borrowed: str = self.fresh_label("exc_borrowed")
+        out.append("load fresh")
+        out.append("branch_false " + borrowed)
+        out.append("load exc")
+        out.append("destroy")
+        out.append("label " + borrowed)
+    # `__exc_report` exits through `sys.exit`, so its local string bindings
+    # never reach a normal function return.  Move the final `name` value to
+    # the argument stack while clearing its local ownership first.  The
+    # retain/load/release sequence leaves exactly one owned stack value for
+    # `exc_die` and does not leak the local binding on uncaught exceptions.
+    if report_owned:
+        out.append("load name")
+        out.append("retain")
+        out.append("load name")
+        out.append("none")
+        out.append("store name")
+        out.append("release")
+    else:
+        out.append("load name")
+    self.exc_die(1, out, report_owned)
+    out.append("none")
+    out.append("return")
+    out.append("func_end __exc_report")
