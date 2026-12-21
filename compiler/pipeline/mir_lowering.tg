@@ -2155,34 +2155,86 @@ class MirLowerer(MirLowererScalars):
         else:
             self.fail(ast, expr, "unsupported expression: " + kind_name(kind))
 
+    def compare_collection_reads(self, info: TypeInfo, op: str, lt: int, rt: int) -> bool:
+        """Only builtin collection comparisons borrow operands without user dispatch."""
+        lk: int = info.kind(lt)
+        rk: int = info.kind(rt)
+        if op == "is" or op == "is not":
+            return True
+        if op == "==" or op == "!=":
+            return lk == rk and (lk == TK_LIST or lk == TK_DICT or lk == TK_SET)
+        if op == "in" or op == "not in":
+            if rk == TK_LIST:
+                element: int = info.elem(rt)
+                return info.kind(element) != TK_CLASS or info.find_method(info.elem(element), "__eq__") < 0
+            return rk == TK_DICT or rk == TK_SET
+        return lk == TK_SET and rk == TK_SET
+
+    def compare_temp_drop(self, ast: Ast, info: TypeInfo, cmp: int, value: int) -> str:
+        """Release proven owned operands, preserving borrowed runtime returns."""
+        left: int = ast.nodes[cmp].a
+        right: int = ast.nodes[cmp].b
+        op: str = ast.nodes[cmp].text
+        lt: int = info.syntax.node_type[left]
+        rt: int = info.syntax.node_type[right]
+        if self.compare_reads(ast, info, cmp) and self.temp_str(ast, info, value):
+            return "release"
+        if (op == "in" or op == "not in") and value == right and info.kind(rt) == TK_LIST and self.temp_list(ast, info, value):
+            return "release" if mir_m8_counted(info, self.drops, self.cur_fi, rt) else "destroy"
+        if not self.drops.m8_on or self.drops.rt_fn(self.cur_fi) or not self.compare_collection_reads(info, op, lt, rt):
+            return ""
+        t: int = info.nonnull(info.syntax.node_type[value])
+        if info.kind(t) == TK_LIST:
+            if not self.temp_list(ast, info, value):
+                return ""
+        elif info.kind(t) != TK_DICT and info.kind(t) != TK_SET:
+            return ""
+        elif not self.m8_owned_expr(ast, info, value):
+            return ""
+        # User returns can own a retained alias. Drop that count, not the object.
+        return "release"
+
+    def compare_hold(self, info: TypeInfo, op: str, out: list[str]) -> str:
+        """Save one owned operand and register its exception-site cleanup."""
+        if op == "":
+            return ""
+        name: str = self.fresh_temp("__compare")
+        out.append("store " + name)
+        out.append("load " + name)
+        if info.exc_on:
+            out.append("@arg_hold " + name + " " + op)
+        return name
+
+    def compare_free(self, info: TypeInfo, name: str, op: str, out: list[str]) -> None:
+        """End a comparison hold without consuming the bool below its operand."""
+        if name != "":
+            if info.exc_on:
+                out.append("@arg_drop")
+            out.append("load " + name)
+            out.append(op)
+
     def lower_compare(self, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
         left: int = ast.nodes[expr].a
         right: int = ast.nodes[expr].b
         op: str = ast.nodes[expr].text
+        left_op: str = self.compare_temp_drop(ast, info, expr, left)
+        right_op: str = self.compare_temp_drop(ast, info, expr, right)
         self.lower_expr(ast, info, left, out, imports)
         key: str = ""
-        lt: int = info.syntax.node_type[left]
-        rt: int = info.syntax.node_type[right]
-        member: bool = op == "in" or op == "not in"
-        reads: bool = self.compare_reads(ast, info, expr)
         left_tmp: str = ""
-        right_tmp: str = ""
-        if member and info.kind(rt) == TK_DICT:
+        if (op == "in" or op == "not in") and info.kind(info.syntax.node_type[right]) == TK_DICT:
             key = self.save_dict_key(ast, info, left, out)
-        elif reads:
-            left_tmp = self.save_temp_str(ast, info, left, out)
+            if key != "" and info.exc_on:
+                out.append("@arg_hold " + key + " release")
+        else:
+            left_tmp = self.compare_hold(info, left_op, out)
         self.lower_expr(ast, info, right, out, imports)
-        right_drop: str = "release"
-        if member and info.kind(rt) == TK_LIST:
-            if self.temp_list(ast, info, right):
-                right_tmp = self.temp_save(out)
-                if not mir_m8_counted(info, self.drops, self.cur_fi, rt):
-                    right_drop = "destroy"
-        elif reads:
-            right_tmp = self.save_temp_str(ast, info, right, out)
+        right_tmp: str = self.compare_hold(info, right_op, out)
         self.lower_compare_op(ast, info, expr, out, imports)
-        self.temp_free(right_tmp, right_drop, out)
-        self.temp_free(left_tmp, "release", out)
+        self.compare_free(info, right_tmp, right_op, out)
+        self.compare_free(info, left_tmp, left_op, out)
+        if key != "" and info.exc_on:
+            out.append("@arg_drop")
         self.release_saved_dict_key(key, out)
 
     def compare_reads(self, ast: Ast, info: TypeInfo, cmp: int) -> bool:
@@ -5838,61 +5890,67 @@ class MirLowerer(MirLowererScalars):
             self.fail(ast, expr, "unsupported expression: " + kind_name(kind))
 
     def lower_chain(self, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
-        """`a < b < c`: `a < b and b < c` with `b` evaluated once (kept in a temporary);
-        the first false comparison decides."""
+        """Evaluate middle operands once, keeping owners through their last borrow."""
         count: int = ast.nodes[expr].n1
         res: str = self.fresh_temp("__sc")
         no_label: str = self.fresh_label("chainfalse")
         done_label: str = self.fresh_label("chainend")
         prev: str = ""
-        # Unnamed str / bytes temporaries are released once the last comparison that
-        # reads them is done, or on the way out when the chain stops before that.
         held_left: str = ""
+        left_op: str = ""
         fail_labels: list[str] = []
         fail_names: list[str] = []
+        fail_ops: list[str] = []
         k: int = 0
         while k < count:
             cmp: int = ast.kid1(expr, k)
-            reads: bool = self.compare_reads(ast, info, cmp)
+            left: int = ast.nodes[cmp].a
+            right: int = ast.nodes[cmp].b
             if k == 0:
-                self.lower_expr(ast, info, ast.nodes[cmp].a, out, imports)
-                if reads and self.temp_str(ast, info, ast.nodes[cmp].a):
-                    held_left = self.fresh_temp("__chain")
-                    out.append("store " + held_left)
-                    out.append("load " + held_left)
+                self.lower_expr(ast, info, left, out, imports)
+                left_op = self.compare_temp_drop(ast, info, cmp, left)
+                held_left = self.compare_hold(info, left_op, out)
             else:
                 out.append("load " + prev)
-                if not reads:
-                    held_left = ""
-            self.lower_expr(ast, info, ast.nodes[cmp].b, out, imports)
-            held_right: str = ""
-            if reads and self.temp_str(ast, info, ast.nodes[cmp].b):
-                held_right = self.fresh_temp("__chain")
+            self.lower_expr(ast, info, right, out, imports)
+            right_op: str = self.compare_temp_drop(ast, info, cmp, right)
+            # A collection crossing into user dispatch has no new cleanup proof.
+            if right_op != "" and not self.compare_reads(ast, info, cmp) and not self.compare_collection_reads(info, ast.nodes[cmp].text, info.syntax.node_type[left], info.syntax.node_type[right]):
+                right_op = ""
+            if k < count - 1 and right_op != "":
+                next_cmp: int = ast.kid1(expr, k + 1)
+                if self.compare_temp_drop(ast, info, next_cmp, right) == "":
+                    right_op = ""
+            if right_op != "" and info.kind(info.syntax.node_type[right]) == TK_LIST:
+                right_op = "release"
+            held_right: str = self.compare_hold(info, right_op, out)
             if k < count - 1:
                 prev = held_right
                 if prev == "":
                     prev = self.fresh_temp("__chain")
-                out.append("store " + prev)
-                out.append("load " + prev)
-            elif held_right != "":
-                out.append("store " + held_right)
-                out.append("load " + held_right)
+                    out.append("store " + prev)
+                    out.append("load " + prev)
             self.lower_compare_op(ast, info, cmp, out, imports)
-            if held_left != "":
-                out.append("load " + held_left)
-                out.append("release")
+            # Temporarily remove the newest hold so the older left owner can end.
+            if held_right != "" and info.exc_on:
+                out.append("@arg_drop")
+            self.compare_free(info, held_left, left_op, out)
             if k < count - 1:
                 if held_right != "":
+                    if info.exc_on:
+                        out.append("@arg_hold " + held_right + " " + right_op)
                     fail: str = self.fresh_label("chaindrop")
                     fail_labels.append(fail)
                     fail_names.append(held_right)
+                    fail_ops.append(right_op)
                     out.append("branch_false " + fail)
                 else:
                     out.append("branch_false " + no_label)
             elif held_right != "":
                 out.append("load " + held_right)
-                out.append("release")
+                out.append(right_op)
             held_left = held_right
+            left_op = right_op
             k += 1
         out.append("store " + res)
         out.append("jump " + done_label)
@@ -5900,7 +5958,7 @@ class MirLowerer(MirLowererScalars):
         while k < len(fail_labels):
             out.append("label " + fail_labels[k])
             out.append("load " + fail_names[k])
-            out.append("release")
+            out.append(fail_ops[k])
             out.append("jump " + no_label)
             k += 1
         out.append("label " + no_label)
