@@ -1,0 +1,364 @@
+"""POSIX x64 path staging, file open, and whole-file transfer emitters.
+
+Path and write inputs are borrowed. The path helper uses stack space for
+short paths and owns a temporary raw buffer for longer paths. Its paired
+release helper retires that buffer after open. Read results transfer an
+owned string or byte list.
+"""
+
+from posix_x64 import POSIX_CLOSE, POSIX_EXIT, POSIX_FCHMOD, POSIX_LSEEK, POSIX_OPEN, POSIX_READ, posix_x64_call
+from win_runtime_abi import win_rt_enter, win_rt_leave
+from win_runtime_model import TargetEnv, WIN_TAG_STR
+from linux_runtime_abi import LINUX_EINTR, LINUX_EXIT_TRAP, LINUX_FD_STDERR
+from linux_runtime_abi import linux_rt_emit_write_loop, linux_rt_emit_write_loop_dyn, linux_rt_fail_trap
+from win_x64 import X64Asm, X64_ADD, X64_CC_A, X64_CC_AE, X64_CC_BE, X64_CC_E, X64_CC_G, X64_CC_GE, X64_CC_L
+from win_x64 import X64_CC_NE, X64_CMP, X64_I_ADD, X64_I_AND, X64_I_CMP, X64_I_SUB, X64_R10, X64_R12, X64_R13
+from win_x64 import X64_R14, X64_R8, X64_R9, X64_RAX, X64_RBP, X64_RBX, X64_RCX, X64_RDI, X64_RDX, X64_RSI
+from win_x64 import X64_RSP, X64_SUB, X64_TEST
+
+LINUX_SYS_CLOSE: int = POSIX_CLOSE  # Also used by the Linux-only socket runtime.
+
+# open(2) flags (System V x86-64 ABI, same bit values the Linux kernel's
+# <asm-generic/fcntl.h> defines, which is what glibc/musl both use on this
+# architecture -- matches the GENERIC_READ/GENERIC_WRITE/OPEN_EXISTING/
+# CREATE_ALWAYS pairing in win_runtime_files.tg's e.l_file_open
+# uses for the same two modes).
+LINUX_O_RDONLY: int = 0
+LINUX_O_WRONLY: int = 1
+LINUX_O_CREAT: int = 64
+LINUX_O_TRUNC: int = 512
+LINUX_FILE_MODE_RW: int = 420  # 0644, used only with O_CREAT
+
+# lseek(2) whence values.
+LINUX_SEEK_SET: int = 0
+LINUX_SEEK_END: int = 2
+
+def linux_rt_file_path(a: X64Asm, e: TargetEnv) -> None:
+    """Copy the string in rbx to a NUL-terminated path. Return its byte length
+    in r13 and the address in r14. Paths up to 255 bytes occupy one local stack
+    block. Longer paths own a raw mapping until linux_rt_file_path_release."""
+    mapped: int = a.new_label()
+    copy: int = a.new_label()
+    a.load(X64_R13, X64_RBX, 8)
+    a.alu_ri(X64_I_CMP, X64_R13, 255)
+    a.jcc(X64_CC_A, mapped)
+    a.alu_ri(X64_I_SUB, X64_RSP, 256)
+    a.mov_rr(X64_R14, X64_RSP)
+    a.jmp(copy)
+    a.bind(mapped)
+    a.lea(X64_RCX, X64_R13, 1)
+    a.call(e.l_alloc)
+    a.mov_rr(X64_R14, X64_RAX)
+    a.bind(copy)
+    a.mov_rr(X64_RDI, X64_R14)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.rep_movsb()
+    a.mov_ri(X64_RAX, 0)
+    a.store_byte(X64_RDI, 0, X64_RAX)
+
+def linux_rt_file_path_release(a: X64Asm, e: TargetEnv) -> None:
+    """Release the path's raw mapping if present. Preserve the open result in
+    r12. The enclosing frame releases the short-path stack block."""
+    done: int = a.new_label()
+    a.alu_ri(X64_I_CMP, X64_R13, 255)
+    a.jcc(X64_CC_BE, done)
+    a.mov_rr(X64_RCX, X64_R14)
+    a.lea(X64_RDX, X64_R13, 1)
+    a.call(e.l_free)
+    a.bind(done)
+
+def linux_rt_emit_files(a: X64Asm, e: TargetEnv) -> None:
+    """LINUXSSA-FILEIO-1: file_open/file_write/fs_read_text/fs_read_bytes/
+    fs_write_text/fs_write_bytes/fs_exists -- the Linux counterpart of
+    win_runtime_file_transfer.tg, via raw
+    open(2)/read(2)/write(2)/close(2)/lseek(2) syscalls instead of
+    CreateFileW/ReadFile/WriteFile/CloseHandle/GetFileSizeEx. Paths and
+    file contents are used as raw bytes (no UTF-16 conversion -- there is
+    no `l_wide`/MultiByteToWideChar equivalent or need for one on Linux).
+
+    fs_read_text gets the file's size via lseek(fd, 0, SEEK_END) then
+    seeks back to the start with lseek(fd, 0, SEEK_SET), instead of
+    Windows's GetFileSizeEx -- both just read the byte length of a regular
+    file without needing a fstat(2) struct layout. A short read (read(2)
+    returning fewer bytes than asked, which is legal and not an error) is
+    retried in a loop exactly like Windows's own fs_read_text t_loop; an
+    EINTR (-4) on read is also retried, matching linux_rt_emit_write_loop's
+    EINTR handling for write.
+
+    KNOWN LIMITATION (same shape as every other trap in this file, see the
+    file header): a failure -- file not found, a short/erroring read, an
+    out-of-range byte in fs_write_bytes -- exits with status 70 but cannot
+    print a message with the path, because there is still no static
+    rodata message infrastructure wired into this file's own routines
+    (linux_codegen.tg's driver DOES now add some rodata strings for other
+    traps, LINUXSSA-09, but wiring a per-call-site file path into that is
+    future work, not attempted here). l_fail_file at least writes the RAW
+    PATH BYTES themselves to stderr before exiting -- strictly more
+    information than the other traps in this file (which print nothing),
+    even without the "trap: cannot open file: " prefix text win_runtime.tg's
+    own l_fail_file has (that text would need a static string, not needed
+    for correctness).
+
+    NUL-terminated paths use the current stack frame for short names and
+    a raw mapping for long names. Each mapping is released after open(2).
+    Linux's l_free ABI takes the raw buffer's length as well as its address."""
+    # fail_file(rcx = path str): write its raw bytes to stderr, then
+    # exit(70). Reached by jmp from file_open's own open(2) failure path.
+    a.bind(e.l_fail_file)
+    a.alu_ri(X64_I_AND, X64_RSP, -16)
+    a.alu_ri(X64_I_SUB, X64_RSP, 64)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.lea(X64_RSI, X64_RBX, 16)
+    a.load(X64_RDX, X64_RBX, 8)
+    linux_rt_emit_write_loop(a, e.posix, LINUX_FD_STDERR)
+    a.mov_ri(X64_RDI, LINUX_EXIT_TRAP)
+    posix_x64_call(a, e.posix, POSIX_EXIT)
+    a.int3()
+
+    # file_open(rcx = path str, rdx = 0 read / 1 write / 2 nontrapping read)
+    # returns the fd, or a negative error in nontrapping mode. Builds a
+    # NUL-terminated copy of the path bytes
+    # first (open(2) needs a C string; str objects are length-prefixed,
+    # not NUL-terminated).
+    o_write: int = a.new_label()
+    o_go: int = a.new_label()
+    o_ok: int = a.new_label()
+    a.bind(e.l_file_open)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)  # rbx = path str (kept for the error path)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.store(X64_RBP, -56, X64_R12)
+    linux_rt_file_path(a, e)
+    a.mov_rr(X64_RDI, X64_R14)
+    a.alu_ri(X64_I_CMP, X64_R12, 1)
+    a.jcc(X64_CC_E, o_write)
+    a.mov_ri(X64_RSI, LINUX_O_RDONLY)
+    a.mov_ri(X64_RDX, 0)
+    a.jmp(o_go)
+    a.bind(o_write)
+    a.mov_ri(X64_RSI, LINUX_O_WRONLY + LINUX_O_CREAT + LINUX_O_TRUNC)
+    a.mov_ri(X64_RDX, LINUX_FILE_MODE_RW)
+    a.bind(o_go)
+    posix_x64_call(a, e.posix, POSIX_OPEN)
+    a.mov_rr(X64_R12, X64_RAX)
+    linux_rt_file_path_release(a, e)
+    a.mov_rr(X64_RAX, X64_R12)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, o_ok)
+    a.load(X64_RCX, X64_RBP, -56)
+    a.alu_ri(X64_I_CMP, X64_RCX, 2)
+    a.jcc(X64_CC_E, o_ok)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.jmp(e.l_fail_file)
+    a.bind(o_ok)
+    win_rt_leave(a)
+
+    # file_write(rcx = path, rdx = bytes, r8 = byte count, r9 = executable):
+    # Write the payload, apply the executable mode on this descriptor, and close.
+    a.bind(e.l_file_write)
+    win_rt_enter(a)
+    if e.l_fs_write_executable != 0:
+        a.store(X64_RBP, -56, X64_R9)
+        a.mov_rr(X64_R14, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)  # r12 = data pointer
+    a.mov_rr(X64_R13, X64_R8)  # r13 = byte count
+    a.mov_ri(X64_RDX, 1)
+    a.call(e.l_file_open)  # rcx (path) is still the original argument here
+    a.mov_rr(X64_RBX, X64_RAX)  # rbx = fd
+    a.mov_rr(X64_RSI, X64_R12)
+    a.mov_rr(X64_RDX, X64_R13)
+    linux_rt_emit_write_loop_dyn(a, e.posix, X64_RBX)
+    if e.l_fs_write_executable != 0:
+        skip_mode: int = a.new_label()
+        a.load(X64_RAX, X64_RBP, -56)
+        a.alu_ri(X64_I_CMP, X64_RAX, 0)
+        a.jcc(X64_CC_E, skip_mode)
+        a.mov_rr(X64_RDI, X64_RBX)
+        a.mov_ri(X64_RSI, 448)  # 0700: private executable.
+        posix_x64_call(a, e.posix, POSIX_FCHMOD)
+        a.alu_ri(X64_I_CMP, X64_RAX, 0)
+        a.jcc(X64_CC_E, skip_mode)
+        a.mov_rr(X64_RDI, X64_RBX)
+        posix_x64_call(a, e.posix, POSIX_CLOSE)
+        a.mov_rr(X64_RCX, X64_R14)
+        a.jmp(e.l_fail_file)
+        a.bind(skip_mode)
+    a.mov_rr(X64_RDI, X64_RBX)
+    posix_x64_call(a, e.posix, POSIX_CLOSE)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # fs_read_text(rcx = path str) -> str holding the bytes of the file.
+    # File size via lseek(fd, 0, SEEK_END)/lseek(fd, 0, SEEK_SET) instead
+    # of Windows's GetFileSizeEx (see this function's own docstring).
+    t_loop: int = a.new_label()
+    t_adv: int = a.new_label()
+    t_done: int = a.new_label()
+    t_bad: int = a.new_label()
+    a.bind(e.l_fs_read_text)
+    win_rt_enter(a)
+    a.mov_ri(X64_RDX, 0)
+    a.call(e.l_file_open)
+    a.mov_rr(X64_RBX, X64_RAX)  # rbx = fd
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.mov_ri(X64_RSI, 0)
+    a.mov_ri(X64_RDX, LINUX_SEEK_END)
+    posix_x64_call(a, e.posix, POSIX_LSEEK)
+    a.mov_rr(X64_R12, X64_RAX)  # r12 = file size (lseek's return value)
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.mov_ri(X64_RSI, 0)
+    a.mov_ri(X64_RDX, LINUX_SEEK_SET)
+    posix_x64_call(a, e.posix, POSIX_LSEEK)
+    a.lea(X64_RCX, X64_R12, 16)
+    a.call(e.l_alloc_obj)
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR)
+    a.store(X64_RAX, 8, X64_R12)
+    a.mov_rr(X64_R14, X64_RAX)  # r14 = result str object
+    a.mov_ri(X64_R13, 0)  # r13 = bytes read so far
+    a.bind(t_loop)
+    a.alu_rr(X64_CMP, X64_R13, X64_R12)
+    a.jcc(X64_CC_AE, t_done)
+    a.mov_rr(X64_RDI, X64_RBX)
+    a.leax(X64_RSI, X64_R14, X64_R13, 0, 16)  # dest = result + 16 + bytes_read
+    a.mov_rr(X64_RDX, X64_R12)
+    a.alu_rr(X64_SUB, X64_RDX, X64_R13)  # remaining
+    posix_x64_call(a, e.posix, POSIX_READ)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_G, t_adv)
+    a.jcc(X64_CC_E, t_bad)  # 0: unexpected EOF before the lseek'd size
+    a.alu_ri(X64_I_CMP, X64_RAX, LINUX_EINTR)
+    a.jcc(X64_CC_E, t_loop)  # EINTR: retry (rsi/rdx are recomputed above)
+    a.jmp(t_bad)
+    a.bind(t_adv)
+    a.alu_rr(X64_ADD, X64_R13, X64_RAX)
+    a.jmp(t_loop)
+    a.bind(t_done)
+    a.mov_rr(X64_RDI, X64_RBX)
+    posix_x64_call(a, e.posix, POSIX_CLOSE)
+    a.mov_rr(X64_RAX, X64_R14)
+    win_rt_leave(a)
+    a.bind(t_bad)
+    linux_rt_fail_trap(a, e)
+
+    # fs_read_bytes(rcx = path str) -> list of the bytes of the file (ints
+    # 0..255). Ported verbatim from win_runtime.tg's e.l_fs_read_bytes --
+    # it only calls e.l_fs_read_text/e.l_list_new, both already
+    # Linux-syscall-backed above/in linux_rt_emit_list.
+    b_loop: int = a.new_label()
+    b_done: int = a.new_label()
+    a.bind(e.l_fs_read_bytes)
+    win_rt_enter(a)
+    a.call(e.l_fs_read_text)
+    a.mov_rr(X64_RBX, X64_RAX)
+    a.load(X64_RCX, X64_RBX, 8)
+    a.call(e.l_list_new)
+    a.load(X64_RDX, X64_RAX, 24)
+    a.load(X64_R8, X64_RBX, 8)
+    a.mov_ri(X64_R9, 0)
+    a.bind(b_loop)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, b_done)
+    a.load_bytex(X64_RCX, X64_RBX, X64_R9, 16)
+    a.storex(X64_RDX, X64_R9, 3, 0, X64_RCX)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(b_loop)
+    a.bind(b_done)
+    # The bytes were copied by value, so the private read buffer has no owners.
+    a.mov_rr(X64_R12, X64_RAX)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.call(e.gc.l_destroy)
+    a.mov_rr(X64_RAX, X64_R12)
+    win_rt_leave(a)
+
+    # fs_write_text(rcx = path str, rdx = text str). Returns None. A tail
+    # call, ported verbatim from win_runtime.tg (OS-independent shape).
+    a.bind(e.l_fs_write_text)
+    a.load(X64_R8, X64_RDX, 8)
+    a.alu_ri(X64_I_ADD, X64_RDX, 16)
+    if e.l_fs_write_executable != 0:
+        a.mov_ri(X64_R9, 0)
+    a.jmp(e.l_file_write)
+
+    # fs_write_bytes(rcx = path str, rdx = list of ints 0..255). Returns
+    # None; an element outside 0..255 is a runtime error. ABI NOTE (see
+    # the file header): unlike win_runtime_file_transfer.tg's Windows version, the
+    # e.l_free call at the end passes the byte length too (Linux's l_free
+    # needs it).
+    y_loop: int = a.new_label()
+    y_done: int = a.new_label()
+    y_bad: int = a.new_label()
+    y_nonempty: int = a.new_label()
+    a.bind(e.l_fs_write_bytes)
+    if e.l_fs_write_executable != 0:
+        bytes_entry: int = a.new_label()
+        a.mov_ri(X64_R9, 0)
+        a.jmp(bytes_entry)
+        a.bind(e.l_fs_write_executable)
+        a.mov_ri(X64_R9, 1)
+        a.bind(bytes_entry)
+    a.load(X64_R8, X64_RDX, 8)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_NE, y_nonempty)
+    # An empty list still creates or truncates the file. The zero-count
+    # file writer never dereferences the pointer or calls write.
+    a.mov_ri(X64_RDX, 0)
+    a.jmp(e.l_file_write)
+    a.bind(y_nonempty)
+    win_rt_enter(a)
+    if e.l_fs_write_executable != 0:
+        a.store(X64_RBP, -56, X64_R9)
+    a.mov_rr(X64_RBX, X64_RCX)  # path
+    a.mov_rr(X64_R12, X64_RDX)  # list
+    a.load(X64_RCX, X64_R12, 8)
+    a.call(e.l_alloc)
+    a.mov_rr(X64_RSI, X64_RAX)  # scratch byte buffer
+    a.load(X64_R8, X64_R12, 8)  # element count == byte count
+    a.load(X64_RDX, X64_R12, 24)
+    a.mov_ri(X64_R9, 0)
+    a.bind(y_loop)
+    a.alu_rr(X64_CMP, X64_R9, X64_R8)
+    a.jcc(X64_CC_AE, y_done)
+    a.loadx(X64_RAX, X64_RDX, X64_R9, 3, 0)
+    a.alu_ri(X64_I_CMP, X64_RAX, 255)
+    a.jcc(X64_CC_A, y_bad)
+    a.leax(X64_R10, X64_RSI, X64_R9, 0, 0)
+    a.store_byte(X64_R10, 0, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_R9, 1)
+    a.jmp(y_loop)
+    a.bind(y_done)
+    a.mov_rr(X64_RCX, X64_RBX)
+    a.mov_rr(X64_RDX, X64_RSI)
+    a.load(X64_R8, X64_R12, 8)
+    if e.l_fs_write_executable != 0:
+        a.load(X64_R9, X64_RBP, -56)
+    a.call(e.l_file_write)
+    a.mov_rr(X64_RCX, X64_RSI)
+    a.load(X64_RDX, X64_R12, 8)  # Linux's l_free needs (ptr, length)
+    a.call(e.l_free)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+    a.bind(y_bad)
+    linux_rt_fail_trap(a, e)
+
+    # fs_exists(rcx = path str) -> 1 when the path can be open(2)'d for
+    # reading (a plain existence probe -- no stat(2) struct parsing, so
+    # this cannot (and does not try to) distinguish "exists but no
+    # permission" from "does not exist", both report 0, same ballpark
+    # simplification as this file's other byte-level-only string ops).
+    e_no: int = a.new_label()
+    e_out: int = a.new_label()
+    a.bind(e.l_fs_exists)
+    win_rt_enter(a)
+    a.mov_ri(X64_RDX, 2)
+    a.call(e.l_file_open)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, e_no)
+    a.mov_rr(X64_RDI, X64_RAX)
+    posix_x64_call(a, e.posix, POSIX_CLOSE)
+    a.mov_ri(X64_RAX, 1)
+    a.jmp(e_out)
+    a.bind(e_no)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(e_out)
+    win_rt_leave(a)
