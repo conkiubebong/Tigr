@@ -19,7 +19,7 @@
 
 - `sha256/__init__.tg`: original API and block helpers; imports `sha2._core256`, `sha2._hasher`.
 - `sha2/__init__.tg`: public one-shot functions and constructors; imports `sha2._hasher`.
-- `sha2/_hasher.tg`: class `Hasher` (variants 0-5); imports `sha2._core256`, `sha2._core512`.
+- `sha2/_hasher.tg`: class `Hasher` (variants 0-5); the eight-field state owns `_HashWords` and the input buffer. `_HashWords` owns four word/workspace lists. This bounded ownership cleanup was introduced in `5b6adfb`; its representation and all method bodies are retained unchanged. Imports `sha2._core256`, `sha2._core512`.
 - `sha2/_core256.tg`: SHA-256/224 compression and IVs.
 - `sha2/_core512.tg`: SHA-512 family compression and IVs.
 - `sha3/__init__.tg`: public functions; imports `sha3._sponge`.
@@ -41,3 +41,4 @@
 
 - `sha256/docs/`: user documentation; [index](docs/README.md).
 - `tests/`: run `tests/run_tests.ps1`; benchmarks in `tests/benchmarks/`.
+- `tests/test_sha2_owner_lifetime.tg`: strict native constructor, snapshot digest and all-variant populated/copy/reset/return lifetimes. `tests/test_sha2_owner_vectors.tg` checks all stored SHA-2 vectors across streaming, independent copies and reset, and prints digest bytes for before/after comparisons.

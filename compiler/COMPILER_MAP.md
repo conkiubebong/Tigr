@@ -307,3 +307,5 @@ The Resource Inspector checkout still uses the historical module name. Keep
 - Compare compiler RSS at build 1, 10 and 100; inspect arena/cache/FFI counters.
 - Update this map and `docs/development/compiler-changes.jsonl` in the same phase commit.
 - Remove a facade only after `rg` finds no direct importer and self-host tests pass.
+
+- `native/armv7_ssa.tg` keeps scalar, managed-list and snapshot declarations in bounded owner classes; public frame fields and lowering remain unchanged. `tests/armv7_frame_owner.tg` verifies constructor, populated fields and aliases. Windows strict allocation probes end live0 through100 iterations; Android ARMv7 emission parity and paired QEMU are verified, hardware remains pending.

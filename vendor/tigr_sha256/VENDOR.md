@@ -1,9 +1,9 @@
 # Vendored tigr_sha256
 
-Published release: [v0.4.0](https://github.com/conkiubebong/tigr_sha256/releases/tag/v0.4.0).
-Upstream commit: `815313c8ea9a1a6339b99dc06a62f5324a6accf0`.
-Asset: `tigr_sha256-v0.4.0.zip`.
-SHA-256: `badc3ce3c5cca156c1174aca9a79eab4e73619fbe1c3331b3acdcbd6976c8a1b`.
+Published release: [v0.4.1](https://github.com/conkiubebong/tigr_sha256/releases/tag/v0.4.1).
+Upstream commit: `fd989826cce78925722705496408b6e54cd4e9b9`.
+Asset: `tigr_sha256-v0.4.1.zip`.
+SHA-256: `93a80b3bc15254ff9cadd8f53c58bb8b948fecc3a19735f4ea48651426646ccd`.
 
 The release files are unmodified, including the upstream MIT and Apache-2.0
 licenses. `sha256.tg` is a byte-for-byte copy of the release's
