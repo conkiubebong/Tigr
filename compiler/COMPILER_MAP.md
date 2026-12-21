@@ -321,3 +321,5 @@ The Resource Inspector checkout still uses the historical module name. Keep
 - Integrated `fe6f787c` native-product probes verify balanced teardown at0/1/10/50/100 for11 CLI/shared configurations on the Windows host. Source,checksums,RSS and explicit scope: coordination `work/compiler-integrated-retention-fe6f787c`; target execution and device release gates remain separate.
 
 - `native/win_gc.tg` initializes class masks as full64-bit words; signed32-bit constants retain the existing RIP/TLS immediate store. `tests/win_mem9_class_mask_words.tg` covers bits31/32/62, negative scalar successors and alias teardown with9000balanced allocations in1000 rounds.
+
+- `pipeline/mir_class_layout.tg` accepts counted flat `list[str]` fields for wide class masks when M8 is enabled. `tests/win_mem9_wide_text_list.tg` checks that the caller retains a shared list after object teardown. Full-word GC mask initialization remains a prerequisite; nested managed shapes keep their existing restrictions.
