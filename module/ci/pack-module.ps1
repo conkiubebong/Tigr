@@ -17,7 +17,7 @@ $ErrorActionPreference = 'Stop'
 # at its root. Each module installs into its own modules/<name>/ folder, so root files of different
 # modules do not collide. Only a root MODULE_MAP.md is left out; the layout keeps MODULE_MAP.md and
 # LICENSE inside the import subfolder (e.g. tigr_example/LICENSE).
-$Skip = '^(tests/|planning/|work/)|^(update\.json|\.gitignore|\.gitattributes|MODULE_MAP\.md)$|^\.github/'
+$Skip = '^(tests/|planning/|work/|releases/)|^(update\.json|\.gitignore|\.gitattributes|MODULE_MAP\.md)$|^\.github/'
 $Utf8 = New-Object Text.UTF8Encoding $false
 
 function Fail([string]$Message) { [Console]::Error.WriteLine("module check failed: $Message"); exit 1 }
