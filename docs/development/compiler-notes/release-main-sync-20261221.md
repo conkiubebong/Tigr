@@ -42,9 +42,37 @@ absence of unique destruction, earlier arguments versus later nested calls,
 keyword evaluation, wrappers, returned owners, local aliases, function values,
 derived field borrows, counted receivers, callee exceptions and later-argument
 exceptions. Windows native diagnostic allocation results are respectively
-166/166, 2801/2801 and 1000/1000 allocations/frees, all live zero. Linux native
+173/173, 3201/3201 and 1000/1000 allocations/frees, all live zero. The extended
+3201 case pins an earlier counted Box before a later owned argument replaces
+its global; emitted MIR confirms source order and both balanced holds. Linux native
 functional markers also pass. Artifacts are under
 `E:/github/Tigr-release-gates-main-sync-c69/regressions/`.
+
+The verified pre-M7 Windows seed (5d722ae787e6780886364d6a2127077ee70f9ab975f403c82000e1683a45f17b)
+built clean merged 53df411f source into compiler
+9be45ee5cda2573cfececb0abacb6db65ee20ae568fefa319e29c70cb7a4e6dc.
+Neither executable has sibling RT files. With an immutable 49-file LF source RT
+export from 53df411f (utf.tg SHA256
+7e5d3f8df9f2e250416a1dd4c3129a54972bc7f20c01da8458b27cfe2ab25a31),
+that compiler generates passing Windows and Linux Unicode parallel fixtures
+(three runs each), ASCII boundary/lifetime cases at 30 and 1000 rounds, and the
+static/dynamic Unicode probe (expected exit 42). Windows ASCII counters are
+1676/1676 and 36596/36596, and the string probe is 26/26, all live zero. Linux
+results establish functionality, not diagnostic allocator support. The ASCII
+fixture binds its existing comprehension and two loop literal lists to owners
+so the unchanged payload also passes strict checking. No strict gate is disabled.
+
+Use per-command `git -c core.autocrlf=false archive` for local immutable exports:
+the inherited true setting produces CRLF archive contents. No global setting
+was changed. Raw evidence and the full RT SHA manifest are under
+`E:/github/Tigr-release-gates-main-sync-53df411f/`.
+
+Self-host qualification remains blocked: a pre-M7-derived counted seed reported
+the 1 GiB image guard when compiling 53df411f, while the verified baseline seed
+compiled it successfully. The baseline-produced compiler's self-build with MIR
+serialization reached an operational 180-second timeout without diagnostics or
+output. Those are separate observations, not an established cause or a runtime
+performance result. Preserve both controls before changing the implementation.
 
 The pre-ownership-port local stage2/stage3 fixed point was
 659431bf03af1dff547d8f698d958714ee3658b72e7f5e80bea799d599b58c79.
