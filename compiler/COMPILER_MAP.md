@@ -319,3 +319,5 @@ The Resource Inspector checkout still uses the historical module name. Keep
 - `native/linux_codegen.tg`: `_posix_x64_build_image` borrows `input_lines` and owns the distinct rewritten MIR local `lines` through emission and error returns. `linux_rewrite_owner_lifetime.tg` checks real rewritten MIR, unchanged caller aliases, keyword wrapper calls and escaped diagnostics; repeated Linux/Android x86_64 cross-emission and native Linux parity evidence stays in coordination.
 
 - Integrated `fe6f787c` native-product probes verify balanced teardown at0/1/10/50/100 for11 CLI/shared configurations on the Windows host. Source,checksums,RSS and explicit scope: coordination `work/compiler-integrated-retention-fe6f787c`; target execution and device release gates remain separate.
+
+- `native/win_gc.tg` initializes class masks as full64-bit words; signed32-bit constants retain the existing RIP/TLS immediate store. `tests/win_mem9_class_mask_words.tg` covers bits31/32/62, negative scalar successors and alias teardown with9000balanced allocations in1000 rounds.
