@@ -14,7 +14,7 @@ compiler_paths=(
 # Build the current standalone frontend and the unchanged legacy implementation.
 timeout 120 "$tigr" build compiler/tests/x64_bootstrap_frontend.tg --target linux-x64 \
     --release --no-cache "${compiler_paths[@]}" -o "$scratch/frontend"
-sed -n '1,$p' compiler/native/linux_elf.tg compiler/native/linux_bootstrap_runtime.tg compiler/native/linux_x64.tg \
+sed -n '1,$p' compiler/native/linux_bootstrap_elf.tg compiler/native/linux_bootstrap_runtime.tg compiler/native/linux_x64.tg \
     compiler/tests/x64_backend_driver.tg > "$scratch/backend.tg"
 timeout 120 "$tigr" build "$scratch/backend.tg" --target linux-x64 \
     --release --no-cache "${compiler_paths[@]}" -o "$scratch/backend"

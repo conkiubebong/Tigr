@@ -5,7 +5,7 @@ set -euo pipefail
 tigr=${1:?usage: bash compiler/tests/check_native_elf.sh /path/to/tigr}
 scratch=$(mktemp -d)
 printf 'ELF test artifacts: %s\n' "$scratch"
-sed -n '1,$p' compiler/native/linux_elf.tg compiler/tests/elf64_payload.tg |
+sed -n '1,$p' compiler/native/linux_bootstrap_elf.tg compiler/tests/elf64_payload.tg |
     "$tigr" dev self-host-compile /dev/stdin -o "$scratch/writer"
 chmod +x "$scratch/writer"
 timeout 8 "$scratch/writer" > "$scratch/image"
