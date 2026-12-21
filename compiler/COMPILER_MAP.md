@@ -305,3 +305,5 @@ The Resource Inspector checkout still uses the historical module name. Keep
 - Compare compiler RSS at build 1, 10 and 100; inspect arena/cache/FFI counters.
 - Update this map and `docs/development/compiler-changes.jsonl` in the same phase commit.
 - Remove a facade only after `rg` finds no direct importer and self-host tests pass.
+
+- `vendor/tigr_pe/pe/images/pe_writer.tg` supplies the official v0.2.1 `PeImageNames`/`PeImage` ownership layout. Native PE/EFI emitters use the compatibility entry points. The preserved174-case writer check, EFI structural check and repeated Windows builds verify image identity and complete teardown.
