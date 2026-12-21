@@ -35,6 +35,18 @@ test "$(lipo -archs answer)" = "$arch"
 codesign --verify --strict answer
 test "$(./answer)" = 42
 
+# Exercise reference-mask words above bit31 with the exact packaged compiler.
+# Native execution is the oracle here; no Darwin heap-counter claim is made.
+for fixture in win_mem9_class_mask_words win_mem9_wide_text_list; do
+    flags=(--release --no-cache)
+    if [[ $fixture == win_mem9_class_mask_words ]]; then flags+=(--strict); fi
+    "$compiler" build "$tests/$fixture.tg" "${flags[@]}" -o "$fixture"
+    test "$(lipo -archs "$fixture")" = "$arch"
+    codesign --verify --strict "$fixture"
+    test "$(./"$fixture")" = 1
+done
+echo "PASS $2 native high-mask words and counted text lists"
+
 nested=$("$compiler" run --no-cache --mem-stats --mem-debug --timings \
     "$tests/mir_interp_pop_nested_list.tg" 2>nested.err)
 test "$nested" = 'pop ownership: PASS'
