@@ -5,6 +5,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
@@ -52,8 +53,9 @@ $negativeLog = Join-Path $OutputDirectory 'borrowed-store-rejected.log'
 & $Compiler build $negative --strict --release --no-cache -o (Join-Path $OutputDirectory 'rejected.exe') @paths *> $negativeLog
 $status = $LASTEXITCODE
 $diagnostics = [IO.File]::ReadAllText($negativeLog)
-if ($status -eq 0 -or $diagnostics -notmatch ':9: E0403:') {
+if ($status -ne 1 -or $diagnostics -notmatch ':9: E0403:') {
     throw "Expected E0403 at line 9 (see $negativeLog)"
 }
 Write-Output 'PASS borrowed store rejected E0403@9'
 Write-Output 'SUMMARY runtime=8/8 diagnostic=1/1'
+exit 0
