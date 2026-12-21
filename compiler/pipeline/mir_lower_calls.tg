@@ -294,6 +294,16 @@ def mir_call_borrow_needs_hold[L](self: L, ast: Ast, info: TypeInfo, e: int) -> 
     if kind == N_NAME:
         slot: int = info.resolve_name(self.cur_fi, ast.nodes[e].text)
         return slot >= 0 and info.found_in == 0 and info.declares_global(ast.nodes[e].text)
+    if kind == N_CALL and ast.nodes[e].n1 == 1:
+        func: int = ast.nodes[e].a
+        value: int = ast.kid1(e, 0)
+        # str(str) is an identity borrow, not a fresh result. A surrounding
+        # user call must protect the original source across its later arguments.
+        if (ast.nodes[func].kind == N_NAME and ast.nodes[func].text == "str"
+                and info.syntax.node_type[value] == T_STR
+                and info.resolve_name(self.cur_fi, "str") == -1
+                and info.find_fn("str") < 0 and info.find_class("str") < 0):
+            return mir_call_borrow_needs_hold(self, ast, info, value)
     return kind == N_ATTR or kind == N_SUBSCRIPT
 
 
@@ -492,11 +502,18 @@ def mir_call_lower_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: li
                 if self.typed(ast, info, first) == T_STR:
                     self.lower_expr(ast, info, first, out, imports)
                     borrowed: str = self.save_temp_str(ast, info, first, out)
+                    if borrowed == "" and argc == 2 and mir_call_borrow_needs_hold(self, ast, info, first):
+                        out.append("retain")
+                        borrowed = self.temp_save(out)
+                    if borrowed != "" and info.exc_on:
+                        out.append("@arg_hold " + borrowed + " release")
                     if argc == 2:
                         self.lower_expr(ast, info, ast.kid1(expr, 1), out, imports)
                     else:
                         out.append("iconst 10")
                     out.append("call rt_str_to_int 2")
+                    if borrowed != "" and info.exc_on:
+                        out.append("@arg_drop")
                     self.temp_free(borrowed, "release", out)
                     return
         targets: list[int] = []
@@ -506,7 +523,24 @@ def mir_call_lower_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: li
             targets.append(info.find_method(info.find_class(name), "__init__"))
         elif info.find_fn(name) >= 0:
             targets.append(info.find_fn(name))
-        self.lower_args_held(ast, info, expr, targets, 1 if info.find_class(name) >= 0 else 0, holds, ops, out, imports)
+        unshadowed: bool = info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
+        object_builtin: bool = False
+        if argc == 1 and unshadowed and info.kind(self.typed(ast, info, ast.kid1(expr, 0))) == TK_CLASS:
+            object_builtin = name == "len" or name == "str" or name == "repr" or name == "print"
+            if object_builtin:
+                method: str = "__str__"
+                if name == "len":
+                    method = "__len__"
+                elif name == "repr":
+                    method = "__repr__"
+                targets = self.method_targets(info, info.elem(self.typed(ast, info, ast.kid1(expr, 0))), method)
+        bootstrap: bool = unshadowed and len(name) > 12 and name[0:12] == "__bootstrap_"
+        if len(targets) > 0 or object_builtin or bootstrap or not unshadowed:
+            self.lower_args_held(ast, info, expr, targets, 1 if info.find_class(name) >= 0 else 0, holds, ops, out, imports)
+        else:
+            # Leaf builtins cannot replace their borrowed operand's owner. In
+            # particular len/ord and str(str) need no call-lifetime owner.
+            self.lower_args(ast, info, expr, out, imports)
         if info.find_class(name) >= 0 or info.find_fn(name) >= 0:
             self.note_import(imports, name)
             extra: int = 0
@@ -527,20 +561,24 @@ def mir_call_lower_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: li
             return
         # --- ONO-0418: strings ---
         if self.lower_builtin_str(ast, info, expr, name, out, imports):
+            self.free_held(holds, ops, out, info.exc_on)
             return
         # ONO-0264 (Linux merge): a `__bootstrap_*` call is an opaque native intrinsic the
         # self-host-compile bridge matches by exact IR "call" name (see self_host.rs); emit
         # the ordinary call instruction for it, mirroring the declared-function case above,
         # instead of falling through to the unknown-function error.
-        if len(name) > 12 and name[0:12] == "__bootstrap_":
+        if bootstrap:
             out.append("call " + name + " " + int_to_str(argc))
+            self.free_held(holds, ops, out, info.exc_on)
             return
         if argc != 1:
             self.fail(ast, expr, "unknown function `" + name + "`")
+            self.free_held(holds, ops, out, info.exc_on)
             return
         at: int = self.typed(ast, info, ast.kid1(expr, 0))
         # ONO-0420: print / str / repr / len of an object.
         if info.kind(at) == TK_CLASS and self.lower_object_builtin(info, name, info.elem(at), out):
+            self.free_held(holds, ops, out, info.exc_on)
             return
         if fx_type_named(name) != T_UNKNOWN or name == "bytearray":
             self.fx_lower_ctor(name, at, out)
@@ -609,6 +647,7 @@ def mir_call_lower_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: li
             pass  # ONO-0490: the label (already on the stack) is the tracked value.
         else:
             self.fail(ast, expr, "unknown function `" + name + "`")
+        self.free_held(holds, ops, out, info.exc_on)
     elif fkind == N_ATTR:
         obj: int = ast.nodes[func].a
         mname: str = ast.nodes[func].text

@@ -74,6 +74,33 @@ serialization reached an operational 180-second timeout without diagnostics or
 output. Those are separate observations, not an established cause or a runtime
 performance result. Preserve both controls before changing the implementation.
 
+Later unchanged 53df411f and fi-qualified 1b438224 standard self-build controls
+both reproduce the image guard. A private counts-only diagnostic identifies the
+cause of the expansion: 4323 lowered functions total 640925 instructions before
+and 686249 after counted rewriting; the whole stream has 694256 instructions
+before exception lowering, 7515 argument holds but only 6358 drops, leaving 1157
+holds across 582 unbalanced functions. Exception lowering expands that stream to
+18352455 instructions and 16326 cleanup sites. Native PE preparation sees
+17773697 instructions and reserves 4550100416 bytes; BSS and rdata remain normal
+(16432 and 258713 bytes). The image guard is retained.
+
+The missing retirements are builtin dispatch paths that previously could not
+receive holds. Leaf builtins now use their established operand handling; object
+overloads and opaque calls keep balanced call holds. A str(str) identity keeps
+the operand's owned/borrowed state, and outer user calls follow its borrowed
+source. Class str/repr results follow the existing owned user-return contract.
+The int(text, base) special path protects both a fresh operand and a mutable
+source across later base evaluation and exceptional exits. Internal marker
+underflow or a nonempty hold stack at a flat function boundary reports a compiler
+error; it never resets or discards holds.
+
+The new ordinary builtin regression is accepted and allocation-clean under the
+verified baseline (1/10/100: 9/36/306 allocations equal frees), while the broken
+1b438224 compiler rejects it with an undefined cross-function __tstr_2. New fix
+qualification, closure/lambda coverage and a fresh fixed point remain pending.
+Private diagnostic logs, exact source controls and phase-summary.json remain
+under the 1b438224 artifact directory.
+
 The pre-ownership-port local stage2/stage3 fixed point was
 659431bf03af1dff547d8f698d958714ee3658b72e7f5e80bea799d599b58c79.
 It does not qualify the final candidate. New main reconciliation, final fixed
