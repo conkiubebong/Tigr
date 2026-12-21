@@ -277,6 +277,38 @@ def mir_call_held_arg_type[L](self: L, ast: Ast, info: TypeInfo, e: int, targets
 
 
 
+def mir_call_borrow_needs_hold[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """A counted borrow whose owner may be replaced while a consumer runs.
+
+    Local and parameter bindings remain owned by the caller for its entire call.
+    Globals declared writable, fields and elements lack that proof. Never turn
+    a unique value into a counted value merely to protect an argument.
+    """
+    if self.drops.rt_fn(self.cur_fi) or self.m8_owned_expr(ast, info, e):
+        return False
+    t: int = info.syntax.node_type[e]
+    counted: bool = mir_m8_counted(info, self.drops, self.cur_fi, t) or self.m8_counted_name(ast, info, e)
+    if not counted:
+        return False
+    kind: int = ast.nodes[e].kind
+    if kind == N_NAME:
+        slot: int = info.resolve_name(self.cur_fi, ast.nodes[e].text)
+        return slot >= 0 and info.found_in == 0 and info.declares_global(ast.nodes[e].text)
+    return kind == N_ATTR or kind == N_SUBSCRIPT
+
+
+def mir_call_pin_borrow[L](self: L, ast: Ast, info: TypeInfo, e: int, holds: list[str], ops: list[str], out: list[str]) -> None:
+    """Acquire a temporary owner without consuming the argument on the stack."""
+    if not mir_call_borrow_needs_hold(self, ast, info, e):
+        return
+    out.append("retain")
+    slot: str = self.temp_save(out)
+    holds.append(slot)
+    ops.append("release")
+    if info.exc_on:
+        out.append("@arg_hold " + slot + " release")
+
+
 def mir_call_held_arg_drop[L](self: L, ast: Ast, info: TypeInfo, e: int, targets: list[int], param: int) -> str:
     """Return the drop operation for a temporary the callees only borrow."""
     if len(targets) == 0:
@@ -331,6 +363,10 @@ def mir_call_lower_args_held[L](self: L, ast: Ast, info: TypeInfo, call: int, ta
     while k < ast.nodes[call].n1:
         e: int = ast.kid1(call, k)
         self.lower_expr(ast, info, e, out, imports)
+        if mir_call_borrow_needs_hold(self, ast, info, e):
+            mir_call_pin_borrow(self, ast, info, e, holds, ops, out)
+            k += 1
+            continue
         op: str = self.held_arg_drop(ast, info, e, targets, k + given)
         if op != "":
             if mir_m8_callable(info, self.drops, self.cur_fi, self.held_arg_type(ast, info, e, targets, k + given)):
@@ -668,12 +704,15 @@ def mir_call_lower_value_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
     name: str = ast.nodes[ast.nodes[expr].a].text
     argc: int = ast.nodes[expr].n1
     r: int = info.resolve_name(self.cur_fi, name)
+    holds: list[str] = []
+    ops: list[str] = []
     if r <= -2 and -2 - r == self.cur_fi:
         # Recursion of a nested def: a direct call with the same closure.
         # (ONO-0427: keyword arguments and default values through lower_call_args.)
         out.append("load __env")
-        pushed: int = self.lower_call_args(ast, info, expr, self.cur_fi, 0, out, imports)
+        pushed: int = self.lower_call_args(ast, info, expr, self.cur_fi, 0, holds, ops, out, imports)
         out.append("call " + info.functions.fn_name[self.cur_fi] + " " + int_to_str(pushed + 1))
+        self.free_held(holds, ops, out, info.exc_on)
         return True
     is_value: bool = r <= -2
     if r >= 0:
@@ -685,8 +724,9 @@ def mir_call_lower_value_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
     out.append("load " + name)
     if r <= -2:
         # An enclosing nested def called from a closure inside it: the callee is known.
-        pushed_e: int = self.lower_call_args(ast, info, expr, -2 - r, 0, out, imports)
+        pushed_e: int = self.lower_call_args(ast, info, expr, -2 - r, 0, holds, ops, out, imports)
         out.append("fn_call " + int_to_str(pushed_e))
+        self.free_held(holds, ops, out, info.exc_on)
         return True
     self.lower_value_args(ast, info, expr, out, imports)
     return True
@@ -708,11 +748,14 @@ def mir_call_lower_value_args[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
         # Arguments can run user code and replace the field or global that supplied the callee.
         held = self.hold_callable(self.m8_owned_expr(ast, info, func), out)
     pushed: int = ast.nodes[expr].n1
+    holds: list[str] = []
+    ops: list[str] = []
     if encoded >= 0:
-        pushed = self.lower_call_args(ast, info, expr, encoded // 2, encoded % 2, out, imports)
+        pushed = self.lower_call_args(ast, info, expr, encoded // 2, encoded % 2, holds, ops, out, imports)
     else:
-        self.lower_args(ast, info, expr, out, imports)
+        self.lower_args_held(ast, info, expr, [], 0, holds, ops, out, imports)
     out.append("fn_call " + int_to_str(pushed))
+    self.free_held(holds, ops, out, info.exc_on)
     if held != "":
         self.clear_callable(held, out)
 
@@ -990,16 +1033,16 @@ def mir_call_lower_call_kw[L](self: L, ast: Ast, info: TypeInfo, expr: int, out:
 
 
 
-def mir_call_lower_call_args[L](self: L, ast: Ast, info: TypeInfo, expr: int, fi: int, given: int, out: list[str], imports: list[str]) -> int:
+def mir_call_lower_call_args[L](self: L, ast: Ast, info: TypeInfo, expr: int, fi: int, given: int, holds: list[str], ops: list[str], out: list[str], imports: list[str]) -> int:
     """ONO-0427: pushes the arguments of the call `expr` for function `fi`, whose
     first `given` parameters the caller has pushed already (the receiver, `cls`):
     positional and keyword arguments, then the default values of the parameters left
     out. Returns the number of values pushed."""
     if call_has_kwargs(ast, expr):
-        self.lower_kw_args(ast, info, expr, fi, given, [], [], [], out, imports)
+        self.lower_kw_args(ast, info, expr, fi, given, [], holds, ops, out, imports)
         return info.functions.fn_param_count[fi] - given
     argc: int = ast.nodes[expr].n1
-    self.lower_args(ast, info, expr, out, imports)
+    self.lower_args_held(ast, info, expr, [], given, holds, ops, out, imports)
     more: int = self.lower_defaults(ast, info, fi, argc + given, out, imports)
     return argc + more
 
@@ -1030,7 +1073,10 @@ def mir_call_lower_kw_args[L](self: L, ast: Ast, info: TypeInfo, expr: int, fi: 
         self.lower_expr(ast, info, value, out, imports)
         op: str = self.held_arg_drop(ast, info, value, targets, skip + param)
         kw_var: str = ""
-        if op != "":
+        if mir_call_borrow_needs_hold(self, ast, info, value):
+            mir_call_pin_borrow(self, ast, info, value, holds, ops, out)
+            kw_var = holds[len(holds) - 1]
+        elif op != "":
             if mir_m8_callable(info, self.drops, self.cur_fi, self.held_arg_type(ast, info, value, targets, skip + param)):
                 kw_var = self.hold_callable(True, out)
                 holds.append(kw_var)
@@ -1080,6 +1126,8 @@ def mir_call_lower_method_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
     obj: int = ast.nodes[func].a
     mname: str = ast.nodes[func].text
     argc: int = ast.nodes[expr].n1
+    holds: list[str] = []
+    ops: list[str] = []
     okind: int = ast.nodes[obj].kind
     if okind == N_CALL and ast.nodes[ast.nodes[obj].a].kind == N_NAME and ast.nodes[ast.nodes[obj].a].text == "super" and ast.nodes[obj].n1 == 0:
         if len(info.classes.class_mi) > 0 and self.cur_fn > 0:
@@ -1096,8 +1144,9 @@ def mir_call_lower_method_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
             out.append("none")
             return True
         out.append("load " + self.functions.receiver)
-        pushed: int = self.lower_call_args(ast, info, expr, fj, 1, out, imports)
+        pushed: int = self.lower_call_args(ast, info, expr, fj, 1, holds, ops, out, imports)
         out.append("call " + info.functions.fn_name[fj] + " " + int_to_str(1 + pushed))
+        self.free_held(holds, ops, out, info.exc_on)
         return True
     if okind == N_NAME and info.syntax.node_type[obj] == T_UNKNOWN and info.find_class(ast.nodes[obj].text) >= 0:
         cj: int = info.find_class(ast.nodes[obj].text)
@@ -1106,8 +1155,9 @@ def mir_call_lower_method_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
         if info.callables.fn_kind[fk] == FK_CLASSMETHOD:
             out.append("none")
             given = 1
-        pushed_c: int = self.lower_call_args(ast, info, expr, fk, given, out, imports)
+        pushed_c: int = self.lower_call_args(ast, info, expr, fk, given, holds, ops, out, imports)
         out.append("call " + info.functions.fn_name[fk] + " " + int_to_str(given + pushed_c))
+        self.free_held(holds, ops, out, info.exc_on)
         return True
     ot: int = info.syntax.node_type[obj]
     if ot == T_UNKNOWN or info.kind(ot) != TK_CLASS:
@@ -1126,11 +1176,11 @@ def mir_call_lower_method_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
         if kind == FK_CLASSMETHOD:
             out.append("none")
             given_s = 1
-        pushed_s: int = self.lower_call_args(ast, info, expr, fi, given_s, out, imports)
+        pushed_s: int = self.lower_call_args(ast, info, expr, fi, given_s, holds, ops, out, imports)
         out.append("call " + info.functions.fn_name[fi] + " " + int_to_str(given_s + pushed_s))
+        self.free_held(holds, ops, out, info.exc_on)
         return True
-    holds: list[str] = []
-    ops: list[str] = []
+    mir_call_pin_borrow(self, ast, info, obj, holds, ops, out)
     count: int = 1
     if call_has_kwargs(ast, expr):
         self.lower_kw_args(ast, info, expr, fi, 1, self.method_targets(info, ci, mname), holds, ops, out, imports)
@@ -1186,8 +1236,11 @@ def mir_call_mro_lower_super[L](self: L, ast: Ast, info: TypeInfo, expr: int, mn
         depth -= 1
     if len(ordered) == 0:
         out.append("load " + self.functions.receiver)
-        pushed: int = self.lower_call_args(ast, info, expr, mine, 1, out, imports)
+        holds: list[str] = []
+        ops: list[str] = []
+        pushed: int = self.lower_call_args(ast, info, expr, mine, 1, holds, ops, out, imports)
         out.append("call " + info.functions.fn_name[mine] + " " + int_to_str(1 + pushed))
+        self.free_held(holds, ops, out, info.exc_on)
         return
     tmp: str = self.fresh_temp("__sc")
     done_label: str = self.fresh_label("superend")
@@ -1199,15 +1252,21 @@ def mir_call_mro_lower_super[L](self: L, ast: Ast, info: TypeInfo, expr: int, mn
         out.append("instance_of " + info.classes.cls_name[ordered[q2]])
         out.append("branch_false " + next_label)
         out.append("load " + self.functions.receiver)
-        pushed_t: int = self.lower_call_args(ast, info, expr, target, 1, out, imports)
+        branch_holds: list[str] = []
+        branch_ops: list[str] = []
+        pushed_t: int = self.lower_call_args(ast, info, expr, target, 1, branch_holds, branch_ops, out, imports)
         out.append("call " + info.functions.fn_name[target] + " " + int_to_str(1 + pushed_t))
+        self.free_held(branch_holds, branch_ops, out, info.exc_on)
         out.append("store " + tmp)
         out.append("jump " + done_label)
         out.append("label " + next_label)
         q2 += 1
     out.append("load " + self.functions.receiver)
-    pushed_m: int = self.lower_call_args(ast, info, expr, mine, 1, out, imports)
+    fallback_holds: list[str] = []
+    fallback_ops: list[str] = []
+    pushed_m: int = self.lower_call_args(ast, info, expr, mine, 1, fallback_holds, fallback_ops, out, imports)
     out.append("call " + info.functions.fn_name[mine] + " " + int_to_str(1 + pushed_m))
+    self.free_held(fallback_holds, fallback_ops, out, info.exc_on)
     out.append("store " + tmp)
     out.append("label " + done_label)
     out.append("load " + tmp)
@@ -1224,8 +1283,12 @@ def mir_call_cp_lower_call_object[L](self: L, ast: Ast, info: TypeInfo, expr: in
     if fi < 0:
         return False
     self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
-    count: int = 1 + self.lower_call_args(ast, info, expr, fi, 1, out, imports)
+    holds: list[str] = []
+    ops: list[str] = []
+    mir_call_pin_borrow(self, ast, info, ast.nodes[expr].a, holds, ops, out)
+    count: int = 1 + self.lower_call_args(ast, info, expr, fi, 1, holds, ops, out, imports)
     self.call_special(info, ci, "__call__", count, out)
+    self.free_held(holds, ops, out, info.exc_on)
     return True
 
 
