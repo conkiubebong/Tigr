@@ -1,19 +1,36 @@
 # Native targets
 
-`daomai run entry.tg` executes source on the host. `daomai build entry.tg --target TARGET -o OUTPUT` produces a native binary for the named target. If the target is omitted, DaoMai selects the host target. The same entry file can be supplied for different targets. Any target-specific libraries or operations used by the program must be available for the selected target.
+`daomai run entry.tg` executes source on the host. Use `daomai build entry.tg`
+with `--target TARGET` or `--target=TARGET` to select an output target.
+DaoMai uses the configured `build.target` or the host target when the flag is
+omitted.
 
-`daomai target list` reports the output targets of the installed compiler. The 0.1.0 compiler lists these target identifiers.
+```sh
+daomai target list
+daomai build entry.tg --target android-armv7 -o app
+```
 
-| Target | CPU | Binary format |
-| --- | --- | --- |
-| `windows-x64` | x86-64 | PE32+ |
-| `linux-x64` | x86-64 | ELF64 |
-| `macos-x64` | Intel x86-64 | Mach-O 64-bit |
-| `macos-arm64` | Apple Silicon ARM64 | Mach-O 64-bit |
-| `android-arm64` | ARM64 | ELF64 |
-| `android-armv7` | ARMv7 | ELF32 |
+| Target | Architecture or ABI | Format | DaoMai host |
+| --- | --- | --- | --- |
+| `windows-x64` | x86-64 | PE32+ | Yes |
+| `linux-x64` | x86-64 | ELF64 | Yes |
+| `macos-x64` | Intel x86-64 | Mach-O 64-bit | Yes |
+| `macos-arm64` | Apple Silicon ARM64 | Mach-O 64-bit | Yes |
+| `android-arm64` | AArch64, `arm64-v8a` | ELF64 | Yes |
+| `android-armv7` | ARMv7, `armeabi-v7a` | ELF32 | Yes |
+| `android-x86_64` | x86-64, `x86_64` | ELF64 | Cross-build only |
+| `uefi-x64` | x86-64 UEFI | PE32+ EFI | Cross-build only |
+| `wasm32` | WebAssembly 32-bit | `.wasm` | Cross-build only |
 
-The development compiler also lists `wasm32` (WebAssembly module, `.wasm`), a target for browsers and Node.js rather than for a native host: `daomai build entry.tg --target wasm32 -o app.wasm`. A program a page cannot run (files, C libraries, sockets) is refused at compile time with a message that names the construct. The host interface and the event model are in [compiler/wasm/README_WASM.md](../compiler/wasm/README_WASM.md).
+The legacy `windows`, `linux`, and `web` aliases still resolve. Android uses
+the exact `android-*` names listed above. ABI labels such as `arm64-v8a` and
+`armeabi-v7a`, and names such as `arm`, `armv7`, and bare `android`, are rejected.
+[Android shared libraries](../docs/android-shared-libraries.md) covers
+manifest builds, ABI checks, and runtime verification.
+
+For browsers and Node.js, use `daomai build entry.tg --target wasm32 -o app.wasm`.
+The compiler reports unsupported browser operations during the build. See the
+[Wasm host interface](../compiler/wasm/README_WASM.md).
 
 ## UEFI x64 development target
 
