@@ -311,6 +311,13 @@ The Resource Inspector checkout still uses the historical module name. Keep
 - `native/arm64_codegen.tg` shares the AAPCS64 export entry between native callback addresses and ELF export values. The ARM64 shared-library callback fixture passed with API 21 and API 33 loaders on physical Android API 33.
 - `tigr.modules.lock` records the DaoMaiUI version, asset URL and SHA-256. Release packaging checks that installation preserves the lock bytes.
 
+### POSIX x64 eligibility registry
+
+| Module | Public symbols | Importers | Tests / evidence | Status |
+| --- | --- | --- | --- | --- |
+| `native/linux_codegen_eligibility.tg` | `LINUX_SSA_OPS`, `linux_ssa_op_allowed`, `linux_sized_op`, `linux_sized_scalar_op`, `linux_ssa_call_allowed` | `linux_codegen.tg` keeps compatibility re-exports and uses the predicates during image preparation | `linux_codegen_driver.tg --eligibility-contract`; exact allow-list/body inventory, source-based Windows/Linux fixed points and native/emission parity | verified |
+| `native/linux_codegen_eligibility.tg` | `linux_ssa_region_ok`, `linux_ssa_program_ok` | `linux_codegen.tg` preflight; existing test driver through the facade | Borrow program/MIR metadata and retain module-first/function-order first errors and encountered `LinuxFfiCalls.used` marks. Before/after counters at0/1/10/50/100 match; paired source rejections and FFI execution pass. Runtime setup, fallback diagnostics and all prior runtime imports stay in the coordinator. | verified |
+
 ## Refactor gates
 
 - Before each move: record commit, affected importers and baseline tests.
