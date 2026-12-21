@@ -1,0 +1,106 @@
+"""POSIX x64 process exit, argument vector construction and C string length."""
+
+from posix_x64 import POSIX_EXIT, posix_x64_call
+from win_runtime_abi import win_rt_enter, win_rt_leave
+from win_runtime_model import TargetEnv, WIN_FLAG_REFS, WIN_TAG_LIST, WIN_TAG_STR
+from win_x64 import X64Asm, X64_CC_E, X64_CC_GE, X64_CMP, X64_I_ADD, X64_I_CMP, X64_I_SUB, X64_R12, X64_R13
+from win_x64 import X64_R14, X64_RAX, X64_RBX, X64_RCX, X64_RDI, X64_RDX, X64_RSI, X64_TEST
+
+
+def linux_rt_inline_strlen(a: X64Asm) -> None:
+    """Inline: rdx = length of the NUL-terminated byte string at rcx (a
+    plain C string, as argv[i] is). Clobbers rax; rcx is left unchanged.
+    Leaf, no frame needed."""
+    scan: int = a.new_label()
+    stop: int = a.new_label()
+    a.mov_ri(X64_RDX, 0)
+    a.bind(scan)
+    a.load_bytex(X64_RAX, X64_RCX, X64_RDX, 0)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, stop)
+    a.alu_ri(X64_I_ADD, X64_RDX, 1)
+    a.jmp(scan)
+    a.bind(stop)
+
+
+def linux_rt_emit_sys_exit(a: X64Asm, e: TargetEnv) -> None:
+    """Bind the process exit entry with the target's existing POSIX adapter."""
+    # sys_exit(rcx = status): exit(2). Never returns.
+    a.bind(e.l_sys_exit)
+    a.mov_rr(X64_RDI, X64_RCX)
+    posix_x64_call(a, e.posix, POSIX_EXIT)
+    a.int3()
+
+
+# SPEC-QUESTION(ONO-0507): Align Linux argv[0] with stdlib-g3 and Windows once the compatibility decision is recorded.
+def linux_rt_emit_argv(a: X64Asm, e: TargetEnv, include_executable: bool = False) -> None:
+    """argv() -> list[str], no arguments (matches the call sites that use
+    e.l_argv on both targets: win_codegen.tg:1772, ssa_build.tg:712, both
+    `argc=0`). Reads argc/argv off e.g_argc/e.g_argv, two RW globals the
+    Linux entry stub fills once at process start from the initial process
+    stack ([rsp]=argc, [rsp+8]=argv[0]) -- writing that stub is
+    LINUXSSA-05/06's job (the image/entry layer), not this file's. Skips
+    argv[0] (the program name) by default for the Linux ABI. The macOS
+    entry retains argv[0] to expose the complete native argument vector.
+
+    LINUXSSA-04: now builds the result list via e.l_list_new(0) +
+    e.l_list_append per element -- the fix LINUXSSA-03's own completion
+    report flagged as needed, replacing that version's inline list-header/
+    slots-array construction. This exactly mirrors win_rt_emit_argv's own
+    l_list_new(0)/l_list_append pattern (win_runtime.tg:1693-1741): each str
+    element is still built inline (alloc_obj + a byte-copy loop), because
+    neither target has (or needs) a separate "str from raw C bytes" routine
+    -- only the list side changes.
+
+    Register plan (all of rbx/r12/r13/r14 are win_rt_enter's callee-saved
+    set, so each survives every `call` below, including calls into
+    e.l_list_new/e.l_list_append/e.l_alloc_obj, which themselves preserve
+    them via their own win_rt_enter/win_rt_leave frames):
+      rbx = element count            r12 = result list (from l_list_new)
+      r13 = argv base (char**)       r14 = loop index i (source = argv[i+1])
+    rsi/rdi are used as the OTHER two callee-saved scratch slots, each
+    holding a per-element value (source pointer, byte length) across the
+    one alloc_obj call per element -- see the inline comments."""
+    clamp_zero: int = a.new_label()
+    loop_top: int = a.new_label()
+    loop_done: int = a.new_label()
+    a.bind(e.l_argv)
+    win_rt_enter(a)
+    a.load_rip(X64_RAX, e.g_argc)
+    if not include_executable:
+        a.alu_ri(X64_I_SUB, X64_RAX, 1)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, clamp_zero)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(clamp_zero)
+    a.mov_rr(X64_RBX, X64_RAX)  # rbx = element count
+    a.load_rip(X64_R13, e.g_argv)  # r13 = argv base (char**)
+
+    a.mov_ri(X64_RCX, 0)
+    a.call(e.l_list_new)  # rax = new, empty list
+    a.mov_rr(X64_R12, X64_RAX)  # r12 = result list
+
+    a.mov_ri(X64_R14, 0)
+    a.bind(loop_top)
+    a.alu_rr(X64_CMP, X64_R14, X64_RBX)
+    a.jcc(X64_CC_GE, loop_done)
+    a.loadx(X64_RCX, X64_R13, X64_R14, 3, 0 if include_executable else 8)
+    a.mov_rr(X64_RSI, X64_RCX)  # stash the source pointer across the call
+    linux_rt_inline_strlen(a)  # rdx = length; rcx left unchanged by this helper
+    a.mov_rr(X64_RDI, X64_RDX)  # stash the length across the call
+    a.lea(X64_RCX, X64_RDI, 16)  # size = length + 16
+    a.call(e.l_alloc_obj)
+    a.store_imm(X64_RAX, 0, WIN_TAG_STR)
+    a.store(X64_RAX, 8, X64_RDI)
+    a.mov_rr(X64_RCX, X64_RDI)  # rep_movsb's count
+    a.lea(X64_RDI, X64_RAX, 16)  # rep_movsb's dest (length already consumed above)
+    a.rep_movsb()  # copies rcx bytes rsi -> rdi (rsi is still the source pointer)
+    a.mov_rr(X64_RCX, X64_R12)  # list_append(list, new str)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.call(e.l_list_append)
+    a.alu_ri(X64_I_ADD, X64_R14, 1)
+    a.jmp(loop_top)
+    a.bind(loop_done)
+    a.store_imm(X64_R12, 0, WIN_TAG_LIST + WIN_FLAG_REFS)
+    a.mov_rr(X64_RAX, X64_R12)
+    win_rt_leave(a)
