@@ -1,0 +1,1672 @@
+"""Type expressions and record the results in the current checker's tables.
+
+The generic receiver C is inferred from TypeChecker. Recursive checks and
+calls into declaration, statement and call handling use that same receiver.
+The checker owns the inference pass, diagnostics and all mutable state.
+"""
+
+from ast_kind import *
+from ast_model import Ast, comp_targets, star_count
+from ffi_abi import ffi_is_extern
+from float_literals import math_const_bits
+from format_spec import FormatSpec, format_spec_problem, parse_format_spec
+from module_loader import compare_dunder
+from module_names import mod_bare_name
+from numeric_literals import int_literal_text
+from text_utils import int_to_str
+from type_checker_calls import repr_builtin_kind
+from type_checker_declarations import coll_key_ok, decimal_value
+from type_checker_protocols import cp_binop_dunder
+from type_literals import bytes_literal_hex
+from type_model import *
+
+
+def set_op_name(op: str) -> str:
+    """The set method behind the operator `op` (`|` `&` `-` `^`), or ""."""
+    if op == "|":
+        return "union"
+    if op == "&":
+        return "intersection"
+    if op == "-":
+        return "difference"
+    if op == "^":
+        return "symmetric_difference"
+    return ""
+
+def int_binop_instr(op: str) -> str:
+    """The MIR instruction of the binary operator `op` on two ints (for `&`, `|`, `^`
+    also on two bools); "" when there is none."""
+    if op == "+":
+        return "iadd"
+    if op == "-":
+        return "isub"
+    if op == "*":
+        return "imul"
+    if op == "//":
+        return "ifloordiv"
+    if op == "%":
+        return "imod"
+    if op == "&":
+        return "iand"
+    if op == "|":
+        return "ior"
+    if op == "^":
+        return "ixor"
+    if op == "<<":
+        return "ishl"
+    if op == ">>":
+        return "ishr"
+    return ""
+
+# Expression dispatch and name resolution
+
+def expr[C](self: C, ast: Ast, node: int) -> int:
+    """Type of the expression `node`, recorded for the lowerer. T_UNKNOWN when it
+    cannot be determined (yet); that has then been counted and reported."""
+    t: int = self.infer(ast, node)
+    self.info.set_node(node, t)
+    return t
+
+
+def infer[C](self: C, ast: Ast, node: int) -> int:
+    """Infer the node type and dispatch recursive operands in evaluation order."""
+    kind: int = ast.nodes[node].kind
+    if kind == N_INT:
+        if int_literal_text(ast.nodes[node].text) == "":
+            self.err(ast, node, "integer literal `" + ast.nodes[node].text + "` is malformed or does not fit an int (at most 9223372036854775807)")
+        return T_INT
+    if kind == N_FLOAT:
+        if ast.nodes[node].text == "":
+            self.err(ast, node, "malformed float literal")
+        self.float_use("")
+        return self.info.t_float
+    if kind == N_STR:
+        return T_STR
+    if kind == N_BYTES:
+        # --- ONO-0424 ---
+        bytes_hex: str = bytes_literal_hex(ast.nodes[node].text)
+        if len(bytes_hex) > 0 and bytes_hex[0] == "!":
+            self.err(ast, node, bytes_hex[1:len(bytes_hex)])
+        return T_BYTES
+    if kind == N_BOOL:
+        return T_BOOL
+    if kind == N_NONE:
+        return T_NONE
+    if kind == N_NAME:
+        return self.infer_name(ast, node)
+    if kind == N_BINOP:
+        return self.infer_binop(ast, node)
+    if kind == N_UNARYOP:
+        if self.int_min_literal(ast, node):
+            return T_INT  # ONO-0463: -9223372036854775808
+        ut: int = self.expr(ast, ast.nodes[node].a)
+        if is_wide(ut) and (ast.nodes[node].text == "-" or ast.nodes[node].text == "~"):
+            return self.wide_unary(ast, node, ut)  # ONO-0463
+        if ast.nodes[node].text == "not":
+            if self.is_class(ut):
+                self.truth_ok(ast, node, ut, "`not`")
+            elif ut != T_UNKNOWN and not self.truthy_ok(ut):
+                self.err(ast, node, "`not` needs a value with a truth value, found " + self.tn(ut))
+            return T_BOOL
+        fu: int = self.float_unary(ast, node, ut)
+        if fu >= 0:
+            return fu
+        if ast.nodes[node].text == "~" and is_fixed_width(ut):
+            return ut
+        if ast.nodes[node].text == "-" and is_fixed_width(ut):
+            # --- ONO-0424 ---
+            if not fx_signed(ut):
+                self.err(ast, node, "unary '-' cannot be applied to the unsigned fixed-width type '" + self.tn(ut) + "'; use '" + self.tn(ut) + ".wrapping_neg()' or '" + self.tn(ut) + ".checked_neg()'")
+            return ut
+        if ut != T_INT and ut != T_UNKNOWN:
+            self.err(ast, node, "unary `" + ast.nodes[node].text + "` needs an int, found " + self.tn(ut))
+        return T_INT
+    if kind == N_COMPARE:
+        return self.infer_compare(ast, node)
+    if kind == N_BOOLOP:
+        bl: int = self.expr(ast, ast.nodes[node].a)
+        br: int = self.expr(ast, ast.nodes[node].b)
+        if self.is_class(bl):
+            self.truth_ok(ast, ast.nodes[node].a, bl, "an operand")
+        elif bl != T_BOOL and bl != T_UNKNOWN:
+            self.err(ast, ast.nodes[node].a, "`" + ast.nodes[node].text + "` needs bool operands, found " + self.tn(bl))
+        if self.is_class(br):
+            self.truth_ok(ast, ast.nodes[node].b, br, "an operand")
+        elif br != T_BOOL and br != T_UNKNOWN:
+            self.err(ast, ast.nodes[node].b, "`" + ast.nodes[node].text + "` needs bool operands, found " + self.tn(br))
+        return T_BOOL
+    if kind == N_CALL:
+        return self.infer_call(ast, node)
+    if kind == N_ATTR:
+        return self.infer_attr(ast, node)
+    if kind == N_SUBSCRIPT:
+        return self.infer_subscript(ast, node)
+    if kind == N_SLICE:
+        st: int = self.expr(ast, ast.nodes[node].a)
+        if ast.nodes[node].b >= 0:
+            lo: int = self.expr(ast, ast.nodes[node].b)
+            if lo != T_INT and lo != T_UNKNOWN:
+                self.err(ast, ast.nodes[node].b, "a slice bound must be int, found " + self.tn(lo))
+        if ast.nodes[node].c >= 0:
+            hi: int = self.expr(ast, ast.nodes[node].c)
+            if hi != T_INT and hi != T_UNKNOWN:
+                self.err(ast, ast.nodes[node].c, "a slice bound must be int, found " + self.tn(hi))
+        if ast.nodes[node].n1 > 0:
+            # ONO-0423: a step.
+            self.require_rt("collections")
+            sp: int = self.expr(ast, ast.kid1(node, 0))
+            if sp != T_INT and sp != T_UNKNOWN:
+                self.err(ast, ast.kid1(node, 0), "a slice step must be int, found " + self.tn(sp))
+        if st != T_UNKNOWN and st != T_STR and st != T_BYTES and (self.info.kind(st) != TK_LIST or self.info.is_array(st)):  # ONO-0472: not an array
+            self.err(ast, node, "cannot slice " + self.tn(st))
+            return T_UNKNOWN
+        return st
+    if kind == N_LISTCOMP or kind == N_DICTCOMP:
+        return self.infer_comp(ast, node)
+    if kind == N_LIST:
+        if star_count(ast, node) > 0:
+            return self.star_list(ast, node, False)  # ONO-0484: `[*xs, 1]`
+        elem: int = T_UNKNOWN
+        k: int = 0
+        while k < ast.nodes[node].n1:
+            item: int = ast.kid1(node, k)
+            it: int = self.expr(ast, item)
+            merged: int = self.float_list_item(ast, node, k, elem, it)
+            if merged < 0 and len(self.info.classes.class_mi) > 0:
+                merged = self.mro_join_items(ast, node, k)  # ONO-0487
+            if merged < 0:
+                self.err(ast, item, "list elements of different types: " + self.tn(elem) + " and " + self.tn(it))
+            else:
+                elem = merged
+            k += 1
+        return self.info.list_of(elem)
+    if kind == N_LAMBDA:
+        lfi: int = self.info.find_fn_node(node)
+        return self.info.fn_value_type(lfi, 0)
+    if kind == N_DICT:
+        dk: int = T_UNKNOWN
+        dv: int = T_UNKNOWN
+        j: int = 0
+        while j < ast.nodes[node].n1:
+            key_node: int = ast.kid1(node, j)
+            value_node: int = ast.kid2(node, j)
+            kt: int = T_UNKNOWN
+            vt: int = T_UNKNOWN
+            if ast.nodes[key_node].kind == N_DICT_SPREAD:
+                mt: int = self.expr(ast, value_node)
+                if self.info.kind(mt) == TK_DICT:
+                    kt = self.info.elem(mt)
+                    vt = self.info.value(mt)
+                elif mt != T_UNKNOWN:
+                    self.err(ast, value_node, "a dictionary spread needs a dict, found " + self.tn(mt))
+                self.require_rt("collections")
+            else:
+                kt = self.expr(ast, key_node)
+                vt = self.expr(ast, value_node)
+            mk: int = self.info.unify(dk, kt)
+            mv: int = self.info.unify(dv, vt)
+            if mk < 0 or mv < 0:
+                self.err(ast, key_node, "dict entries of different types")
+            else:
+                dk = mk
+                dv = mv
+            j += 1
+        if not coll_key_ok(dk) and dk != T_UNKNOWN:
+            self.err(ast, node, "dict keys must be str, int or bool, found " + self.tn(dk))
+        if ast.nodes[node].text == "spread" and dv != T_INT and dv != T_UNKNOWN:
+            self.err(ast, node, "a dictionary spread currently needs int values so the copied entries have no reference ownership")
+        return self.info.dict_of(dk, dv)
+    if kind == N_SET:
+        return self.set_display(ast, node)  # ONO-0440
+    # --- ONO-0418: strings ---
+    if kind == N_FORMAT:
+        return self.infer_format(ast, node)
+    if kind == N_ERROR and (ast.nodes[node].text[0:10] == "malformed "):  # ONO-0439
+        self.unknowns += 1
+        self.err(ast, node, ast.nodes[node].text)
+        return T_UNKNOWN
+    if kind >= N_TUPLE and kind <= N_CHAIN:
+        return self.infer_ext(ast, node)
+    if kind == N_STARRED:
+        # ONO-0484: (a list / tuple / set display, a call and an assignment target
+        # handle their starred items themselves)
+        self.expr(ast, ast.nodes[node].a)
+        self.unknowns += 1
+        self.err(ast, node, "can't use starred expression here")
+        return T_UNKNOWN
+    self.unknowns += 1
+    self.err(ast, node, "syntax error near `" + ast.nodes[node].text + "`")
+    return T_UNKNOWN
+
+
+def infer_name[C](self: C, ast: Ast, node: int) -> int:
+    """Resolve a variable, a recursive closure name or a function used as a value."""
+    name: str = ast.nodes[node].text
+    vi: int = self.resolve(name)
+    if vi <= -2:
+        # ONO-0421: a nested def's own name inside itself.
+        return self.info.fn_value_type(-2 - vi, 0)
+    if vi < 0:
+        tfi: int = self.info.top_function(name)
+        if tfi > 0 and ffi_is_extern(self.info, tfi):
+            # ONO-0427: a call into C (ONO-0422) is not a function of the program.
+            self.unknowns += 1
+            self.err(ast, node, "the @extern function `" + name + "` cannot be used as a value; call it from a `def` or a `lambda` and use that")
+            return T_UNKNOWN
+        if tfi > 0:
+            # ONO-0421: a top-level function used as a value.
+            self.info.callables.fn_as_value[tfi] = 1
+            return self.info.fn_value_type(tfi, 0)
+        self.unknowns += 1
+        self.err(ast, node, "undefined name `" + name + "`")
+        return T_UNKNOWN
+    t: int = self.info.bindings.var_type[vi]
+    if t == T_UNKNOWN:
+        self.unknown(ast, node, "`" + name + "`")
+    return t
+
+
+def infer_ext[C](self: C, ast: Ast, node: int) -> int:
+    """Types of the expression kinds added by ONO-0417."""
+    kind: int = ast.nodes[node].kind
+    if kind == N_TUPLE:
+        if ast.nodes[node].n1 == 0:
+            self.unknowns += 1
+            self.err(ast, node, "the empty tuple `()` is not supported")
+            return T_UNKNOWN
+        if star_count(ast, node) > 0:
+            return self.star_tuple(ast, node)  # ONO-0484: `(*t, 1)`
+        parts: list[int] = []
+        k: int = 0
+        while k < ast.nodes[node].n1:
+            parts.append(self.expr(ast, ast.kid1(node, k)))
+            k += 1
+        return self.info.tuple_of(parts)
+    if kind == N_IFEXP:
+        cond: int = ast.nodes[node].b
+        self.check_cond(ast, cond)
+        yes: int = self.conditional_value(ast, ast.nodes[node].a, cond, True)
+        no: int = self.conditional_value(ast, ast.nodes[node].c, cond, False)
+        if yes == T_UNKNOWN or no == T_UNKNOWN:
+            return T_UNKNOWN
+        both: int = self.info.unify(yes, no)
+        if self.info.kind(no) == TK_NULLABLE:
+            both = self.info.unify(no, yes)
+        if both < 0:
+            self.err(ast, node, "the two values of a conditional expression have different types: " + self.tn(yes) + " and " + self.tn(no))
+            return T_UNKNOWN
+        return both
+    if kind == N_KWARG:
+        return self.expr(ast, ast.nodes[node].a)
+    if kind == N_CHAIN:
+        c: int = 0
+        while c < ast.nodes[node].n1:
+            self.expr(ast, ast.kid1(node, c))
+            c += 1
+        return T_BOOL
+    self.unknowns += 1
+    self.err(ast, node, "`" + kind_name(kind) + "` cannot be used as a value")
+    return T_UNKNOWN
+
+
+def conditional_value[C](self: C, ast: Ast, value: int, cond: int, when: bool) -> int:
+    """Narrow a direct read when a conditional expression has just tested that name."""
+    t: int = self.expr(ast, value)
+    if self.info.kind(t) != TK_NULLABLE or ast.nodes[value].kind != N_NAME or ast.nodes[cond].kind != N_COMPARE:
+        return t
+    op: str = ast.nodes[cond].text
+    if (when and op != "is not") or (not when and op != "is"):
+        return t
+    left: int = ast.nodes[cond].a
+    right: int = ast.nodes[cond].b
+    if ast.nodes[left].kind == N_NONE:
+        left = ast.nodes[cond].b
+        right = ast.nodes[cond].a
+    if ast.nodes[right].kind == N_NONE and ast.nodes[left].kind == N_NAME and ast.nodes[left].text == ast.nodes[value].text:
+        t = self.info.nonnull(t)
+        self.info.set_node(value, t)
+    return t
+
+# Members, indexing and class metadata
+
+def infer_attr[C](self: C, ast: Ast, node: int) -> int:
+    """Check an attribute read against its receiver and record member metadata."""
+    # --- ONO-0420: classes ---
+    obj: int = ast.nodes[node].a
+    if self.cp_dunder_attr(ast, node):
+        return T_STR  # ONO-0458: C.__name__, f.__doc__, ...
+    if ast.nodes[obj].kind == N_NAME and self.lookup(ast.nodes[obj].text) < 0 and self.info.find_class(ast.nodes[obj].text) >= 0:
+        self.unknowns += 1
+        if ast.nodes[node].text == "__mro__":
+            # ONO-0487: the Rust-hosted compiler's `__mro__` (class names without `object`)
+            # and CPython's (classes, `object` last) differ; neither is given.
+            self.err(ast, node, "`" + ast.nodes[obj].text + ".__mro__` is not supported (classes are not values; the method resolution order is used for lookup and super() only)")
+            return T_UNKNOWN
+        self.err(ast, node, "class-level attributes are not supported (`" + ast.nodes[obj].text + "." + ast.nodes[node].text + "`); only methods can be reached through the class")
+        return T_UNKNOWN
+    # --- end ONO-0420 ---
+    ot: int = self.expr(ast, ast.nodes[node].a)
+    if ot == T_UNKNOWN:
+        return T_UNKNOWN
+    ok: int = self.info.kind(ot)
+    if ok == TK_CLASS:
+        oci: int = self.info.elem(ot)
+        fx: int = self.info.find_field_checked(oci, ast.nodes[node].text)  # ONO-0475
+        # --- ONO-0420: classes --- a @property getter.
+        getter: int = -1
+        if fx < 0:
+            getter = self.info.find_method(oci, ast.nodes[node].text)
+        if getter >= 0 and self.info.callables.fn_kind[getter] == FK_GETTER:
+            return self.result_of(ast, node, getter)
+        # --- end ONO-0420 ---
+        if fx < 0:
+            bm: int = self.method_of(ot, ast.nodes[node].text)
+            if bm >= 0 and self.info.callables.fn_kind[bm] != FK_PLAIN:
+                # ONO-0427: only instance methods (ONO-0420) make bound methods.
+                self.unknowns += 1
+                self.err(ast, node, "`" + self.info.functions.fn_name[bm] + "` is a static method, class method or property setter: it cannot be used as a value (only called)")
+                return T_UNKNOWN
+            if bm >= 0:
+                # ONO-0421: a bound method, a closure over the receiver.
+                self.info.mark_bound(oci, ast.nodes[node].text)
+                return self.info.fn_value_type(bm, 1)
+            self.unknowns += 1
+            self.err(ast, node, "class `" + self.tn(ot) + "` has no field `" + ast.nodes[node].text + "`")
+            return T_UNKNOWN
+        ft: int = self.info.classes.fld_type[fx]
+        if ft == T_UNKNOWN:
+            self.unknown(ast, node, "field `" + self.tn(ot) + "." + ast.nodes[node].text + "`")
+        return ft
+    if ok == TK_MODULE:
+        mi: int = self.info.elem(ot)
+        mod: str = self.info.types.mod_name[mi]
+        if mod == "sys" and ast.nodes[node].text == "argv":
+            return self.info.list_of(T_STR)
+        if mod == "math" and math_const_bits(ast.nodes[node].text) != "":
+            self.float_use("")
+            return self.info.t_float
+    self.unknowns += 1
+    self.err(ast, node, self.tn(ot) + " has no attribute `" + ast.nodes[node].text + "`")
+    return T_UNKNOWN
+
+
+def cp_dunder_attr[C](self: C, ast: Ast, node: int) -> bool:
+    """`C.__name__` / `__doc__` / `__module__` of a class C and of a top-level
+    function f, as the Rust-hosted compiler gives them: the name, the docstring
+    ("" without one), "__main__". True when `node` is one of these (its text is
+    recorded in TypeInfo.cp_attr_text)."""
+    attr: str = ast.nodes[node].text
+    if attr != "__name__" and attr != "__doc__" and attr != "__module__":
+        return False
+    obj: int = ast.nodes[node].a
+    if ast.nodes[obj].kind != N_NAME:
+        return False
+    name: str = ast.nodes[obj].text
+    # A module-global class/function is still a valid compile-time owner
+    # when referenced from a nested function. Only a local or enclosing
+    # binding shadows the declaration and must stay a normal runtime attr.
+    resolved: int = self.info.resolve_name(self.cur_fn, name)
+    if resolved != -1 and self.info.found_in != 0:
+        return False
+    owner: int = self.info.cp_class_node(name)
+    if owner < 0:
+        fi: int = self.info.top_function(name)
+        if fi <= 0 or ffi_is_extern(self.info, fi):
+            return False
+        owner = self.info.functions.fn_node[fi]
+    # The lowerer may consult the owner expression itself when the AST has
+    # been rebuilt. Preserve its type as well as the attribute's constant.
+    ci: int = self.info.find_class(name)
+    if ci >= 0:
+        self.info.syntax.node_type[obj] = self.info.class_of(ci)
+    else:
+        fi2: int = self.info.top_function(name)
+        if fi2 > 0:
+            self.info.syntax.node_type[obj] = self.info.fn_value_type(fi2, 0)
+    text: str = mod_bare_name(name)
+    if attr == "__module__":
+        if "::" in name:
+            self.err(ast, node, "`__module__` of `" + text + "`, which an imported module defines, is not supported")
+        text = "__main__"
+    elif attr == "__doc__":
+        text = ""
+        if ast.nodes[owner].n2 > 0:
+            first: int = ast.kid2(owner, 0)
+            if ast.nodes[first].kind == N_EXPR and ast.nodes[ast.nodes[first].a].kind == N_STR:
+                text = ast.nodes[ast.nodes[first].a].text
+    self.info.cp_note_attr(node, text)
+    return True
+
+
+def method_of[C](self: C, ot: int, name: str) -> int:
+    """The method `name` of the class type `ot`, or -1."""
+    # (ONO-0427: its own or an inherited one, ONO-0420.)
+    return self.info.find_method(self.info.elem(ot), name)
+
+
+def field_of[C](self: C, ot: int, name: str) -> int:
+    """The field `name` of the class type `ot` (index into fld_*), or -1. Used where
+    a field not yet reachable through its own constructor may still be the target of
+    a store (`assign_to`, `slot_type`, the `setattr` check): a plain assignment always
+    gives the field its first value, as in CPython (ONO-0475)."""
+    oci: int = self.info.elem(ot)
+    return self.info.find_field(oci, name)
+
+
+def field_of_checked[C](self: C, ot: int, name: str) -> int:
+    """Like `field_of`, for a READ of the field (`hasattr`/`getattr`, a call through a
+    field holding a function value, a class pattern's `field=pattern`): only a field
+    actually guaranteed to have been assigned by the object's class's constructor
+    counts (ONO-0475, see `TypeInfo.find_field_checked`)."""
+    oci: int = self.info.elem(ot)
+    return self.info.find_field_checked(oci, name)
+
+
+def infer_subscript[C](self: C, ast: Ast, node: int) -> int:
+    """Check the receiver and index and return the indexed value type."""
+    ct: int = self.expr(ast, ast.nodes[node].a)
+    xt: int = self.expr(ast, ast.nodes[node].b)
+    if ct == T_UNKNOWN:
+        return T_UNKNOWN
+    ck: int = self.info.kind(ct)
+    if ck == TK_TUPLE:
+        return self.tuple_index_type(ast, node, ct)
+    if ct == T_STR or ct == T_BYTES or ck == TK_LIST:
+        if xt == T_USIZE and ck == TK_LIST:
+            pass  # ONO-0463: xs[i] with i: usize (MirLowerer.lower_index)
+        elif xt != T_INT and xt != T_UNKNOWN:
+            self.err(ast, ast.nodes[node].b, "an index must be int, found " + self.tn(xt))
+        if ct == T_STR:
+            return T_STR
+        if ct == T_BYTES:
+            # (ONO-0424: an element of `bytes` is an int)
+            return T_INT
+        et: int = self.info.elem(ct)
+        if et == T_UNKNOWN:
+            self.unknown(ast, node, "an element of " + self.tn(ct))
+        if self.info.is_array(ct):
+            self.array_const_index(ast, node, ct)  # ONO-0472
+        return et
+    if ck == TK_DICT:
+        dkt: int = self.info.elem(ct)
+        if xt != T_UNKNOWN and self.info.unify(dkt, xt) < 0:
+            self.err(ast, ast.nodes[node].b, self.tn(xt) + " is not a key of " + self.tn(ct))
+        vt: int = self.info.value(ct)
+        if vt == T_UNKNOWN:
+            self.unknown(ast, node, "a value of " + self.tn(ct))
+        return vt
+    # --- ONO-0420: classes --- obj[i] is obj.__getitem__(i).
+    fg: int = self.special_method(ct, "__getitem__")
+    if fg >= 0:
+        self.special_arg(ast, node, fg, xt)
+        return self.result_of(ast, node, fg)
+    # --- end ONO-0420 ---
+    self.unknowns += 1
+    self.err(ast, node, self.tn(ct) + " cannot be indexed")
+    return T_UNKNOWN
+
+
+def array_const_index[C](self: C, ast: Ast, node: int, ct: int) -> None:
+    """`arr[k]` with an integer literal k outside 0 .. N-1 is a compile-time error
+    (as in the Rust-hosted compiler, E0337)."""
+    idx: int = ast.nodes[node].b
+    n: int = self.info.array_len(ct)
+    v: int = -1
+    if ast.nodes[idx].kind == N_INT:
+        v = decimal_value(ast.nodes[idx].text)
+    elif ast.nodes[idx].kind == N_UNARYOP and ast.nodes[idx].text == "-" and ast.nodes[ast.nodes[idx].a].kind == N_INT:
+        if decimal_value(ast.nodes[ast.nodes[idx].a].text) != 0:
+            v = n
+    if v >= n:
+        self.err(ast, idx, "index out of range for " + self.tn(ct))
+
+
+def tuple_index_type[C](self: C, ast: Ast, node: int, ct: int) -> int:
+    """`t[k]` of a tuple: `k` must be an integer literal in range."""
+    idx: int = ast.nodes[node].b
+    n: int = self.info.tuple_len(ct)
+    if ast.nodes[idx].kind != N_INT:
+        self.unknowns += 1
+        self.err(ast, idx, "a tuple index must be an integer constant from 0 to " + int_to_str(n - 1))
+        return T_UNKNOWN
+    v: int = decimal_value(int_literal_text(ast.nodes[idx].text))
+    if v < 0 or v >= n:
+        self.unknowns += 1
+        self.err(ast, idx, "index " + ast.nodes[idx].text + " is out of range for " + self.tn(ct) + " (valid indices are 0 to " + int_to_str(n - 1) + ")")
+        return T_UNKNOWN
+    et: int = self.info.tuple_elem(ct, v)
+    if et == T_UNKNOWN:
+        self.unknown(ast, node, "element " + int_to_str(v) + " of " + self.tn(ct))
+    return et
+
+# Operators, comparisons and protocols
+
+def infer_binop[C](self: C, ast: Ast, node: int) -> int:
+    """Resolve a binary operator after checking its left and right operands."""
+    op: str = ast.nodes[node].text
+    lt: int = self.expr(ast, ast.nodes[node].a)
+    rt: int = self.expr(ast, ast.nodes[node].b)
+    if lt == T_UNKNOWN or rt == T_UNKNOWN:
+        return T_UNKNOWN
+    fb: int = self.float_binop(ast, node, op, lt, rt)
+    if fb >= 0:
+        self.float_use_op(op, fb == self.info.t_float)
+        return fb
+    if lt == T_INT and rt == T_INT:
+        if op == "/":
+            self.err(ast, node, "`/` gives a float, which is not supported; use `//`")
+            return T_UNKNOWN
+        if int_binop_instr(op) == "":
+            self.err(ast, node, "operator `" + op + "` is not supported")
+            return T_UNKNOWN
+        return T_INT
+    if lt == T_BOOL and rt == T_BOOL and (op == "&" or op == "|" or op == "^"):
+        return T_BOOL
+    if is_wide(lt) or is_wide(rt):
+        return self.wide_binop(ast, node, op, lt, rt)  # ONO-0463
+    if is_fixed_width(lt) or is_fixed_width(rt):
+        # --- ONO-0424 ---
+        if is_fixed_width(lt) and fx_binop_ok(op, lt, rt):
+            return lt
+        if lt == rt and op == "**":
+            self.err(ast, node, "the '**' operator on a fixed-width integer is not supported yet (the Rust-hosted compiler rejects it too)")
+        elif lt == rt:
+            self.err(ast, node, "operator `" + op + "` is not supported on " + self.tn(lt))
+        else:
+            self.err(ast, node, "operands of '" + op + "' have mixed numeric types '" + self.tn(lt) + "' and '" + self.tn(rt) + "'; a fixed-width operation needs both operands of the same fixed-width type (convert explicitly)")
+        return T_UNKNOWN
+    if op == "+" and lt == T_BYTES and rt == T_BYTES:
+        return T_BYTES
+    if op == "+" and lt == T_STR and rt == T_STR:
+        return T_STR
+    if op == "*" and lt == T_STR and rt == T_INT:
+        return T_STR
+    # --- ONO-0418: `str % value` (printf-style, one int, bool or str argument) ---
+    if op == "%" and lt == T_STR:
+        return self.str_percent(ast, node, rt)
+    # --- ONO-0423: `xs + ys`, `xs * n`, `n * xs` ---
+    coll_t: int = self.coll_binop(op, lt, rt)
+    if coll_t > 0:
+        self.require_rt("collections")
+        return coll_t
+    obj_t: int = self.cp_object_binop(ast, node, op, lt, rt)  # ONO-0458
+    if obj_t != -2:
+        return obj_t
+    self.err(ast, node, "unsupported operand types for `" + op + "`: " + self.tn(lt) + " and " + self.tn(rt))
+    return T_UNKNOWN
+
+
+def infer_compare[C](self: C, ast: Ast, node: int) -> int:
+    """Check a comparison and its operand protocols."""
+    op: str = ast.nodes[node].text
+    if op == "is" or op == "is not":
+        return self.infer_is(ast, node)
+    lt: int = self.expr(ast, ast.nodes[node].a)
+    rt: int = self.expr(ast, ast.nodes[node].b)
+    if lt == T_UNKNOWN or rt == T_UNKNOWN:
+        return T_BOOL
+    if self.float_compare(ast, node, op, lt, rt):
+        self.float_use("")
+        return T_BOOL
+    if op == "in" or op == "not in":
+        rk: int = self.info.kind(rt)
+        # --- ONO-0420: classes --- `x in obj` is obj.__contains__(x).
+        if rk == TK_CLASS:
+            fc: int = self.special_method(rt, "__contains__")
+            if fc < 0:
+                self.err(ast, node, "`" + op + "` on " + self.tn(rt) + ", which has no __contains__")
+            else:
+                self.special_arg(ast, node, fc, lt)
+                if self.result_of(ast, node, fc) != T_BOOL and self.info.functions.fn_ret[fc] != T_UNKNOWN:
+                    self.err(ast, node, "__contains__ of " + self.tn(rt) + " must return bool")
+            return T_BOOL
+        if rk == TK_LIST:
+            et: int = self.info.elem(rt)
+            if et == T_UNKNOWN:
+                self.unknown(ast, ast.nodes[node].b, "the elements of the right operand of `" + op + "`")
+            elif self.info.unify(et, lt) < 0:
+                self.err(ast, node, "`" + op + "`: " + self.tn(lt) + " is not an element of " + self.tn(rt))
+            elif self.is_class(et):
+                # ONO-0420: `is`, then the elements' __eq__ when they have one.
+                fe: int = self.special_method(et, "__eq__")
+                if fe >= 0:
+                    self.special_arg(ast, node, fe, lt)
+            elif lt != T_INT and lt != T_STR and lt != T_BOOL:
+                # ONO-0423: lists and dicts are elements too, compared by value.
+                if self.coll_elem_eq_ok(self.info.unify(et, lt)):
+                    self.require_rt("collections")
+                else:
+                    self.err(ast, node, "`" + op + "` on " + self.tn(rt) + " is not supported")
+        elif rt == T_STR:
+            if lt != T_STR:
+                self.err(ast, node, "`" + op + "` on a str needs a str on the left, found " + self.tn(lt))
+        elif rk == TK_DICT or rk == TK_SET:  # ONO-0440: TK_SET
+            dkt: int = self.info.elem(rt)
+            if self.info.unify(dkt, lt) < 0 or not coll_key_ok(lt):
+                self.err(ast, node, "`" + op + "`: " + self.tn(lt) + " is not a key of " + self.tn(rt))
+        else:
+            self.err(ast, node, "`" + op + "` needs a list, str or dict on the right, found " + self.tn(rt))
+        return T_BOOL
+    if is_wide(lt) or is_wide(rt):
+        return self.wide_compare(ast, node, op, lt, rt)  # ONO-0463
+    # --- ONO-0420: classes --- __eq__ / __lt__ / ... of objects.
+    if self.is_class(lt) or self.is_class(rt):
+        by_method: int = self.compare_objects(ast, node, op, lt, rt)
+        if by_method != -2:
+            return by_method
+    if self.info.kind(lt) == TK_SET and self.info.kind(rt) == TK_SET:
+        return self.set_compare(ast, node, op, lt, rt)  # ONO-0440
+    m: int = self.info.unify(lt, rt)
+    if m < 0:
+        if is_fixed_width(lt) or is_fixed_width(rt):
+            self.err(ast, node, "operands of '" + op + "' have mixed numeric types '" + self.tn(lt) + "' and '" + self.tn(rt) + "'; a fixed-width operation needs both operands of the same fixed-width type (convert explicitly)")
+        else:
+            self.err(ast, node, "cannot compare " + self.tn(lt) + " with " + self.tn(rt))
+    elif self.info.is_array(m) and (op == "==" or op == "!="):
+        self.err(ast, node, "the '" + op + "' operator on an array is not supported yet (planned for G2)")  # ONO-0472
+    elif op == "==" or op == "!=":
+        if self.coll_eq_ok(m):
+            self.require_rt("collections")  # ONO-0423: two lists, two dicts
+        elif not self.eq_supported(m):
+            self.err(ast, node, "`" + op + "` on " + self.tn(m) + " is not supported")
+        self.tuple_eq_methods(ast, node, m)  # ONO-0427
+    elif m != T_INT and m != T_STR and m != T_BYTES and not is_fixed_width(m):
+        # (ONO-0424: every fixed-width type is ordered; u64 / usize with the
+        # unsigned comparisons cmp_ult .. cmp_uge.)
+        self.err(ast, node, "`" + op + "` on " + self.tn(m) + " is not supported")
+    return T_BOOL
+
+
+def infer_is[C](self: C, ast: Ast, node: int) -> int:
+    """Check identity comparisons, including comparisons with None."""
+    op: str = ast.nodes[node].text
+    lt: int = self.expr(ast, ast.nodes[node].a)
+    rt: int = self.expr(ast, ast.nodes[node].b)
+    if lt == T_UNKNOWN or rt == T_UNKNOWN:
+        return T_BOOL
+    if (lt == T_NONE and self.info.kind(rt) == TK_NULLABLE) or (rt == T_NONE and self.info.kind(lt) == TK_NULLABLE):
+        return T_BOOL
+    lok: bool = lt == T_NONE or self.info.kind(lt) == TK_CLASS
+    rok: bool = rt == T_NONE or self.info.kind(rt) == TK_CLASS
+    if lok and rok:
+        if self.info.unify(lt, rt) < 0:
+            self.err(ast, node, "`" + op + "` compares objects or None (identity), found " + self.tn(lt) + " and " + self.tn(rt) + "; use `==` / `!=`")
+        return T_BOOL
+    # ONO-0492: one side's static type is neither an object nor `None` (an
+    # int, str, bool, float, a list, ...). CPython allows `is`/`is not`
+    # between any two objects (it's never a type error at runtime), and
+    # such a value can never be identical to `None` or to an object of a
+    # different representation, so this is statically known-false (`is`)
+    # / known-true (`is not`) rather than a type error; `compare_op_ext`
+    # folds it to that constant while still evaluating both operands.
+    if lt != T_NONE and rt != T_NONE:
+        self.err(ast, node, "`" + op + "` compares objects or None (identity), found " + self.tn(lt) + " and " + self.tn(rt) + "; use `==` / `!=`")
+    return T_BOOL
+
+
+def eq_supported[C](self: C, m: int) -> bool:
+    """`==` / `!=` exist for values of type `m`."""
+    if m == T_INT or m == T_BOOL or m == T_STR or m == T_NONE or m == T_BYTES or is_fixed_width(m):
+        return True
+    if m == self.info.t_float:
+        # ONO-0429: as an element of a tuple (two floats are compared by float_compare).
+        return True
+    k: int = self.info.kind(m)
+    if k == TK_CLASS:
+        return True
+    if k == TK_TUPLE:
+        n: int = self.info.tuple_len(m)
+        i: int = 0
+        while i < n:
+            if not self.eq_supported(self.info.tuple_elem(m, i)):
+                return False
+            i += 1
+        return True
+    return False
+
+
+def tuple_eq_methods[C](self: C, ast: Ast, node: int, t: int) -> None:
+    """`==` / `!=` on tuples of type `t` compares an element that is an object with
+    the `__eq__` of its class, when it has one: its argument is checked here."""
+    if t <= 0 or self.info.kind(t) != TK_TUPLE:
+        return
+    n: int = self.info.tuple_len(t)
+    k: int = 0
+    while k < n:
+        et: int = self.info.tuple_elem(t, k)
+        if self.is_class(et):
+            fe: int = self.special_method(et, "__eq__")
+            if fe >= 0:
+                self.special_arg(ast, node, fe, et)
+                if self.result_of(ast, node, fe) != T_BOOL and self.info.functions.fn_ret[fe] != T_UNKNOWN:
+                    self.err(ast, node, self.info.functions.fn_name[fe] + " must return bool")
+        elif et > 0 and self.info.kind(et) == TK_TUPLE:
+            self.tuple_eq_methods(ast, node, et)
+        k += 1
+
+
+def check_truth[C](self: C, ast: Ast, cond: int) -> None:
+    """`cond` is used as a condition: `and` / `or` / `not` are control flow there, so
+    their operands only need a truth value."""
+    kind: int = ast.nodes[cond].kind
+    if kind == N_BOOLOP:
+        self.check_truth(ast, ast.nodes[cond].a)
+        self.check_truth(ast, ast.nodes[cond].b)
+        self.info.set_node(cond, T_BOOL)
+        return
+    if kind == N_UNARYOP and ast.nodes[cond].text == "not":
+        self.check_truth(ast, ast.nodes[cond].a)
+        self.info.set_node(cond, T_BOOL)
+        return
+    t: int = self.expr(ast, cond)
+    self.truth_ok(ast, cond, t, "a condition")
+
+
+def truthy_ok[C](self: C, t: int) -> bool:
+    """Whether a value of type `t` has a truth value (Python's rules)."""
+    if t == T_INT or t == T_BOOL or t == T_STR or t == T_NONE or is_fixed_width(t):
+        return True
+    k: int = self.info.kind(t)
+    return k == TK_LIST or k == TK_DICT or k == TK_SET or k == TK_NULLABLE
+
+
+def truth_ok[C](self: C, ast: Ast, node: int, t: int, what: str) -> None:
+    """`t` is used as a truth value: bool, or an object (__bool__, else __len__,
+    else `is not None`)."""
+    if t == T_BOOL or t == T_UNKNOWN:
+        return
+    if self.is_class(t):
+        fb: int = self.special_method(t, "__bool__")
+        if fb >= 0:
+            self.pass_args(ast, node, fb, 1, self.no_args)
+            if self.result_of(ast, node, fb) != T_BOOL and self.info.functions.fn_ret[fb] != T_UNKNOWN:
+                self.err(ast, node, "__bool__ of " + self.tn(t) + " must return bool")
+            return
+        fl: int = self.special_method(t, "__len__")
+        if fl >= 0:
+            self.pass_args(ast, node, fl, 1, self.no_args)
+        return
+    if self.truthy_ok(t):  # ONO-0423
+        return
+    self.err(ast, node, what + " needs a value with a truth value, found " + self.tn(t))
+
+
+def compare_objects[C](self: C, ast: Ast, node: int, op: str, lt: int, rt: int) -> int:
+    """`==` `!=` `<` `<=` `>` `>=` with an object on either side: -2 when no special
+    method applies (identity for `==` / `!=`), else T_BOOL after checking the call."""
+    fi: int = -1
+    other: int = rt
+    if op == "==" or op == "!=":
+        if lt == T_NONE or rt == T_NONE:
+            return -2
+        if op == "!=":
+            fi = self.special_method(lt, "__ne__")
+        if fi < 0:
+            fi = self.special_method(lt, "__eq__")
+        if fi < 0:
+            return -2
+    else:
+        fi = self.special_method(lt, compare_dunder(op, False))
+        if fi < 0:
+            fi = self.special_method(rt, compare_dunder(op, True))
+            other = lt
+        if fi < 0:
+            self.err(ast, node, "`" + op + "` between " + self.tn(lt) + " and " + self.tn(rt) + ": no " + compare_dunder(op, False) + " or reflected " + compare_dunder(op, True))
+            return T_BOOL
+    self.special_arg(ast, node, fi, other)
+    if self.result_of(ast, node, fi) != T_BOOL and self.info.functions.fn_ret[fi] != T_UNKNOWN:
+        self.err(ast, node, self.info.functions.fn_name[fi] + " must return bool")
+    return T_BOOL
+
+
+def cp_object_binop[C](self: C, ast: Ast, node: int, op: str, lt: int, rt: int) -> int:
+    """The type of `lt op rt` through a special method of the left operand; -2 when
+    none applies."""
+    name: str = cp_binop_dunder(op)
+    if name == "" or not self.is_class(lt):
+        return -2
+    fi: int = self.special_method(lt, name)
+    if fi < 0:
+        return -2
+    self.special_arg(ast, node, fi, rt)
+    return self.result_of(ast, node, fi)
+
+
+def is_class[C](self: C, t: int) -> bool:
+    """Test whether a resolved type denotes a class."""
+    return t != T_UNKNOWN and t > 0 and self.info.types.t_kind[t] == TK_CLASS
+
+
+def special_method[C](self: C, t: int, name: str) -> int:
+    """The method `name` (a special method such as __eq__) of class type `t`, or -1
+    (also when `t` is not a class type)."""
+    if not self.is_class(t):
+        return -1
+    tc: int = self.info.elem(t)
+    return self.info.find_method(tc, name)
+
+# Collection expressions and starred displays
+
+def infer_comp[C](self: C, ast: Ast, node: int) -> int:
+    """`[e for x in xs if c ...]` and `{k: v for x in xs ...}`."""
+    mark: str = ast.nodes[node].text
+    if mark == "malformed":
+        self.unknowns += 1
+        self.err(ast, node, "syntax error in a comprehension")
+        return T_UNKNOWN
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        clause: int = ast.kid1(node, k)
+        if ast.nodes[clause].kind == N_COMPFOR:
+            if ast.nodes[clause].text == "":
+                self.err(ast, clause, "the target of a comprehension `for` must be a name or names separated by commas")
+            else:
+                et: int = self.iter_elem(ast, ast.nodes[clause].a)
+                names: list[str] = comp_targets(ast.nodes[clause].text)
+                if len(names) == 1:
+                    self.set_var_type(ast, clause, names[0], et)
+                elif et != T_UNKNOWN:
+                    # ONO-0429: `for k, v in d.items()`: the elements are tuples.
+                    if self.info.kind(et) != TK_TUPLE or self.info.tuple_len(et) != len(names):
+                        self.err(ast, clause, "cannot unpack " + self.tn(et) + " into " + int_to_str(len(names)) + " names")
+                    else:
+                        ni: int = 0
+                        while ni < len(names):
+                            self.set_var_type(ast, clause, names[ni], self.info.tuple_elem(et, ni))
+                            ni += 1
+        else:
+            self.check_truth(ast, ast.nodes[clause].a)
+        k += 1
+    if ast.nodes[node].kind == N_LISTCOMP:
+        elt: int = self.expr(ast, ast.nodes[node].a)
+        if mark == "set":
+            return self.set_elem_type(ast, node, elt)  # ONO-0440: a set comprehension
+        return self.info.list_of(elt)
+    kt: int = self.expr(ast, ast.nodes[node].a)
+    vt: int = self.expr(ast, ast.nodes[node].b)
+    if kt != T_UNKNOWN and not coll_key_ok(kt):
+        self.err(ast, node, "dict keys must be str, int or bool, found " + self.tn(kt))
+    return self.info.dict_of(kt, vt)
+
+
+def set_display[C](self: C, ast: Ast, node: int) -> int:
+    """`{a, b, ...}`."""
+    if star_count(ast, node) > 0:
+        return self.star_list(ast, node, True)  # ONO-0484: `{*xs, 1}`
+    et: int = T_UNKNOWN
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        item: int = ast.kid1(node, k)
+        it: int = self.expr(ast, item)
+        merged: int = self.info.unify(et, it)
+        if merged < 0:
+            self.err(ast, item, "set elements of different types: " + self.tn(et) + " and " + self.tn(it))
+        else:
+            et = merged
+        k += 1
+    return self.set_elem_type(ast, node, et)
+
+
+def set_elem_type[C](self: C, ast: Ast, node: int, et: int) -> int:
+    """set[et], after checking that `et` can be an element."""
+    if et != T_UNKNOWN and not coll_key_ok(et):
+        self.err(ast, node, "set elements must be str, int or bool, found " + self.tn(et))
+    self.require_rt("collections")
+    return self.info.set_of(et)
+
+
+def set_compare[C](self: C, ast: Ast, node: int, op: str, lt: int, rt: int) -> int:
+    """`==` `!=` `<=` `<` `>=` `>` of two sets (subset and superset tests)."""
+    if self.info.unify(lt, rt) < 0:
+        self.err(ast, node, "cannot compare " + self.tn(lt) + " with " + self.tn(rt))
+    elif op != "==" and op != "!=" and op != "<" and op != "<=" and op != ">" and op != ">=":
+        self.err(ast, node, "`" + op + "` on " + self.tn(lt) + " is not supported")
+    self.require_rt("collections")
+    return T_BOOL
+
+
+def coll_binop[C](self: C, op: str, lt: int, rt: int) -> int:
+    """`xs + ys`, `xs * n`, `n * xs`: the list type, or -1."""
+    lk: int = self.info.kind(lt)
+    rk: int = self.info.kind(rt)
+    if self.info.is_array(lt) or self.info.is_array(rt):
+        return -1  # ONO-0472: an array has a fixed length
+    if lk == TK_SET and rk == TK_SET and set_op_name(op) != "":
+        return self.info.unify(lt, rt)  # ONO-0440: | & - ^ of two sets
+    if op == "+" and lk == TK_LIST and rk == TK_LIST:
+        return self.info.unify(lt, rt)
+    if op == "*" and lk == TK_LIST and rt == T_INT:
+        return lt
+    if op == "*" and rk == TK_LIST and lt == T_INT:
+        return rt
+    return -1
+
+
+def coll_elem_eq_ok[C](self: C, t: int) -> bool:
+    """Types whose values can be compared for equality as list elements (`in`,
+    `index`, `count`, `remove`, `==` of lists). Objects compare by identity (a hook for
+    `__eq__`, ONO-0420, belongs in MirLowerer.kind_code)."""
+    if t == T_INT or t == T_BOOL or t == T_STR or t == T_NONE or is_fixed_width(t):
+        return True
+    k: int = self.info.kind(t)
+    if k == TK_CLASS:
+        return True
+    if k == TK_LIST:
+        return self.coll_elem_eq_ok(self.info.elem(t))
+    return False
+
+
+def coll_eq_ok[C](self: C, t: int) -> bool:
+    """`==` / `!=` on two lists or two dicts."""
+    k: int = self.info.kind(t)
+    if k == TK_LIST:
+        return self.coll_elem_eq_ok(self.info.elem(t))
+    if k == TK_DICT:
+        return coll_key_ok(self.info.elem(t)) and self.coll_elem_eq_ok(self.info.value(t))
+    if k == TK_SET:
+        return coll_key_ok(self.info.elem(t))  # ONO-0440
+    return False
+
+
+def star_operand[C](self: C, ast: Ast, item: int) -> int:
+    """The type of the operand of the N_STARRED `item`: a list, an array or a tuple
+    (T_UNKNOWN after an error)."""
+    ot: int = self.expr(ast, ast.nodes[item].a)
+    if ot == T_UNKNOWN:
+        return T_UNKNOWN
+    if ot >= T_FIRST_COMPOUND and (self.info.kind(ot) == TK_LIST or self.info.kind(ot) == TK_TUPLE):
+        return ot
+    self.unknowns += 1
+    self.err(ast, item, "a starred value must be a list or a tuple here, found " + self.tn(ot))
+    return T_UNKNOWN
+
+
+def star_parts[C](self: C, ot: int) -> list[int]:
+    """The types of the values the starred list / array / tuple of type `ot` gives:
+    one per element of a tuple or an array, the element type once for a list."""
+    parts: list[int] = []
+    if self.info.kind(ot) == TK_TUPLE:
+        k: int = 0
+        while k < self.info.tuple_len(ot):
+            parts.append(self.info.tuple_elem(ot, k))
+            k += 1
+    elif self.info.is_array(ot):
+        a: int = 0
+        while a < self.info.array_len(ot):
+            parts.append(self.info.elem(ot))
+            a += 1
+    else:
+        parts.append(self.info.elem(ot))
+    return parts
+
+
+def star_list[C](self: C, ast: Ast, node: int, as_set: bool) -> int:
+    """`[*xs, 1, *t]` / `{*xs, 1}`: the elements of every starred list or tuple, in
+    order, among the other items."""
+    et: int = T_UNKNOWN
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        item: int = ast.kid1(node, k)
+        parts: list[int] = []
+        if ast.nodes[item].kind == N_STARRED:
+            ot: int = self.star_operand(ast, item)
+            if ot != T_UNKNOWN:
+                parts = self.star_parts(ot)
+        else:
+            parts.append(self.expr(ast, item))
+        for pt in parts:
+            merged: int = self.info.unify(et, pt)
+            if merged < 0:
+                self.err(ast, item, "elements of different types: " + self.tn(et) + " and " + self.tn(pt))
+            else:
+                et = merged
+        k += 1
+    if as_set:
+        return self.set_elem_type(ast, node, et)
+    return self.info.list_of(et)
+
+
+def star_tuple[C](self: C, ast: Ast, node: int) -> int:
+    """`(*t, 1)`: a starred tuple or array gives its elements; a starred list would
+    give a tuple whose length is known only at run time (not supported)."""
+    parts: list[int] = []
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        item: int = ast.kid1(node, k)
+        if ast.nodes[item].kind == N_STARRED:
+            ot: int = self.star_operand(ast, item)
+            if ot == T_UNKNOWN:
+                return T_UNKNOWN
+            if self.info.kind(ot) == TK_LIST and not self.info.is_array(ot):
+                self.unknowns += 1
+                self.err(ast, item, "a starred list in a tuple display gives a tuple whose length is known only at run time (not supported; a list display `[*xs]` is)")
+                return T_UNKNOWN
+            tparts: list[int] = self.star_parts(ot)
+            for pt in tparts:
+                parts.append(pt)
+        else:
+            parts.append(self.expr(ast, item))
+        k += 1
+    return self.info.tuple_of(parts)
+
+
+def mro_join_items[C](self: C, ast: Ast, node: int, last: int) -> int:
+    """Find the first base of the first item shared by every non-None item through last."""
+    kid0: int = ast.kid1(node, 0)
+    first_t: int = self.info.syntax.node_type[kid0]
+    if first_t == T_UNKNOWN or self.info.kind(first_t) != TK_CLASS:
+        return -1
+    first_c: int = self.info.elem(first_t)
+    order: list[int] = self.info.mro_of(first_c)
+    q: int = 0
+    while q < len(order):
+        fits: bool = True
+        cand: int = order[q]
+        k: int = 0
+        while k <= last and fits:
+            kid: int = ast.kid1(node, k)
+            t: int = self.info.syntax.node_type[kid]
+            if t != T_NONE:
+                if t == T_UNKNOWN or self.info.kind(t) != TK_CLASS:
+                    fits = False
+                else:
+                    tc: int = self.info.elem(t)
+                    if not self.info.is_subclass(tc, cand):
+                        fits = False
+            k += 1
+        if fits:
+            return self.info.class_of(order[q])
+        q += 1
+    return -1
+
+# Contextual typing and fixed-width literals
+
+def expr_for[C](self: C, ast: Ast, value: int, target: int) -> int:
+    """Type of `value` assigned to `target` (see expr_want)."""
+    if self.is_int_literal(ast, value) or ast.nodes[value].kind == N_LIST or ast.nodes[value].kind == N_TUPLE:  # ONO-0489: N_TUPLE
+        return self.expr_want(ast, value, self.slot_want(ast, target))
+    return self.expr(ast, value)
+
+
+def slot_want[C](self: C, ast: Ast, target: int) -> int:
+    """The type a value stored into `target` should have, where an integer literal
+    adapts to it: a variable's type, or the element type of a list (T_UNKNOWN
+    otherwise). Only computed when it can matter."""
+    tk: int = ast.nodes[target].kind
+    if tk == N_NAME:
+        vi: int = self.lookup(ast.nodes[target].text)
+        if vi >= 0:
+            return self.info.bindings.var_type[vi]
+    elif tk == N_SUBSCRIPT:
+        ct: int = self.expr(ast, ast.nodes[target].a)
+        if ct != T_UNKNOWN and self.info.kind(ct) == TK_LIST:
+            return self.info.elem(ct)
+    return T_UNKNOWN
+
+
+def expr_want[C](self: C, ast: Ast, node: int, want: int) -> int:
+    """Type of `node` evaluated where a value of type `want` is stored: an integer
+    literal takes a fixed-width `want`, and a list literal of integer literals a
+    `list[W]` (`k: u8 = 200`, `xs: list[u8] = [1, 2]`, `xs[0] = 9`)."""
+    if is_fixed_width(want) and self.is_int_literal(ast, node):
+        self.fx_literal(ast, node, want)
+        return want
+    if is_wide(want) and self.is_int_literal(ast, node):
+        self.wide_literal(ast, node, want)  # ONO-0463
+        return want
+    if want >= T_FIRST_COMPOUND and ast.nodes[node].kind == N_LIST and ast.nodes[node].n1 > 0:
+        if self.info.kind(want) == TK_LIST and is_wide(self.info.elem(want)):
+            return self.wide_list_literal(ast, node, want)  # ONO-0463
+        if self.info.kind(want) == TK_LIST and is_fixed_width(self.info.elem(want)):
+            all_literal: bool = True
+            k: int = 0
+            while k < ast.nodes[node].n1:
+                if not self.is_int_literal(ast, ast.kid1(node, k)):
+                    all_literal = False
+                k += 1
+            if all_literal:
+                k = 0
+                while k < ast.nodes[node].n1:
+                    self.fx_literal(ast, ast.kid1(node, k), self.info.elem(want))
+                    k += 1
+                self.info.set_node(node, want)
+                return want
+    if want >= T_FIRST_COMPOUND and ast.nodes[node].kind == N_TUPLE:
+        tt: int = self.fx_tuple_want(ast, node, want)  # ONO-0489
+        if tt >= 0:
+            return tt
+    return self.expr(ast, node)
+
+
+def is_int_literal[C](self: C, ast: Ast, node: int) -> bool:
+    """An integer literal, or `-` applied to one."""
+    kind: int = ast.nodes[node].kind
+    if kind == N_INT:
+        return True
+    if kind == N_UNARYOP and ast.nodes[node].text == "-":
+        return ast.nodes[ast.nodes[node].a].kind == N_INT
+    return False
+
+
+def fx_literal[C](self: C, ast: Ast, node: int, t: int) -> None:
+    """The integer literal `node` is a value of the fixed-width type `t` (E0331 when
+    it is out of range)."""
+    negative: bool = ast.nodes[node].kind == N_UNARYOP
+    lit: int = node
+    if negative:
+        lit = ast.nodes[node].a
+    text: str = ast.nodes[lit].text
+    parts: list[int] = fx_literal_parts(text)
+    fits: bool = False
+    if len(parts) == 2:
+        fits = fx_literal_fits(parts[0], parts[1], negative, t)
+    if not fits:
+        sign: str = ""
+        if negative:
+            sign = "-"
+        self.err(ast, node, "integer literal " + sign + text + " is out of range for the fixed-width type '" + self.tn(t) + "' (" + fx_range_text(t) + ")")
+    self.info.set_node(lit, t)
+    self.info.set_node(node, t)
+
+
+def fx_tuple_want[C](self: C, ast: Ast, node: int, want: int) -> int:
+    """expr_want for a tuple display going where the tuple type `want` with a
+    fixed-width or wide element is expected: each item takes its element type. -1 when
+    that does not apply."""
+    if self.info.kind(want) != TK_TUPLE or star_count(ast, node) > 0:
+        return -1
+    count: int = ast.nodes[node].n1
+    if count == 0 or count != self.info.tuple_len(want):
+        return -1
+    sized: bool = False
+    k: int = 0
+    while k < count:
+        we: int = self.info.tuple_elem(want, k)
+        if is_fixed_width(we) or is_wide(we):
+            sized = True
+        k += 1
+    if not sized:
+        return -1
+    elems: list[int] = []
+    k = 0
+    while k < count:
+        et: int = self.expr_want(ast, ast.kid1(node, k), self.info.tuple_elem(want, k))
+        if et == T_UNKNOWN:
+            return T_UNKNOWN
+        elems.append(et)
+        k += 1
+    result: int = self.info.tuple_of(elems)
+    self.info.set_node(node, result)
+    return result
+
+
+def widen_literal[C](self: C, ast: Ast, value: int, tnode: int, vt: int) -> int:
+    """`xs: list[Base] = [Sub(), Sub()]`: a list literal whose elements are all of a
+    subclass takes the annotated element type (element types are invariant
+    otherwise, TypeInfo.unify_elem)."""
+    if ast.nodes[value].kind != N_LIST or tnode < 0 or vt == T_UNKNOWN or self.info.types.t_kind[vt] != TK_LIST:
+        return vt
+    want: int = self.resolve_type(ast, tnode)
+    if want == T_UNKNOWN or self.info.types.t_kind[want] != TK_LIST:
+        return vt
+    we: int = self.info.elem(want)
+    ve: int = self.info.elem(vt)
+    if not self.is_class(we) or not self.is_class(ve):
+        return vt
+    vc: int = self.info.elem(ve)
+    wc: int = self.info.elem(we)
+    if self.info.is_subclass(vc, wc):
+        self.info.set_node(value, want)
+        return want
+    return vt
+
+# Wide integers
+
+def wide_use[C](self: C, raises: bool) -> None:
+    """The program uses a routine of rt/wide.tg (and of rt/wide_exc.tg when
+    `raises`)."""
+    self.require_rt("wide")
+    if raises:
+        self.require_rt("wide_exc")
+
+
+def int_min_literal[C](self: C, ast: Ast, node: int) -> bool:
+    """`-9223372036854775808` (an int, unlike the token after the minus)."""
+    if ast.nodes[node].kind != N_UNARYOP or ast.nodes[node].text != "-":
+        return False
+    lit: int = ast.nodes[node].a
+    if ast.nodes[lit].kind != N_INT or not is_int_min_literal(ast.nodes[lit].text):
+        return False
+    self.info.set_node(lit, T_INT)
+    self.info.set_node(node, T_INT)
+    return True
+
+
+def wide_literal[C](self: C, ast: Ast, node: int, t: int) -> None:
+    """The integer literal `node` (or `-` literal) is a value of u128 / i128 (an
+    error when it is out of range)."""
+    negative: bool = ast.nodes[node].kind == N_UNARYOP
+    lit: int = node
+    if negative:
+        lit = ast.nodes[node].a
+    text: str = ast.nodes[lit].text
+    limbs: list[int] = wide_literal_limbs(text)
+    if len(limbs) != 4 or not wide_literal_fits(limbs, negative, t):
+        sign: str = ""
+        if negative:
+            sign = "-"
+        self.err(ast, node, "integer literal " + sign + text + " is out of range for the fixed-width type '" + wide_name(t) + "' (" + wide_range_text(t) + ")")
+    self.wide_use(False)
+    self.info.set_node(lit, t)
+    self.info.set_node(node, t)
+
+
+def wide_list_literal[C](self: C, ast: Ast, node: int, want: int) -> int:
+    """`xs: list[u128] = [1, 2]`: a list display of integer literals takes the type."""
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        if not self.is_int_literal(ast, ast.kid1(node, k)):
+            return self.expr(ast, node)
+        k += 1
+    k = 0
+    while k < ast.nodes[node].n1:
+        self.wide_literal(ast, ast.kid1(node, k), self.info.elem(want))
+        k += 1
+    self.info.set_node(node, want)
+    return want
+
+
+def wide_unary[C](self: C, ast: Ast, node: int, ut: int) -> int:
+    """Check a unary operator on a wide integer and request runtime support."""
+    if ast.nodes[node].text == "-" and ut == T_U128:
+        self.err(ast, node, "unary '-' cannot be applied to the unsigned fixed-width type 'u128'; use 'u128.wrapping_neg()'")
+    self.wide_use(False)
+    return ut
+
+
+def wide_binop[C](self: C, ast: Ast, node: int, op: str, lt: int, rt: int) -> int:
+    """Validate wide integer operands and record required arithmetic support."""
+    if is_wide(lt) and wide_binop_ok(op, lt, rt):
+        self.wide_use(wide_needs_exc(op))
+        return lt
+    if lt == rt and op == "**":
+        self.err(ast, node, "the '**' operator on a fixed-width integer is not supported yet (the Rust-hosted compiler rejects it too)")
+    elif lt == rt:
+        self.err(ast, node, "operator `" + op + "` is not supported on " + self.tn(lt))
+    else:
+        self.err(ast, node, "operands of '" + op + "' have mixed numeric types '" + self.tn(lt) + "' and '" + self.tn(rt) + "'; a fixed-width operation needs both operands of the same fixed-width type (convert explicitly)")
+    return T_UNKNOWN
+
+
+def wide_compare[C](self: C, ast: Ast, node: int, op: str, lt: int, rt: int) -> int:
+    """Check that both wide operands support the comparison."""
+    if lt != rt:
+        self.err(ast, node, "operands of '" + op + "' have mixed numeric types '" + self.tn(lt) + "' and '" + self.tn(rt) + "'; a fixed-width operation needs both operands of the same fixed-width type (convert explicitly)")
+    elif op != "==" and op != "!=" and op != "<" and op != "<=" and op != ">" and op != ">=":
+        self.err(ast, node, "`" + op + "` on " + self.tn(lt) + " is not supported")
+    else:
+        self.wide_use(False)
+    return T_BOOL
+
+# Floating-point operands and conversions
+
+def float_use_op[C](self: C, op: str, floats: bool) -> None:
+    """The rt files of the binary operator `op`; `floats`: on floats (not ints)."""
+    if floats and op == "**":
+        self.float_use("float_pow")
+    elif floats and (op == "//" or op == "%"):
+        self.float_use("float_divmod")
+    else:
+        self.float_use("")
+
+
+def float_coerce[C](self: C, ast: Ast, value: int, vt: int, want: int, lists: bool) -> int:
+    """The expression `value` (-1 = none) of type `vt` goes where type `want` is
+    expected. An int going where a float is expected is converted; with `lists`, so
+    are the int elements of a list literal going where a `list[float]` is expected.
+    Returns the type the value has afterwards (`vt` when nothing applies)."""
+    if value < 0 or want == T_UNKNOWN or vt == T_UNKNOWN or vt == want:
+        return vt
+    tf: int = self.info.t_float
+    if want == tf:
+        if vt == T_INT:
+            self.info.syntax.node_cast[value] = 1
+            return tf
+        return vt
+    if lists and ast.nodes[value].kind == N_LIST and self.float_list_type(want):
+        if self.float_list_fits(ast, value, self.info.elem(want)):
+            self.float_list_cast(ast, value, self.info.elem(want))
+            self.info.set_node(value, want)
+            return want
+    if lists and ast.nodes[value].kind == N_TUPLE and self.float_tuple_fits(ast, value, want):
+        self.float_tuple_cast(ast, value, want)  # ONO-0489
+        self.info.set_node(value, want)
+        return want
+    return vt
+
+
+def float_tuple_fits[C](self: C, ast: Ast, tup: int, want: int) -> bool:
+    """True when the tuple display `tup` (no `*`) has the arity of the tuple type
+    `want` and every item has its element type or gets it by converting ints to floats
+    (also in nested list and tuple displays)."""
+    if self.info.kind(want) != TK_TUPLE or star_count(ast, tup) > 0:
+        return False
+    count: int = ast.nodes[tup].n1
+    if count != self.info.tuple_len(want):
+        return False
+    tf: int = self.info.t_float
+    k: int = 0
+    while k < count:
+        item: int = ast.kid1(tup, k)
+        it: int = self.info.syntax.node_type[item]
+        we: int = self.info.tuple_elem(want, k)
+        if it == we:
+            pass
+        elif we == tf:
+            if it != T_INT:
+                return False
+        elif ast.nodes[item].kind == N_TUPLE:
+            if not self.float_tuple_fits(ast, item, we):
+                return False
+        elif ast.nodes[item].kind == N_LIST and self.float_list_type(we):
+            if not self.float_list_fits(ast, item, self.info.elem(we)):
+                return False
+        else:
+            return False
+        k += 1
+    return True
+
+
+def float_tuple_cast[C](self: C, ast: Ast, tup: int, want: int) -> None:
+    """Marks the conversions float_tuple_fits found."""
+    tf: int = self.info.t_float
+    k: int = 0
+    while k < ast.nodes[tup].n1:
+        item: int = ast.kid1(tup, k)
+        it: int = self.info.syntax.node_type[item]
+        we: int = self.info.tuple_elem(want, k)
+        if it == we:
+            pass
+        elif we == tf:
+            self.info.syntax.node_cast[item] = 1
+        elif ast.nodes[item].kind == N_TUPLE:
+            self.float_tuple_cast(ast, item, we)
+            self.info.set_node(item, we)
+        else:
+            self.float_list_cast(ast, item, self.info.elem(we))
+            self.info.set_node(item, we)
+        k += 1
+
+
+def float_list_type[C](self: C, t: int) -> bool:
+    """True for list[float], list[list[float]], ..."""
+    if self.info.kind(t) != TK_LIST:
+        return False
+    inner: int = self.info.elem(t)
+    while self.info.kind(inner) == TK_LIST:
+        inner = self.info.elem(inner)
+    return inner == self.info.t_float
+
+
+def float_list_fits[C](self: C, ast: Ast, lst: int, want: int) -> bool:
+    """True when every item of the list literal `lst` has the type `want` or gets
+    it by converting ints to floats (in a nested list literal, its items)."""
+    count: int = ast.nodes[lst].n1
+    k: int = 0
+    while k < count:
+        item: int = ast.kid1(lst, k)
+        it: int = self.info.syntax.node_type[item]
+        if it == want:
+            pass
+        elif want == self.info.t_float:
+            if it != T_INT:
+                return False
+        elif ast.nodes[item].kind == N_LIST and self.info.kind(want) == TK_LIST:
+            if not self.float_list_fits(ast, item, self.info.elem(want)):
+                return False
+        else:
+            return False
+        k += 1
+    return True
+
+
+def float_list_cast[C](self: C, ast: Ast, lst: int, want: int) -> None:
+    """Marks the conversions float_list_fits found."""
+    count: int = ast.nodes[lst].n1
+    k: int = 0
+    while k < count:
+        item: int = ast.kid1(lst, k)
+        it: int = self.info.syntax.node_type[item]
+        if it == want:
+            pass
+        elif want == self.info.t_float:
+            self.info.syntax.node_cast[item] = 1
+        else:
+            self.float_list_cast(ast, item, self.info.elem(want))
+            self.info.set_node(item, want)
+        k += 1
+
+
+def float_list_item[C](self: C, ast: Ast, lst: int, k: int, elem: int, it: int) -> int:
+    """Element type of the list literal `lst` after its item `k` of type `it`, when
+    the items before it gave `elem`: ints and floats together make a list[float]
+    (the ints are converted); otherwise as `unify` says."""
+    tf: int = self.info.t_float
+    if elem == tf and it == T_INT:
+        item: int = ast.kid1(lst, k)
+        self.info.syntax.node_cast[item] = 1
+        return tf
+    j: int = 0
+    if elem == T_INT and it == tf:
+        while j < k:
+            earlier: int = ast.kid1(lst, j)
+            if self.info.syntax.node_type[earlier] == T_INT:
+                self.info.syntax.node_cast[earlier] = 1
+            j += 1
+        return tf
+    if elem != it and self.info.kind(elem) == TK_LIST and self.info.kind(it) == TK_LIST:
+        # Nested list literals: [[1, 2], [3, 4.5]] is a list[list[float]].
+        if self.float_list_type(elem):
+            if self.float_coerce(ast, ast.kid1(lst, k), it, elem, True) == elem:
+                return elem
+        elif self.float_list_type(it):
+            fits: bool = True
+            j = 0
+            while j < k:
+                before: int = ast.kid1(lst, j)
+                if self.info.syntax.node_type[before] != it:
+                    if ast.nodes[before].kind != N_LIST or not self.float_list_fits(ast, before, self.info.elem(it)):
+                        fits = False
+                j += 1
+            if fits:
+                j = 0
+                while j < k:
+                    inner: int = ast.kid1(lst, j)
+                    inner_type: int = self.info.syntax.node_type[inner]
+                    self.float_coerce(ast, inner, inner_type, it, True)
+                    j += 1
+                return it
+    return self.info.unify(elem, it)
+
+
+def float_is_num[C](self: C, t: int) -> bool:
+    """Return whether the type participates in floating-point arithmetic."""
+    return t == T_INT or t == T_BOOL or t == self.info.t_float
+
+
+def float_arith[C](self: C, op: str) -> bool:
+    """Recognize the binary arithmetic operators supported on floats."""
+    return op == "+" or op == "-" or op == "*" or op == "/" or op == "//" or op == "%" or op == "**"
+
+
+def float_negative_literal[C](self: C, ast: Ast, node: int) -> bool:
+    """True for `-<int literal other than 0>`: the exponent that makes `int ** int`
+    a float (type-system section 6.3, rule 1)."""
+    if ast.nodes[node].kind != N_UNARYOP or ast.nodes[node].text != "-":
+        return False
+    operand: int = ast.nodes[node].a
+    if ast.nodes[operand].kind != N_INT:
+        return False
+    digits: str = int_literal_text(ast.nodes[operand].text)
+    return digits != "" and digits != "0"
+
+
+def float_unary[C](self: C, ast: Ast, node: int, ut: int) -> int:
+    """Type of the unary `-` / `+` at `node` on an operand of type `ut` when this
+    block decides it, else -1."""
+    op: str = ast.nodes[node].text
+    if op != "-" and op != "+":
+        return -1
+    if ut == T_UNKNOWN:
+        return T_UNKNOWN
+    if ut == self.info.t_float:
+        return ut
+    if op == "+" and (ut == T_INT or ut == T_BOOL):
+        return T_INT
+    if op == "+":
+        self.err(ast, node, "unary `+` needs a number, found " + self.tn(ut))
+        return T_UNKNOWN
+    return -1
+
+
+def float_binop[C](self: C, ast: Ast, node: int, op: str, lt: int, rt: int) -> int:
+    """Type of `left op right` (both types known) when a float is involved or
+    results, else -1."""
+    if not self.float_arith(op):
+        return -1
+    tf: int = self.info.t_float
+    if not self.float_is_num(lt) or not self.float_is_num(rt):
+        return -1
+    left: int = ast.nodes[node].a
+    right: int = ast.nodes[node].b
+    if lt == tf or rt == tf:
+        if lt != tf:
+            self.info.syntax.node_cast[left] = 1
+        if rt != tf:
+            self.info.syntax.node_cast[right] = 1
+        return tf
+    if op == "/":
+        # int / int: the exact quotient, correctly rounded (rt_float_idiv).
+        return tf
+    if op == "**":
+        if self.float_negative_literal(ast, right):
+            self.info.syntax.node_cast[left] = 1
+            self.info.syntax.node_cast[right] = 1
+            return tf
+        return T_INT
+    return -1
+
+
+def float_small_int[C](self: C, ast: Ast, node: int) -> bool:
+    """True when `node` is an int literal (possibly negated) of at most 15 digits:
+    its conversion to float is exact."""
+    at: int = node
+    if ast.nodes[at].kind == N_UNARYOP and ast.nodes[at].text == "-":
+        at = ast.nodes[at].a
+    if ast.nodes[at].kind != N_INT:
+        return False
+    digits: str = int_literal_text(ast.nodes[at].text)
+    return digits != "" and len(digits) <= 15
+
+
+def float_compare[C](self: C, ast: Ast, node: int, op: str, lt: int, rt: int) -> bool:
+    """True when the comparison at `node` is one of floats: float with float, float
+    with int or bool (compared exactly, without rounding the int), or `in` /
+    `not in` of a float on a list[float]."""
+    tf: int = self.info.t_float
+    if op == "in" or op == "not in":
+        return lt == tf and self.info.kind(rt) == TK_LIST and self.info.elem(rt) == tf
+    if lt != tf and rt != tf:
+        return False
+    if not self.float_is_num(lt) or not self.float_is_num(rt):
+        return False
+    left: int = ast.nodes[node].a
+    right: int = ast.nodes[node].b
+    # A bool or a short literal converts exactly; any other int is compared by
+    # rt_float_cmp_if / rt_float_cmp_fi.
+    if lt != tf and (lt == T_BOOL or self.float_small_int(ast, left)):
+        self.info.syntax.node_cast[left] = 1
+    if rt != tf and (rt == T_BOOL or self.float_small_int(ast, right)):
+        self.info.syntax.node_cast[right] = 1
+    return True
+
+# String formatting
+
+def str_percent[C](self: C, ast: Ast, node: int, rt: int) -> int:
+    """`text % value` with one int, bool or str value (no tuples: the reference
+    compiler accepts a single scalar)."""
+    if rt == T_INT or rt == T_BOOL or rt == T_STR:
+        self.require_rt("str")
+        return T_STR
+    if rt == self.info.t_float:
+        # ONO-0489: rt/float_fmt.tg (CPython's conversions of a float)
+        self.require_rt("str")
+        self.float_use("float_fmt")
+        return T_STR
+    self.err(ast, node, "unsupported operand type(s) for %: 'str' and '" + self.tn(rt) + "'")
+    return T_UNKNOWN
+
+
+def str_dunder[C](self: C, t: int, conv: str) -> int:
+    """For a value of class type `t` in an f-string: the function index of the
+    `__str__` (for `!r` first `__repr__`) that gives its text, or -1."""
+    # ONO-0427: own or inherited (ONO-0420); -1 = the default text `<C object>`.
+    if conv == "r":
+        fr: int = self.special_method(t, "__repr__")
+        if fr >= 0:
+            return fr
+    return self.special_method(t, "__str__")
+
+
+def infer_format[C](self: C, ast: Ast, node: int) -> int:
+    """One replacement field `{expr!conv:spec}` of an f-string; its value is a str."""
+    t: int = self.expr(ast, ast.nodes[node].a)
+    if t == T_UNKNOWN:
+        return T_STR
+    text: str = ast.nodes[node].text
+    conv: str = text[0:1]
+    spec: str = text[1:len(text)]
+    as_int: bool = (t == T_INT or t == T_BOOL) and conv == "-"
+    if self.info.kind(t) == TK_CLASS:
+        fi: int = self.str_dunder(t, conv)
+        # ONO-0427: the text of an object is the lowerer's lower_obj_text (ONO-0420):
+        # dynamic dispatch, `None`, and `<C object>` for a class without __str__.
+        self.info.obj_str = True
+        if fi >= 0:
+            if self.info.functions.fn_param_count[fi] != 1:
+                self.err(ast, node, "`" + self.info.functions.fn_name[fi] + "` must take only `self`")
+            elif self.info.functions.fn_ret[fi] != T_STR and self.info.functions.fn_ret[fi] != T_UNKNOWN:
+                self.err(ast, node, "`" + self.info.functions.fn_name[fi] + "` must return str")
+    elif t == self.info.t_float:
+        # ONO-0429 (ONO-0416): a float in an f-string is its str() text; a format
+        # spec (`.2f`, a width) is not implemented for floats.
+        self.float_use("")
+        if spec != "":
+            self.err(ast, node, "format spec `" + spec + "` on a float is not supported yet: write the field without a spec (the text of str()) or round() the value first")
+        return T_STR
+    elif spec == "" and t != T_STR and repr_builtin_kind(self.info, "repr", t) == 1:
+        # --- ONO-0470: a list, dict, set or tuple: its repr (MirLowerer.lower_repr_any) ---
+        if not self.repr_ok(t):
+            self.err(ast, node, "a value of type '" + self.tn(t) + "' cannot be formatted in an f-string yet")
+        self.require_rt("collections")
+        return T_STR
+    elif not self.text_ok(t):
+        self.err(ast, node, "a value of type '" + self.tn(t) + "' cannot be formatted in an f-string yet")
+        return T_STR
+    if conv == "r" and t == T_STR:
+        self.require_rt("repr")  # ONO-0470: rt_repr_str
+    if spec == "":
+        return T_STR
+    if self.info.kind(t) == TK_CLASS and conv == "-":
+        # ONO-0427: Python raises TypeError here (object.__format__ takes no spec).
+        self.err(ast, node, "format spec `" + spec + "` on an object of class " + self.tn(t) + ": convert it first with `!s` or `!r`")
+        return T_STR
+    if t == T_NONE and conv == "-":
+        self.err(ast, node, "format spec `" + spec + "` cannot be applied to None")
+        return T_STR
+    f: FormatSpec = parse_format_spec(spec)
+    problem: str = format_spec_problem(f, as_int)
+    if problem != "":
+        self.err(ast, node, "format spec `" + spec + "`: " + problem)
+    self.require_rt("str")
+    return T_STR
