@@ -268,6 +268,51 @@ head for the slots the body touches), then the borrow index (-1 for none) into `
 
 ## 5. From drop points to MIR
 
+### Checked replacement of unique module bindings
+
+Writable managed module bindings add an owner link `Global(binding)`, encoded as
+`STEP_GLOBAL * STEP_SCALE + canonical_module_var_index`. The index identifies the
+binding across imported modules; a spelling or a type does not. Replacement and
+deletion contribute this link to the existing transitive effect summaries,
+including chained and unpacked targets. Variable, type and field tables must
+all fit the encoding bound; otherwise the new protocol withholds every proof
+rather than colliding with another key domain.
+
+Plain global arguments, derived fields/elements and aliases retain this origin.
+An ended borrow records an actual global cut separately from an ordinary field
+cut; normal/exceptional joins retain the actual cut causes or ambiguous origins.
+Negative generation tags name ended records only: `-1` is an actual global cut,
+`-2` is an unresolved origin at a join. Neither is a live borrow. A later read,
+a call that can cut the link,
+a later argument that can cut it, and replacement during iteration participate
+in the same check. A borrow that is never used again does not cause a conflict;
+neither does a completed earlier call. Read-only bindings keep their historical
+borrow rules. Erased/manual runtime routines keep their existing contracts.
+
+These new conflicts are queued without `cl_finding`. After ordinary
+classification, a conflict whose module type remains unique is an E0403 that
+stops both permissive and strict compilations. It cannot promote its subject
+to shared to evade the conflict. Existing findings outside this extension keep
+their existing policy. Unknown function values, external/host calls and
+incompletely summarized class/context-manager dispatch grant no unique proof.
+`FX_GLOBAL_ALL` represents that uncertainty without changing the historical
+effect keys for unrelated local borrows.
+
+The checker approves only a simple fresh store with no unresolved borrow,
+unsupported store/move or relevant unknown effect. Both the binding and type
+must remain unique. Observable/FFI-preserved shapes, inherited or recursive
+classes, fixed arrays and composite tuple/dict/function shapes are excluded. Export
+then checks the actual `DropInfo` counted type and binding metadata too.
+`DropStores.global_unique_node` records the exact target AST nodes that pass;
+`DropInfo.own_clone` copies them. Missing metadata grants no reclamation. A
+lowerer must consult `is_unique_global(target)` before destroying a displaced
+unique global; a counted binding follows its separate retain/release protocol.
+Retaining a borrow does not justify an unconditional unique destroy.
+
+A checked final module deletion uses the existing `DK_DEL` path and does not
+invalidate otherwise valid function-store proofs. Function-level deletion and
+unsupported multi-target stores continue to withhold proof.
+
 The MIR is a stack machine, so "evaluate the value, then drop, then store" needs no extra
 temporaries: the value waits on the stack. A drop point is (anchor node, kind, variable):
 
