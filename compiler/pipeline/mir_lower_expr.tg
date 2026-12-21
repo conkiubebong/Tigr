@@ -1,8 +1,10 @@
-"""Classify typed AST expressions and emit scalar numeric and collection MIR.
+"""Stateful expression functions borrow the existing generic lowerer L.
 
-These functions borrow AST and type metadata. Classifiers only inspect them.
-Emission helpers append the operations
-that consume existing stack operands or push an expression value.
+No receiver, AST, TypeInfo, MIR output or import list ownership is transferred.
+Functions update the same lowerer fields and append to caller-owned out/imports;
+result values retain each facade method contract. Recursive calls use L methods,
+so error state, temporary counters, labels, exception holds and drop order stay
+on the existing coordinator.
 """
 
 from ast_kind import N_ATTR, N_BOOL, N_CALL, N_INT, N_NAME, N_SLICE, N_STR, N_UNARYOP
@@ -15,6 +17,36 @@ from type_checker_core import KC_BOOL, KC_DICT, KC_FLOAT, KC_INT, KC_LIST, KC_SE
 from type_model import T_BOOL, T_NONE, T_STR, T_UNKNOWN, TK_CLASS, TK_DICT, TK_LIST, TK_SET
 from type_model import T_BYTES, T_INT, T_U32, T_U64, TypeInfo, fx_contains, fx_literal_instrs, fx_name, fx_op_instr, fx_type_named, is_fixed_width, is_int_min_literal, is_wide, wide_binop_fn, wide_literal_limbs, wide_negate_limbs, wide_s
 
+
+import fs
+import sys
+from ast_kind import *
+from ast_model import *
+from ffi_abi import *
+from ffi_lowering import *
+from ffi_types import *
+from float_literals import *
+from mir_drop import *
+from mir_lower_calls import mir_call_fresh_string, mir_is_closure_node, mir_is_bound_method, mir_is_field_call, mir_emit_name_value, mir_emit_closure_prologue
+from mir_lower_calls import mir_emit_call_adapter, mir_emit_function_values, mir_method_needs_dispatch, mir_method_text_impl, mir_special_call_line
+from mir_lower_calls import mir_call_hold_callable, mir_call_clear_callable, mir_call_held_arg_type, mir_call_held_arg_drop, mir_call_lower_args_held, mir_call_free_held, mir_call_method_targets, mir_call_lower_args, mir_call_lower_defaults, mir_call_lower_call, mir_call_lower_value_call, mir_call_lower_value_args, mir_call_lower_closure, mir_call_check_default_names, mir_call_lower_default, mir_call_lower_def_defaults, mir_call_dflt_prelude, mir_call_star_lower_call, mir_call_lower_call_ext, mir_call_lower_call_kw, mir_call_lower_call_args, mir_call_lower_kw_args, mir_call_lower_method_call, mir_call_mro_lower_super, mir_call_cp_lower_call_object, mir_call_ffi_lower_mem_float, mir_call_ffi_lower_call, mir_call_ffi_lower_pack
+from mir_lower_stmt import CollLoop, coll_range_call, mir_emit_loop_close, mir_emit_loop_jump, mir_emit_range_loop, mir_range_step_literal, mir_release_loop_iterators
+from mir_lower_stmt import mir_emit_iterator_unwind, mir_enumerate_literal, mir_iterable_index_op, mir_iterable_len_op, mir_release_cut_iterators, mir_rewrite_strbuild_loop
+from mir_lower_stmt import mir_pattern_borrows_sequence
+from module_loader import *
+from module_names import *
+from module_paths import *
+from numeric_literals import *
+from ownership_drops import own_counted_list_dict, own_managed_dict, own_ref_value_dict
+from parser_core import Parser, call_has_kwargs, str_list_contains
+from pipeline_config import *
+from stdmod_registry import *
+from text_utils import *
+from type_checker_calls import *
+from type_checker_core import *
+from type_checker_protocols import *
+from type_literals import *
+from type_model import *
 
 # --- ONO-0423: collections ---
 # Element kinds. A run-time routine of rt/collections.tg is written once for every
@@ -394,3 +426,2568 @@ def mir_collection_str_flag(et: int) -> str:
     if et == T_STR:
         return "1"
     return "0"
+
+
+# Stateful expression lowering; public MirLowerer methods remain delegates.
+
+def mir_expr_typed[L](self: L, ast: Ast, info: TypeInfo, node: int) -> int:
+    """Type of expression `node`; an untyped expression stops the compilation."""
+    t: int = info.syntax.node_type[node]
+    if t == T_UNKNOWN:
+        self.fail(ast, node, "internal: expression without a type reached the lowerer")
+    return t
+
+
+def mir_expr_lower_branch[L](self: L, ast: Ast, info: TypeInfo, cond: int, target: str, when: bool, out: list[str], imports: list[str]) -> None:
+    """Code that jumps to `target` when the bool expression `cond` equals `when`
+    and falls through otherwise. `and`, `or` and `not` become control flow, so a
+    right operand is evaluated only when the left one does not decide."""
+    kind: int = ast.nodes[cond].kind
+    if kind == N_BOOLOP:
+        is_and: bool = ast.nodes[cond].text == "and"
+        if is_and != when:
+            # `and` jumping when false, `or` jumping when true: either operand decides.
+            self.lower_branch(ast, info, ast.nodes[cond].a, target, when, out, imports)
+            self.lower_branch(ast, info, ast.nodes[cond].b, target, when, out, imports)
+        else:
+            skip: str = self.fresh_label("sc")
+            self.lower_branch(ast, info, ast.nodes[cond].a, skip, not when, out, imports)
+            self.lower_branch(ast, info, ast.nodes[cond].b, target, when, out, imports)
+            out.append("label " + skip)
+    elif kind == N_UNARYOP and ast.nodes[cond].text == "not":
+        self.lower_branch(ast, info, ast.nodes[cond].a, target, not when, out, imports)
+    else:
+        self.lower_expr(ast, info, cond, out, imports)
+        # ONO-0420: the truth value of an object.
+        self.lower_truth(ast, info, self.typed(ast, info, cond), out)
+        if when:
+            out.append("branch_true " + target)
+        else:
+            out.append("branch_false " + target)
+
+
+def mir_expr_lower_expr[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """Appends the code that pushes the value of `expr` (exactly one value)."""
+    if expr < 0:
+        return
+    if self.is_list_binop(ast, info, expr):
+        self.lower_list_binop(ast, info, expr, out, imports)
+        return
+    if ast.nodes[expr].kind == N_SLICE:
+        self.lower_slice(ast, info, expr, out, imports)
+        return
+    self.lower_expr_plain(ast, info, expr, out, imports)
+    # --- ONO-0416: floats --- an int that the type checker turned into a float.
+    if info.syntax.node_cast[expr] == 1:
+        self.float_cast(ast, expr, out)
+    # MEM-M8: a list of counted elements copied by a routine gets its counts and REFS.
+    if self.drops.m8_on and self.m8_refs_list(info, info.syntax.node_type[expr]) and self.m8_copy_expr(ast, info, expr):
+        if self.m8_split_owns_elements(ast, info, expr):
+            out.append("mark_refs")
+        else:
+            self.m8_fixup(ast, info, expr, out)
+
+
+def mir_expr_lower_expr_plain[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """lower_expr without the conversion to float."""
+    kind: int = ast.nodes[expr].kind
+    if (kind == N_INT or kind == N_UNARYOP) and self.fx_lower_literal(ast, info, expr, out):
+        return
+    if (kind == N_INT or kind == N_UNARYOP) and self.wide_lower_literal(ast, info, expr, out):
+        return  # ONO-0463
+
+    if kind == N_INT:
+        out.append("iconst " + int_literal_text(ast.nodes[expr].text))
+
+    elif kind == N_FLOAT:
+        out.append("fconst " + ast.nodes[expr].text)
+
+    elif kind == N_STR:
+        out.append("sconst " + ast.nodes[expr].text)
+
+    elif kind == N_BOOL:
+        if ast.nodes[expr].text == "True":
+            out.append("bconst true")
+        else:
+            out.append("bconst false")
+
+    elif kind == N_NONE:
+        out.append("none")
+
+    elif kind == N_NAME:
+        mir_emit_name_value(info, self.cur_fi, ast.nodes[expr].text, self.functions.fnval_names, out)
+
+    elif kind == N_LAMBDA:
+        self.lower_closure(ast, info, expr, out, imports)
+
+    elif kind == N_BINOP:
+        op: str = ast.nodes[expr].text
+        bt: int = self.typed(ast, info, expr)
+        # `+` / `*` of str and bytes and `str % value` copy their operands.
+        copies: bool = (bt == T_STR or bt == T_BYTES) and (op == "+" or op == "*" or (op == "%" and bt == T_STR)) and info.kind(self.typed(ast, info, ast.nodes[expr].a)) != TK_CLASS
+        left_tmp: str = ""
+        right_tmp: str = ""
+        self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+        if copies:
+            left_tmp = self.save_temp_str(ast, info, ast.nodes[expr].a, out)
+        self.lower_expr(ast, info, ast.nodes[expr].b, out, imports)
+        if copies:
+            right_tmp = self.save_temp_str(ast, info, ast.nodes[expr].b, out)
+        if self.cp_lower_object_binop(info, op, self.typed(ast, info, ast.nodes[expr].a), out):
+            pass  # ONO-0458: a special method of the left operand
+        elif info.kind(bt) == TK_SET:
+            self.set_op_call(info, set_method_code(set_op_name(op)), bt, out)  # ONO-0440
+        elif is_wide(bt):
+            self.wide_binop_code(op, bt, out)  # ONO-0463
+        elif bt == T_BYTES or is_fixed_width(bt):
+            self.fx_binop_code(op, bt, out)
+        elif bt == T_STR:
+            if op == "+":
+                out.append("str_concat")
+            elif op == "%":
+                # --- ONO-0418: `text % value` ---
+                self.lower_percent(ast, info, expr, out, imports)
+            else:
+                out.append("str_repeat")
+        else:
+            bin_instr: str = self.float_binop_instr(info, op, self.float_node(info, ast.nodes[expr].a))
+            if bin_instr == "":
+                self.fail(ast, expr, "unsupported operator `" + op + "`")
+            else:
+                out.append(bin_instr)
+        self.temp_free(right_tmp, "release", out)
+        self.temp_free(left_tmp, "release", out)
+
+    elif kind == N_UNARYOP:
+        self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+        if self.float_unary(ast, info, expr, out):
+            pass
+        elif is_wide(self.typed(ast, info, expr)) and (ast.nodes[expr].text == "-" or ast.nodes[expr].text == "~"):
+            self.wide_unary_code(ast.nodes[expr].text, out)  # ONO-0463
+        elif ast.nodes[expr].text == "-":
+            neg_type: int = self.typed(ast, info, expr)
+            if is_fixed_width(neg_type):
+                out.append("fx_neg " + fx_name(neg_type))
+            else:
+                out.append("ineg")
+        elif ast.nodes[expr].text == "~":
+            out.append("inot")
+            not_type: int = self.typed(ast, info, expr)
+            if not_type == T_U32:
+                # Keep the value inside 32 bits.
+                out.append("iconst 4294967295")
+                out.append("iand")
+            elif not_type == T_U8:
+                out.append("iconst 255")
+                out.append("iand")
+            elif not_type == T_U16:
+                out.append("iconst 65535")
+                out.append("iand")
+        else:
+            # ONO-0420: the truth value of an object.
+            self.lower_truth(ast, info, self.typed(ast, info, ast.nodes[expr].a), out)
+            out.append("bool_not")
+
+    elif kind == N_COMPARE:
+        self.lower_compare(ast, info, expr, out, imports)
+
+    elif kind == N_BOOLOP:
+        # As a value: branch, then materialise True / False in a temporary, so that
+        # nothing but the enclosing expression's operands is on the stack at the labels.
+        tmp: str = "__sc_" + int_to_str(self.label_counter)
+        self.label_counter += 1
+        no_label: str = self.fresh_label("scfalse")
+        done_label: str = self.fresh_label("scend")
+        self.lower_branch(ast, info, expr, no_label, False, out, imports)
+        out.append("bconst true")
+        out.append("store " + tmp)
+        out.append("jump " + done_label)
+        out.append("label " + no_label)
+        out.append("bconst false")
+        out.append("store " + tmp)
+        out.append("label " + done_label)
+        out.append("load " + tmp)
+
+    elif kind == N_CALL:
+        self.lower_call(ast, info, expr, out, imports)
+
+    elif kind == N_ATTR and info.cp_attr_index(expr) >= 0:
+        # ONO-0458: C.__name__, f.__doc__, ...
+        attr_at: int = info.cp_attr_index(expr)
+        out.append("sconst " + info.cp_attr_text(attr_at))
+
+    elif kind == N_ATTR:
+        ot: int = self.typed(ast, info, ast.nodes[expr].a)
+        if info.kind(ot) == TK_MODULE:
+            # Only `sys.argv` and the constants of `math` type-check.
+            out.append(self.float_module_attr(info, ot, ast.nodes[expr].text))
+        elif info.kind(ot) == TK_CLASS and mir_is_bound_method(ast, info, expr, ot):
+            # ONO-0421: a bound method: a closure over the receiver.
+            self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+            self.m8_keep(ast, info, ast.nodes[expr].a, -1, out)  # MEM-M8: the receiver is a capture
+            bci: int = info.elem(ot)
+            qualified_m: str = info.classes.cls_name[bci] + "." + ast.nodes[expr].text
+            if not str_list_contains(self.functions.bound_names, qualified_m):
+                self.functions.bound_names.append(qualified_m)
+            owns_receiver: bool = mir_m8_counted(info, self.drops, self.cur_fi, ot) or self.m8_counted_name(ast, info, ast.nodes[expr].a)
+            out.append("fn_make __bound." + qualified_m + (" 1 1" if owns_receiver else " 1"))
+        elif info.kind(ot) == TK_CLASS:
+            # ONO-0420: `get_attr Owner.field`, or a property getter.
+            self.lower_load_attr(ast, info, expr, out, imports)
+        else:
+            self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+            out.append("get_attr " + ast.nodes[expr].text)
+
+    elif kind == N_SUBSCRIPT and info.kind(self.typed(ast, info, ast.nodes[expr].a)) == TK_TUPLE:
+        self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+        out.append("tuple_get " + int_literal_text(ast.nodes[ast.nodes[expr].b].text))
+
+    elif kind == N_SUBSCRIPT:
+        source: int = ast.nodes[expr].a
+        ct: int = self.typed(ast, info, source)
+        self.lower_expr(ast, info, source, out, imports)
+        owned_element: bool = self.temp_index_element(ast, info, expr)
+        # In rows()[i][j] the selected row can still have other owners.
+        # Release its count after a scalar read, never destroy it outright.
+        release_indexed: bool = owned_element or (info.kind(ct) == TK_LIST
+            and self.scalar_type(info, info.elem(ct)) and self.temp_index_element(ast, info, source))
+        indexed: str = self.temp_save(out) if release_indexed else self.save_temp_list(ast, info, source, out)
+        if indexed == "":
+            indexed = self.save_temp_str(ast, info, source, out)
+        if info.exc_on and release_indexed:
+            out.append("@arg_hold " + indexed + " release")
+        self.lower_array_index(ast, info, ct, ast.nodes[expr].b, out, imports)  # ONO-0463, ONO-0472
+        if info.kind(ct) == TK_CLASS:
+            # ONO-0420: obj[i] is obj.__getitem__(i).
+            self.call_special(info, info.elem(ct), "__getitem__", 2, out)
+        elif ct == T_STR:
+            out.append("str_index")
+            self.temp_free(indexed, "release", out)
+        elif ct == T_BYTES:
+            # (ONO-0424: bytes are str-shaped; an element is the byte as an int)
+            out.append("str_index")
+            out.append("str_ord")
+            self.temp_free(indexed, "release", out)
+        elif info.kind(ct) == TK_LIST:
+            out.append("list_index")
+            if not release_indexed:
+                self.temp_free(indexed, "destroy", out)
+        elif info.kind(ct) == TK_DICT:
+            lookup_key: str = self.save_dict_key(ast, info, ast.nodes[expr].b, out)
+            out.append(self.dict_op("dict_get", info.elem(ct)))
+            self.release_saved_dict_key(lookup_key, out)
+        else:
+            self.fail(ast, expr, "this value cannot be indexed")
+        if release_indexed:
+            if info.exc_on:
+                out.append("@arg_drop")
+            if owned_element:
+                out.append("retain")
+            self.temp_free(indexed, "release", out)
+
+    elif kind == N_LISTCOMP or kind == N_DICTCOMP:
+        self.lower_comp(ast, info, expr, out, imports)
+
+    elif kind == N_SET:
+        self.lower_set_display(ast, info, expr, out, imports)  # ONO-0440
+
+    elif kind == N_DICT and ((self.hd_on and ast.nodes[expr].n1 > 0) or self.dict_literal_needs_sets(ast, expr)):  # ONO-0440: hd_on
+        self.lower_dict_sets(ast, info, expr, out, imports)
+
+    elif kind == N_LIST and star_count(ast, expr) > 0:
+        self.star_lower_list(ast, info, expr, False, out, imports)  # ONO-0484
+
+    elif kind == N_LIST:
+        k: int = 0
+        m8_lt: int = info.syntax.node_type[expr]
+        m8_refs: bool = self.m8_refs_list(info, m8_lt)
+        while k < ast.nodes[expr].n1:
+            self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
+            if m8_lt >= T_FIRST_COMPOUND and info.kind(m8_lt) == TK_LIST:
+                self.m8_keep(ast, info, ast.kid1(expr, k), info.elem(m8_lt), out)  # MEM-M8
+            k += 1
+        out.append("list_new " + int_to_str(ast.nodes[expr].n1))
+        # ONO-0504 (M6, MEMORY.md 5.1): `mark_refs` right after `list_new`, when the
+        # element type is a counted kind, so the destroy loop (win_gc.tg) walks this
+        # list's elements as children instead of only freeing its own header. Only
+        # this literal-display construction site; other list-making sites
+        # (comprehensions, `.copy()`, `range(...)` materialized to a list, star
+        # unpacking) are a known limitation left for a follow-up - they still leak
+        # their elements exactly as before this step (MEMORY.md section 4: "leaking
+        # a kind that is not counted yet is safe").
+        lt: int = self.typed(ast, info, expr)
+        # ONO-0504 (M6): an empty `[]` literal's own inferred type is never written
+        # back with the slot's element kind by the type checker (it is only unified
+        # against the assignment target - see `TypeChecker.assign_to`), so
+        # `self.typed(ast, info, expr)` alone under-detects an empty list of
+        # references; `self.drops.is_markrefs(expr)` is `ownership.tg`'s
+        # `own_mark_list_value`, which instead derives the needed element kind from
+        # the assignment target's slot type (the same `slot_type`-style lookup
+        # `own_mark_swap_stmt` uses for `swap_attr` detection).
+        if mir_type_is_ref(info, info.elem(lt)) or self.drops.is_markrefs(expr) or m8_refs:
+            out.append("mark_refs")  # ONO-0504 (M6) unique ref-list, or MEM-M8/M9 counted-element list
+
+    elif kind == N_DICT:
+        j: int = 0
+        while j < ast.nodes[expr].n1:
+            self.lower_expr(ast, info, ast.kid1(expr, j), out, imports)
+            self.m8_keep(ast, info, ast.kid1(expr, j), -1, out)  # MEM-M8
+            self.lower_expr(ast, info, ast.kid2(expr, j), out, imports)
+            self.m8_keep(ast, info, ast.kid2(expr, j), -1, out)  # MEM-M8
+            j += 1
+        out.append("new_dict " + int_to_str(ast.nodes[expr].n1))
+
+    # --- ONO-0418: a replacement field of an f-string ---
+    elif kind == N_FORMAT:
+        self.lower_format(ast, info, expr, out, imports)
+
+    elif kind >= N_TUPLE and kind <= N_CHAIN:
+        self.lower_expr_ext(ast, info, expr, out, imports)
+
+    elif kind == N_BYTES:
+        # --- ONO-0424 ---
+        bytes_hex: str = bytes_literal_hex(ast.nodes[expr].text)
+        if bytes_hex == "":
+            out.append("bytes_const")
+        else:
+            out.append("bytes_const " + bytes_hex)
+
+    else:
+        self.fail(ast, expr, "unsupported expression: " + kind_name(kind))
+
+
+def mir_expr_lower_choice[L](self: L, yes: str, no: str, out: list[str]) -> None:
+    """Replaces the bool on top of the stack by the value pushed by instruction
+    `yes` or `no`. The value goes through a temporary, so that nothing is left on
+    the stack across the labels."""
+    tmp: str = "__sc_" + int_to_str(self.label_counter)
+    self.label_counter += 1
+    no_label: str = self.fresh_label("pick")
+    done_label: str = self.fresh_label("picked")
+    out.append("branch_false " + no_label)
+    out.append(yes)
+    out.append("store " + tmp)
+    out.append("jump " + done_label)
+    out.append("label " + no_label)
+    out.append(no)
+    out.append("store " + tmp)
+    out.append("label " + done_label)
+    out.append("load " + tmp)
+
+
+def mir_expr_float_wants[L](self: L, ast: Ast, info: TypeInfo, expr: int, name: str) -> bool:
+    """TypeChecker.float_wants for the call `expr`."""
+    if call_has_kwargs(ast, expr):
+        return False
+    if name == "float" or name == "round" or name == "__float_bits" or name == "__float_from_bits":
+        return True
+    if name == "f32_bits" or name == "f32_from_bits":
+        return True
+    if name == "int" and ast.nodes[expr].n1 == 0:
+        return True
+    k: int = 0
+    while k < ast.nodes[expr].n1:
+        arg: int = ast.kid1(expr, k)
+        if info.syntax.node_type[arg] == info.t_float:
+            return True
+        k += 1
+    return False
+
+
+def mir_expr_float_module_attr[L](self: L, info: TypeInfo, mt: int, name: str) -> str:
+    """The instruction that pushes the attribute `name` of the module type `mt`."""
+    mi: int = info.elem(mt)
+    if info.types.mod_name[mi] == "math":
+        return "fconst " + math_const_bits(name)
+    return "sys_argv"
+
+
+def mir_expr_float_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, name: str, out: list[str], imports: list[str]) -> bool:
+    """The built-in call `name(...)` when it is one of TypeChecker.float_call's;
+    False (and no code) otherwise."""
+    argc: int = ast.nodes[expr].n1
+    if info.find_class(name) >= 0 or info.find_fn(name) >= 0:
+        return False
+    tf: int = info.t_float
+    if argc == 0:
+        if name == "float":
+            out.append("fconst 0")
+            return True
+        if name == "int":
+            out.append("iconst 0")
+            return True
+        return False
+    first: int = ast.kid1(expr, 0)
+    at: int = info.syntax.node_type[first]
+    if name == "min" or name == "max":
+        if argc < 2:
+            return False
+        # Left to right: the earlier value stays unless a later one is strictly
+        # smaller (greater).
+        fn: str = "call rt_float_i" + name + " 2"
+        if at == tf:
+            fn = "call rt_float_" + name + " 2"
+        self.lower_expr(ast, info, first, out, imports)
+        k: int = 1
+        while k < argc:
+            self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
+            out.append(fn)
+            k += 1
+        return True
+    if name == "round" and argc == 2:
+        self.lower_args(ast, info, expr, out, imports)
+        out.append("call rt_float_round_n 2")
+        return True
+    if argc != 1:
+        return False
+    if name == "f32_bits" or name == "f32_from_bits":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("call rt_float_" + name + " 1")
+        return True
+    if name == "float":
+        self.lower_expr(ast, info, first, out, imports)
+        if at == T_STR:
+            if self.temp_str(ast, info, first):
+                out.append("call rt_float_from_owned_str 1")
+            else:
+                out.append("call rt_float_from_str 1")
+        elif at != tf:
+            out.append("itof")
+        return True
+    if name == "round":
+        self.lower_expr(ast, info, first, out, imports)
+        if at == tf:
+            out.append("call rt_float_round 1")
+        return True
+    if name == "abs":
+        self.lower_expr(ast, info, first, out, imports)
+        if at == tf:
+            out.append("fabs")
+        elif at == T_INT:
+            out.append("call rt_float_iabs 1")
+        return True
+    if name == "__float_from_bits" or name == "__float_bits":
+        # The bits are the value: no code.
+        self.lower_expr(ast, info, first, out, imports)
+        return True
+    if at != tf:
+        return False
+    if name == "print":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("call rt_float_str 1")
+        temp: str = ""
+        if self.drops.m8_on:
+            temp = self.temp_save(out)
+        out.append("print_str")
+        self.temp_free(temp, "release", out)
+        return True
+    if name == "str":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("call rt_float_str 1")
+        return True
+    if name == "int":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("call rt_float_to_int 1")
+        return True
+    if name == "bool":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("fconst 0")
+        out.append("fcmp_ne")
+        return True
+    return False
+
+
+def mir_expr_float_math[L](self: L, ast: Ast, info: TypeInfo, expr: int, mod: str, mname: str, out: list[str], imports: list[str]) -> bool:
+    """The call `math.<mname>(...)`; False (and no code) for another module."""
+    if mod != "math":
+        return False
+    argc: int = ast.nodes[expr].n1
+    if mname == "log" and argc == 2:
+        # ln(x) / ln(base); a base of 1 divides by zero.
+        self.lower_expr(ast, info, ast.kid1(expr, 0), out, imports)
+        out.append("call rt_float_log_arg 1")  # ONO-0465
+        out.append("fcall log")
+        self.lower_expr(ast, info, ast.kid1(expr, 1), out, imports)
+        out.append("call rt_float_log_arg 1")  # ONO-0465
+        out.append("fcall log")
+        out.append("fdiv")
+        return True
+    self.lower_args(ast, info, expr, out, imports)
+    # --- ONO-0465: CPython's domain and range errors (rt/float_pow.tg) ---
+    if mname == "pow":
+        out.append("call rt_float_mpow 2")
+        return True
+    if mname == "log":
+        out.append("call rt_float_log_arg 1")
+    elif mname == "sin" or mname == "cos":
+        out.append("call rt_float_trig_arg 1")
+    elif mname == "exp":
+        out.append("call rt_float_exp_arg 1")
+    # --- end ONO-0465 ---
+    if mname == "sqrt":
+        out.append("call rt_float_sqrt 1")
+    elif mname == "fabs":
+        out.append("fabs")
+    elif mname == "trunc":
+        out.append("call rt_float_to_int 1")
+    elif mname == "floor":
+        out.append("call rt_float_floor 1")
+    elif mname == "ceil":
+        out.append("call rt_float_ceil 1")
+    elif mname == "pow":
+        out.append("call rt_float_pow 2")
+    elif mname == "sin" or mname == "cos" or mname == "exp" or mname == "log":
+        out.append("fcall " + mname)
+    else:
+        self.fail(ast, expr, "unsupported function `math." + mname + "`")
+    return True
+
+
+def mir_expr_fx_lower_method[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> bool:
+    """Methods of fixed-width values and the byte-buffer methods of lists; False
+    when `expr` is another call."""
+    func: int = ast.nodes[expr].a
+    obj: int = ast.nodes[func].a
+    mname: str = ast.nodes[func].text
+    argc: int = ast.nodes[expr].n1
+    ot: int = self.typed(ast, info, obj)
+    if is_fixed_width(ot):
+        tname: str = fx_name(ot)
+        instr: str = ""
+        if mname == "wrapping_into":
+            instr = "fx_wrap " + fx_name(info.syntax.node_type[expr])
+            self.lower_expr(ast, info, obj, out, imports)
+            out.append(instr)
+            return True
+        if mname == "cast_signed" or mname == "cast_unsigned":
+            instr = "fx_wrap " + fx_name(fx_sibling(ot))
+        elif (mname == "wrapping_shl" or mname == "wrapping_shr") and (ot == T_U32 or ot == T_U64):
+            return False
+        elif mname == "wrapping_shl":
+            instr = "fx_wshl " + tname
+        elif mname == "wrapping_shr":
+            instr = "fx_wshr " + tname
+        elif mname == "wrapping_add":
+            instr = "fx_wadd " + tname
+        elif mname == "wrapping_sub":
+            instr = "fx_wsub " + tname
+        elif mname == "wrapping_mul":
+            instr = "fx_wmul " + tname
+        elif mname == "wrapping_neg":
+            instr = "fx_wneg " + tname
+        elif mname == "saturating_add":
+            instr = "fx_sadd " + tname
+        elif mname == "saturating_sub":
+            instr = "fx_ssub " + tname
+        elif mname == "saturating_mul":
+            instr = "fx_smul " + tname
+        # --- ONO-0482: rotates, bit counts, byte swap, powers of two ---
+        elif mname == "rotate_left":
+            instr = "fx_rotl " + tname
+        elif mname == "rotate_right":
+            instr = "fx_rotr " + tname
+        elif mname == "count_ones":
+            instr = "fx_popcnt " + tname
+        elif mname == "leading_zeros":
+            instr = "fx_clz " + tname
+        elif mname == "trailing_zeros":
+            instr = "fx_ctz " + tname
+        elif mname == "swap_bytes":
+            instr = "fx_bswap " + tname
+        elif mname == "next_power_of_two":
+            instr = "fx_nextpow2 " + tname
+        elif mname == "is_power_of_two":
+            # exactly one bit set
+            self.lower_expr(ast, info, obj, out, imports)
+            out.append("fx_popcnt " + tname)
+            out.append("iconst 1")
+            out.append("cmp_eq")
+            return True
+        # --- end ONO-0482 ---
+        else:
+            self.fail(ast, expr, "unsupported method `" + mname + "` on " + tname)
+            return True
+        self.lower_expr(ast, info, obj, out, imports)
+        self.lower_args(ast, info, expr, out, imports)
+        out.append(instr)
+        return True
+    if info.kind(ot) != TK_LIST:
+        return False
+    if mname == "decode_utf8" or mname == "decode_utf16":
+        # --- ONO-0491: rt_utf_decode8 / rt_utf_decode16 (list, limit; -1: none) ---
+        self.lower_expr(ast, info, obj, out, imports)
+        self.lower_args(ast, info, expr, out, imports)
+        if argc == 0:
+            out.append("iconst -1")
+        out.append("call rt_utf_decode" + mname[10:len(mname)] + " 2")
+        return True
+    buf_instr: str = ""
+    if mname == "resize":
+        buf_instr = "buf_resize"
+    elif mname == "fill":
+        buf_instr = "buf_fill"
+        if argc == 3:
+            buf_instr = "buf_fill_range"
+    elif mname == "copy_from":
+        buf_instr = "buf_copy"
+        if argc == 4:
+            buf_instr = "buf_copy_range"
+    elif buf_accessor_ok(mname):
+        if mname[0:5] == "read_":
+            buf_instr = "buf_read " + mname[5:len(mname)]
+        else:
+            buf_instr = "buf_write " + mname[6:len(mname)]
+    else:
+        return False
+    self.lower_expr(ast, info, obj, out, imports)
+    self.lower_args(ast, info, expr, out, imports)
+    out.append(buf_instr)
+    return True
+
+
+def mir_expr_lower_array_index[L](self: L, ast: Ast, info: TypeInfo, ct: int, node: int, out: list[str], imports: list[str]) -> None:
+    """lower_index for the container type `ct`: an array traps on every index outside
+    0 .. N-1 (a list counts a negative index from the end; the upper bound is
+    trapped by list_index). A literal inside the bounds needs no check."""
+    self.lower_index(ast, info, node, out, imports)
+    if not info.is_array(ct):
+        return
+    if ast.nodes[node].kind == N_INT and decimal_value(ast.nodes[node].text) >= 0:
+        return
+    self.array_negative_check(out)
+
+
+def mir_expr_lower_array_value[L](self: L, ast: Ast, info: TypeInfo, expr: int, returning: bool, out: list[str], imports: list[str]) -> None:
+    """lower_expr for a value that is stored, or returned: an array is a value type, so
+    the array held by a variable, a field or a parameter is copied (a new list of the
+    same elements). A display or a call result is a new array already; so is, in a
+    `return`, a local variable of the function (it owns its array: every store copies)."""
+    self.lower_expr(ast, info, expr, out, imports)
+    if expr < 0 or not info.is_array(self.typed(ast, info, expr)):
+        return
+    kind: int = ast.nodes[expr].kind
+    if kind == N_LIST or kind == N_CALL or kind == N_LISTCOMP:
+        return
+    if returning and kind == N_NAME and self.cur_fi > 0:
+        vi: int = info.find_var(self.cur_fi, ast.nodes[expr].text)
+        if vi >= 0 and not info.is_global_in(self.cur_fi, ast.nodes[expr].text):
+            if vi - info.functions.fn_var_start[self.cur_fi] >= info.functions.fn_param_count[self.cur_fi] or info.array_is_written(vi):
+                return
+    out.append("iconst 0")
+    out.append("list_slice_from")
+
+
+def mir_expr_array_negative_check[L](self: L, out: list[str]) -> None:
+    """(int -> int) leaves the index and stops the program with `trap: index out of range` (status 70) when it is negative."""
+    tmp: str = self.fresh_temp("__ai")
+    ok_label: str = self.fresh_label("aiok")
+    out.append("store " + tmp)
+    out.append("load " + tmp)
+    out.append("iconst 0")
+    out.append("cmp_lt")
+    out.append("branch_false " + ok_label)
+    out.append("sconst trap: index out of range")
+    self.exc_die(70, out)
+    out.append("label " + ok_label)
+    out.append("load " + tmp)
+
+
+def mir_expr_lower_index[L](self: L, ast: Ast, info: TypeInfo, node: int, out: list[str], imports: list[str]) -> None:
+    """The index of a subscript: a usize index of a list (accepted as in `tigr run`)
+    becomes an int, checked (above the largest int it is a trap)."""
+    self.lower_expr(ast, info, node, out, imports)
+    if info.syntax.node_type[node] == T_USIZE:
+        out.append("u64_to_int")
+
+
+def mir_expr_wide_to_word[L](self: L, t: int, target: int, name: str, out: list[str]) -> None:
+    """int / u8 .. isize of the 128-bit value on the stack (checked)."""
+    bits: int = 64
+    tsigned: str = "1"
+    if target != T_INT:
+        bits = fx_bits(target)
+        if not fx_signed(target):
+            tsigned = "0"
+    out.append("iconst " + wide_s(t))
+    out.append("iconst " + int_to_str(bits))
+    out.append("iconst " + tsigned)
+    out.append("sconst " + name)
+    out.append("call rt_wide_to_word 5")
+
+
+def mir_expr_wide_from_word[L](self: L, at: int, t: int, name: str, out: list[str]) -> None:
+    """u128 / i128 of the int, bool or fixed-width value on the stack."""
+    if at == T_U64 or at == T_USIZE:
+        out.append("call rt_wide_from_u64 1")
+        return
+    out.append("iconst " + wide_s(t))
+    out.append("sconst " + name)
+    out.append("call rt_wide_from_int 3")
+
+
+def mir_expr_wide_lower_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> bool:
+    """Calls that make, convert or take a u128 / i128 (see TypeChecker.wide_*)."""
+    func: int = ast.nodes[expr].a
+    argc: int = ast.nodes[expr].n1
+    fkind: int = ast.nodes[func].kind
+    if fkind == N_NAME:
+        name: str = ast.nodes[func].text
+        if argc != 1 or info.find_fn(name) >= 0 or info.find_class(name) >= 0:
+            return False
+        arg: int = ast.kid1(expr, 0)
+        at: int = info.syntax.node_type[arg]
+        wt: int = wide_type_named(name)
+        if wt != T_UNKNOWN:
+            self.lower_expr(ast, info, arg, out, imports)
+            if is_wide(at):
+                if at != wt:
+                    out.append("sconst " + name)
+                    out.append("call rt_wide_recast 2")
+            else:
+                self.wide_from_word(at, wt, name, out)
+            return True
+        if not is_wide(at):
+            return False
+        if name == "int" or fx_type_named(name) != T_UNKNOWN:
+            self.lower_expr(ast, info, arg, out, imports)
+            target: int = T_INT
+            if name != "int":
+                target = fx_type_named(name)
+            self.wide_to_word(at, target, name, out)
+            return True
+        if name == "float":
+            self.lower_expr(ast, info, arg, out, imports)
+            out.append("iconst " + wide_s(at))
+            out.append("call rt_wide_float_bits 2")
+            return True
+        return False
+    if fkind != N_ATTR:
+        return False
+    obj: int = ast.nodes[func].a
+    mname: str = ast.nodes[func].text
+    if ast.nodes[obj].kind == N_NAME and wide_type_named(ast.nodes[obj].text) != T_UNKNOWN and info.syntax.node_type[obj] == T_UNKNOWN:
+        # u128.from_le_bytes(b) / from_be_bytes(b)
+        self.lower_args(ast, info, expr, out, imports)
+        if mname == "from_be_bytes":
+            out.append("call rt_wide_from_be 1")
+        else:
+            out.append("call rt_wide_from_le 1")
+        return True
+    ot: int = info.syntax.node_type[obj]
+    rest: int = info.syntax.node_type[expr]
+    if not is_wide(ot):
+        if mname == "wrapping_into" and is_fixed_width(ot) and is_wide(rest):
+            self.lower_expr(ast, info, obj, out, imports)
+            if ot == T_U64 or ot == T_USIZE:
+                out.append("call rt_wide_from_u64 1")
+            else:
+                # sign- or zero-extended as the source type holds it; never out of range
+                out.append("iconst 1")
+                out.append("sconst i128")
+                out.append("call rt_wide_from_int 3")
+            return True
+        return False
+    s: str = wide_s(ot)
+    self.lower_expr(ast, info, obj, out, imports)
+    if mname == "wrapping_into":
+        if not is_wide(rest):
+            bits: str = int_to_str(fx_bits(rest))
+            out.append("iconst " + bits)
+            if fx_signed(rest):
+                out.append("iconst 1")
+            else:
+                out.append("iconst 0")
+            out.append("call rt_wide_wrap 3")
+        return True
+    if mname == "cast_signed" or mname == "cast_unsigned":
+        return True
+    self.lower_args(ast, info, expr, out, imports)
+    if mname == "wrapping_add":
+        out.append("call rt_wide_wadd 2")
+    elif mname == "wrapping_sub":
+        out.append("call rt_wide_wsub 2")
+    elif mname == "wrapping_mul":
+        out.append("call rt_wide_wmul 2")
+    elif mname == "saturating_add":
+        out.append("iconst " + s)
+        out.append("call rt_wide_sadd 3")
+    elif mname == "saturating_sub":
+        out.append("iconst " + s)
+        out.append("call rt_wide_ssub 3")
+    elif mname == "saturating_mul":
+        out.append("iconst " + s)
+        out.append("call rt_wide_smul 3")
+    elif mname == "wrapping_neg":
+        out.append("call rt_wide_negp 1")
+    elif mname == "wrapping_shl":
+        out.append("call rt_wide_wshl 2")
+    elif mname == "wrapping_shr":
+        out.append("iconst " + s)
+        out.append("call rt_wide_wshr 3")
+    elif mname == "rotate_left":
+        out.append("call rt_wide_rotl 2")
+    elif mname == "rotate_right":
+        out.append("call rt_wide_rotr 2")
+    elif mname == "count_ones":
+        out.append("call rt_wide_count_ones 1")
+    elif mname == "leading_zeros":
+        out.append("call rt_wide_lz 1")
+    elif mname == "trailing_zeros":
+        out.append("call rt_wide_tz 1")
+    elif mname == "swap_bytes":
+        out.append("call rt_wide_swap 1")
+    elif mname == "is_power_of_two":
+        out.append("call rt_wide_is_pow2 1")
+    elif mname == "next_power_of_two":
+        out.append("call rt_wide_next_pow2 1")
+    elif mname == "to_le_bytes":
+        out.append("call rt_wide_to_le 1")
+    elif mname == "to_be_bytes":
+        out.append("call rt_wide_to_be 1")
+    else:
+        self.fail(ast, expr, "unsupported method `" + mname + "` on " + wide_name(ot))
+    return True
+
+
+def mir_expr_coll_tmp[L](self: L, prefix: str) -> str:
+    """Apply coll_tmp on borrowed state; preserve argument and result ownership."""
+    name: str = "__" + prefix + "_" + int_to_str(self.label_counter)
+    self.label_counter += 1
+    return name
+
+
+def mir_expr_emit_dict_set[L](self: L, info: TypeInfo, t: int, out: list[str]) -> None:
+    """Apply emit_dict_set on borrowed state; preserve argument and result ownership."""
+    if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and own_ref_value_dict(info, self.drops, t):
+        setter: str = "rt_coll_hd_set_ss" if info.elem(t) == T_STR else "rt_coll_hd_set_ws"
+        out.append(self.rt_call(setter, 3))
+        out.append("pop")
+    else:
+        out.append(self.dict_op("dict_set", info.elem(t)))
+
+
+def mir_expr_lower_comp[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """A list or dict comprehension: the result is built in a temporary."""
+    res: str = self.coll_tmp("comp")
+    if ast.nodes[expr].kind == N_DICTCOMP or ast.nodes[expr].text == "set":  # ONO-0440: a set
+        out.append("new_dict 0")
+    else:
+        out.append("list_new 0")
+        if self.m8_refs_list(info, info.syntax.node_type[expr]):
+            out.append("mark_refs")  # MEM-M8
+    out.append("store " + res)
+    self.lower_comp_clause(ast, info, expr, 0, res, out, imports)
+    out.append("load " + res)
+
+
+def mir_expr_lower_comp_clause[L](self: L, ast: Ast, info: TypeInfo, expr: int, k: int, res: str, out: list[str], imports: list[str]) -> None:
+    """Apply lower_comp_clause on borrowed state; preserve argument and result ownership."""
+    if k == ast.nodes[expr].n1:
+        if ast.nodes[expr].kind == N_DICTCOMP:
+            key_var: str = self.coll_tmp("comp_key")
+            self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+            out.append("store " + key_var)
+            self.lower_expr(ast, info, ast.nodes[expr].b, out, imports)
+            self.m8_keep(ast, info, ast.nodes[expr].b, -1, out)  # MEM-M8
+            out.append("load " + res)
+            out.append("load " + key_var)
+            self.emit_dict_set(info, self.typed(ast, info, expr), out)
+            self.release_dict_key(ast, info, ast.nodes[expr].a, key_var, out)
+        elif ast.nodes[expr].text == "set":
+            # ONO-0440: a set comprehension
+            out.append("load " + res)
+            self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+            self.m8_keep(ast, info, ast.nodes[expr].a, -1, out)  # MEM-M8
+            self.set_add_call(self.typed(ast, info, ast.nodes[expr].a), out)
+            out.append("pop")
+        else:
+            out.append("load " + res)
+            self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+            self.m8_keep(ast, info, ast.nodes[expr].a, -1, out)  # MEM-M8
+            out.append("list_append")
+            out.append("pop")
+        return
+    clause: int = ast.kid1(expr, k)
+    if ast.nodes[clause].kind == N_COMPFOR:
+        names: list[str] = comp_targets(ast.nodes[clause].text)
+        var: str = ast.nodes[clause].text
+        if len(names) > 1:
+            var = self.coll_tmp("comp_item")
+        loop: CollLoop = self.lower_loop_open(ast, info, ast.nodes[clause].a, var, out, imports)
+        if len(names) > 1:
+            # ONO-0429: `for k, v in pairs`: each element is a tuple (ONO-0417).
+            ni: int = 0
+            while ni < len(names):
+                out.append("load " + var)
+                out.append("tuple_get " + int_to_str(ni))
+                out.append("store " + names[ni])
+                ni += 1
+        self.lower_comp_clause(ast, info, expr, k + 1, res, out, imports)
+        self.lower_loop_close(loop, out)
+    else:
+        skip: str = self.fresh_label("compskip")
+        self.lower_branch(ast, info, ast.nodes[clause].a, skip, False, out, imports)
+        self.lower_comp_clause(ast, info, expr, k + 1, res, out, imports)
+        out.append("label " + skip)
+
+
+def mir_expr_dict_literal_needs_sets[L](self: L, ast: Ast, expr: int) -> bool:
+    """A dict display whose keys are not all distinct literals is built entry by
+    entry, so that a repeated key keeps its last value (as in Python)."""
+    seen: list[str] = []
+    j: int = 0
+    while j < ast.nodes[expr].n1:
+        key: str = coll_literal_key(ast, ast.kid1(expr, j))
+        if key == "" or str_list_contains(seen, key):
+            return True
+        seen.append(key)
+        j += 1
+    return False
+
+
+def mir_expr_lower_dict_sets[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """Apply lower_dict_sets on borrowed state; preserve argument and result ownership."""
+    res: str = self.coll_tmp("dict")
+    key_var: str = self.coll_tmp("dict_key")
+    dt: int = self.typed(ast, info, expr)
+    key_t: int = info.elem(dt)
+    unwind: bool = info.exc_on and ast.nodes[expr].text == "spread"
+    out.append("new_dict 0")
+    out.append("store " + res)
+    if unwind:
+        self.exc_used = True
+        out.append("@arg_hold " + res + " destroy")
+    j: int = 0
+    while j < ast.nodes[expr].n1:
+        key: int = ast.kid1(expr, j)
+        value: int = ast.kid2(expr, j)
+        j += 1
+        if ast.nodes[key].kind == N_DICT_SPREAD:
+            out.append("load " + res)
+            self.lower_expr(ast, info, value, out, imports)
+            source: str = ""
+            if self.m8_owned_expr(ast, info, value):
+                source = self.temp_save(out)
+            out.append("iconst 1" if key_t == T_STR else "iconst 0")
+            out.append(self.rt_call("rt_coll_dict_update", 3))
+            out.append("pop")
+            drop: str = "release" if self.drops.counted_type(info.syntax.node_type[value]) else "destroy"
+            self.temp_free(source, drop, out)
+            continue
+        self.lower_expr(ast, info, key, out, imports)
+        out.append("store " + key_var)
+        unwind_key: bool = unwind and self.owned_dict_key(ast, info, key)
+        if unwind_key:
+            out.append("@arg_hold " + key_var + " release")
+        self.lower_expr(ast, info, value, out, imports)
+        self.m8_keep(ast, info, value, -1, out)  # MEM-M8
+        out.append("load " + res)
+        out.append("load " + key_var)
+        self.emit_dict_set(info, dt, out)
+        if unwind_key:
+            out.append("@arg_drop")
+        self.release_dict_key(ast, info, key, key_var, out)
+    if unwind:
+        out.append("@arg_drop")
+    out.append("load " + res)
+
+
+def mir_expr_is_list_binop[L](self: L, ast: Ast, info: TypeInfo, expr: int) -> bool:
+    """Apply is_list_binop on borrowed state; preserve argument and result ownership."""
+    return (ast.nodes[expr].kind == N_BINOP and info.kind(info.syntax.node_type[expr]) == TK_LIST
+            and info.kind(info.syntax.node_type[ast.nodes[expr].a]) != TK_CLASS)
+
+
+def mir_expr_lower_list_binop[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """Concatenation and repetition borrow their operands and copy their elements."""
+    left: int = ast.nodes[expr].a
+    right: int = ast.nodes[expr].b
+    left_tmp: str = ""
+    right_tmp: str = ""
+    self.lower_expr(ast, info, left, out, imports)
+    if self.temp_list(ast, info, left):
+        left_tmp = self.temp_save(out)
+    self.lower_expr(ast, info, right, out, imports)
+    if self.temp_list(ast, info, right):
+        right_tmp = self.temp_save(out)
+    if ast.nodes[expr].text == "+":
+        out.append(self.rt_call("rt_coll_list_concat", 2))
+    elif info.kind(self.typed(ast, info, left)) == TK_LIST:
+        out.append(self.rt_call("rt_coll_list_repeat", 2))
+    else:
+        out.append(self.rt_call("rt_coll_list_repeat_r", 2))
+    if self.m8_refs_list(info, info.syntax.node_type[expr]):
+        self.m8_fixup(ast, info, expr, out)
+    self.temp_free(right_tmp, "destroy", out)
+    self.temp_free(left_tmp, "destroy", out)
+
+
+def mir_expr_lower_bounds[L](self: L, ast: Ast, info: TypeInfo, sl: int, out: list[str], imports: list[str]) -> None:
+    """Pushes the lower and upper bound of the slice `sl` (0 for an omitted one) and
+    then the flags: 1 = there is a lower bound, 2 = there is an upper bound."""
+    flags: int = 0
+    if ast.nodes[sl].b >= 0:
+        self.lower_expr(ast, info, ast.nodes[sl].b, out, imports)
+        flags += 1
+    else:
+        out.append("iconst 0")
+    if ast.nodes[sl].c >= 0:
+        self.lower_expr(ast, info, ast.nodes[sl].c, out, imports)
+        flags += 2
+    else:
+        out.append("iconst 0")
+    if ast.nodes[sl].n1 > 0:
+        self.lower_expr(ast, info, ast.kid1(sl, 0), out, imports)
+    out.append("iconst " + int_to_str(flags))
+
+
+def mir_expr_lower_slice[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """Keep the source alive until the slice owns each copied reference."""
+    source: int = ast.nodes[expr].a
+    st: int = self.typed(ast, info, source)
+    self.lower_expr(ast, info, source, out, imports)
+    refs: bool = self.m8_refs_list(info, info.syntax.node_type[expr])
+    release_list: bool = refs and mir_m8_counted(info, self.drops, self.cur_fi, st) and self.temp_list(ast, info, source)
+    sliced_op: str = "release"
+    sliced: str = self.temp_save(out) if release_list else self.save_temp_str(ast, info, source, out)
+    if sliced == "":
+        sliced_op = "destroy"
+        sliced = self.save_temp_list(ast, info, source, out)
+    if info.exc_on and release_list:
+        out.append("@arg_hold " + sliced + " release")
+    if ast.nodes[expr].n1 > 0:
+        self.lower_bounds(ast, info, expr, out, imports)
+        if st == T_STR:
+            out.append(self.rt_call("rt_coll_str_slice_step", 5))
+        else:
+            out.append(self.rt_call("rt_coll_list_slice_step", 5))
+    else:
+        if ast.nodes[expr].b >= 0:
+            self.lower_expr(ast, info, ast.nodes[expr].b, out, imports)
+        else:
+            out.append("iconst 0")
+        slice_op: str = "list_slice"
+        if st == T_STR or st == T_BYTES:
+            slice_op = "str_slice"
+        elif info.kind(st) != TK_LIST:
+            self.fail(ast, expr, "this value cannot be sliced")
+        if ast.nodes[expr].c >= 0:
+            self.lower_expr(ast, info, ast.nodes[expr].c, out, imports)
+            out.append(slice_op)
+        else:
+            out.append(slice_op + "_from")
+    if info.exc_on and release_list:
+        out.append("@arg_drop")
+    # Both slice routines copy borrowed words. Do the usual fixup here,
+    # before releasing the source's count, which may be its last one.
+    if refs:
+        self.m8_fixup(ast, info, expr, out)
+    self.temp_free(sliced, sliced_op, out)
+
+
+def mir_expr_lower_int_minmax_pair[L](self: L, name: str, out: list[str]) -> None:
+    """Select the first or second int on the stack without allocating a list."""
+    right: str = self.coll_tmp("minmax_right")
+    left: str = self.coll_tmp("minmax_left")
+    done: str = self.fresh_label("minmax_done")
+    out.append("store " + right)
+    out.append("store " + left)
+    out.append("load " + left)
+    out.append("load " + right)
+    if name == "min":
+        out.append("cmp_gt")
+    else:
+        out.append("cmp_lt")
+    out.append("branch_false " + done)
+    out.append("load " + right)
+    out.append("store " + left)
+    out.append("label " + done)
+    out.append("load " + left)
+
+
+def mir_expr_lower_coll_builtin[L](self: L, ast: Ast, info: TypeInfo, expr: int, name: str, out: list[str], imports: list[str]) -> bool:
+    """The built-ins on collections; False when `name` is none of them (or `print`
+    of something that is not a list)."""
+    argc: int = ast.nodes[expr].n1
+    at: int = T_UNKNOWN
+    if argc > 0:
+        at = self.typed(ast, info, ast.kid1(expr, 0))
+    ak: int = info.kind(at)
+    if self.lower_set_builtin(ast, info, expr, name, at, out, imports):  # ONO-0440
+        return True
+
+    rt: int = T_UNKNOWN
+    if name == "min" or name == "max" or name == "sorted":
+        rt = self.typed(ast, info, expr)
+    if argc >= 1 and (name == "list" or name == "sum" or name == "min" or name == "max" or name == "sorted" or name == "reversed" or name == "any" or name == "all" or name == "len"):
+        self.range_arg = ast.kid1(expr, 0)
+    if name == "range":
+        if self.range_arg != expr:
+            self.fail(ast, expr, "range() as a value is only supported as the iterable of a for loop or comprehension and as the argument of list, len, sum, min, max, sorted, reversed, any, all")
+            return True
+        if argc == 1:
+            out.append("iconst 0")
+        self.lower_args(ast, info, expr, out, imports)
+        if argc < 3:
+            out.append("iconst 1")
+        out.append(self.rt_call("rt_coll_range_list", 3))
+        return True
+    if name == "print":
+        if argc != 1 or ak != TK_LIST:
+            return False
+        self.lower_args(ast, info, expr, out, imports)
+        arg: int = ast.kid1(expr, 0)
+        owns_slice: bool = mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and mir_scalar_print_slice(ast, info, arg)
+        slice_temp: str = self.temp_save(out) if owns_slice else ""
+        if owns_slice and info.exc_on:
+            out.append("@arg_hold " + slice_temp + " destroy")
+        # ONO-0470: CPython's form (a str element quoted), not the Rust-hosted compiler's.
+        out.append("iconst " + int_to_str(self.pyrepr_code(info, at)))
+        out.append(self.rt_call("rt_coll_pyrepr", 2))
+        if owns_slice and info.exc_on:
+            out.append("@arg_drop")
+        self.temp_free(slice_temp, "destroy", out)
+        rendered: str = self.temp_save(out) if owns_slice else ""
+        out.append("print_str")
+        self.temp_free(rendered, "release", out)
+        return True
+    if name == "list":
+        if argc == 0:
+            out.append("list_new 0")
+            return True
+        self.lower_args(ast, info, expr, out, imports)
+        if coll_range_call(ast, info, ast.kid1(expr, 0)) or mir_dict_projection(ast, info, ast.kid1(expr, 0)):
+            return True
+        if at == T_STR:
+            out.append(self.rt_call("rt_coll_str_list", 1))
+        elif ak == TK_DICT:
+            out.append(self.rt_call("rt_coll_dict_keys", 1))
+        else:
+            out.append("iconst 0")
+            out.append("list_slice_from")
+        return True
+    if name == "min" or name == "max":
+        self.lower_args(ast, info, expr, out, imports)
+        if argc == 2 and rt == T_INT and at == T_INT and self.typed(ast, info, ast.kid1(expr, 1)) == T_INT:
+            self.lower_int_minmax_pair(name, out)
+            return True
+        if argc == 1 and info.kind(at) == TK_LIST:
+            helper: str = self.coll_minmax_helper(info, info.elem(at))
+            if helper != "":
+                out.append("bconst " + bool_text(name == "max"))
+                out.append(self.rt_call(helper, 2))
+                return True
+        if argc > 1:
+            # Variadic min/max lowers its scalar arguments to a temporary
+            # list for the shared runtime routine.  That list is an owned
+            # compiler temporary, not a user-visible argument; keep it in
+            # a named slot and destroy it after the result is extracted.
+            # Without this epilogue every `max(a, b, c)` in a loop leaked
+            # the list header and element block (MEM-STATS: live grew by
+            # two blocks per call).  Keep the temporary opaque for reference
+            # elements: the shared collection routine returns a borrowed
+            # child, and marking/destroying here would need a full retain
+            # protocol for that child. Scalar min/max (the hot path) is
+            # fully reclaimed; reference-element cleanup remains the
+            # conservative pre-existing ownership behavior.
+            out.append("list_new " + int_to_str(argc))
+            minmax_tmp: str = self.coll_tmp("minmax_args")
+            minmax_result: str = self.coll_tmp("minmax_result")
+            # list_new consumes the argument words currently on the stack;
+            # save the new list before pushing the runtime's kind/bool args.
+            out.append("store " + minmax_tmp)
+            out.append("load " + minmax_tmp)
+            if name == "max":
+                out.append("bconst true")
+            else:
+                out.append("bconst false")
+            helper = self.coll_minmax_helper(info, rt)
+            if helper != "":
+                out.append(self.rt_call(helper, 2))
+            else:
+                out.append("iconst " + int_to_str(self.kind_code(info, rt)))
+                out.append(self.rt_call("rt_coll_list_minmax", 3))
+            out.append("store " + minmax_result)
+            out.append("load " + minmax_tmp)
+            out.append("destroy")
+            out.append("load " + minmax_result)
+        return True
+    if name == "sorted":
+        self.lower_args(ast, info, expr, out, imports)
+        if ak == TK_DICT:
+            out.append(self.rt_call("rt_coll_dict_keys", 1))
+        out.append("iconst " + int_to_str(self.kind_code(info, info.elem(rt))))
+        out.append(self.rt_call("rt_coll_sorted", 2))
+        return True
+    if name == "sum":
+        self.lower_args(ast, info, expr, out, imports)
+        if at == info.list_of(info.t_float):
+            # ONO-0489: a list[float]; the start is 0.0 (CPython's int 0 plus a float)
+            if argc == 1:
+                out.append("fconst 0")
+            out.append(self.rt_call("rt_float_list_sum", 2))
+            return True
+        if argc == 1:
+            out.append("iconst 0")
+        out.append(self.rt_call("rt_coll_list_sum", 2))
+        return True
+    if name == "abs":
+        self.lower_args(ast, info, expr, out, imports)
+        out.append(self.rt_call("rt_coll_abs", 1))
+        return True
+    if name == "any" or name == "all":
+        self.lower_args(ast, info, expr, out, imports)
+        out.append("iconst " + int_to_str(self.kind_code(info, info.elem(at))))
+        out.append(self.rt_call("rt_coll_list_" + name, 2))
+        return True
+    if name == "reversed":
+        self.lower_args(ast, info, expr, out, imports)
+        out.append(self.rt_call("rt_coll_reversed", 1))
+        return True
+    if name == "bool":
+        self.lower_args(ast, info, expr, out, imports)
+        self.lower_truth(ast, info, at, out)
+        return True
+    return False
+
+
+def mir_expr_lower_coll_keyed[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> bool:
+    """ONO-0429: `sorted` / `min` / `max` / `list.sort` with key= and / or reverse=
+    (TypeChecker.infer_coll_keyed); False for any other call. The keys are computed
+    first (rt_coll_keys calls the function value once per element), then one routine
+    of rt/collections.tg orders the elements by their keys."""
+    func: int = ast.nodes[expr].a
+    name: str = ""
+    list_node: int = -1
+    if ast.nodes[func].kind == N_NAME:
+        name = ast.nodes[func].text
+        if name != "sorted" and name != "min" and name != "max":
+            return False
+        if info.find_class(name) >= 0 or info.find_fn(name) >= 0 or info.resolve_name(self.cur_fi, name) != -1:
+            return False
+    elif ast.nodes[func].kind == N_ATTR:
+        if ast.nodes[func].text != "sort":
+            return False
+        list_node = ast.nodes[func].a
+        recv_t: int = self.typed(ast, info, list_node)
+        if info.kind(recv_t) != TK_LIST:
+            return False
+        name = "sort"
+    else:
+        return False
+    key_node: int = -1
+    rev_node: int = -1
+    k: int = 0
+    while k < ast.nodes[expr].n1:
+        arg: int = ast.kid1(expr, k)
+        if ast.nodes[arg].kind != N_KWARG:
+            list_node = arg
+        elif ast.nodes[arg].text == "key":
+            key_node = ast.nodes[arg].a
+        else:
+            rev_node = ast.nodes[arg].a
+        k += 1
+    lt: int = self.typed(ast, info, list_node)
+    xs_var: str = self.coll_tmp("keyed_xs")
+    self.range_arg = list_node
+    self.lower_expr(ast, info, list_node, out, imports)
+    if info.kind(lt) == TK_DICT:
+        out.append(self.rt_call("rt_coll_dict_keys", 1))
+    out.append("store " + xs_var)
+    out.append("load " + xs_var)
+    out.append("load " + xs_var)
+    kt: int = info.elem(lt)
+    if key_node >= 0:
+        self.lower_expr(ast, info, key_node, out, imports)
+        out.append(self.rt_call("rt_coll_keys", 2))
+        key_t: int = self.typed(ast, info, key_node)
+        kt = info.value(key_t)
+    out.append("iconst " + int_to_str(self.kind_code(info, kt)))
+    if name == "max":
+        out.append("bconst true")
+    elif name == "min" or rev_node < 0:
+        out.append("bconst false")
+    else:
+        self.lower_expr(ast, info, rev_node, out, imports)
+    if name == "sorted":
+        out.append(self.rt_call("rt_coll_sorted_by", 4))
+    elif name == "sort":
+        out.append(self.rt_call("rt_coll_sort_by", 4))
+    else:
+        out.append(self.rt_call("rt_coll_minmax_by", 4))
+    return True
+
+
+def mir_expr_lower_coll_method[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> bool:
+    """Lower list and dict methods, apart from list append and clear."""
+    func: int = ast.nodes[expr].a
+    obj: int = ast.nodes[func].a
+    mname: str = ast.nodes[func].text
+    argc: int = ast.nodes[expr].n1
+    ot: int = self.typed(ast, info, obj)
+    if info.kind(ot) == TK_LIST:
+        if mname == "pop" and argc == 0:
+            self.lower_expr(ast, info, obj, out, imports)
+            refs: bool = self.m8_refs_list(info, ot)
+            temporary: str = ""
+            if refs and mir_m8_counted(info, self.drops, self.cur_fi, ot) and self.temp_list(ast, info, obj):
+                temporary = self.temp_save(out)
+            element: int = info.elem(ot)
+            if mir_type_is_ref(info, element) or (refs and (element == T_STR or element == T_BYTES)):
+                # The pop transfers the removed slot's count before the source is released.
+                if self.interpreter:
+                    # The native pop is generic over heap pointers. The VM
+                    # needs the arena kind of its integer result instead.
+                    kind: int = 1
+                    if mir_type_is_ref(info, element):
+                        kind = 2 if info.kind(info.nonnull(element)) == TK_LIST else 4
+                    out.append("list_pop " + int_to_str(kind))
+                else:
+                    out.append("list_pop string")
+            else:
+                out.append("list_pop")
+            self.temp_free(temporary, "release", out)
+            return True
+        if mname == "append" or mname == "clear":
+            return False
+        ekind: str = int_to_str(self.kind_code(info, info.elem(ot)))
+        self.lower_expr(ast, info, obj, out, imports)
+        # A temporary receiver (numbers only, see temp_list) is destroyed after the
+        # call; so is what `extend` copies from and what index / count / remove
+        # only compare with.
+        receiver: str = self.save_temp_list(ast, info, obj, out)
+        borrowed: str = ""
+        borrowed_op: str = "release"
+        if argc == 1 and (mname == "index" or mname == "count" or mname == "remove"):
+            self.lower_expr(ast, info, ast.kid1(expr, 0), out, imports)
+            borrowed = self.save_temp_str(ast, info, ast.kid1(expr, 0), out)
+        elif argc == 1 and mname == "extend":
+            borrowed_op = "destroy"
+            self.lower_expr(ast, info, ast.kid1(expr, 0), out, imports)
+            borrowed = self.save_temp_list(ast, info, ast.kid1(expr, 0), out)
+        else:
+            self.lower_args(ast, info, expr, out, imports)
+        if mname == "insert":
+            if argc == 2:
+                self.m8_keep(ast, info, ast.kid1(expr, 1), info.elem(ot), out)  # MEM-M8
+            out.append(self.rt_call("rt_coll_list_insert", 3))
+        elif mname == "remove" or mname == "index" or mname == "count":
+            out.append("iconst " + ekind)
+            out.append(self.rt_call("rt_coll_list_" + mname, 3))
+        elif mname == "reverse":
+            out.append(self.rt_call("rt_coll_list_reverse", 1))
+        elif mname == "sort":
+            out.append("iconst " + ekind)
+            out.append(self.rt_call("rt_coll_list_sort", 2))
+        elif mname == "extend":
+            m8_arg_kind: int = -1
+            if argc == 1:
+                m8_arg_node: int = ast.kid1(expr, 0)
+                m8_arg_t: int = info.syntax.node_type[m8_arg_node]
+                m8_arg_kind = info.kind(m8_arg_t)
+            if self.m8_refs_list(info, ot) and m8_arg_kind == TK_LIST:
+                # MEM-M8: the routine copies the words of the source; each new slot of
+                # the REFS target needs its own count.
+                m8_src: str = self.coll_tmp("m8_ext")
+                out.append("store " + m8_src)
+                self.m8_retain_elems_of(m8_src, out)
+                out.append("load " + m8_src)
+            out.append(self.rt_call("rt_coll_list_extend", 2))
+        elif mname == "pop":
+            pop_name: str = "rt_coll_list_pop_at"
+            if self.m8_refs_list(info, ot):
+                pop_name = "rt_coll_list_pop_at_refs"
+            elif mir_type_is_ref(info, info.elem(ot)):
+                pop_name = "rt_coll_list_pop_at_destroy"
+            out.append(self.rt_call(pop_name, 2))
+        elif mname == "copy":
+            out.append("iconst 0")
+            out.append("list_slice_from")
+        else:
+            self.fail(ast, expr, "unsupported list method `" + mname + "`")
+        self.temp_free(borrowed, borrowed_op, out)
+        self.temp_free(receiver, "destroy", out)
+        return True
+    key_t: int = info.elem(ot)
+    str_keys: str = "0"
+    if key_t == T_STR:
+        str_keys = "1"
+    if mname == "get" or mname == "pop" or mname == "setdefault":
+        if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and own_ref_value_dict(info, self.drops, ot):
+            self.lower_ref_dict_lookup(ast, info, expr, mname, out, imports)
+        else:
+            self.lower_dict_lookup(ast, info, expr, mname, key_t, out, imports)
+        return True
+    if mname == "items":
+        self.lower_dict_items(ast, info, expr, out, imports)
+        return True
+    if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and own_ref_value_dict(info, self.drops, ot):
+        if mname == "copy" or mname == "update" or mname == "clear":
+            self.lower_expr(ast, info, obj, out, imports)
+            receiver: str = self.temp_save(out) if self.m8_owned_expr(ast, info, obj) else ""
+            if mname == "copy":
+                out.append("iconst " + str_keys)
+                out.append(self.rt_call("rt_coll_hd_copy_refs", 2))
+            elif mname == "update":
+                other: int = ast.kid1(expr, 0)
+                self.lower_expr(ast, info, other, out, imports)
+                source: str = self.temp_save(out) if self.m8_owned_expr(ast, info, other) else ""
+                out.append("iconst " + str_keys)
+                out.append(self.rt_call("rt_coll_hd_update_refs", 3))
+                self.temp_free(source, "release", out)
+            else:
+                out.append("dict_clear")
+            self.temp_free(receiver, "release", out)
+            return True
+    self.lower_expr(ast, info, obj, out, imports)
+    self.lower_args(ast, info, expr, out, imports)
+    if mname == "keys" or mname == "values":
+        if self.range_arg != expr:
+            self.fail(ast, expr, "d." + mname + "() is only supported as the iterable of a for loop or comprehension and as the argument of list, len, sum, min, max, sorted, reversed, any, all")
+        out.append(self.rt_call("rt_coll_dict_" + mname, 1))
+    elif mname == "clear":
+        out.append("dict_clear")
+    elif mname == "copy":
+        out.append("iconst " + str_keys)
+        out.append(self.rt_call("rt_coll_dict_copy", 2))
+    elif mname == "update":
+        out.append("iconst " + str_keys)
+        out.append(self.rt_call("rt_coll_dict_update", 3))
+    else:
+        self.fail(ast, expr, "unsupported dict method `" + mname + "`")
+    return True
+
+
+def mir_expr_lower_dict_items[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """`d.items()`: a new list of (key, value) tuples, in insertion order (ONO-0429)."""
+    func: int = ast.nodes[expr].a
+    d_var: str = self.coll_tmp("items_d")
+    i_var: str = self.coll_tmp("items_i")
+    res: str = self.coll_tmp("items_r")
+    head: str = self.fresh_label("items")
+    done: str = self.fresh_label("enditems")
+    self.lower_expr(ast, info, ast.nodes[func].a, out, imports)
+    out.append("store " + d_var)
+    out.append("list_new 0")
+    out.append("store " + res)
+    out.append("iconst 0")
+    out.append("store " + i_var)
+    out.append("label " + head)
+    out.append("load " + i_var)
+    out.append("load " + d_var)
+    out.append("dict_len")
+    out.append("cmp_lt")
+    out.append("branch_false " + done)
+    out.append("load " + res)
+    out.append("load " + d_var)
+    out.append("load " + i_var)
+    out.append("dict_key_at")
+    if info.elem(info.syntax.node_type[ast.nodes[func].a]) == T_STR:
+        # The tuple may outlive the table or a subsequent clear/delete.
+        out.append("retain")
+    out.append("load " + d_var)
+    out.append("load " + i_var)
+    out.append("dict_value_at")
+    if own_ref_value_dict(info, self.drops, info.syntax.node_type[ast.nodes[func].a]):
+        out.append("retain")
+    out.append("tuple_new 2")
+    out.append("list_append")
+    out.append("pop")
+    out.append("load " + i_var)
+    out.append("iconst 1")
+    out.append("iadd")
+    out.append("store " + i_var)
+    out.append("jump " + head)
+    out.append("label " + done)
+    out.append("load " + res)
+
+
+def mir_expr_lower_ref_dict_lookup[L](self: L, ast: Ast, info: TypeInfo, expr: int, mname: str, out: list[str], imports: list[str]) -> None:
+    """Apply lower_ref_dict_lookup on borrowed state; preserve argument and result ownership."""
+    obj: int = ast.nodes[ast.nodes[expr].a].a
+    self.lower_expr(ast, info, obj, out, imports)
+    table: str = ""
+    if self.m8_owned_expr(ast, info, obj):
+        table = self.temp_save(out)
+    key: int = ast.kid1(expr, 0)
+    self.lower_expr(ast, info, key, out, imports)
+    key_temp: str = self.save_dict_key(ast, info, key, out)
+    argc: int = ast.nodes[expr].n1
+    value_temp: str = ""
+    if argc == 2:
+        value: int = ast.kid1(expr, 1)
+        self.lower_expr(ast, info, value, out, imports)
+        if mir_m8_pointer(info, self.drops, info.syntax.node_type[value]) and self.m8_owned_expr(ast, info, value):
+            if ast.nodes[value].kind != N_STR:
+                value_temp = self.temp_save(out)
+    else:
+        out.append("none")
+    mode: int = 0
+    if mname == "pop":
+        mode = 2 if argc == 1 else 1
+    elif mname == "setdefault":
+        mode = 3
+    out.append("iconst " + int_to_str(mode))
+    lookup: str = "rt_coll_hd_lookup_ss" if info.elem(info.syntax.node_type[obj]) == T_STR else "rt_coll_hd_lookup_ws"
+    out.append(self.rt_call(lookup, 4))
+    self.temp_free(value_temp, "release", out)
+    self.release_saved_dict_key(key_temp, out)
+    self.temp_free(table, "release", out)
+
+
+def mir_expr_lower_dict_lookup[L](self: L, ast: Ast, info: TypeInfo, expr: int, mname: str, key_t: int, out: list[str], imports: list[str]) -> None:
+    """`d.get(k[, default])`, `d.pop(k[, default])`, `d.setdefault(k, v)`. The dict,
+    the key and the default are evaluated once, in order (the default always)."""
+    func: int = ast.nodes[expr].a
+    argc: int = ast.nodes[expr].n1
+    d_var: str = self.coll_tmp("dict_d")
+    k_var: str = self.coll_tmp("dict_k")
+    v_var: str = self.coll_tmp("dict_v")
+    res: str = self.coll_tmp("dict_r")
+    self.lower_expr(ast, info, ast.nodes[func].a, out, imports)
+    out.append("store " + d_var)
+    self.lower_expr(ast, info, ast.kid1(expr, 0), out, imports)
+    out.append("store " + k_var)
+    if argc == 2:
+        self.lower_expr(ast, info, ast.kid1(expr, 1), out, imports)
+        out.append("store " + v_var)
+    get_op: str = self.dict_op("dict_get", key_t)
+    if mname == "pop" and argc == 1:
+        out.append("load " + d_var)
+        out.append("load " + k_var)
+        out.append(get_op)
+        out.append("load " + d_var)
+        out.append("load " + k_var)
+        out.append(self.dict_op("dict_del", key_t))
+        self.release_dict_key(ast, info, ast.kid1(expr, 0), k_var, out)
+        return
+    miss: str = self.fresh_label("dictmiss")
+    done: str = self.fresh_label("dictdone")
+    out.append("load " + k_var)
+    out.append("load " + d_var)
+    out.append(self.dict_op("dict_contains", key_t))
+    out.append("branch_false " + miss)
+    if mname != "setdefault":
+        out.append("load " + d_var)
+        out.append("load " + k_var)
+        out.append(get_op)
+        out.append("store " + res)
+        if mname == "pop":
+            out.append("load " + d_var)
+            out.append("load " + k_var)
+            out.append(self.dict_op("dict_del", key_t))
+        out.append("jump " + done)
+        out.append("label " + miss)
+        if argc == 2:
+            out.append("load " + v_var)
+        else:
+            out.append("none")
+        out.append("store " + res)
+        out.append("label " + done)
+        out.append("load " + res)
+        self.release_dict_key(ast, info, ast.kid1(expr, 0), k_var, out)
+        return
+    out.append("jump " + done)
+    out.append("label " + miss)
+    # MEM-M9: retain the new value and the key while the stack is empty (the same
+    # depth the already-working m8_before_store value-retain uses), not interleaved
+    # between `d_var` / `k_var` and `dict_set`'s other pushed operands - a `retain`
+    # there corrupted an unrelated interpreter-internal label table (lower_store's
+    # dict-key fix hit the identical shape first; see its comment).
+    out.append("load " + v_var)
+    self.m8_keep(ast, info, ast.kid1(expr, 1), -1, out)  # MEM-M9: retain the new value
+    out.append("pop")
+    out.append("load " + v_var)
+    out.append("load " + d_var)
+    out.append("load " + k_var)
+    out.append(self.dict_op("dict_set", key_t))
+    out.append("label " + done)
+    out.append("load " + d_var)
+    out.append("load " + k_var)
+    out.append(get_op)
+    self.release_dict_key(ast, info, ast.kid1(expr, 0), k_var, out)
+
+
+def mir_expr_set_add_call[L](self: L, et: int, out: list[str]) -> None:
+    """`set elem -> None`: adds elem."""
+    if et == T_STR:
+        out.append(self.rt_call("rt_coll_set_add_s", 2))
+    else:
+        out.append(self.rt_call("rt_coll_set_add_w", 2))
+
+
+def mir_expr_lower_set_display[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """Apply lower_set_display on borrowed state; preserve argument and result ownership."""
+    if star_count(ast, expr) > 0:
+        self.star_lower_list(ast, info, expr, True, out, imports)  # ONO-0484
+        return
+    res: str = self.coll_tmp("set")
+    et: int = info.elem(self.typed(ast, info, expr))
+    out.append("new_dict 0")
+    out.append("store " + res)
+    k: int = 0
+    while k < ast.nodes[expr].n1:
+        out.append("load " + res)
+        self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
+        self.m8_keep(ast, info, ast.kid1(expr, k), -1, out)  # MEM-M8
+        self.set_add_call(et, out)
+        out.append("pop")
+        k += 1
+    out.append("load " + res)
+
+
+def mir_expr_set_op_call[L](self: L, info: TypeInfo, code: int, t: int, out: list[str]) -> None:
+    """`a b -> set`: union / intersection / difference / symmetric difference (codes
+    0..3, a new set) or their in-place forms (4..7: `a` changed, and `a` itself)."""
+    out.append("iconst " + int_to_str(code))
+    out.append("iconst " + self.str_flag(info.elem(t)))
+    if code >= 4:
+        # ONO-0468: the in-place forms change `a` and push None (they gave `a` back).
+        out.append(self.rt_call("rt_coll_set_iop", 4))
+    else:
+        out.append(self.rt_call("rt_coll_set_op", 4))
+
+
+def mir_expr_lower_set_method[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """Apply lower_set_method on borrowed state; preserve argument and result ownership."""
+    func: int = ast.nodes[expr].a
+    obj: int = ast.nodes[func].a
+    mname: str = ast.nodes[func].text
+    st: int = self.typed(ast, info, obj)
+    et: int = info.elem(st)
+    self.lower_expr(ast, info, obj, out, imports)
+    self.lower_args(ast, info, expr, out, imports)
+    if mname == "add":
+        if ast.nodes[expr].n1 == 1:
+            self.m8_keep(ast, info, ast.kid1(expr, 0), -1, out)  # MEM-M8
+        self.set_add_call(et, out)
+    elif mname == "remove" or mname == "discard":
+        lookup_arg: str = self.save_dict_key(ast, info, ast.kid1(expr, 0), out)  # ONO-0440 follow-up
+        out.append("bconst " + bool_text(mname == "remove"))
+        if et == T_STR:
+            out.append(self.rt_call("rt_coll_set_remove_s", 3))
+        else:
+            out.append(self.rt_call("rt_coll_set_remove_w", 3))
+        self.release_saved_dict_key(lookup_arg, out)
+    elif mname == "clear":
+        out.append("dict_clear")
+    elif mname == "copy":
+        out.append("iconst " + self.str_flag(et))
+        out.append(self.rt_call("rt_coll_set_copy", 2))
+    elif mname == "pop":
+        out.append(self.rt_call("rt_coll_set_pop", 1))  # ONO-0493
+    else:
+        code: int = set_method_code(mname)
+        if code < 0:
+            self.fail(ast, expr, "unsupported set method `" + mname + "`")
+        elif code < 8:
+            self.set_op_call(info, code, st, out)
+            if code >= 4:
+                out.append("pop")
+                out.append("none")
+        else:
+            out.append("iconst " + int_to_str(code))
+            out.append("iconst " + self.str_flag(et))
+            out.append(self.rt_call("rt_coll_set_test", 4))
+
+
+def mir_expr_lower_set_builtin[L](self: L, ast: Ast, info: TypeInfo, expr: int, name: str, at: int, out: list[str], imports: list[str]) -> bool:
+    """`set(...)`, print / str of a dict or set, and list / sorted / min / max / sum /
+    any / all of a set (the set's elements as a list, then the list routine). False
+    for anything else."""
+    argc: int = ast.nodes[expr].n1
+    ak: int = info.kind(at)
+    if name == "set":
+        if argc == 0:
+            out.append("new_dict 0")
+            return True
+        self.lower_args(ast, info, expr, out, imports)
+        if at == T_STR:
+            out.append(self.rt_call("rt_coll_str_list", 1))
+        elif ak == TK_DICT or ak == TK_SET:
+            out.append(self.rt_call("rt_coll_dict_keys", 1))
+        out.append("iconst " + self.str_flag(info.elem(self.typed(ast, info, expr))))
+        out.append(self.rt_call("rt_coll_set_from_list", 2))
+        return True
+    if argc != 1:
+        return False
+    if (name == "print" or name == "str") and (ak == TK_DICT or ak == TK_SET):
+        self.lower_args(ast, info, expr, out, imports)
+        out.append("iconst " + int_to_str(self.pyrepr_code(info, at)))
+        out.append(self.rt_call("rt_coll_pyrepr", 2))
+        if name == "print":
+            out.append("print_str")
+        return True
+    if ak != TK_SET:
+        return False
+    if name != "list" and name != "sorted" and name != "min" and name != "max" and name != "sum" and name != "any" and name != "all":
+        return False
+    ekind: str = int_to_str(self.kind_code(info, info.elem(at)))
+    self.lower_args(ast, info, expr, out, imports)
+    out.append(self.rt_call("rt_coll_dict_keys", 1))
+    if name == "sorted":
+        out.append("iconst " + ekind)
+        out.append(self.rt_call("rt_coll_sorted", 2))
+    elif name == "min" or name == "max":
+        out.append("iconst " + ekind)
+        out.append("bconst " + bool_text(name == "max"))
+        out.append(self.rt_call("rt_coll_list_minmax", 3))
+    elif name == "sum":
+        out.append("iconst 0")
+        out.append(self.rt_call("rt_coll_list_sum", 2))
+    elif name == "any" or name == "all":
+        out.append("iconst " + ekind)
+        out.append(self.rt_call("rt_coll_list_" + name, 2))
+    return True
+
+
+def mir_expr_star_push[L](self: L, ast: Ast, info: TypeInfo, operand: int, out: list[str], imports: list[str]) -> int:
+    """Pushes the elements of the starred tuple or array `operand` (evaluated once);
+    returns how many."""
+    ot: int = self.typed(ast, info, operand)
+    self.lower_expr(ast, info, operand, out, imports)
+    tmp: str = self.fresh_temp("__star")
+    out.append("store " + tmp)
+    n: int = 0
+    if info.kind(ot) == TK_TUPLE:
+        n = info.tuple_len(ot)
+    else:
+        n = info.array_len(ot)
+    e: int = 0
+    while e < n:
+        out.append("load " + tmp)
+        if info.kind(ot) == TK_TUPLE:
+            out.append("tuple_get " + int_to_str(e))
+        else:
+            out.append("iconst " + int_to_str(e))
+            out.append("list_index")
+        e += 1
+    return n
+
+
+def mir_expr_star_add[L](self: L, as_set: bool, et: int, out: list[str]) -> None:
+    """`res value -> `: appends the value to the list / adds it to the set."""
+    if as_set:
+        self.set_add_call(et, out)
+    else:
+        out.append("list_append")
+    out.append("pop")
+
+
+def mir_expr_star_lower_list[L](self: L, ast: Ast, info: TypeInfo, expr: int, as_set: bool, out: list[str], imports: list[str]) -> None:
+    """`[a, *xs, *t]` / `{a, *xs}`: a new list (set) in a temporary; the items are
+    evaluated from left to right and added as they come, a starred list element by
+    element (a loop), a starred tuple or array by its known elements."""
+    et: int = info.elem(self.typed(ast, info, expr))
+    res: str = self.fresh_temp("__stars")
+    if as_set:
+        out.append("new_dict 0")
+    else:
+        out.append("list_new 0")
+    out.append("store " + res)
+    k: int = 0
+    while k < ast.nodes[expr].n1:
+        item: int = ast.kid1(expr, k)
+        if ast.nodes[item].kind != N_STARRED:
+            out.append("load " + res)
+            self.lower_expr(ast, info, item, out, imports)
+            self.star_add(as_set, et, out)
+            k += 1
+            continue
+        operand: int = ast.nodes[item].a
+        ot: int = self.typed(ast, info, operand)
+        src: str = self.fresh_temp("__star")
+        self.lower_expr(ast, info, operand, out, imports)
+        out.append("store " + src)
+        if info.kind(ot) == TK_TUPLE:
+            e: int = 0
+            while e < info.tuple_len(ot):
+                out.append("load " + res)
+                out.append("load " + src)
+                out.append("tuple_get " + int_to_str(e))
+                self.star_add(as_set, et, out)
+                e += 1
+        else:
+            idx: str = self.fresh_temp("__stari")
+            top: str = self.fresh_label("star")
+            done: str = self.fresh_label("starend")
+            out.append("iconst 0")
+            out.append("store " + idx)
+            out.append("label " + top)
+            out.append("load " + idx)
+            out.append("load " + src)
+            out.append("list_len")
+            out.append("cmp_lt")
+            out.append("branch_false " + done)
+            out.append("load " + res)
+            out.append("load " + src)
+            out.append("load " + idx)
+            out.append("list_index")
+            self.star_add(as_set, et, out)
+            out.append("load " + idx)
+            out.append("iconst 1")
+            out.append("iadd")
+            out.append("store " + idx)
+            out.append("jump " + top)
+            out.append("label " + done)
+        k += 1
+    out.append("load " + res)
+
+
+def mir_expr_star_lower_tuple[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """`(a, *t)`: the elements of every starred tuple or array, then `tuple_new`."""
+    n: int = 0
+    k: int = 0
+    while k < ast.nodes[expr].n1:
+        item: int = ast.kid1(expr, k)
+        if ast.nodes[item].kind == N_STARRED:
+            n += self.star_push(ast, info, ast.nodes[item].a, out, imports)
+        else:
+            self.lower_expr(ast, info, item, out, imports)
+            n += 1
+        k += 1
+    out.append("tuple_new " + int_to_str(n))
+
+
+def mir_expr_lower_expr_ext[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """lower_expr for the expression kinds added by ONO-0417."""
+    kind: int = ast.nodes[expr].kind
+    if kind == N_TUPLE and star_count(ast, expr) > 0:
+        self.star_lower_tuple(ast, info, expr, out, imports)  # ONO-0484
+    elif kind == N_TUPLE:
+        k: int = 0
+        while k < ast.nodes[expr].n1:
+            self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
+            self.m8_keep(ast, info, ast.kid1(expr, k), -1, out)  # MEM-M8: a tuple never gives it back
+            k += 1
+        out.append("tuple_new " + int_to_str(ast.nodes[expr].n1))
+    elif kind == N_IFEXP:
+        tmp: str = self.fresh_temp("__sc")
+        no_label: str = self.fresh_label("ifexpelse")
+        done_label: str = self.fresh_label("ifexpend")
+        yes: int = ast.nodes[expr].a
+        no: int = ast.nodes[expr].c
+        t: int = info.syntax.node_type[expr]
+        owned: bool = self.temp_str(ast, info, expr) or self.temp_list(ast, info, expr) or mir_m8_callable(info, self.drops, self.cur_fi, t)
+        self.lower_branch(ast, info, ast.nodes[expr].b, no_label, False, out, imports)
+        self.lower_expr(ast, info, yes, out, imports)
+        if owned:
+            self.m8_keep(ast, info, yes, t, out)
+        out.append("store " + tmp)
+        out.append("jump " + done_label)
+        out.append("label " + no_label)
+        self.lower_expr(ast, info, no, out, imports)
+        if owned:
+            self.m8_keep(ast, info, no, t, out)
+        out.append("store " + tmp)
+        out.append("label " + done_label)
+        out.append("load " + tmp)
+    elif kind == N_KWARG:
+        self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
+    elif kind == N_CHAIN:
+        self.lower_chain(ast, info, expr, out, imports)
+    else:
+        self.fail(ast, expr, "unsupported expression: " + kind_name(kind))
+
+
+def mir_expr_lower_ptext[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """__ptext(x): lowers print(x) as before, then takes away the write: what is
+    left on the stack is the text that print(x) writes (without its newline)."""
+    func: int = ast.nodes[expr].a
+    part: list[str] = []
+    ast.retext(func, "print")
+    self.lower_call(ast, info, expr, part, imports)
+    ast.retext(func, "__ptext")
+    n: int = len(part)
+    # A temporary argument is released after the write; without the write the
+    # text stays on the stack for the caller.
+    if n > 3 and part[n - 1] == "release" and part[n - 3] == "print_str":
+        n = n - 2
+    last: str = ""
+    if n > 0:
+        last = part[n - 1]
+    k: int = 0
+    while k < n - 1:
+        out.append(part[k])
+        k += 1
+    if last == "print_str":
+        return
+    if last == "print_bool":
+        self.lower_choice("sconst True", "sconst False", out)
+    elif last == "call print 1":
+        self.note_import(imports, "str")
+        out.append("call str 1")
+    else:
+        self.fail(ast, expr, "print() of this value is not supported")
+
+
+def mir_expr_lower_print_many[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """__print(texts, sep=, end=): everything is evaluated first (left to right,
+    the keywords after the texts), then the texts are written with sep between
+    them and end after the last."""
+    texts: list[str] = []
+    owned: list[str] = []  # the variables that hold the only reference to a text
+    sep_var: str = ""
+    end_var: str = ""
+    k: int = 0
+    while k < ast.nodes[expr].n1:
+        arg: int = ast.kid1(expr, k)
+        self.lower_expr(ast, info, arg, out, imports)
+        var: str = self.fresh_temp("__pr")
+        out.append("store " + var)
+        if ast.nodes[arg].kind == N_KWARG:
+            if ast.nodes[arg].text == "sep":
+                sep_var = var
+            else:
+                end_var = var
+            if self.temp_str(ast, info, ast.nodes[arg].a):
+                owned.append(var)
+        else:
+            texts.append(var)
+            if self.temp_str(ast, info, arg):
+                owned.append(var)
+        k += 1
+    n: int = len(texts)
+    if n == 0:
+        out.append("sconst ")
+    joined: str = ""  # holds the concatenation so far, once there is one
+    k = 0
+    while k < n:
+        if k > 0:
+            if k > 1:
+                joined = self.temp_save(out)
+            if sep_var == "":
+                out.append("sconst  ")
+            else:
+                out.append("load " + sep_var)
+            out.append("str_concat")
+            with_sep: str = self.temp_save(out)
+            out.append("load " + texts[k])
+            out.append("str_concat")
+            self.temp_free(with_sep, "release", out)
+            self.temp_free(joined, "release", out)
+            joined = ""
+        else:
+            out.append("load " + texts[k])
+        k += 1
+    if n > 1:
+        joined = self.temp_save(out)
+    if end_var == "":
+        out.append("print_str")
+    else:
+        out.append("load " + end_var)
+        out.append("str_concat")
+        ended: str = self.temp_save(out)
+        out.append("print_raw")
+        self.temp_free(ended, "release", out)
+    self.temp_free(joined, "release", out)
+    for var_name in owned:
+        out.append("load " + var_name)
+        out.append("release")
+
+
+def mir_expr_lower_repr_builtin[L](self: L, ast: Ast, info: TypeInfo, expr: int, name: str, out: list[str], imports: list[str]) -> bool:
+    """The calls of TypeChecker.repr_call; False for any other call."""
+    if ast.nodes[expr].n1 != 1 or call_has_kwargs(ast, expr):
+        return False
+    if info.find_fn(name) >= 0 or info.find_class(name) >= 0:
+        return False
+    arg: int = ast.kid1(expr, 0)
+    at: int = self.typed(ast, info, arg)
+    if repr_builtin_kind(info, name, at) == 0:
+        return False
+    self.lower_expr(ast, info, arg, out, imports)
+    self.lower_repr_any(info, at, out, imports)
+    if name == "print":
+        out.append("print_str")
+    return True
+
+
+def mir_expr_lower_repr_any[L](self: L, info: TypeInfo, t: int, out: list[str], imports: list[str]) -> None:
+    """Replaces the value of type `t` on top of the stack by its repr (TypeChecker.repr_ok)."""
+    k: int = info.kind(t)
+    if t == T_STR:
+        out.append(self.rt_call("rt_repr_str", 1))
+    elif k == TK_LIST or k == TK_DICT or k == TK_SET:
+        out.append("iconst " + int_to_str(self.pyrepr_code(info, t)))
+        out.append(self.rt_call("rt_coll_pyrepr", 2))
+    elif k == TK_TUPLE:
+        tmp: str = self.fresh_temp("__repr")
+        out.append("store " + tmp)
+        n: int = info.tuple_len(t)
+        out.append("sconst (")
+        e: int = 0
+        while e < n:
+            if e > 0:
+                out.append("sconst , ")
+                out.append("str_concat")
+            out.append("load " + tmp)
+            out.append("tuple_get " + int_to_str(e))
+            self.lower_repr_any(info, info.tuple_elem(t, e), out, imports)
+            out.append("str_concat")
+            e += 1
+        if n == 1:
+            out.append("sconst ,)")
+        else:
+            out.append("sconst )")
+        out.append("str_concat")
+    else:
+        self.lower_text(info, t, "r", out, imports)
+
+
+def mir_expr_lower_text[L](self: L, info: TypeInfo, t: int, conv: str, out: list[str], imports: list[str]) -> None:
+    """Replaces the value of type `t` on top of the stack by its text: what `str()`
+    gives (for an object its `__str__`, or with `conv` "r" its `__repr__`)."""
+    if conv == "r" and t == T_STR:
+        out.append(self.rt_call("rt_repr_str", 1))  # ONO-0470
+        return
+    if t >= 0 and t != T_UNKNOWN and t != T_STR and repr_builtin_kind(info, "repr", t) == 1:
+        self.lower_repr_any(info, t, out, imports)  # ONO-0470: a container in an f-string
+        return
+    if t == T_INT:
+        self.note_import(imports, "str")
+        out.append("call str 1")
+    elif t == T_BOOL:
+        self.lower_choice("sconst True", "sconst False", out)
+    elif t == T_NONE:
+        out.append("pop")
+        out.append("sconst None")
+    elif t == info.t_float:
+        # ONO-0429 (ONO-0416): the text of str(), which is also that of repr().
+        out.append("call rt_float_str 1")
+    elif info.kind(t) == TK_CLASS:
+        # ONO-0427: through lower_obj_text (ONO-0420): own, inherited or default
+        # method, dynamic dispatch, and `None` for None.
+        ci: int = info.elem(t)
+        if conv == "r" and info.find_method(ci, "__repr__") >= 0:
+            self.lower_obj_text(info, ci, "__repr__", out)
+        else:
+            self.lower_obj_text(info, ci, "__str__", out)
+
+
+def mir_expr_lower_format[L](self: L, ast: Ast, info: TypeInfo, node: int, out: list[str], imports: list[str]) -> None:
+    """A replacement field: its value as text, through rt_str_fmt_int /
+    rt_str_fmt_str when it has a format spec (the spec is parsed here, so the run
+    time gets its parts)."""
+    value: int = ast.nodes[node].a
+    t: int = self.typed(ast, info, value)
+    text: str = ast.nodes[node].text
+    conv: str = text[0:1]
+    spec: str = text[1:len(text)]
+    self.lower_expr(ast, info, value, out, imports)
+    # A temporary str that rt_repr_str only reads.
+    quoted: str = ""
+    if t == T_STR and conv == "r":
+        quoted = self.save_temp_str(ast, info, value, out)
+    if spec == "":
+        self.lower_text(info, t, conv, out, imports)
+        self.temp_free(quoted, "release", out)
+        return
+    f: FormatSpec = parse_format_spec(spec)
+    fill: str = f.fill
+    if not f.fill_given and f.zero:
+        fill = "0"
+    if (t == T_INT or t == T_BOOL) and conv == "-":
+        align: int = f.align
+        if align < 0:
+            align = 1
+            if f.zero:
+                align = 2
+        kind: str = f.kind
+        if kind == "":
+            kind = "d"
+        out.append("sconst " + fill)
+        out.append("iconst " + int_to_str(align))
+        out.append("iconst " + int_to_str(f.sign))
+        if f.alt:
+            out.append("bconst true")
+        else:
+            out.append("bconst false")
+        out.append("iconst " + int_to_str(f.width))
+        out.append("iconst " + int_to_str(f.grouping))
+        out.append("sconst " + kind)
+        out.append("call rt_str_fmt_int 8")
+        return
+    self.lower_text(info, t, conv, out, imports)
+    self.temp_free(quoted, "release", out)
+    padded: str = ""
+    if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and self.format_text_temp(ast, info, value, conv):
+        padded = self.temp_save(out)
+    str_align: int = f.align
+    if str_align < 0:
+        str_align = 0
+    out.append("sconst " + fill)
+    out.append("iconst " + int_to_str(str_align))
+    out.append("iconst " + int_to_str(f.width))
+    out.append("iconst " + int_to_str(f.prec))
+    out.append("call rt_str_fmt_str 5")
+    self.temp_free_unless_result(padded, out)
+
+
+def mir_expr_lower_percent[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """`text % value`; both operands are on the stack."""
+    vt: int = self.typed(ast, info, ast.nodes[expr].b)
+    if vt == T_STR:
+        out.append("call rt_str_percent_str 2")
+    elif vt == info.t_float:
+        out.append("call rt_float_fmt_percent 2")  # ONO-0489: rt/float_fmt.tg
+    elif vt == T_BOOL:
+        out.append("iconst 1")
+        out.append("call rt_str_percent_int 3")
+    else:
+        out.append("iconst 0")
+        out.append("call rt_str_percent_int 3")
+
+
+def mir_expr_lower_builtin_str[L](self: L, ast: Ast, info: TypeInfo, expr: int, name: str, out: list[str], imports: list[str]) -> bool:
+    """The built-ins of TypeChecker.call_builtin_str; the arguments are already on
+    the stack. False when `name` is none of them."""
+    argc: int = ast.nodes[expr].n1
+    if name == "__rt_linux_tcp_connect" or name == "__rt_linux_tcp_listen" or name == "__rt_linux_tcp_accept" or name == "__rt_linux_unix_connect" or name == "__rt_linux_tcp_read_into" or name == "__rt_linux_tcp_write_from" or name == "__rt_linux_tcp_close" or name == "__rt_linux_poll_read" or name == "__rt_linux_monotonic_ms" or name == "__rt_host_monotonic_ms":
+        out.append("call " + name + " " + int_to_str(argc))
+        return True
+    if name == "__rt_linux_file_read_into" or name == "__rt_linux_file_write_from" or name == "__rt_linux_file_path_op" or name == "__rt_linux_file_publish" or name == "__rt_linux_file_handle_op" or name == "__rt_host_pid" or name == "__rt_host_replace" or name == "__rt_host_write_executable":
+        out.append("call " + name + " " + int_to_str(argc))
+        return True
+    if name == "__rt_worker_spawn" or name == "__rt_worker_wait":
+        out.append("call " + name + " " + int_to_str(argc))
+        return True
+    if name == "__rt_host_cwd" or name == "__rt_host_stdout_ansi" or name == "__rt_host_platform":
+        out.append("call " + name + " 0")
+        return True
+    if name == "__rt_byte":
+        out.append("str_byte")
+        return True
+    if name == "__rt_concat":
+        out.append("str_concat_list")
+        return True
+    if name == "__rt_trap":
+        out.append("str_trap")
+        return True
+    if name == "__rt_retain":
+        out.append("retain")
+        out.append("pop")
+        out.append("none")
+        return True
+    if name == "__rt_release" or name == "__rt_mark_refs":
+        if name == "__rt_release":
+            out.append("release")
+        else:
+            out.append("mark_refs")
+            out.append("pop")
+        out.append("none")
+        return True
+    # ONO-0423: the entries of a dict; a word seen as another type is the same word.
+    if name == "__rt_dict_key":
+        out.append("dict_key_at")
+        return True
+    if name == "__rt_dict_value":
+        out.append("dict_value_at")
+        return True
+    if name == "__rt_as_str" or name == "__rt_as_list" or name == "__rt_as_sdict" or name == "__rt_as_dict" or name == "__rt_word" or name == "__rt_as_hd":  # ONO-0440: __rt_as_hd
+        return True
+    if argc != 1:
+        return False
+    at: int = self.typed(ast, info, ast.kid1(expr, 0))
+    if (name == "str" or name == "repr") and at == T_NONE:
+        out.append("pop")
+        out.append("sconst None")
+        return True
+    if name == "print" and at == T_NONE:
+        out.append("pop")
+        out.append("sconst None")
+        out.append("print_str")
+        return True
+    if name == "eprint":
+        out.append("eprint_str")
+        return True
+    if name == "repr" and info.kind(at) != TK_CLASS:
+        # The reference compiler's repr() of an int, bool, str or None is its str().
+        # (ONO-0427: repr() of an object is lower_object_builtin's, ONO-0420.)
+        self.lower_text(info, at, "-", out, imports)
+        return True
+    return False
+
+
+def mir_expr_lower_stdmod[L](self: L, ast: Ast, info: TypeInfo, expr: int, mod: str, mname: str, out: list[str], imports: list[str]) -> bool:
+    """`mod.mname(args)` of the members the checker's stdmod_call types: a direct call
+    of the function stdmod_pick names. False for any other member."""
+    argc: int = ast.nodes[expr].n1
+    if mod == "sys" and mname == "exit" and argc == 0:
+        self.emit_exit_walk_call(out)  # ONO-0506 (M7): sys.exit(), no argument
+        out.append("iconst 0")
+        out.append("call sys.exit 1")
+        return True
+    if not stdmod_module(mod):
+        return False
+    arg_types: list[int] = []
+    k: int = 0
+    while k < argc:
+        arg_types.append(self.typed(ast, info, ast.kid1(expr, k)))
+        k += 1
+    fname: str = stdmod_pick(info, ast, expr, mod, mname, arg_types)
+    if fname == "":
+        return False
+    self.lower_args(ast, info, expr, out, imports)
+    if fname == "rt_json_dumps_null":
+        # The value of the argument (None) is not needed; it was evaluated.
+        out.append("pop")
+        argc = 0
+    out.append("call " + fname + " " + int_to_str(argc))
+    return True
+
+
+def mir_expr_lower_str_method[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """`s.m(args)`: `call rt_str_m_<m>` with the receiver first and the default
+    values of the arguments left out; `s.format(args)` passes the texts of its
+    arguments as one list[str] to rt_str_format."""
+    func: int = ast.nodes[expr].a
+    mname: str = ast.nodes[func].text
+    argc: int = ast.nodes[expr].n1
+    obj: int = ast.nodes[func].a
+    self.lower_expr(ast, info, obj, out, imports)
+    # The routines of rt/str.tg only read the receiver and the arguments.
+    receiver: str = self.save_temp_str(ast, info, obj, out)
+    if mname == "join" and mir_m8_counted(info, self.drops, self.cur_fi, T_STR):
+        source: int = mir_join_sorted_set_source(ast, info, expr, self.cur_fi)
+        if source >= 0:
+            self.lower_join_sorted_set(ast, info, expr, source, receiver, out, imports)
+            return
+    held: list[str] = []
+    if mname == "encode_utf8z" or mname == "encode_utf16z":
+        out.append("call rt_utf_" + mname[0:6] + mname[10:len(mname)] + " 1")  # ONO-0491
+        self.temp_free(receiver, "release", out)
+        return
+    k: int = 0
+    if mname == "format":
+        while k < argc:
+            arg: int = ast.kid1(expr, k)
+            self.lower_expr(ast, info, arg, out, imports)
+            at: int = self.typed(ast, info, arg)
+            self.lower_text(info, at, "-", out, imports)
+            if mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and (at == T_INT or (at == T_STR and self.temp_str(ast, info, arg))):
+                held.append(self.temp_save(out))
+            k += 1
+        out.append("list_new " + int_to_str(argc))
+        # The list of texts is this call's own; destroying it leaves the texts.
+        texts: str = ""
+        if mir_m8_counted(info, self.drops, self.cur_fi, T_STR):
+            texts = self.temp_save(out)
+        out.append("call rt_str_format 2")
+        self.temp_free(texts, "destroy", out)
+        self.temp_free_all(held, out)
+        self.temp_free(receiver, "release", out)
+        return
+    while k < argc:
+        self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
+        one: str = self.save_temp_str(ast, info, ast.kid1(expr, k), out)
+        if one != "":
+            held.append(one)
+        k += 1
+    fname: str = "rt_str_m_" + mname
+    if calls_split_checked(ast, expr):
+        fname = "rt_str_split_checked"  # ONO-0470
+    fi: int = info.find_fn(fname)
+    if fi < 0:
+        self.fail(ast, expr, "unsupported method `" + mname + "`")
+        return
+    more: int = self.lower_defaults(ast, info, fi, argc + 1, out, imports)
+    out.append("call " + fname + " " + int_to_str(argc + 1 + more))
+    self.temp_free_all(held, out)
+    # A method not listed here keeps its receiver (it leaks rather than dangles).
+    if mname == "upper" or mname == "lower" or mname == "replace":
+        # rt_str_case_map / rt_str_m_replace now retain the receiver on EVERY exit,
+        # including the aliased one (compiler/rt/str_case.tg, compiler/rt/str.tg,
+        # bc49eb4) - so releasing the receiver here is always correct, not just
+        # when the result differs from it. temp_free_unless_result's runtime
+        # equality check (needed for rt_str_fmt_str's `padded`, which is NOT
+        # retained on its alias path) would skip this release when the receiver
+        # happens to be a genuine prior temporary that aliases the result (e.g. a
+        # chained builtin call like `s.strip().lower()`), leaking the one extra
+        # owner rt_str_case_map added specifically to survive this release.
+        self.temp_free(receiver, "release", out)
+    elif str_method_copies(mname):
+        self.temp_free(receiver, "release", out)
+    elif receiver != "":
+        self.tmp_depth -= 1
+
+
+def mir_expr_lower_join_sorted_set[L](self: L, ast: Ast, info: TypeInfo, expr: int, source: int, receiver: str, out: list[str], imports: list[str]) -> None:
+    """The set owns the key strings until the sorted copy retains its elements."""
+    receiver_unwind: bool = info.exc_on and receiver != ""
+    if receiver_unwind:
+        out.append("@arg_hold " + receiver + " release")
+    self.lower_expr(ast, info, source, out, imports)
+    out.append(self.rt_call("rt_coll_dict_keys", 1))
+    keys: str = self.temp_save(out)
+    if info.exc_on:
+        out.append("@arg_hold " + keys + " destroy")
+    out.append("iconst " + int_to_str(self.kind_code(info, T_STR)))
+    out.append(self.rt_call("rt_coll_sorted", 2))
+    if info.exc_on:
+        out.append("@arg_drop")
+    self.temp_free(keys, "destroy", out)  # The key list borrowed its elements.
+    self.m8_fixup(ast, info, ast.kid1(expr, 0), out)
+    sorted_items: str = self.temp_save(out)
+    if info.exc_on:
+        out.append("@arg_hold " + sorted_items + " destroy")
+    out.append("call rt_str_m_join 2")  # The result copies the text.
+    if info.exc_on:
+        out.append("@arg_drop")
+    self.temp_free(sorted_items, "destroy", out)
+    if receiver_unwind:
+        out.append("@arg_drop")
+    self.temp_free(receiver, "release", out)
+
+
+def mir_expr_lower_load_attr[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
+    """`obj.f` of an object: its field, or its @property getter."""
+    obj: int = ast.nodes[expr].a
+    ci: int = info.elem(self.typed(ast, info, obj))
+    fname: str = ast.nodes[expr].text
+    fx: int = info.find_field(ci, fname)
+    self.lower_expr(ast, info, obj, out, imports)
+    if fx >= 0:
+        owner: str = ""
+        if self.m8_temp_field(ast, info, expr) >= 0:
+            owner = self.temp_save(out)
+        out.append("get_attr " + info.classes.cls_name[info.classes.fld_class[fx]] + "." + fname)
+        if owner != "":
+            # Protect the selected field before dropping the receiver's count.
+            if mir_m8_counted(info, self.drops, self.cur_fi, info.classes.fld_type[fx]):
+                out.append("retain")
+            self.temp_free(owner, "release", out)
+    else:
+        self.call_special(info, ci, fname, 1, out)
+
+
+def mir_expr_lower_object_builtin[L](self: L, info: TypeInfo, name: str, ci: int, out: list[str]) -> bool:
+    """print / str / repr / len of an object (already on the stack)."""
+    if name == "len":
+        self.call_special(info, ci, "__len__", 1, out)
+        return True
+    if name == "print":
+        self.lower_obj_text(info, ci, "__str__", out)
+        out.append("print_str")
+        return True
+    if name == "str":
+        self.lower_obj_text(info, ci, "__str__", out)
+        return True
+    if name == "repr":
+        self.lower_obj_text(info, ci, "__repr__", out)
+        return True
+    return False
+
+
+def mir_expr_lower_obj_text[L](self: L, info: TypeInfo, ci: int, mname: str, out: list[str]) -> None:
+    """Replaces the object on the stack by its __str__ / __repr__; None by "None"."""
+    obj: str = self.fresh_temp("__sc")
+    res: str = self.fresh_temp("__sc")
+    some: str = self.fresh_label("obj")
+    done: str = self.fresh_label("objtext")
+    out.append("store " + obj)
+    out.append("load " + obj)
+    out.append("none")
+    out.append("cmp_eq")
+    out.append("branch_false " + some)
+    out.append("sconst None")
+    out.append("store " + res)
+    out.append("jump " + done)
+    out.append("label " + some)
+    out.append("load " + obj)
+    self.call_special(info, ci, mname, 1, out)
+    out.append("store " + res)
+    out.append("label " + done)
+    out.append("load " + res)
+
+
+def mir_expr_lower_truth[L](self: L, ast: Ast, info: TypeInfo, t: int, out: list[str]) -> None:
+    """Replaces an object on the stack by its truth value: False for None, else its
+    __bool__, else `__len__() != 0`, else True. Other values are left alone."""
+    if info.kind(t) == TK_NULLABLE:
+        value: str = self.fresh_temp("__sc")
+        no_value: str = self.fresh_label("nullable_false")
+        done_value: str = self.fresh_label("nullable_truth")
+        out.append("store " + value)
+        out.append("load " + value)
+        out.append("none")
+        out.append("cmp_ne")
+        out.append("branch_false " + no_value)
+        out.append("load " + value)
+        self.coll_truth(info, info.nonnull(t), out)
+        out.append("jump " + done_value)
+        out.append("label " + no_value)
+        out.append("bconst false")
+        out.append("label " + done_value)
+        return
+    if t == T_UNKNOWN or info.kind(t) != TK_CLASS:
+        self.coll_truth(info, t, out)  # ONO-0423
+        return
+    ci: int = info.elem(t)
+    obj: str = self.fresh_temp("__sc")
+    res: str = self.fresh_temp("__sc")
+    no: str = self.fresh_label("falsy")
+    done: str = self.fresh_label("truth")
+    out.append("store " + obj)
+    out.append("load " + obj)
+    out.append("none")
+    out.append("cmp_ne")
+    out.append("branch_false " + no)
+    if info.find_method(ci, "__bool__") >= 0:
+        out.append("load " + obj)
+        self.call_special(info, ci, "__bool__", 1, out)
+    elif info.find_method(ci, "__len__") >= 0:
+        out.append("load " + obj)
+        self.call_special(info, ci, "__len__", 1, out)
+        out.append("iconst 0")
+        out.append("cmp_ne")
+    else:
+        out.append("bconst true")
+    out.append("store " + res)
+    out.append("jump " + done)
+    out.append("label " + no)
+    out.append("bconst false")
+    out.append("store " + res)
+    out.append("label " + done)
+    out.append("load " + res)
+
+
+def mir_expr_cp_lower_object_binop[L](self: L, info: TypeInfo, op: str, lt: int, out: list[str]) -> bool:
+    """`a op b` (both on the stack) through the special method of the object `a`
+    (TypeChecker.cp_object_binop); False when `a` is not an object with one."""
+    name: str = cp_binop_dunder(op)
+    if name == "" or lt < T_FIRST_COMPOUND or info.kind(lt) != TK_CLASS:
+        return False
+    ci: int = info.elem(lt)
+    if info.find_method(ci, name) < 0:
+        return False
+    self.call_special(info, ci, name, 2, out)
+    return True
+
+
+def mir_expr_cp_lower_builtin[L](self: L, ast: Ast, info: TypeInfo, expr: int, name: str, out: list[str], imports: list[str]) -> bool:
+    """hash(x), type(x), callable(x) (TypeChecker.cp_builtin)."""
+    if ast.nodes[expr].n1 != 1 or (name != "hash" and name != "type" and name != "callable"):
+        return False
+    if info.find_fn(name) >= 0 or info.find_class(name) >= 0 or info.resolve_name(self.cur_fi, name) != -1:
+        return False
+    arg: int = ast.kid1(expr, 0)
+    at: int = self.typed(ast, info, arg)
+    if name == "type":
+        out.append("sconst <class '" + cp_type_text(info, at) + "'>")
+        return True
+    if name == "callable":
+        yes: bool = at >= T_FIRST_COMPOUND and info.is_func(at)
+        if at >= T_FIRST_COMPOUND and info.kind(at) == TK_CLASS and info.find_method(info.elem(at), "__call__") >= 0:
+            yes = True
+        if yes:
+            out.append("bconst true")
+        else:
+            out.append("bconst false")
+        return True
+    self.lower_expr(ast, info, arg, out, imports)
+    self.cp_lower_hash(info, at, out)
+    return True
+
+
+def mir_expr_cp_lower_hash[L](self: L, info: TypeInfo, t: int, out: list[str]) -> None:
+    """Replaces the value of type `t` on the stack by its hash: an int is itself, a
+    bool 1 / 0, None 0, a str `h = h * 31 + byte` over its bytes (64-bit, wrapping),
+    an object its __hash__, a dataclass `h = h * 31 + hash(field)` over its fields
+    (a float field stops the program: `trap: unhashable type`)."""
+    if t == T_INT:
+        return
+    if t == T_BOOL:
+        self.lower_choice("iconst 1", "iconst 0", out)
+        return
+    if t == T_NONE:
+        out.append("pop")
+        out.append("iconst 0")
+        return
+    if t == T_STR:
+        out.append(self.rt_call("rt_hash_str", 1))
+        return
+    ci: int = info.elem(t)
+    if info.find_method(ci, "__hash__") >= 0:
+        self.call_special(info, ci, "__hash__", 1, out)
+        return
+    obj: str = self.fresh_temp("__sc")
+    h: str = self.fresh_temp("__sc")
+    v: str = self.fresh_temp("__sc")
+    out.append("store " + obj)
+    out.append("iconst 0")
+    out.append("store " + h)
+    f: int = info.classes.cls_field_start[ci]
+    end: int = f + info.classes.cls_field_count[ci]
+    while f < end:
+        ft: int = info.classes.fld_type[f]
+        # (The field's hash first: a bool's hash branches, with nothing else on the stack.)
+        if info.t_float > 0 and ft == info.t_float:
+            out.append(self.rt_call("rt_hash_unhashable", 0))
+        else:
+            out.append("load " + obj)
+            out.append("get_attr " + info.classes.cls_name[info.classes.fld_class[f]] + "." + info.classes.fld_name[f])
+            self.cp_lower_hash(info, ft, out)
+        out.append("store " + v)
+        out.append("load " + h)
+        out.append("iconst 31")
+        out.append("fx_wmul i64")
+        out.append("load " + v)
+        out.append("fx_wadd i64")
+        out.append("store " + h)
+        f += 1
+    out.append("load " + h)
+
+
+def mir_expr_cp_lower_isinstance[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> bool:
+    """TypeChecker.cp_isinstance: decided by the static type of x where it can be
+    (then, as in the Rust-hosted compiler, x is not evaluated); the classes of a
+    tuple are tested with instance_of when x is an object. False for the plain
+    `isinstance(obj, C)`."""
+    x: int = ast.kid1(expr, 0)
+    cnode: int = ast.kid1(expr, 1)
+    xt: int = self.typed(ast, info, x)
+    names: list[str] = []
+    if ast.nodes[cnode].kind == N_NAME:
+        names.append(ast.nodes[cnode].text)
+    elif ast.nodes[cnode].kind == N_TUPLE:
+        k: int = 0
+        while k < ast.nodes[cnode].n1:
+            item: int = ast.kid1(cnode, k)
+            names.append(ast.nodes[item].text)
+            k += 1
+    else:
+        return False
+    xobj: bool = xt == T_NONE or (xt >= T_FIRST_COMPOUND and info.kind(xt) == TK_CLASS)
+    if len(names) == 1 and ast.nodes[cnode].kind == N_NAME and info.find_class(names[0]) >= 0 and xobj:
+        return False
+    known: bool = False
+    runtime: list[str] = []
+    for n in names:
+        if info.find_class(n) >= 0:
+            if xobj:
+                runtime.append(n)
+        elif cp_isinstance_static(info, n, xt):
+            known = True
+    if known or len(runtime) == 0:
+        if known:
+            out.append("bconst true")
+        else:
+            out.append("bconst false")
+        return True
+    obj: str = self.fresh_temp("__sc")
+    res: str = self.fresh_temp("__sc")
+    self.lower_expr(ast, info, x, out, imports)
+    out.append("store " + obj)
+    out.append("bconst false")
+    out.append("store " + res)
+    for c in runtime:
+        skip: str = self.fresh_label("notinst")
+        out.append("load " + obj)
+        out.append("instance_of " + c)
+        out.append("branch_false " + skip)
+        out.append("bconst true")
+        out.append("store " + res)
+        out.append("label " + skip)
+    out.append("load " + res)
+    return True
