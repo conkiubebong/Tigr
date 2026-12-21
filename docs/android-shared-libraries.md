@@ -1,99 +1,92 @@
 # Android shared libraries
 
-The native compiler can emit Tigr libraries as Android ELF shared objects with
-`--lib`:
+DaoMai builds Android executables and ELF shared libraries for these targets.
 
-```text
-daomai build --manifest-path project/tigr.toml --lib --target android-arm64 -o libproject.so
-daomai build --manifest-path project/tigr.toml --lib --target android-armv7 -o libproject.so
-daomai build --manifest-path project/tigr.toml --lib --target android-x86_64 -o libproject.so
+| `--target` | Android ABI | ELF | C calling convention |
+| --- | --- | --- | --- |
+| `android-arm64` | `arm64-v8a` | ELF64, `EM_AARCH64` | AAPCS64 |
+| `android-armv7` | `armeabi-v7a` | ELF32, `EM_ARM` | AAPCS32 softfp |
+| `android-x86_64` | `x86_64` | ELF64, `EM_X86_64` | SysV AMD64 |
+
+Use the exact `--target` value from the first column. Android has no target
+aliases. The ABI labels are used for packaging and device checks. DaoMai
+release archives for Android cover ARM64 and ARMv7. `android-x86_64` is an
+output target only. See [native targets](../specs/native-targets.md).
+
+## Build
+
+Pass a source file to build an executable. For a `.so`, select a library from
+a project manifest with `--lib`. Use `--lib=NAME` to select a named library.
+`--locked` checks the project's lockfile. Use library selection and `--locked`
+in project mode.
+
+```sh
+daomai build app.tg --target android-arm64 --release -o app
+daomai build --manifest-path compiler/tests/android_shared_lib_probe/tigr.toml \
+  --locked --lib --target=android-armv7 --release -o libtigr_probe.so
 ```
 
-The supported ABI metadata is:
+Declare exported functions with `@callback("C")`. Use `u32` for ARMv7
+`uintptr_t` arguments so addresses with bit 31 set stay positive when widened.
+Use fixed-width types at the C boundary, such as `u8` and `uint8_t` for a
+0/1 value. The [ARMv7 callback fixture](../compiler/tests/android_armv7_shared_callback)
+and [ARM64 callback fixture](../compiler/tests/android_arm64_shared_callback)
+exercise `qsort` round trips, export address identity, and stack arguments.
 
-| Target | Android ABI | ELF | Calling convention | Loader |
-| --- | --- | --- | --- | --- |
-| `android-arm64` | `arm64-v8a` | ELF64 `EM_AARCH64` | AAPCS64 | `/system/bin/linker64` |
-| `android-armv7` | `armeabi-v7a` | ELF32 `EM_ARM` | AAPCS32 soft-float | `/system/bin/linker` |
-| `android-x86_64` | `x86_64` | ELF64 `EM_X86_64` | SysV AMD64 | `/system/bin/linker64` |
+## Verify the library
 
-Functions exposed to native Android code must be declared with
-`@callback("C")`. The ARMv7 emitter adapts C 32-bit scalar arguments to the
-compiler's internal 64-bit integer-pair convention. Use `u32` for an ARMv7
-`uintptr_t` argument so addresses with bit 31 set remain positive when widened.
-Callback signatures accept fixed-width integers. Use `u8` and `uint8_t` on the
-respective sides for an explicit 0/1 boolean transport. The output contains Bionic
-`DT_NEEDED`, dynamic symbol/relocation tables, `DT_INIT`/`DT_FINI`, and the
-section metadata required by the Android linker.
+From the repository root, set `$daomai` to the exact compiler used for the
+build. Record its version and hash, the source revision, and the library hashes.
 
-The repository's structural checks are:
-
-```text
-powershell -File compiler/tests/check_android_shared_libraries.ps1 `
-  -Daomai work/daomai.exe -Root . -OutputDirectory work/android-libs
-powershell -File compiler/tests/package_android_shared_libraries.ps1 `
-  -Daomai work/daomai.exe `
-  -ManifestPath compiler/tests/android_shared_lib_probe/tigr.toml `
-  -OutputDirectory work/android-package `
-  -ArchivePath work/tigr-android-shared-libraries.zip
-powershell -File compiler/tests/check_android_shared_elf.ps1 ...
-powershell -File compiler/tests/check_android_shared_elf32.ps1 ...
+```powershell
+$daomai = '.\work\daomai.exe'
+git rev-parse HEAD
+& $daomai --version
+Get-FileHash -Algorithm SHA256 -Path $daomai
+.\compiler\tests\check_android_shared_libraries.ps1 -Daomai $daomai -Root . -OutputDirectory .\work\android-libs
+Get-FileHash -Algorithm SHA256 -Path .\work\android-libs\*.so
 ```
 
-The optional archive preserves the ABI directories and `SHA256SUMS`; its own
-digest is written to the adjacent `.sha256` file for release attachment. To
-smoke the staged ZIP, verify `SHA256SUMS` after extraction and run an
-ABI-matching NDK loader binary against the extracted library. The Android
-CLI archive gate exercises the packaged compiler separately.
+The matrix checks ELF class, machine, `ET_DYN`, dynamic tables, lifecycle hooks
+and the expected exports. For packaged libraries, use the
+[shared-library packager](../compiler/tests/package_android_shared_libraries.ps1).
+Verify `sha256sum -c SHA256SUMS` from the extracted root before running the loader
+against the exact extracted `.so`.
 
-For a device smoke test, build the NDK loader
-`compiler/tests/android_shared_load_probe.c` for the device ABI, push it and
-the `.so` with `adb`, then invoke the loader. The probe resolves `sum_six`,
-`adjust`, `adjust16`, and `check_u32_slots` with `dlsym`. It checks signed
-i8/i16 endpoints and full-width u32 arguments in registers and on the stack.
-Pass `i8-overflow` or `i16-overflow` after the library path to test the
-corresponding range trap, which exits with status 70. The repository has
-completed this runtime smoke test for `arm64-v8a` and `armeabi-v7a` on a physical Android device, and for
-`x86_64` on an Android API 35 x86_64 emulator. The repeatable device step is
-`compiler/tests/check_android_shared_device.ps1`, which pushes the NDK loader
-and library and checks the `dlopen`/`dlsym` result.
+For a device check, build [the NDK loader](../compiler/tests/android_shared_load_probe.c)
+for the device ABI with `-ldl`. Set `$adb`, `$serial`, `$loader` and `$library`
+to the ADB executable, device serial, loader and exact library.
 
-On Linux or WSL, the same NDK probe can run against Bionic using
-`compiler/tests/check_android_shared_qemu.sh`. Stage a scratch root with the
-matching Bionic linker and libraries. For a built AOSP `com.android.runtime`
-APEX, copy `bin/linker` and `bin/linker64` into `system/bin` and copy
-`lib/bionic/*.so` and `lib64/bionic/*.so` into `system/lib` and
-`system/lib64`, respectively. Use runtime files from the same build.
-
-```bash
-bash compiler/tests/check_android_shared_qemu.sh arm64-v8a "$root" "$loader64" "$library64"
-bash compiler/tests/check_android_shared_qemu.sh armeabi-v7a "$root" "$loader32" "$library32"
-bash compiler/tests/check_android_shared_qemu.sh x86_64 "$root_x86_64" "$loader_x86_64" "$library_x86_64"
+```powershell
+.\compiler\tests\check_android_shared_device.ps1 -Adb $adb -Serial $serial -Loader $loader -Library $library
 ```
 
-ARMv7 requires `unshare` with user and PID namespaces enabled. The fresh PID
-namespace keeps process IDs within the range supported by 32-bit Bionic
-mutexes. Each invocation has a 15-second timeout. A pass covers the Bionic
-loader and exported calls under QEMU user mode. Use the device smoke test to
-verify the runtime on a booted Android system.
+The loader checks `dlopen`, `dlsym`, signed i8/i16 endpoints, and u32 arguments
+in registers and on the stack. Run its `i8-overflow` and `i16-overflow` modes
+separately to check exit 70.
 
-For an ARMv7 callback round trip, build
-`compiler/tests/android_armv7_shared_callback/tigr.toml` with
-`--locked --lib --target android-armv7`. Build that fixture's `loader.c` with an
-ARMv7 Android NDK compiler and `-ldl`, then run it against the shared object.
-The fixture checks `Tigr → libc qsort → Tigr` and verifies that
-`callback_address(f)` and `dlsym` return the same C entry point. Cast the
-callback address to `usize` when the C import takes a pointer-sized argument.
-For QEMU, pass the fixture's success line as the optional fifth argument to
-`check_android_shared_qemu.sh`.
+On Linux or WSL, use a Bionic root with the matching linker and libraries. Set
+the ABI argument to `arm64-v8a`, `armeabi-v7a`, or `x86_64`. ARMv7 requires
+`unshare` with user and PID namespaces enabled.
 
-For the corresponding ARM64 check, build
-`compiler/tests/android_arm64_shared_callback/tigr.toml` with
-`--locked --lib --target android-arm64`. Its NDK loader verifies the qsort
-round trip, checks that both the direct and adapted exports match their
-callback addresses, and calls through an adapter with narrow stack arguments.
-Run the loader on the device or pass its ARM64 success line to the QEMU check.
+```sh
+bash compiler/tests/check_android_shared_qemu.sh arm64-v8a "$bionic_root" "$loader" "$library"
+```
 
-Android `x86` (32-bit) is not registered: this compiler has no x86 32-bit
-machine-code backend, so it must not be advertised as supported until one is
-implemented and device-tested.
+| Recorded `.so` smoke coverage | ARM64 | ARMv7 | x86_64 |
+| --- | --- | --- | --- |
+| Booted Android | Physical device, API 36 | Physical device, API 36 | Android emulator, API 35 |
+| QEMU user mode | Bionic loader | Bionic loader | Bionic loader |
+
+Record the ABI, Android API or Bionic image, and exact artifact hashes for
+each run. Minimum SDK support requires runtime evidence at that API level.
+
+For the packaged DaoMai CLI, run the
+[Android release gate](../compiler/packaging/android_release_gate.sh) separately
+for both ARM targets. Pass the archive directory, version, full source commit
+and expected device API along with the serial and target. Use the version
+without a leading `v`.
+
+```sh
+bash compiler/packaging/android_release_gate.sh "$serial" "$dist" "$version" android-arm64 "$source_commit" "$api"
+```

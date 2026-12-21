@@ -1,18 +1,28 @@
-"""MIR loop state, range tests, control transfers, and string accumulation.
+"""Lower statements and emit MIR for loops, control transfers and pattern bindings.
 
-The lowerer supplies evaluated arguments, labels, and ownership decisions.
-These emitters append instructions and record the loop's step code.
+The generic receiver L is the current MirLowerer. Statement checks borrow its
+loop and exception stacks, drop plan and label counters. Recursive lowering
+uses the same AST, type information, instruction list and import list.
 """
 
-from ast_kind import N_BOOL, N_CALL, N_FLOAT, N_INT, N_KWARG, N_LIST, N_NAME, N_PAT_OR, N_PAT_SEQ, N_STARRED, N_STR, N_UNARYOP
-from ast_model import Ast
-from mir_drop import mir_emit_destroy_names
+from ast_kind import *
+from ast_model import Ast, pattern_capture_names, seqpat_star, star_count
+from exception_rules import exc_builtin_index, exc_is_stmt
+from ffi_abi import ffi_is_extern
+from ffi_lowering import ffi_lower_def
+from mir_drop import mir_emit_destroy_names, mir_m8_counted, mir_m8_pointer, trk_is
+from mir_lower_calls import mir_is_closure_node
 from mir_reachability import mir_arg_of, mir_op_of
+from module_loader import decorator_of
 from numeric_literals import int_literal_text
 from ownership_bridge import DropInfo
+from ownership_drops import own_ref_value_dict
 from parser_core import str_list_contains
 from text_utils import int_to_str
-from type_model import T_INT, T_STR, TK_DICT, TypeInfo
+from type_checker_core import set_method_code
+from type_checker_expressions import int_binop_instr, set_op_name
+from type_checker_statements import for_source, has_call
+from type_model import *
 
 
 class CollLoop:
@@ -333,3 +343,1730 @@ def _strbuild_int(info: TypeInfo, fi: int, instr: str) -> bool:
         return False
     slot: int = info.find_var(fi, mir_arg_of(instr))
     return slot >= 0 and info.bindings.var_type[slot] == T_INT
+
+
+# Pattern instruction lists
+
+def mir_stmt_emit_all(instrs: list[str], out: list[str]) -> None:
+    """Append the instructions in order to the current output."""
+    for ins in instrs:
+        out.append(ins)
+
+def mir_stmt_seqpat_with(loads: list[str], more: str) -> list[str]:
+    """A copy of `loads` with the instruction `more` after it."""
+    res: list[str] = []
+    for ins in loads:
+        res.append(ins)
+    res.append(more)
+    return res
+
+
+# Body and dispatch
+
+def mir_stmt_lower_body[L](self: L, ast: Ast, info: TypeInfo, owner: int, out: list[str], imports: list[str]) -> None:
+    """Lowers every statement of `owner`'s body (its second child list)."""
+    k: int = 0
+    while k < ast.nodes[owner].n2:
+        self.lower_stmt(ast, info, ast.kid2(owner, k), out, imports)
+        k += 1
+
+def mir_stmt_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """Emit a statement after recording its unwind site and checking protected exits."""
+    if stmt < 0:
+        return
+    # variant-16 CL_UNIQUE (lot 5): one marker per statement that owns CL_UNIQUE
+    # values on entry, naming the AST node so exc_rewrite can look up
+    # drops.unwind_at(stmt) - the already-correct, flow-sensitive set OwnershipChecker
+    # computed for it. Gated on unwind_at(stmt) being non-empty (not on self.exc_used,
+    # which is only final once lowering finishes): a non-empty row here can only exist
+    # because OwnershipChecker's own any_raise_anywhere saw a real raise/try somewhere
+    # in the program, so exc_finish (gated on self.exc_used) is guaranteed to run later
+    # and strip this marker - same guarantee emit_destroy_ret already relies on for
+    # DK_RET. Emitting it unconditionally would leak an unstripped marker into mir.instrs
+    # whenever self.exc_used stays False (no exceptions anywhere), exactly the kind of
+    # gap that let `m8_owned` reach the interpreter unstripped (ONO-0541).
+    exc_unwind_row: list[str] = self.drops.unwind_at(stmt)
+    if len(exc_unwind_row) > 0:
+        self.exc_any_unwind = True
+        out.append("@exc_unwind_stmt " + int_to_str(stmt))
+    elif self.exc_any_unwind:
+        out.append("@exc_unwind_stmt " + int_to_str(stmt))
+    kind: int = ast.nodes[stmt].kind
+    # ONO-0419: try / raise / assert, and what leaves a `try` that has a `finally`.
+    if exc_is_stmt(kind) or len(self.regions.finally_node) > self.exc_fin_base:
+        if self.exc_lower_stmt(ast, info, stmt, kind, out, imports):
+            return
+    if self.lower_stmt_ext(ast, info, stmt, out, imports):
+        return
+
+    if kind == N_ASSIGN:
+        self.lower_array_value(ast, info, ast.nodes[stmt].b, False, out, imports)  # ONO-0472
+        self.trk_before_store(ast, info, ast.nodes[stmt].a, ast.nodes[stmt].b, out, imports)  # ONO-0490
+        self.emit_destroy_old(stmt, out)  # ONO-0504 (M5): DK_OLD
+        self.m8_before_store(ast, info, ast.nodes[stmt].a, ast.nodes[stmt].b, out)  # MEM-M8
+        self.lower_store(ast, info, ast.nodes[stmt].a, out, imports)
+
+    elif kind == N_ANNASSIGN:
+        if ast.nodes[stmt].b >= 0:
+            self.lower_array_value(ast, info, ast.nodes[stmt].b, False, out, imports)  # ONO-0472
+            self.trk_before_store(ast, info, ast.nodes[stmt].a, ast.nodes[stmt].b, out, imports)  # ONO-0490
+            self.emit_destroy_old(stmt, out)  # ONO-0504 (M5): DK_OLD
+            self.m8_before_store(ast, info, ast.nodes[stmt].a, ast.nodes[stmt].b, out)  # MEM-M8
+            self.lower_store(ast, info, ast.nodes[stmt].a, out, imports)
+
+    elif kind == N_AUGASSIGN:
+        # The target is evaluated twice (read, then write); its sub-expressions
+        # must not have side effects.
+        aug_target: int = ast.nodes[stmt].a
+        self.lower_expr(ast, info, aug_target, out, imports)
+        self.lower_expr(ast, info, ast.nodes[stmt].b, out, imports)
+        aug_type: int = self.typed(ast, info, aug_target)
+        aug_tmp: str = ""
+        if (aug_type == T_STR or aug_type == T_BYTES) and (ast.nodes[stmt].text == "+" or ast.nodes[stmt].text == "*"):
+            aug_tmp = self.save_temp_str(ast, info, ast.nodes[stmt].b, out)
+        if self.cp_lower_object_binop(info, ast.nodes[stmt].text, aug_type, out):
+            pass  # ONO-0458: `obj op= v` is obj = obj.__op__(v)
+        elif is_wide(aug_type):
+            self.wide_binop_code(ast.nodes[stmt].text, aug_type, out)  # ONO-0463
+        elif aug_type == T_BYTES or is_fixed_width(aug_type):
+            self.fx_binop_code(ast.nodes[stmt].text, aug_type, out)
+            self.temp_free(aug_tmp, "release", out)
+        elif aug_type == T_STR:
+            out.append("str_concat")
+            self.temp_free(aug_tmp, "release", out)
+            if self.drops.m8_on and ast.nodes[aug_target].kind == N_NAME:
+                out.append("m8_owned")  # MEM-M9: str_concat always allocates fresh
+        elif info.kind(self.typed(ast, info, aug_target)) == TK_LIST or info.kind(aug_type) == TK_SET:
+            # ONO-0423: in place, like Python (`xs += ys` extends, `xs *= n` repeats).
+            # ONO-0440: `s |= t` etc. change s in place.
+            # --- ONO-0468: the routine gives nothing back (it returned its parameter);
+            # the target keeps the same list or set, so it is stored again only where
+            # a store runs user code (a property setter, `__setitem__`) ---
+            self.lower_aug_inplace(ast, info, stmt, aug_type, out, imports)
+            return
+        else:
+            aug_instr: str = self.float_binop_instr(info, ast.nodes[stmt].text, info.syntax.node_type[aug_target] == info.t_float)
+            if aug_instr == "":
+                self.fail(ast, stmt, "unsupported operator `" + ast.nodes[stmt].text + "=`")
+            else:
+                out.append(aug_instr)
+        self.lower_store(ast, info, aug_target, out, imports)
+
+    elif kind == N_EXPR:
+        value: int = ast.nodes[stmt].a
+        # A string literal as a statement is a docstring: no code.
+        if ast.nodes[value].kind != N_STR:
+            self.lower_expr(ast, info, value, out, imports)
+            if self.drops.has_value(stmt):  # ONO-0504 (M5): DK_VALUE
+                # M8 counted call results own a reference-counted root.  A
+                # DK_VALUE row predates that protocol and used destroy,
+                # which skips the last-owner transition for constructor /
+                # user-call results and leaves their class field graph live.
+                if mir_m8_pointer(info, self.drops, info.syntax.node_type[value]):
+                    out.append("release")
+                else:
+                    out.append("destroy")
+            elif mir_m8_counted(info, self.drops, self.cur_fi, info.syntax.node_type[value]) and self.m8_owned_expr(ast, info, value):
+                out.append("release")  # MEM-M8: an owned counted value nobody keeps
+            else:
+                out.append("pop")
+
+    elif kind == N_RETURN:
+        moved: str = ""
+        if ast.nodes[stmt].a >= 0:
+            self.lower_array_value(ast, info, ast.nodes[stmt].a, True, out, imports)  # ONO-0472
+            self.m8_ret_value(ast, info, ast.nodes[stmt].a, out)  # MEM-M8: the caller owns it
+            rv: int = ast.nodes[stmt].a
+            if ast.nodes[rv].kind == N_NAME and str_list_contains(self.functions.tracked_live, ast.nodes[rv].text):
+                moved = ast.nodes[rv].text  # ONO-0490: the caller takes it, not dropped
+        self.m8_release_loop_iterators(out)
+        self.trk_drop_listed(info, self.functions.tracked_live, moved, out)  # ONO-0490: DK_RET
+        self.emit_destroy_ret(stmt, out)  # ONO-0504 (M5): DK_RET (own_compile already
+        # excludes the returned variable itself from this table when it is moved out)
+        out.append("return")
+
+    elif kind == N_FUNCDEF and mir_is_closure_node(info, stmt):
+        # ONO-0421: a nested def makes a closure and binds its name.
+        self.lower_def_defaults(ast, info, stmt, out, imports)  # ONO-0470
+        self.lower_closure(ast, info, stmt, out, imports)
+        if self.drops.m8_on:
+            out.append("m8_owned")
+        out.append("store " + ast.nodes[stmt].text)
+
+    elif kind == N_MATCH:
+        self.lower_match(ast, info, stmt, out, imports)
+
+    elif kind == N_FUNCDEF and info.node_dead(stmt):
+        self.lower_def_defaults(ast, info, stmt, out, imports)  # ONO-0470
+        # ONO-0464: an implicit generic that is never called has no code
+    elif kind == N_FUNCDEF:
+        self.lower_def_defaults(ast, info, stmt, out, imports)  # ONO-0470
+        # --- ONO-0422: an @extern declaration has no body to lower ---
+        if not ffi_lower_def(ast, info, stmt, out):
+            self.lower_function(ast, info, stmt, ast.nodes[stmt].text, out, imports)
+
+    elif kind == N_CLASSDEF:
+        # ONO-0420: own fields qualified, instance methods, the base class.
+        self.lower_class(ast, info, stmt, out, imports)
+
+    elif kind == N_IF:
+        else_label: str = self.fresh_label("else")
+        end_label: str = self.fresh_label("endif")
+        self.lower_branch(ast, info, ast.nodes[stmt].a, else_label, False, out, imports)
+        trk_snap_then: list[str] = self.trk_snapshot()  # ONO-0490
+        self.lower_body(ast, info, stmt, out, imports)
+        if not self.trk_block_exits(ast, stmt):
+            self.trk_drop_new(ast, stmt, info, trk_snap_then, out)
+            self.emit_destroy_end(stmt, out)  # ONO-0504 (M5): DK_END, then-arm falls through
+        self.functions.tracked_live = trk_snap_then
+        out.append("jump " + end_label)
+        out.append("label " + else_label)
+        e: int = 0
+        while e < ast.nodes[stmt].n1:
+            elif_node: int = ast.kid1(stmt, e)
+            next_label: str = self.fresh_label("elif")
+            self.lower_branch(ast, info, ast.nodes[elif_node].a, next_label, False, out, imports)
+            trk_snap_elif: list[str] = self.trk_snapshot()  # ONO-0490
+            self.lower_body(ast, info, elif_node, out, imports)
+            if not self.trk_block_exits(ast, elif_node):
+                self.trk_drop_new(ast, elif_node, info, trk_snap_elif, out)
+                self.emit_destroy_end(elif_node, out)  # ONO-0504 (M5): DK_END, elif-arm falls through
+            self.functions.tracked_live = trk_snap_elif
+            out.append("jump " + end_label)
+            out.append("label " + next_label)
+            e += 1
+        if ast.nodes[stmt].c >= 0:
+            trk_snap_else: list[str] = self.trk_snapshot()  # ONO-0490
+            self.lower_body(ast, info, ast.nodes[stmt].c, out, imports)
+            if not self.trk_block_exits(ast, ast.nodes[stmt].c):
+                self.trk_drop_new(ast, ast.nodes[stmt].c, info, trk_snap_else, out)
+                self.emit_destroy_end(ast.nodes[stmt].c, out)  # ONO-0504 (M5): DK_END, else-arm falls through
+            self.functions.tracked_live = trk_snap_else
+        out.append("label " + end_label)
+
+    elif kind == N_WHILE:
+        loop_label: str = self.fresh_label("while")
+        end_wlabel: str = self.fresh_label("endwhile")
+        loop_start: int = len(out)
+        out.append("label " + loop_label)
+        self.lower_branch(ast, info, ast.nodes[stmt].a, end_wlabel, False, out, imports)
+        body_start: int = len(out)
+        self.loops.continue_labels.append(loop_label)
+        self.loops.break_labels.append(end_wlabel)
+        trk_snap_w: list[str] = self.trk_snapshot()  # ONO-0490
+        self.lower_body(ast, info, stmt, out, imports)
+        self.trk_check_no_growth(ast, stmt, trk_snap_w)
+        self.emit_destroy_end(stmt, out)  # ONO-0504 (M5): DK_END, end of every iteration
+        self.loops.continue_labels.pop()
+        self.loops.break_labels.pop()
+        out.append("jump " + loop_label)
+        out.append("label " + end_wlabel)
+        if self.cur_fi > 0 and self.exc_open == 0 and self.drops.m8_on:
+            self.label_counter = mir_rewrite_strbuild_loop(info, self.cur_fi, out, loop_start, body_start, end_wlabel, self.label_counter)
+
+    elif kind == N_FOR:
+        # ONO-0423: lists, str, dicts and range(...) share CollLoop.
+        loop: CollLoop = self.lower_loop_open(ast, info, ast.nodes[stmt].a, ast.nodes[stmt].text, out, imports)
+        self.loops.continue_labels.append(loop.step)
+        self.loops.break_labels.append(loop.end)
+        if loop.m8_iter != "":
+            self.loops.iterators.append(loop.m8_iter)
+            self.loops.unwind_depth.append(0)
+        trk_snap_f: list[str] = self.trk_snapshot()  # ONO-0490
+        self.lower_body(ast, info, stmt, out, imports)
+        self.trk_check_no_growth(ast, stmt, trk_snap_f)
+        self.emit_destroy_end(stmt, out)  # ONO-0504 (M5): DK_END, end of every iteration
+        if loop.m8_iter != "":
+            self.loops.iterators.pop()
+            self.loops.unwind_depth.pop()
+        self.loops.continue_labels.pop()
+        self.loops.break_labels.pop()
+        self.lower_loop_close(loop, out)
+
+    elif kind == N_BREAK:
+        if not mir_emit_loop_jump(self.drops, stmt, self.loops.break_labels, out):
+            self.fail(ast, stmt, "`break` outside a loop")
+
+    elif kind == N_CONTINUE:
+        if not mir_emit_loop_jump(self.drops, stmt, self.loops.continue_labels, out):
+            self.fail(ast, stmt, "`continue` outside a loop")
+
+    # N_IMPORT, N_FROM_IMPORT, N_PASS: no code.
+
+def mir_stmt_lower_stmt_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> bool:
+    """lower_stmt for the forms of ONO-0417; False when `stmt` is not one."""
+    kind: int = ast.nodes[stmt].kind
+    if kind == N_ASSIGN:
+        if ast.nodes[ast.nodes[stmt].a].kind != N_TUPLE and ast.nodes[stmt].n1 == 0:
+            return False
+        self.lower_assign_ext(ast, info, stmt, out, imports)
+        return True
+    if kind == N_FOR:
+        if not self.for_is_ext(ast, info, stmt):
+            return False
+        self.lower_for_ext(ast, info, stmt, out, imports)
+        return True
+    if kind == N_WHILE:
+        if ast.nodes[stmt].c < 0:
+            return False
+        self.lower_while_else(ast, info, stmt, out, imports)
+        return True
+    if kind == N_DEL:
+        # ONO-0423: `del xs[i]`, `del xs[a:b]`, `del d[k]`; `del x` was no code until
+        # ONO-0504 (M5): a unique, non-observable `del x` now destroys the value.
+        del_kind: int = ast.nodes[ast.nodes[stmt].a].kind
+        if del_kind == N_SUBSCRIPT or del_kind == N_SLICE:
+            self.lower_del(ast, info, stmt, out, imports)
+        elif del_kind == N_NAME:
+            self.emit_destroy_del(stmt, out)  # ONO-0504 (M5): DK_DEL
+            if self.drops.m8_on and self.m8_counted_name(ast, info, ast.nodes[stmt].a):
+                # MEM-M8: `del x` of a counted binding: x becomes None, and m8_rewrite
+                # turns the store into the release of the old value.
+                out.append("none")
+                out.append("m8_owned")
+                out.append(self.store_instr(info, ast.nodes[ast.nodes[stmt].a].text))
+        return True
+    if kind == N_GLOBAL:
+        return True
+    if kind == N_AUGASSIGN:
+        target: int = ast.nodes[stmt].a
+        tk: int = ast.nodes[target].kind
+        if tk == N_ATTR and has_call(ast, ast.nodes[target].a):
+            self.lower_aug_once(ast, info, stmt, out, imports)
+            return True
+        if tk == N_SUBSCRIPT and (has_call(ast, ast.nodes[target].a) or has_call(ast, ast.nodes[target].b)):
+            self.lower_aug_once(ast, info, stmt, out, imports)
+            return True
+        if tk == N_NAME and self.cur_fi != 0 and info.is_global_in(self.cur_fi, ast.nodes[target].text):
+            return False
+    return False
+
+
+# Stores, unpacking and deletion
+
+def mir_stmt_lower_store[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> None:
+    """Stores the value on top of the stack into the assignment target `target`."""
+    tk: int = ast.nodes[target].kind
+    if tk == N_NAME:
+        out.append(self.store_instr(info, ast.nodes[target].text))
+    elif tk == N_TUPLE:
+        self.lower_unpack(ast, info, target, out, imports)
+    elif tk == N_ATTR:
+        # ONO-0420: `set_attr Owner.field`, or a property setter.
+        if self.lower_store_attr(ast, info, target, out, imports):
+            return
+        self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
+        if self.drops.is_swap(target):
+            # ONO-0504 (M6, MEMORY.md 5.1): the field's static type is CL_UNIQUE -
+            # `swap_attr` instead of `set_attr`, then `destroy` the value it held
+            # (MEMORY.md section 4: "store first, then release the displaced value").
+            out.append("swap_attr " + ast.nodes[target].text)
+            out.append("destroy")
+        else:
+            out.append("set_attr " + ast.nodes[target].text)
+    elif tk == N_SUBSCRIPT:
+        # ONO-0420: obj[i] = v is obj.__setitem__(i, v).
+        if self.lower_store_item(ast, info, target, out, imports):
+            return
+        store_ct_0: int = self.typed(ast, info, ast.nodes[target].a)
+        if info.kind(store_ct_0) == TK_LIST and trk_is(info, info.elem(store_ct_0)):
+            # ONO-0490: the displaced element is dropped (list_set_drop).
+            self.trk_lower_list_set_drop(ast, info, target, info.elem(store_ct_0), out, imports)
+            return
+        store_ct: int = self.typed(ast, info, ast.nodes[target].a)
+        ck: int = info.kind(store_ct)
+        if ck == TK_DICT:
+            # The table borrows the supplied key and retains it on insertion.
+            key_expr: int = ast.nodes[target].b
+            self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
+            self.lower_array_index(ast, info, store_ct, key_expr, out, imports)
+            key_tmp: str = self.save_dict_key(ast, info, key_expr, out)
+            self.emit_dict_set(info, store_ct, out)
+            self.release_saved_dict_key(key_tmp, out)
+        elif ck == TK_LIST:
+            self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
+            self.lower_array_index(ast, info, store_ct, ast.nodes[target].b, out, imports)  # ONO-0463, ONO-0472
+            if self.m8_refs_list(info, store_ct):
+                # m8_before_store gave the incoming value its slot owner.
+                # Publish it before releasing the displaced slot owner.
+                out.append("list_swap")
+                out.append("release")
+            elif self.drops.is_swap(target):
+                # ONO-0504 (M6, MEMORY.md 5.1): the element's static type is
+                # CL_UNIQUE - `list_swap` instead of `list_set`, then `destroy`.
+                out.append("list_swap")
+                out.append("destroy")
+            else:
+                out.append("list_set")
+        else:
+            self.fail(ast, target, "cannot assign to an element of this value")
+    elif tk == N_SLICE:
+        self.lower_slice_store(ast, info, target, out, imports)
+    else:
+        self.fail(ast, target, "unsupported assignment target: " + kind_name(tk))
+
+def mir_stmt_lower_assign_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """`a, b = ...` and `a = b = ... = value`."""
+    target: int = ast.nodes[stmt].a
+    value: int = ast.nodes[stmt].b
+    extra: int = ast.nodes[stmt].n1
+    count: int = ast.nodes[target].n1
+    if extra == 0 and ast.nodes[target].kind == N_TUPLE and ast.nodes[value].kind == N_TUPLE and ast.nodes[value].n1 == count and star_count(ast, target) == 0 and star_count(ast, value) == 0:  # ONO-0484: no `*`
+        # `a, b = x, y`: every value first (into temporaries), then the targets
+        # from left to right; no tuple is built.
+        temps: list[str] = []
+        k: int = 0
+        while k < count:
+            self.lower_expr(ast, info, ast.kid1(value, k), out, imports)
+            temps.append(self.fresh_temp("__tup"))
+            k += 1
+        k = count - 1
+        while k >= 0:
+            out.append("store " + temps[k])
+            k -= 1
+        k = 0
+        while k < count:
+            out.append("load " + temps[k])
+            self.lower_store(ast, info, ast.kid1(target, k), out, imports)
+            k += 1
+        return
+    # --- ONO-0472: `a, b, c = arr` reads the elements of an array (count checked at compile time) ---
+    if ast.nodes[target].kind == N_TUPLE and info.is_array(self.typed(ast, info, value)) and star_count(ast, target) == 0:  # ONO-0484
+        if extra != 0:
+            self.fail(ast, stmt, "an array cannot be unpacked in a chained assignment")
+            return
+        self.lower_expr(ast, info, value, out, imports)
+        arr_tmp: str = self.fresh_temp("__tup")
+        out.append("store " + arr_tmp)
+        ak: int = 0
+        while ak < count:
+            out.append("load " + arr_tmp)
+            out.append("iconst " + int_to_str(ak))
+            out.append("list_index")
+            self.lower_unpack(ast, info, ast.kid1(target, ak), out, imports)
+            ak += 1
+        return
+    # --- end ONO-0472 ---
+    if extra == 0 and self.lower_fresh_unpack(ast, info, target, value, out, imports):
+        return
+    self.lower_array_value(ast, info, value, False, out, imports)  # ONO-0472
+    if extra == 0:
+        self.lower_store(ast, info, target, out, imports)
+        return
+    tmp: str = self.fresh_temp("__asg")
+    out.append("store " + tmp)
+    out.append("load " + tmp)
+    self.lower_store(ast, info, target, out, imports)
+    e: int = 0
+    while e < extra:
+        out.append("load " + tmp)
+        if info.is_array(self.typed(ast, info, value)):
+            out.append("iconst 0")  # ONO-0472: every target holds its own array
+            out.append("list_slice_from")
+        self.lower_store(ast, info, ast.kid1(stmt, e), out, imports)
+        e += 1
+
+def mir_stmt_lower_store_attr[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> bool:
+    """Stores the value on the stack into `obj.f`: a field or a property setter."""
+    obj: int = ast.nodes[target].a
+    ot: int = self.typed(ast, info, obj)
+    if info.kind(ot) != TK_CLASS:
+        return False
+    ci: int = info.elem(ot)
+    fname: str = ast.nodes[target].text
+    fx: int = info.find_field(ci, fname)
+    if fx >= 0:
+        self.lower_expr(ast, info, obj, out, imports)
+        field: str = info.classes.cls_name[info.classes.fld_class[fx]] + "." + fname
+        if mir_m8_counted(info, self.drops, self.cur_fi, info.classes.fld_type[fx]):
+            # The new value already owns its field count (m8_before_store).
+            out.append("swap_attr " + field)
+            out.append("release")
+        elif self.drops.is_swap(target):
+            # ONO-0504 (M6, MEMORY.md 5.1): the field's static type is CL_UNIQUE -
+            # `swap_attr` instead of `set_attr`, then `destroy` the value it held
+            # (MEMORY.md section 4: "store first, then release the displaced
+            # value"). This is the real field-store path (`lower_store`'s own
+            # N_ATTR branch never reaches a plain field: this function already
+            # handles it and returns True first).
+            out.append("swap_attr " + field)
+            out.append("destroy")
+        else:
+            out.append("set_attr " + field)
+        return True
+    value: str = self.fresh_temp("__sc")
+    out.append("store " + value)
+    self.lower_expr(ast, info, obj, out, imports)
+    out.append("load " + value)
+    self.call_special(info, ci, fname + ".setter", 2, out)
+    out.append("pop")
+    return True
+
+def mir_stmt_lower_store_item[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> bool:
+    """`obj[i] = v` (v on the stack) is obj.__setitem__(i, v)."""
+    obj: int = ast.nodes[target].a
+    ot: int = self.typed(ast, info, obj)
+    if info.kind(ot) != TK_CLASS:
+        return False
+    value: str = self.fresh_temp("__sc")
+    out.append("store " + value)
+    self.lower_expr(ast, info, obj, out, imports)
+    self.lower_expr(ast, info, ast.nodes[target].b, out, imports)
+    out.append("load " + value)
+    self.call_special(info, info.elem(ot), "__setitem__", 3, out)
+    out.append("pop")
+    return True
+
+def mir_stmt_lower_slice_store[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> None:
+    """`xs[a:b] = <the list on the stack>`."""
+    if self.m8_refs_list(info, info.syntax.node_type[ast.nodes[target].a]):
+        # MEM-M8: the stored elements get their own counts in the REFS target (the
+        # replaced ones keep theirs: they leak).
+        m8_src: str = self.coll_tmp("m8_ss")
+        out.append("store " + m8_src)
+        self.m8_retain_elems_of(m8_src, out)
+        out.append("load " + m8_src)
+    self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
+    self.lower_bounds(ast, info, target, out, imports)
+    out.append(self.rt_call("rt_coll_list_set_slice", 5))
+    out.append("pop")
+
+def mir_stmt_lower_del[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """Delete a subscript or slice after evaluating its operands."""
+    target: int = ast.nodes[stmt].a
+    self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
+    if ast.nodes[target].kind == N_SLICE:
+        self.lower_bounds(ast, info, target, out, imports)
+        out.append(self.rt_call("rt_coll_list_del_slice", 4))
+        out.append("pop")
+        return
+    self.lower_index(ast, info, ast.nodes[target].b, out, imports)  # ONO-0463
+    ct: int = self.typed(ast, info, ast.nodes[target].a)
+    if info.kind(ct) == TK_DICT:
+        removed_key: str = self.save_dict_key(ast, info, ast.nodes[target].b, out)
+        out.append(self.dict_op("dict_del", info.elem(ct)))
+        self.release_saved_dict_key(removed_key, out)
+    else:
+        out.append(self.rt_call("rt_coll_list_del", 2))
+        out.append("pop")
+
+def mir_stmt_lower_unpack[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> None:
+    """Stores the value on top of the stack into `target`; a tuple target takes the
+    value apart (element k into target k), nested tuples too."""
+    if ast.nodes[target].kind != N_TUPLE:
+        self.lower_store(ast, info, target, out, imports)
+        return
+    if info.unpack_type(target) >= 0:
+        self.lower_unpack_ext(ast, info, target, out, imports)  # ONO-0484
+        return
+    tmp: str = self.fresh_temp("__tup")
+    out.append("store " + tmp)
+    k: int = 0
+    while k < ast.nodes[target].n1:
+        out.append("load " + tmp)
+        out.append("tuple_get " + int_to_str(k))
+        self.lower_unpack(ast, info, ast.kid1(target, k), out, imports)
+        k += 1
+
+def mir_stmt_fresh_tuple_parts[L](self: L, ast: Ast, info: TypeInfo, call: int, count: int) -> list[bool]:
+    """Empty unless `call` certainly returns a tuple of `count` that nobody else
+    holds: every function the call may reach is a plain `def` whose every
+    `return value` is a tuple display without `*`. Element k is True when each of
+    those displays holds a count for component k (m8_keep in lower_expr_ext: a
+    counted type is retained or owned); False leaks that component at worst."""
+    none: list[bool] = []
+    if ast.nodes[call].kind != N_CALL:
+        return none
+    func: int = ast.nodes[call].a
+    name: str = ast.nodes[func].text
+    targets: list[int] = []
+    if ast.nodes[func].kind == N_ATTR:
+        ot: int = info.syntax.node_type[ast.nodes[func].a]
+        if ot < T_FIRST_COMPOUND or info.kind(ot) != TK_CLASS:
+            return none
+        ci: int = info.elem(ot)
+        if info.find_field(ci, name) >= 0:
+            return none
+        targets = self.method_targets(info, ci, name)
+    elif ast.nodes[func].kind != N_NAME or info.resolve_name(self.cur_fi, name) != -1 or info.find_class(name) >= 0:
+        return none
+    else:
+        target: int = info.find_fn(name)
+        if target > 0 and info.functions.fn_class[target] < 0:
+            targets.append(target)
+    if len(targets) == 0:
+        return none
+    rel: list[bool] = []
+    k: int = 0
+    while k < count:
+        rel.append(True)
+        k += 1
+    for fi in targets:
+        node: int = info.functions.fn_node[fi]
+        if info.callables.fn_closure[fi] == 1 or not self.m8_user_fn(info, fi) or self.drops.rt_fn(fi) or ffi_is_extern(info, fi) or ast.nodes[node].kind != N_FUNCDEF or decorator_of(ast, node) != "":
+            return none
+        returns: int = 0
+        i: int = 0
+        while i < len(info.syntax.ret_fn):
+            if info.syntax.ret_fn[i] == fi:
+                v: int = info.syntax.ret_val[i]
+                if ast.nodes[v].kind != N_TUPLE or ast.nodes[v].n1 != count or star_count(ast, v) > 0:
+                    return none
+                k = 0
+                while k < count:
+                    return_node: int = ast.kid1(v, k)
+                    return_type: int = info.syntax.node_type[return_node]
+                    if not mir_m8_counted(info, self.drops, self.cur_fi, return_type):
+                        rel[k] = False
+                    k += 1
+                returns += 1
+            i += 1
+        if returns == 0:
+            return none
+    return rel
+
+def mir_stmt_lower_fresh_unpack[L](self: L, ast: Ast, info: TypeInfo, target: int, value: int, out: list[str], imports: list[str]) -> bool:
+    """`a, b = f(..)` where the tuple is fresh (fresh_tuple_parts): after the targets
+    are stored, the tuple gives up its components' counts and is destroyed. False:
+    nothing was emitted."""
+    if not self.drops.m8_on or self.drops.rt_fn(self.cur_fi) or ast.nodes[target].kind != N_TUPLE or star_count(ast, target) > 0:
+        return False
+    vt: int = self.typed(ast, info, value)
+    count: int = ast.nodes[target].n1
+    if info.kind(vt) != TK_TUPLE or info.tuple_len(vt) != count or trk_is(info, vt):
+        return False
+    rel: list[bool] = self.fresh_tuple_parts(ast, info, value, count)
+    if len(rel) == 0:
+        return False
+    self.lower_expr(ast, info, value, out, imports)
+    tmp: str = self.fresh_temp("__tup")
+    out.append("store " + tmp)
+    k: int = 0
+    while k < count:
+        item: int = ast.kid1(target, k)
+        out.append("load " + tmp)
+        out.append("tuple_get " + int_to_str(k))
+        self.lower_unpack(ast, info, item, out, imports)
+        if rel[k]:
+            # Give up the tuple's count only when the target took its own: a
+            # counted variable, whose store m8_rewrite retains.
+            rel[k] = ast.nodes[item].kind == N_NAME and self.m8_counted_name(ast, info, item)
+            if rel[k]:
+                op: str = mir_op_of(out[len(out) - 1])
+                rel[k] = op == "store" or op == "store_global"
+        k += 1
+    k = 0
+    while k < count:
+        if rel[k]:
+            out.append("load " + tmp)
+            out.append("tuple_get " + int_to_str(k))
+            out.append("release")
+        k += 1
+    out.append("load " + tmp)
+    out.append("destroy")
+    return True
+
+def mir_stmt_lower_unpack_ext[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> None:
+    """The value on the stack (a list, an array or a tuple: TypeInfo.unpack_src) into
+    the tuple target `target`, which may have a starred name. The length of a list is
+    checked first (rt_unpack_len / rt_unpack_len_star raise CPython's ValueError) when
+    rt/unpack.tg is part of the program (the type checker loads it unless the value is
+    a list display of the right length)."""
+    vt: int = info.unpack_type(target)
+    count: int = ast.nodes[target].n1
+    star: int = -1
+    k: int = 0
+    while k < count:
+        item: int = ast.kid1(target, k)
+        if ast.nodes[item].kind == N_STARRED:
+            star = k
+        k += 1
+    tmp: str = self.fresh_temp("__tup")
+    out.append("store " + tmp)
+    if info.kind(vt) == TK_TUPLE:
+        tl: int = info.tuple_len(vt)
+        k = 0
+        while k < count:
+            item: int = ast.kid1(target, k)
+            if k == star:
+                rest: int = tl - (count - 1)
+                e: int = 0
+                while e < rest:
+                    out.append("load " + tmp)
+                    out.append("tuple_get " + int_to_str(star + e))
+                    e += 1
+                out.append("list_new " + int_to_str(rest))
+                self.lower_store(ast, info, ast.nodes[item].a, out, imports)
+            else:
+                idx: int = k
+                if star >= 0 and k > star:
+                    idx = tl - (count - k)
+                out.append("load " + tmp)
+                out.append("tuple_get " + int_to_str(idx))
+                self.lower_unpack(ast, info, item, out, imports)
+            k += 1
+        return
+    if not info.is_array(vt) and info.find_fn("rt_unpack_len") >= 0:
+        out.append("load " + tmp)
+        out.append("list_len")
+        if star < 0:
+            out.append("iconst " + int_to_str(count))
+            out.append("call rt_unpack_len 2")
+        else:
+            out.append("iconst " + int_to_str(count - 1))
+            out.append("call rt_unpack_len_star 2")
+        out.append("pop")
+    k = 0
+    while k < count:
+        item2: int = ast.kid1(target, k)
+        if k == star:
+            after: int = count - 1 - star
+            out.append("load " + tmp)
+            out.append("iconst " + int_to_str(star))
+            if after == 0:
+                out.append("list_slice_from")
+            else:
+                out.append("load " + tmp)
+                out.append("list_len")
+                out.append("iconst " + int_to_str(after))
+                out.append("isub")
+                out.append("list_slice")
+            self.lower_store(ast, info, ast.nodes[item2].a, out, imports)
+        else:
+            idx2: int = k
+            if star >= 0 and k > star:
+                idx2 = k - count
+            out.append("load " + tmp)
+            out.append("iconst " + int_to_str(idx2))
+            out.append("list_index")
+            self.lower_unpack(ast, info, item2, out, imports)
+        k += 1
+
+def mir_stmt_store_instr[L](self: L, info: TypeInfo, name: str) -> str:
+    """`store NAME`, or `store_global NAME` for a name the current function
+    declares `global`."""
+    if self.cur_fi != 0 and info.is_global_in(self.cur_fi, name):
+        return "store_global " + name
+    return "store " + name
+
+
+# Augmented assignment
+
+def mir_stmt_lower_aug_inplace[L](self: L, ast: Ast, info: TypeInfo, stmt: int, aug_type: int, out: list[str], imports: list[str]) -> None:
+    """`xs += ys`, `xs *= n`, `s |= t`, ... with the target's value and the operand on
+    the stack: the routine changes the list or set in place and pushes None. The target
+    keeps the same object, so it is not stored again (storing a value over itself would
+    drop it once the drops are lowered), except where the store runs user code - a
+    property setter, `__setitem__` - which Python calls with the same object."""
+    target: int = ast.nodes[stmt].a
+    again: bool = self.aug_store_runs_code(ast, info, target)
+    keep: str = ""
+    if again:
+        operand: str = self.fresh_temp("__ia")
+        keep = self.fresh_temp("__ia")
+        out.append("store " + operand)
+        out.append("store " + keep)
+        out.append("load " + keep)
+        out.append("load " + operand)
+    m8_tgt: str = ""
+    m8_old: str = ""
+    if info.kind(aug_type) == TK_LIST and self.m8_refs_list(info, aug_type):
+        # MEM-M8: the new slots of a REFS list need their own counts: `+=` retains the
+        # elements of the operand first, `*=` the slots past the old length after.
+        m8_op: str = self.coll_tmp("m8_ia_op")
+        m8_tgt = self.coll_tmp("m8_ia_t")
+        out.append("store " + m8_op)
+        out.append("store " + m8_tgt)
+        if ast.nodes[stmt].text == "+":
+            self.m8_retain_elems_of(m8_op, out)
+        else:
+            m8_old = self.coll_tmp("m8_ia_n")
+            out.append("load " + m8_tgt)
+            out.append("list_len")
+            out.append("store " + m8_old)
+        out.append("load " + m8_tgt)
+        out.append("load " + m8_op)
+    if info.kind(aug_type) == TK_SET:
+        self.set_op_call(info, set_method_code(set_op_name(ast.nodes[stmt].text)) + 4, aug_type, out)
+    elif ast.nodes[stmt].text == "+":
+        out.append(self.rt_call("rt_coll_list_iadd", 2))
+    else:
+        out.append(self.rt_call("rt_coll_list_imul", 2))
+    out.append("pop")
+    if m8_old != "":
+        m8_i: str = self.coll_tmp("m8_ia_i")
+        m8_head: str = self.fresh_label("m8ia")
+        m8_done: str = self.fresh_label("m8iaend")
+        out.append("load " + m8_old)
+        out.append("store " + m8_i)
+        out.append("label " + m8_head)
+        out.append("load " + m8_i)
+        out.append("load " + m8_tgt)
+        out.append("list_len")
+        out.append("cmp_lt")
+        out.append("branch_false " + m8_done)
+        out.append("load " + m8_tgt)
+        out.append("load " + m8_i)
+        out.append("list_index")
+        out.append("retain")
+        out.append("pop")
+        out.append("load " + m8_i)
+        out.append("iconst 1")
+        out.append("iadd")
+        out.append("store " + m8_i)
+        out.append("jump " + m8_head)
+        out.append("label " + m8_done)
+    if again:
+        out.append("load " + keep)
+        self.lower_store(ast, info, target, out, imports)
+
+def mir_stmt_aug_store_runs_code[L](self: L, ast: Ast, info: TypeInfo, target: int) -> bool:
+    """The store into `target` calls a property setter or `__setitem__`."""
+    tk: int = ast.nodes[target].kind
+    if tk == N_ATTR:
+        ot: int = self.typed(ast, info, ast.nodes[target].a)
+        if info.kind(ot) == TK_CLASS:
+            return info.find_field(info.elem(ot), ast.nodes[target].text) < 0
+        return False
+    if tk == N_SUBSCRIPT:
+        return info.kind(self.typed(ast, info, ast.nodes[target].a)) == TK_CLASS
+    return False
+
+def mir_stmt_aug_op[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str]) -> None:
+    """Emit the arithmetic operation for a single-evaluation augmented assignment."""
+    if self.typed(ast, info, ast.nodes[stmt].a) == T_STR:
+        out.append("str_concat")
+        return
+    instr: str = int_binop_instr(ast.nodes[stmt].text)
+    if instr == "":
+        self.fail(ast, stmt, "unsupported operator `" + ast.nodes[stmt].text + "=`")
+    else:
+        out.append(instr)
+
+def mir_stmt_lower_aug_once[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """`obj.f op= v` / `c[i] op= v` whose `obj`, `c` or `i` contains a call: each of
+    them is evaluated once, into a temporary."""
+    target: int = ast.nodes[stmt].a
+    obj_var: str = self.fresh_temp("__aug")
+    self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
+    out.append("store " + obj_var)
+    if ast.nodes[target].kind == N_ATTR:
+        # ONO-0427: `Owner.field` (ONO-0420), or the getter and setter of a property.
+        aug_ci: int = info.elem(self.typed(ast, info, ast.nodes[target].a))
+        aug_name: str = ast.nodes[target].text
+        aug_fx: int = info.find_field(aug_ci, aug_name)
+        out.append("load " + obj_var)
+        if aug_fx >= 0:
+            out.append("get_attr " + info.classes.cls_name[info.classes.fld_class[aug_fx]] + "." + aug_name)
+        else:
+            self.call_special(info, aug_ci, aug_name, 1, out)
+        self.lower_expr(ast, info, ast.nodes[stmt].b, out, imports)
+        self.aug_op(ast, info, stmt, out)
+        if aug_fx >= 0:
+            out.append("load " + obj_var)
+            out.append("set_attr " + info.classes.cls_name[info.classes.fld_class[aug_fx]] + "." + aug_name)
+        else:
+            aug_value: str = self.fresh_temp("__aug")
+            out.append("store " + aug_value)
+            out.append("load " + obj_var)
+            out.append("load " + aug_value)
+            self.call_special(info, aug_ci, aug_name + ".setter", 2, out)
+            out.append("pop")
+        return
+    idx_var: str = self.fresh_temp("__aug")
+    self.lower_array_index(ast, info, self.typed(ast, info, ast.nodes[target].a), ast.nodes[target].b, out, imports)  # ONO-0463, ONO-0472
+    out.append("store " + idx_var)
+    aug_type: int = self.typed(ast, info, ast.nodes[target].a)
+    ck: int = info.kind(aug_type)
+    get_op: str = "list_index"
+    if ck == TK_DICT:
+        get_op = self.dict_op("dict_get", info.elem(aug_type))
+    elif ck != TK_LIST:
+        self.fail(ast, target, "cannot assign to an element of this value")
+    out.append("load " + obj_var)
+    out.append("load " + idx_var)
+    out.append(get_op)
+    self.lower_expr(ast, info, ast.nodes[stmt].b, out, imports)
+    self.aug_op(ast, info, stmt, out)
+    out.append("load " + obj_var)
+    out.append("load " + idx_var)
+    if ck == TK_DICT:
+        self.emit_dict_set(info, aug_type, out)
+    else:
+        out.append("list_set")
+
+
+# Loop frames and exits
+
+def mir_stmt_lower_loop_open[L](self: L, ast: Ast, info: TypeInfo, iter_node: int, var: str, out: list[str], imports: list[str]) -> CollLoop:
+    """The start of a loop that stores each element of `iter_node` into `var`: the
+    `for` statement and every `for` clause of a comprehension. Close it with
+    lower_loop_close."""
+    loop: CollLoop = CollLoop()
+    self.range_arg = iter_node
+    if coll_range_call(ast, info, iter_node):
+        self.lower_range_open(ast, info, iter_node, var, loop, out, imports)
+        return loop
+    it: int = self.typed(ast, info, iter_node)
+    len_op: str = "list_len"
+    index_op: str = "list_index"
+    if it == T_STR:
+        len_op = "str_len"
+        index_op = "str_index"
+    elif info.keyed(it):  # ONO-0440: dicts and sets
+        len_op = "dict_len"
+        index_op = "dict_key_at"
+    elif info.kind(it) != TK_LIST:
+        self.fail(ast, iter_node, "cannot iterate over this value")
+    self.lower_expr(ast, info, iter_node, out, imports)
+    idx_var: str = "__for_idx_" + int_to_str(self.label_counter)
+    self.label_counter += 1
+    iter_var: str = "__for_iter_" + int_to_str(self.label_counter)
+    self.label_counter += 1
+    if self.drops.m8_on and (info.kind(it) == TK_LIST or own_ref_value_dict(info, self.drops, it)) and mir_m8_pointer(info, self.drops, it):
+        if mir_m8_counted(info, self.drops, self.cur_fi, it) or self.m8_counted_name(ast, info, iter_node):
+            # The loop owns the iterated collection until it ends (MEMORY.md 3.1), so
+            # re-binding its source in the body cannot free it; released after the loop.
+            if not self.m8_owned_expr(ast, info, iter_node):
+                out.append("retain")
+            loop.m8_iter = iter_var
+        elif self.m8_refs_list(info, it) and self.m8_owned_expr(ast, info, iter_node):
+            # MEM-M8: a fresh REFS list nobody else holds (`for c in [a, b]`): the loop
+            # is its only owner (a unique list bound elsewhere is M5's, not counted).
+            loop.m8_iter = iter_var
+    out.append("store " + iter_var)
+    out.append("iconst 0")
+    out.append("store " + idx_var)
+    loop.head = self.fresh_label("for")
+    loop.end = self.fresh_label("endfor")
+    loop.step = self.fresh_label("forstep")
+    out.append("label " + loop.head)
+    out.append("load " + idx_var)
+    out.append("load " + iter_var)
+    out.append(len_op)
+    out.append("cmp_lt")
+    out.append("branch_false " + loop.end)
+    out.append("load " + iter_var)
+    out.append("load " + idx_var)
+    out.append(index_op)
+    if it == T_STR and self.drops.m8_on:
+        # MEM-M9: str_index of a non-ASCII code point always allocates a fresh
+        # one-character str (native/win_runtime.tg win_rt_emit_str_index, the
+        # `multi`/`high` branches) -- it is owned, not borrowed from `s` the way a
+        # list element is borrowed from its list. Without this marker the default
+        # m8_rewrite_function treatment (borrowed: retain on store, release at
+        # scope end) over-retains a count-0 fresh object to count 1, and the
+        # matching release only brings it back to count 0 -- never destroyed.
+        # ASCII code points are immortal statics (retain/release are no-ops on
+        # them), so marking every str iteration owned costs nothing there.
+        # ONO-0442: guarded by m8_on like every other m8_owned emission site -
+        # `daomai run` (compile_program, no OwnershipChecker) never calls
+        # own_build_counts, so m8_on is False and m8_rewrite (which consumes
+        # this marker) never runs; the unguarded marker used to leak straight
+        # into the MIR fed to the interpreter, which rejected it as an
+        # "unsupported instruction".
+        out.append("m8_owned")
+    out.append("store " + var)
+    # `continue` lands on loop.step, so the index always advances.
+    loop.step_instrs.append("load " + idx_var)
+    loop.step_instrs.append("iconst 1")
+    loop.step_instrs.append("iadd")
+    loop.step_instrs.append("store " + idx_var)
+    return loop
+
+def mir_stmt_range_step_literal[L](self: L, ast: Ast, node: int) -> str:
+    """The step of a range as decimal text when it is a non-zero literal (`2`, `-1`),
+    else ""."""
+    return mir_range_step_literal(ast, node)
+
+def mir_stmt_lower_range_open[L](self: L, ast: Ast, info: TypeInfo, node: int, var: str, loop: CollLoop, out: list[str], imports: list[str]) -> None:
+    """`for var in range(...)`: a counter, no list. The arguments are evaluated once,
+    in order; a step of zero is a run-time error."""
+    argc: int = ast.nodes[node].n1
+    idx_var: str = self.coll_tmp("for_idx")
+    stop_var: str = self.coll_tmp("range_stop")
+    if argc >= 2:
+        self.lower_expr(ast, info, ast.kid1(node, 0), out, imports)
+        out.append("store " + idx_var)
+        self.lower_expr(ast, info, ast.kid1(node, 1), out, imports)
+    else:
+        out.append("iconst 0")
+        out.append("store " + idx_var)
+        self.lower_expr(ast, info, ast.kid1(node, 0), out, imports)
+    out.append("store " + stop_var)
+    step_text: str = "1"
+    step_var: str = ""
+    if argc == 3:
+        step_text = self.range_step_literal(ast, ast.kid1(node, 2))
+        if step_text == "":
+            step_var = self.coll_tmp("range_step")
+            self.lower_expr(ast, info, ast.kid1(node, 2), out, imports)
+            out.append(self.rt_call("rt_coll_range_check", 1))
+            out.append("store " + step_var)
+    loop.head = self.fresh_label("for")
+    loop.end = self.fresh_label("endfor")
+    loop.step = self.fresh_label("forstep")
+    mir_emit_range_loop(loop, idx_var, stop_var, step_var, step_text, var, out)
+
+def mir_stmt_lower_loop_close[L](self: L, loop: CollLoop, out: list[str]) -> None:
+    """Emit the advance, back edge and cleanup for this loop."""
+    mir_emit_loop_close(loop, out)
+
+def mir_stmt_m8_release_loop_iterators[L](self: L, out: list[str]) -> None:
+    """A return skips the loop end labels that normally release these slots."""
+    mir_release_loop_iterators(self.loops.iterators, self.m8_iter_base, out)
+
+def mir_stmt_for_is_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int) -> bool:
+    """Return whether this for statement needs extended iteration lowering."""
+    if ast.nodes[stmt].b >= 0 or ast.nodes[stmt].c >= 0:
+        return True
+    if for_source(ast, info, stmt) != 0:
+        return True
+    return self.cur_fi != 0 and info.is_global_in(self.cur_fi, ast.nodes[stmt].text)
+
+def mir_stmt_lower_while_else[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """Keep a break separate from a failed while condition so only exhaustion enters else."""
+    loop_label: str = self.fresh_label("while")
+    exit_label: str = self.fresh_label("whileelse")
+    end_label: str = self.fresh_label("endwhile")
+    out.append("label " + loop_label)
+    self.lower_branch(ast, info, ast.nodes[stmt].a, exit_label, False, out, imports)
+    self.loops.continue_labels.append(loop_label)
+    self.loops.break_labels.append(end_label)
+    trk_snap_we: list[str] = self.trk_snapshot()  # ONO-0490
+    self.lower_body(ast, info, stmt, out, imports)
+    self.trk_check_no_growth(ast, stmt, trk_snap_we)
+    self.loops.continue_labels.pop()
+    self.loops.break_labels.pop()
+    out.append("jump " + loop_label)
+    out.append("label " + exit_label)
+    self.lower_body(ast, info, ast.nodes[stmt].c, out, imports)
+    out.append("label " + end_label)
+
+def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """`for` with a tuple target, an `else` block, or over enumerate(...) / zip(...).
+
+    The iterables (and the start of enumerate) are evaluated once, in source order,
+    into temporaries; each step compares the index with the length of every
+    iterable (zip stops at the shortest), then assigns the target."""
+    src: int = for_source(ast, info, stmt)
+    it_node: int = ast.nodes[stmt].a
+    sources: list[int] = []
+    if src == 0:
+        sources.append(it_node)
+    elif src == 1:
+        sources.append(ast.kid1(it_node, 0))
+    else:
+        z: int = 0
+        while z < ast.nodes[it_node].n1:
+            sources.append(ast.kid1(it_node, z))
+            z += 1
+    iters: list[str] = []
+    k: int = 0
+    while k < len(sources):
+        st: int = self.typed(ast, info, sources[k])
+        if st != T_STR and info.kind(st) != TK_LIST and info.kind(st) != TK_DICT:
+            self.fail(ast, sources[k], "cannot iterate over this value")
+        self.range_arg = sources[k]  # ONO-0423: range(...), d.keys(), d.values() as a list
+        self.lower_expr(ast, info, sources[k], out, imports)
+        iter_var: str = self.fresh_temp("__for_iter")
+        out.append("store " + iter_var)
+        iters.append(iter_var)
+        k += 1
+    owned_iter: str = ""
+    cleanup_pad: str = ""
+    if src == 1 and self.drops.m8_on and mir_enumerate_literal(ast, info, it_node, self.cur_fi) >= 0:
+        owned_iter = iters[0]
+        if info.exc_on:
+            self.exc_used = True
+            cleanup_pad = self.fresh_label("exc_for_iter")
+            out.append("@try " + cleanup_pad)
+            self.exc_open += 1
+    start_var: str = ""
+    if src == 1 and ast.nodes[it_node].n1 == 2:
+        self.lower_expr(ast, info, ast.kid1(it_node, 1), out, imports)
+        start_var = self.fresh_temp("__for_start")
+        out.append("store " + start_var)
+    idx_var: str = self.fresh_temp("__for_idx")
+    out.append("iconst 0")
+    out.append("store " + idx_var)
+    for_loop: str = self.fresh_label("for")
+    for_exit: str = self.fresh_label("endfor")
+    for_step: str = self.fresh_label("forstep")
+    for_end: str = for_exit
+    if ast.nodes[stmt].c >= 0:
+        for_end = self.fresh_label("forbreak")
+    out.append("label " + for_loop)
+    k = 0
+    while k < len(sources):
+        out.append("load " + idx_var)
+        out.append("load " + iters[k])
+        out.append(mir_iterable_len_op(info, self.typed(ast, info, sources[k])))
+        out.append("cmp_lt")
+        out.append("branch_false " + for_exit)
+        k += 1
+    target: int = ast.nodes[stmt].b
+    if src == 0:
+        out.append("load " + iters[0])
+        out.append("load " + idx_var)
+        out.append(mir_iterable_index_op(info, self.typed(ast, info, sources[0])))
+        self.lower_for_target(ast, info, stmt, out, imports)
+    else:
+        ncomp: int = len(sources)
+        if src == 1:
+            ncomp = 2
+        direct: bool = target >= 0 and ast.nodes[target].kind == N_TUPLE and ast.nodes[target].n1 == ncomp
+        c: int = 0
+        while c < ncomp:
+            if src == 1 and c == 0:
+                out.append("load " + idx_var)
+                if start_var != "":
+                    out.append("load " + start_var)
+                    out.append("iadd")
+            else:
+                s: int = c
+                if src == 1:
+                    s = 0
+                out.append("load " + iters[s])
+                out.append("load " + idx_var)
+                out.append(mir_iterable_index_op(info, self.typed(ast, info, sources[s])))
+            if direct:
+                self.lower_store(ast, info, ast.kid1(target, c), out, imports)
+            c += 1
+        if not direct:
+            out.append("tuple_new " + int_to_str(ncomp))
+            self.lower_for_target(ast, info, stmt, out, imports)
+    self.loops.continue_labels.append(for_step)
+    self.loops.break_labels.append(for_end)
+    trk_snap_fe: list[str] = self.trk_snapshot()  # ONO-0490
+    if owned_iter != "":
+        self.loops.iterators.append(owned_iter)
+        self.loops.unwind_depth.append(self.exc_open if cleanup_pad != "" else 0)
+    self.lower_body(ast, info, stmt, out, imports)
+    if owned_iter != "":
+        self.loops.iterators.pop()
+        self.loops.unwind_depth.pop()
+    self.trk_check_no_growth(ast, stmt, trk_snap_fe)
+    self.loops.continue_labels.pop()
+    self.loops.break_labels.pop()
+    out.append("label " + for_step)
+    out.append("load " + idx_var)
+    out.append("iconst 1")
+    out.append("iadd")
+    out.append("store " + idx_var)
+    out.append("jump " + for_loop)
+    if cleanup_pad != "":
+        out.append("@endtry")
+        self.exc_open -= 1
+    out.append("label " + for_exit)
+    if owned_iter != "":
+        out.append("load " + owned_iter)
+        out.append("release")
+    if ast.nodes[stmt].c >= 0:
+        self.lower_body(ast, info, ast.nodes[stmt].c, out, imports)
+        if owned_iter == "":
+            out.append("label " + for_end)
+        else:
+            after_else: str = self.fresh_label("for_after_else")
+            out.append("jump " + after_else)
+            out.append("label " + for_end)
+            out.append("load " + owned_iter)
+            out.append("release")
+            out.append("label " + after_else)
+    if cleanup_pad != "":
+        resume: str = self.fresh_label("for_after_cleanup")
+        pending: str = self.fresh_temp("__for_exc")
+        mir_emit_iterator_unwind(owned_iter, cleanup_pad, resume, pending, out)
+
+def mir_stmt_lower_for_target[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """Stores the element on top of the stack into the target of the `for`."""
+    if ast.nodes[stmt].b >= 0:
+        self.lower_store(ast, info, ast.nodes[stmt].b, out, imports)
+    else:
+        out.append(self.store_instr(info, ast.nodes[stmt].text))
+
+
+# Patterns
+
+def mir_stmt_lower_match[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """The subject is evaluated once into a temporary; the cases are tried in
+    order: pattern test, bindings, guard, body."""
+    subject: int = ast.nodes[stmt].a
+    st: int = self.typed(ast, info, subject)
+    tmp: str = "__match_" + int_to_str(self.label_counter)
+    self.label_counter += 1
+    self.lower_expr(ast, info, subject, out, imports)
+    out.append("store " + tmp)
+    end_label: str = self.fresh_label("endmatch")
+    c: int = 0
+    while c < ast.nodes[stmt].n2:
+        case_node: int = ast.kid2(stmt, c)
+        next_label: str = self.fresh_label("case")
+        loads: list[str] = ["load " + tmp]
+        self.lower_pattern(ast, info, ast.nodes[case_node].a, loads, st, next_label, out, imports)
+        if ast.nodes[case_node].b >= 0:
+            self.lower_branch(ast, info, ast.nodes[case_node].b, next_label, False, out, imports)
+        self.lower_body(ast, info, case_node, out, imports)
+        out.append("jump " + end_label)
+        out.append("label " + next_label)
+        c += 1
+    out.append("label " + end_label)
+
+def mir_stmt_lower_pattern[L](self: L, ast: Ast, info: TypeInfo, p: int, loads: list[str], st: int, fail: str, out: list[str], imports: list[str]) -> None:
+    """Code that falls through when the value pushed by `loads` (of type `st`)
+    matches pattern `p`, binding its names, and jumps to `fail` otherwise."""
+    k: int = ast.nodes[p].kind
+    i: int = 0
+    if k == N_NAME:
+        if ast.nodes[p].text != "_":
+            while i < len(loads):
+                out.append(loads[i])
+                i += 1
+            out.append("store " + ast.nodes[p].text)
+    elif k == N_PAT_OR:
+        ok_label: str = self.fresh_label("patok")
+        last: int = ast.nodes[p].n1 - 1
+        j: int = 0
+        while j < last:
+            alt_fail: str = self.fresh_label("patalt")
+            self.lower_pattern(ast, info, ast.kid1(p, j), loads, st, alt_fail, out, imports)
+            out.append("jump " + ok_label)
+            out.append("label " + alt_fail)
+            j += 1
+        self.lower_pattern(ast, info, ast.kid1(p, last), loads, st, fail, out, imports)
+        out.append("label " + ok_label)
+    elif k == N_PAT_CLASS:
+        while i < len(loads):
+            out.append(loads[i])
+            i += 1
+        out.append("none")
+        out.append("cmp_ne")
+        out.append("branch_false " + fail)
+        ci: int = info.find_class(ast.nodes[p].text)
+        # ONO-0427: a pattern of a subclass of the subject's class (ONO-0420).
+        if st >= T_FIRST_COMPOUND and info.kind(st) == TK_CLASS and not info.is_subclass(info.elem(st), ci):
+            i = 0
+            while i < len(loads):
+                out.append(loads[i])
+                i += 1
+            out.append("instance_of " + info.classes.cls_name[ci])
+            out.append("branch_false " + fail)
+        s: int = 0
+        while s < ast.nodes[p].n1:
+            sub: int = ast.kid1(p, s)
+            fx: int = info.find_field(ci, ast.nodes[sub].text)
+            sub_loads: list[str] = []
+            i = 0
+            while i < len(loads):
+                sub_loads.append(loads[i])
+                i += 1
+            sub_loads.append("get_attr " + info.classes.cls_name[info.classes.fld_class[fx]] + "." + ast.nodes[sub].text)
+            self.lower_pattern(ast, info, ast.nodes[sub].a, sub_loads, info.classes.fld_type[fx], fail, out, imports)
+            s += 1
+    elif k == N_PAT_SEQ:
+        self.seqpat_lower(ast, info, p, loads, st, fail, out, imports)  # ONO-0484
+    else:
+        # A literal (int, -int, str, bool, None).
+        while i < len(loads):
+            out.append(loads[i])
+            i += 1
+        self.lower_expr(ast, info, p, out, imports)
+        if st == T_STR:
+            out.append("str_eq")
+        else:
+            out.append("cmp_eq")
+        out.append("branch_false " + fail)
+
+def mir_stmt_seqpat_lower[L](self: L, ast: Ast, info: TypeInfo, p: int, loads: list[str], st: int, fail: str, out: list[str], imports: list[str]) -> None:
+    """A list subject: its length is compared first (`== n`, or `>= n - 1` with a star),
+    then element k (or -(n - k) after the star) is matched against sub-pattern k; the
+    star name takes a slice. A tuple subject: the length is known, so a pattern of
+    another length jumps to `fail` and the elements are read with `tuple_get`. A str
+    or bytes subject never matches a sequence pattern."""
+    n: int = ast.nodes[p].n1
+    star: int = seqpat_star(ast, p)
+    if st >= T_FIRST_COMPOUND and info.kind(st) == TK_TUPLE:
+        self.seqpat_lower_tuple(ast, info, p, loads, st, fail, out, imports)
+        return
+    if st < T_FIRST_COMPOUND or info.kind(st) != TK_LIST:
+        self.seqpat_never(ast, p, fail, out)
+        return
+    et: int = info.elem(st)
+    mir_stmt_emit_all(loads, out)
+    out.append("list_len")
+    if star < 0:
+        out.append("iconst " + int_to_str(n))
+        out.append("cmp_eq")
+    else:
+        out.append("iconst " + int_to_str(n - 1))
+        out.append("cmp_ge")
+    out.append("branch_false " + fail)
+    j: int = 0
+    while j < n:
+        sub: int = ast.kid1(p, j)
+        if j == star:
+            if ast.nodes[sub].text != "_":
+                after: int = n - 1 - star
+                mir_stmt_emit_all(loads, out)
+                out.append("iconst " + int_to_str(star))
+                if after == 0:
+                    out.append("list_slice_from")
+                else:
+                    mir_stmt_emit_all(loads, out)
+                    out.append("list_len")
+                    out.append("iconst " + int_to_str(after))
+                    out.append("isub")
+                    out.append("list_slice")
+                self.m8_transfer_star_capture(ast, info, sub, out)
+                out.append("store " + ast.nodes[sub].text)
+        else:
+            idx: int = j
+            if star >= 0 and j > star:
+                idx = j - n
+            sub_loads: list[str] = mir_stmt_seqpat_with(loads, "iconst " + int_to_str(idx))
+            sub_loads.append("list_index")
+            self.lower_pattern(ast, info, sub, sub_loads, et, fail, out, imports)
+        j += 1
+
+def mir_stmt_seqpat_lower_tuple[L](self: L, ast: Ast, info: TypeInfo, p: int, loads: list[str], st: int, fail: str, out: list[str], imports: list[str]) -> None:
+    """Test a tuple pattern and bind its fixed and starred elements."""
+    n: int = ast.nodes[p].n1
+    star: int = seqpat_star(ast, p)
+    tl: int = info.tuple_len(st)
+    fixed: int = n
+    if star >= 0:
+        fixed = n - 1
+    if (star < 0 and tl != n) or tl < fixed:
+        self.seqpat_never(ast, p, fail, out)
+        return
+    j: int = 0
+    while j < n:
+        sub: int = ast.kid1(p, j)
+        if j == star:
+            if ast.nodes[sub].text != "_":
+                e: int = star
+                while e < star + tl - fixed:
+                    mir_stmt_emit_all(loads, out)
+                    out.append("tuple_get " + int_to_str(e))
+                    e += 1
+                out.append("list_new " + int_to_str(tl - fixed))
+                self.m8_transfer_star_capture(ast, info, sub, out)
+                out.append("store " + ast.nodes[sub].text)
+        else:
+            idx: int = j
+            if star >= 0 and j > star:
+                idx = tl - (n - j)
+            sub_loads: list[str] = mir_stmt_seqpat_with(loads, "tuple_get " + int_to_str(idx))
+            self.lower_pattern(ast, info, sub, sub_loads, info.tuple_elem(st, idx), fail, out, imports)
+        j += 1
+
+def mir_stmt_m8_transfer_star_capture[L](self: L, ast: Ast, info: TypeInfo, capture: int, out: list[str]) -> None:
+    """Transfer a fresh rest list to its existing counted local binding."""
+    name: str = ast.nodes[capture].text
+    fi: int = self.cur_fi
+    if self.interpreter and not self.drops.m8_on:
+        if fi <= 0 or info.is_global_in(fi, name):
+            return
+        binding0: int = info.find_var(fi, name)
+        if binding0 < info.functions.fn_var_start[fi] + info.functions.fn_param_count[fi]:
+            return
+        t0: int = info.bindings.var_type[binding0]
+        if info.kind(t0) == TK_LIST and not info.is_array(t0) and self.scalar_type(info, info.elem(t0)):
+            self.interp_star_capture = True
+            out.append("@scalar_star_capture")
+        return
+    if not self.drops.m8_on or fi <= 0 or not self.drops.is_counted(fi, name):
+        return
+    binding: int = info.find_var(fi, name)
+    if binding < info.functions.fn_var_start[fi] + info.functions.fn_param_count[fi] or info.is_global_in(fi, name):
+        return
+    t: int = info.bindings.var_type[binding]
+    if info.kind(t) != TK_LIST or info.is_array(t):
+        return
+    element: int = info.elem(t)
+    if element == T_STR or element == T_BYTES:
+        # Slicing a list or collecting tuple slots copies borrowed text words.
+        self.m8_fixup(ast, info, capture, out)
+    elif element != T_INT and element != T_BOOL and element != info.t_float and not is_fixed_width(element):
+        return
+    out.append("m8_owned")
+
+def mir_stmt_seqpat_never[L](self: L, ast: Ast, p: int, fail: str, out: list[str]) -> None:
+    """A sequence pattern that cannot match its subject (a str, bytes, a tuple of
+    another length): a jump to `fail`. The names it would bind are stored once in the
+    unreachable code after the jump, so that the back ends know them as variables of
+    the function (the case body may read them)."""
+    out.append("jump " + fail)
+    found: list[str] = []
+    pattern_capture_names(ast, p, found)
+    for name in found:
+        out.append("none")
+        out.append("store " + name)
+
+
+# Exception statements and handler regions
+
+def mir_stmt_exc_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, kind: int, out: list[str], imports: list[str]) -> bool:
+    """Lowers `stmt` when it is a statement of this block, or a return / break /
+    continue that leaves a `try` with a `finally`. False when the ordinary lowering
+    applies (nothing was emitted)."""
+    if kind == N_TRY:
+        self.exc_lower_try(ast, info, stmt, out, imports)
+        return True
+    if kind == N_RAISE:
+        value: int = ast.nodes[stmt].a
+        if value < 0:
+            depth: int = len(self.regions.current)
+            if depth <= self.exc_cur_base:
+                self.fail(ast, stmt, "a bare `raise` outside an `except` clause")
+                return True
+            current: str = self.regions.current[depth - 1]
+            out.append("load " + current)
+            out.append("@reraise " + current)
+            return True
+        elif info.syntax.node_type[stmt] != T_UNKNOWN:
+            # `raise C` is `raise C()`: the default values of its __init__.
+            cname: str = ast.nodes[value].text
+            init: int = info.find_method(info.find_class(cname), "__init__")
+            extra: int = 0
+            if init >= 0:
+                extra = self.lower_defaults(ast, info, init, 1, out, imports)
+            self.note_import(imports, cname)
+            out.append("call " + cname + " " + int_to_str(extra))
+        else:
+            self.lower_expr(ast, info, value, out, imports)
+        unwind_names: list[str] = []
+        if self.drops.m8_on and self.exc_open == 0 and ast.nodes[value].kind == N_NAME:
+            unwind_names = self.drops.unwind_at(stmt)
+        if (self.drops.m8_on or self.interpreter) and self.exc_fresh_raise(ast, info, stmt, value):
+            self.exc_discards = True
+            out.append("@raise fresh")
+        elif self.drops.m8_on and self.exc_open == 0 and ast.nodes[value].kind == N_NAME and ast.nodes[value].text in unwind_names:
+            # Transfer the unique local to the exception edge leaving this function.
+            self.exc_discards = True
+            out.append("@raise move:" + ast.nodes[value].text)
+        else:
+            out.append("@raise")
+        self.exc_used = True
+        return True
+    if kind == N_ASSERT:
+        passed: str = self.fresh_label("assert")
+        self.lower_branch(ast, info, ast.nodes[stmt].a, passed, True, out, imports)
+        if ast.nodes[stmt].b >= 0:
+            out.append("sconst trap: assertion failed: ")
+            self.lower_expr(ast, info, ast.nodes[stmt].b, out, imports)
+            out.append("str_concat")
+        else:
+            out.append("sconst trap: assertion failed")
+        self.exc_die(70, out)
+        out.append("label " + passed)
+        return True
+    if kind == N_WITH:
+        self.fail(ast, stmt, "`with` is not supported")
+        return True
+    if kind == N_RETURN:
+        # (Only reached inside a `try` that has a `finally`.) The value is computed
+        # first, then the `finally` bodies run, innermost first.
+        saved: str = "__exc_ret_" + int_to_str(self.label_counter)
+        self.label_counter += 1
+        if ast.nodes[stmt].a >= 0:
+            self.lower_array_value(ast, info, ast.nodes[stmt].a, True, out, imports)  # ONO-0472
+            self.m8_ret_value(ast, info, ast.nodes[stmt].a, out)  # MEM-M8: the caller owns it
+        else:
+            out.append("none")
+        out.append("store " + saved)
+        self.exc_run_finally(ast, info, self.exc_fin_base, out, imports)
+        out.append("load " + saved)
+        self.m8_release_loop_iterators(out)
+        out.append("return")
+        return True
+    if kind == N_BREAK or kind == N_CONTINUE:
+        loops: int = len(self.loops.break_labels)
+        if loops == 0 or self.loops.break_labels[loops - 1] == "":
+            return False
+        # The `try` statements entered inside the innermost loop are left.
+        keep: int = len(self.regions.finally_node)
+        while keep > self.exc_fin_base and self.regions.finally_loops[keep - 1] >= loops:
+            keep -= 1
+        if keep == len(self.regions.finally_node):
+            return False
+        self.exc_run_finally(ast, info, keep, out, imports)
+        if kind == N_BREAK:
+            out.append("jump " + self.loops.break_labels[loops - 1])
+        else:
+            out.append("jump " + self.loops.continue_labels[loops - 1])
+        return True
+    return False
+
+def mir_stmt_exc_fresh_raise[L](self: L, ast: Ast, info: TypeInfo, stmt: int, value: int) -> bool:
+    """Recognize a fresh built-in exception from its constructor or a runtime factory."""
+    name: str = ast.nodes[value].text
+    if info.syntax.node_type[stmt] == T_UNKNOWN:
+        if ast.nodes[value].kind != N_CALL:
+            return False
+        callee: int = ast.nodes[value].a
+        if ast.nodes[callee].kind != N_NAME:
+            return False
+        name = ast.nodes[callee].text
+        if info.resolve_name(self.cur_fi, name) != -1:
+            return False
+        fi: int = info.find_fn(name)
+        if fi >= 0:
+            return name == "rt_float_parse_error" and self.drops.rt_fn(fi)
+    ci: int = info.find_class(name)
+    return info.exc_is_class(ci) and exc_builtin_index(name) >= 0
+
+def mir_stmt_exc_run_finally[L](self: L, ast: Ast, info: TypeInfo, keep: int, out: list[str], imports: list[str]) -> None:
+    """Code for the `finally` bodies of the enclosing `try` statements from the
+    innermost one down to entry `keep` of the list, as they run when control leaves
+    those statements. Each body is lowered as the code after its `try` would be: the
+    regions and `except` bodies entered since that `try` do not apply to it."""
+    nodes: list[int] = []
+    loops: list[int] = []
+    opens: list[int] = []
+    curs: list[int] = []
+    held: list[str] = []
+    open_now: int = self.exc_open
+    while len(self.regions.finally_node) > keep:
+        fnode: int = self.regions.finally_node.pop()
+        floops: int = self.regions.finally_loops.pop()
+        fopen: int = self.regions.finally_open.pop()
+        fcur: int = self.regions.finally_current.pop()
+        nodes.append(fnode)
+        loops.append(floops)
+        opens.append(fopen)
+        curs.append(fcur)
+        while len(self.regions.current) > fcur:
+            held.append(self.regions.current.pop())
+        mir_release_cut_iterators(self.loops.iterators, self.loops.unwind_depth, self.m8_iter_base, fopen, out)
+        out.append("@cut " + int_to_str(fopen))
+        self.exc_open = fopen
+        if fnode < 0:
+            out.append("@exc_drop " + self.regions.current[fcur - 1])
+        else:
+            self.lower_body(ast, info, fnode, out, imports)
+        out.append("@uncut")
+    self.exc_open = open_now
+    while len(held) > 0:
+        self.regions.current.append(held.pop())
+    k: int = len(nodes) - 1
+    while k >= 0:
+        self.regions.finally_node.append(nodes[k])
+        self.regions.finally_loops.append(loops[k])
+        self.regions.finally_open.append(opens[k])
+        self.regions.finally_current.append(curs[k])
+        k -= 1
+
+def mir_stmt_exc_family[L](self: L, ast: Ast, info: TypeInfo, handler: int) -> str:
+    """The classes an `except` clause catches: every class of the program that is
+    one of the listed classes or derives from one, separated by commas. "" when the
+    clause catches everything (bare, or it lists BaseException)."""
+    listed: int = ast.nodes[handler].n1
+    if listed == 0:
+        return ""
+    wanted: list[int] = []
+    j: int = 0
+    while j < listed:
+        lnode: int = ast.kid1(handler, j)
+        li: int = info.find_class(ast.nodes[lnode].text)
+        if li == info.exc_root:
+            return ""
+        wanted.append(li)
+        j += 1
+    family: str = ""
+    c: int = 0
+    while c < len(info.classes.cls_name):
+        inside: bool = False
+        j = 0
+        while j < listed:
+            if wanted[j] >= 0 and info.is_subclass(c, wanted[j]):
+                inside = True
+            j += 1
+        if inside:
+            if family != "":
+                family = family + ","
+            family = family + info.classes.cls_name[c]
+        c += 1
+    return family
+
+def mir_stmt_exc_uses_as_borrow[L](self: L, ast: Ast, info: TypeInfo, node: int, name: str, immediate: bool) -> bool:
+    """Accept unused names and direct built-in string conversion or printing."""
+    if node < 0:
+        return True
+    kind: int = ast.nodes[node].kind
+    if kind == N_NAME and ast.nodes[node].text == name:
+        return False
+    if kind == N_RAISE and ast.nodes[node].a < 0:
+        return False
+    if kind == N_FUNCDEF or kind == N_LAMBDA or kind == N_CLASSDEF:
+        immediate = False
+    if immediate and kind == N_CALL and ast.nodes[node].n1 == 1:
+        arg: int = ast.kid1(node, 0)
+        callee: int = ast.nodes[node].a
+        if ast.nodes[arg].kind == N_NAME and ast.nodes[arg].text == name and ast.nodes[callee].kind == N_NAME:
+            function: str = ast.nodes[callee].text
+            # Without the counted text plan, str(e) can return the borrowed message.
+            reads_exception: bool = function == "print" or (function == "str" and self.drops.m8_on)
+            if reads_exception and info.resolve_name(self.cur_fi, function) == -1 and info.find_fn(function) < 0 and info.find_class(function) < 0:
+                return True
+    if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].a, name, immediate):
+        return False
+    if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].b, name, immediate):
+        return False
+    if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].c, name, immediate):
+        return False
+    for i in range(ast.nodes[node].n1):
+        if not self.exc_uses_as_borrow(ast, info, ast.kid1(node, i), name, immediate):
+            return False
+    for i in range(ast.nodes[node].n2):
+        if not self.exc_uses_as_borrow(ast, info, ast.kid2(node, i), name, immediate):
+            return False
+    return True
+
+def mir_stmt_exc_lower_borrowing_handler[L](self: L, ast: Ast, info: TypeInfo, handler: int, current: str, done: str,
+                                            out: list[str], imports: list[str]) -> None:
+    """Release an unescaped fresh exception on every exit from the handler."""
+    cleanup: str = self.fresh_label("exc_release")
+    self.exc_discards = True
+    self.regions.finally_node.append(-1)
+    self.regions.finally_loops.append(len(self.loops.break_labels))
+    self.regions.finally_open.append(self.exc_open)
+    self.regions.finally_current.append(len(self.regions.current))
+    out.append("@try " + cleanup)
+    self.exc_open += 1
+    self.lower_body(ast, info, handler, out, imports)
+    self.exc_open -= 1
+    out.append("@endtry")
+    self.regions.finally_node.pop()
+    self.regions.finally_loops.pop()
+    self.regions.finally_open.pop()
+    self.regions.finally_current.pop()
+    out.append("@exc_drop " + current)
+    out.append("jump " + done)
+    out.append("exc_label " + cleanup)
+    pending: str = "__" + cleanup
+    out.append("@exc_take " + pending)
+    out.append("@exc_drop " + current)
+    out.append("load " + pending)
+    out.append("@raise " + pending)
+
+def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """
+        @try H                      (F when there is no `except`)
+          body
+        @endtry
+        @try F                      (only with both `except` and `finally`)
+          else-body
+          jump done
+          exc_label H ; exc_take ; store cur
+          per clause:  load cur ; exc_match <classes> ; branch_false next
+                       [load cur ; store <name>]  clause body  jump done
+                       label next
+          load cur ; @raise         (no clause matched; left out after a catch-all)
+        @endtry
+        label done
+        finally-body ; jump end                               (only with `finally`)
+        exc_label F ; exc_take ; store sv ; finally-body ; load sv ; @raise
+        label end
+    """
+    handlers: int = ast.nodes[stmt].n1
+    else_node: int = ast.nodes[stmt].b
+    fin: int = ast.nodes[stmt].c
+    self.exc_used = True
+    pad: str = self.fresh_label("exc_pad")
+    fin_pad: str = self.fresh_label("exc_fin")
+    done: str = self.fresh_label("exc_done")
+    tail: str = self.fresh_label("exc_end")
+    number: str = int_to_str(self.label_counter)
+    self.label_counter += 1
+    if fin >= 0:
+        self.regions.finally_node.append(fin)
+        self.regions.finally_loops.append(len(self.loops.break_labels))
+        self.regions.finally_open.append(self.exc_open)
+        self.regions.finally_current.append(len(self.regions.current))
+    if handlers > 0:
+        out.append("@try " + pad)
+    else:
+        out.append("@try " + fin_pad)
+    self.exc_open += 1
+    self.lower_body(ast, info, stmt, out, imports)
+    out.append("@endtry")
+    self.exc_open -= 1
+    if handlers > 0:
+        if fin >= 0:
+            out.append("@try " + fin_pad)
+            self.exc_open += 1
+        if else_node >= 0:
+            self.lower_body(ast, info, else_node, out, imports)
+        out.append("jump " + done)
+        out.append("exc_label " + pad)
+        cur: str = "__exc_cur_" + number
+        out.append("@exc_take " + cur)
+        self.regions.current.append(cur)
+        catch_all: bool = False
+        h: int = 0
+        while h < handlers:
+            handler: int = ast.kid1(stmt, h)
+            family: str = self.exc_family(ast, info, handler)
+            skip: str = self.fresh_label("exc_next")
+            if family == "":
+                catch_all = True
+            else:
+                out.append("load " + cur)
+                out.append("exc_match " + family)
+                out.append("branch_false " + skip)
+            entry: int = -1
+            bound: str = ast.nodes[handler].text
+            borrowing: bool = False
+            if bound != "":
+                store: str = self.store_instr(info, bound)
+                borrowing = (self.drops.m8_on or self.interpreter) and store.startswith("store ") and self.exc_uses_as_borrow(ast, info, handler, bound, True)
+                if not borrowing:
+                    out.append("@exc_escape " + cur)
+                out.append("load " + cur)
+                out.append(store)
+            elif self.drops.m8_on or self.interpreter:
+                entry = len(out)
+                out.append("@exc_drop " + cur)
+            if borrowing:
+                self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
+            else:
+                self.lower_body(ast, info, handler, out, imports)
+            if entry >= 0:
+                # The unnamed handler can observe its current exception only through a bare raise.
+                # Its body (including return, break and continue) can run after an early drop.
+                bare: str = "@reraise " + cur
+                i: int = entry + 1
+                while i < len(out) and out[i] != bare:
+                    i += 1
+                if i == len(out):
+                    self.exc_discards = True
+                else:
+                    out[entry] = "@exc_keep"
+            if not borrowing:
+                out.append("jump " + done)
+            if family != "":
+                out.append("label " + skip)
+            h += 1
+        self.regions.current.pop()
+        if not catch_all:
+            out.append("load " + cur)
+            out.append("@raise " + cur)
+        if fin >= 0:
+            out.append("@endtry")
+            self.exc_open -= 1
+    out.append("label " + done)
+    if fin >= 0:
+        self.regions.finally_node.pop()
+        self.regions.finally_loops.pop()
+        self.regions.finally_open.pop()
+        self.regions.finally_current.pop()
+        self.lower_body(ast, info, fin, out, imports)
+        out.append("jump " + tail)
+        out.append("exc_label " + fin_pad)
+        pending: str = "__exc_sv_" + number
+        out.append("@exc_take " + pending)
+        self.lower_body(ast, info, fin, out, imports)
+        out.append("load " + pending)
+        out.append("@raise " + pending)
+        out.append("label " + tail)

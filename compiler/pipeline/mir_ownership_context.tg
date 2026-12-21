@@ -1,0 +1,1408 @@
+"""Ownership and tracked-binding operations on an existing borrowed context.
+
+Every mir_context_* function borrows L, AST/type metadata and caller buffers.
+No state record, callback, receiver copy or additional snapshot is introduced.
+Predicates preserve the existing decisions; emitters mutate caller-owned MIR
+buffers and the same lowerer counters/live set. The per-query seen list remains
+borrowed and mutable. The existing temp-name return may be owned text or the
+static empty string; trk_snapshot returns the original fresh owned list copy.
+Bool/int results are scalar. Emitted runtime drops do not consume compiler-side
+buffer owners. Countedness, binding rewrite and drop instructions stay delegated
+to mir_drop; class layout and call/argument lowering retain their existing owners.
+"""
+
+from ast_kind import *
+from ast_model import Ast, pattern_capture_names, star_count
+from ffi_abi import ffi_is_extern
+from mir_drop import mir_emit_tracked_drop, mir_m8_callable, mir_m8_counted, mir_m8_pointer, trk_is
+from mir_lower_calls import mir_call_fresh_string, mir_is_bound_method, mir_is_closure_node, mir_is_field_call
+from mir_lower_expr import mir_dict_projection, mir_list_dict_projection, mir_scalar_print_slice, str_method_copies
+from mir_lower_stmt import mir_pattern_borrows_sequence
+from ownership_drops import own_counted_list_dict, own_managed_dict, own_ref_value_dict
+from parser_core import str_list_contains
+from text_utils import int_to_str
+from type_model import *
+
+def mir_context_m8_refs_list[L](self: L, info: TypeInfo, t: int) -> bool:
+    """A list whose elements are counted: it is marked REFS where it is made."""
+    if not self.drops.m8_on or t < T_FIRST_COMPOUND or info.kind(t) != TK_LIST or info.is_array(t):
+        return False
+    return mir_m8_counted(info, self.drops, self.cur_fi, info.elem(t))
+
+
+def mir_context_m8_user_fn[L](self: L, info: TypeInfo, fi: int) -> bool:
+    """A function this lowerer lowers with the counts on (not an rt routine)."""
+    if fi < 0:
+        return False
+    name: str = info.functions.fn_name[fi]
+    return not (len(name) > 3 and name[0:3] == "rt_")
+
+
+def mir_context_m8_user_call[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """`e` is a call of user code: a function, a constructor, a method of a class, a
+    function value. Its result is owned (a user function makes every returned value
+    owned: m8_keep at `return`)."""
+    if ast.nodes[e].kind != N_CALL:
+        return False
+    func: int = ast.nodes[e].a
+    fk: int = ast.nodes[func].kind
+    if fk == N_NAME:
+        name: str = ast.nodes[func].text
+        r: int = info.resolve_name(self.cur_fi, name)
+        if r <= -2:
+            return True  # a nested def
+        if r >= 0:
+            return info.is_func(info.bindings.var_type[r])
+        if info.find_class(name) >= 0:
+            return info.find_class(name) != info.find_class("RtCollDict")
+        return self.m8_user_fn(info, info.find_fn(name))
+    if fk == N_ATTR:
+        ot: int = info.syntax.node_type[ast.nodes[func].a]
+        if ot >= T_FIRST_COMPOUND and info.kind(ot) == TK_CLASS:
+            ci: int = info.elem(ot)
+            return info.find_method(ci, ast.nodes[func].text) >= 0 or info.find_field(ci, ast.nodes[func].text) >= 0
+    return info.is_func(info.syntax.node_type[func])
+
+
+def mir_context_m8_indirect_call[L](self: L, ast: Ast, info: TypeInfo, func: int) -> bool:
+    """Identify function-value calls even when the binder elides the callee's type."""
+    k: int = ast.nodes[func].kind
+    if k == N_NAME:
+        r: int = info.resolve_name(self.cur_fi, ast.nodes[func].text)
+        return r <= -2 or (r >= 0 and info.is_func(info.bindings.var_type[r]))
+    if k == N_ATTR:
+        ot: int = info.syntax.node_type[ast.nodes[func].a]
+        return info.kind(ot) == TK_CLASS and mir_is_field_call(info, ot, ast.nodes[func].text)
+    return info.is_func(info.syntax.node_type[func])
+
+
+def mir_context_m8_copy_expr[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """`e` makes a new list out of the elements of others without counting them (a
+    slice, `+` / `*` of lists, a list display with `*`, a call of a built-in): such a
+    list gets m8_fixup. A built-in that gives back a list that already exists (d.get)
+    is fixed up too: m8_fixup only adds counts, which leaks at worst."""
+    k: int = ast.nodes[e].kind
+    if k == N_SLICE or k == N_BINOP:
+        return True
+    if k == N_LIST:
+        return star_count(ast, e) > 0
+    if k == N_CALL:
+        if mir_list_dict_projection(ast, info, e, self.cur_fi) >= 0:
+            return False
+        return not self.m8_user_call(ast, info, e)
+    return False
+
+
+def mir_context_m8_split_owns_elements[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """A successful str.split returns a new list of fresh slices.
+
+    The public lowering raises for an empty separator. A direct call
+    to the runtime helper keeps its separate, conservative contract.
+    """
+    if ast.nodes[e].kind != N_CALL:
+        return False
+    func: int = ast.nodes[e].a
+    return ast.nodes[func].kind == N_ATTR and ast.nodes[func].text == "split" and info.syntax.node_type[ast.nodes[func].a] == T_STR
+
+
+def mir_context_m8_fresh_builtin[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """A copying expression whose list is certainly new: a slice, `+`, `*`, a starred
+    display, `sorted(..)`, `list(..)`, `xs.copy()`."""
+    k: int = ast.nodes[e].kind
+    if k == N_SLICE or k == N_BINOP:
+        return True
+    if k == N_LIST:
+        return star_count(ast, e) > 0
+    if k != N_CALL:
+        return False
+    func: int = ast.nodes[e].a
+    if ast.nodes[func].kind == N_NAME:
+        name: str = ast.nodes[func].text
+        if info.find_fn(name) >= 0 or info.find_class(name) >= 0 or info.resolve_name(self.cur_fi, name) != -1:
+            return False
+        return name == "sorted" or name == "list"
+    if self.m8_split_owns_elements(ast, info, e):
+        return True
+    if mir_dict_projection(ast, info, e):
+        return True
+    if ast.nodes[func].kind == N_ATTR and ast.nodes[func].text == "copy":
+        return info.kind(info.syntax.node_type[ast.nodes[func].a]) == TK_LIST
+    return False
+
+
+def mir_context_m8_sorted_scalar_list[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """Recognize the fresh result of a one-argument builtin sort of scalar list elements."""
+    if not self.drops.m8_on or self.drops.rt_fn(self.cur_fi):
+        return False
+    if ast.nodes[e].kind != N_CALL or ast.nodes[e].n1 != 1:
+        return False
+    func: int = ast.nodes[e].a
+    if ast.nodes[func].kind != N_NAME or ast.nodes[func].text != "sorted" or not self.m8_fresh_builtin(ast, info, e):
+        return False
+    arg: int = ast.kid1(e, 0)
+    if ast.nodes[arg].kind == N_KWARG or ast.nodes[arg].kind == N_STARRED:
+        return False
+    source_type: int = info.syntax.node_type[arg]
+    if info.kind(source_type) != TK_LIST or info.is_array(source_type):
+        return False
+    element: int = info.elem(source_type)
+    return element == T_INT or element == T_BOOL or element == info.t_float or is_fixed_width(element)
+
+
+def mir_context_m8_argv_expr[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """Recognize the module attribute that creates a fresh argument list."""
+    if ast.nodes[e].kind != N_ATTR or ast.nodes[e].text != "argv":
+        return False
+    module_type: int = info.syntax.node_type[ast.nodes[e].a]
+    if info.kind(module_type) != TK_MODULE:
+        return False
+    module_id: int = info.elem(module_type)
+    module_name: str = info.types.mod_name[module_id]
+    return module_name == "sys"
+
+
+def mir_context_m8_owned_pop[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """Apply m8_owned_pop on borrowed context; preserve existing argument/result ownership."""
+    if ast.nodes[e].kind != N_CALL or ast.nodes[e].n1 != 0:
+        return False
+    func: int = ast.nodes[e].a
+    return ast.nodes[func].kind == N_ATTR and ast.nodes[func].text == "pop" and self.m8_refs_list(info, info.syntax.node_type[ast.nodes[func].a])
+
+
+def mir_context_m8_owned_dict_lookup[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """Apply m8_owned_dict_lookup on borrowed context; preserve existing argument/result ownership."""
+    if ast.nodes[e].kind != N_CALL or not mir_m8_counted(info, self.drops, self.cur_fi, T_STR):
+        return False
+    fn: int = ast.nodes[e].a
+    if ast.nodes[fn].kind != N_ATTR:
+        return False
+    name: str = ast.nodes[fn].text
+    return (name == "get" or name == "pop" or name == "setdefault") and own_ref_value_dict(info, self.drops, info.syntax.node_type[ast.nodes[fn].a])
+
+
+def mir_context_m8_fs_read[L](self: L, ast: Ast, info: TypeInfo, e: int, method: str) -> bool:
+    """Recognize a fresh file read through the resolved standard fs module."""
+    if ast.nodes[e].kind != N_CALL or ast.nodes[e].n1 != 1:
+        return False
+    fn: int = ast.nodes[e].a
+    if ast.nodes[fn].kind != N_ATTR or ast.nodes[fn].text != method:
+        return False
+    module_type: int = info.syntax.node_type[ast.nodes[fn].a]
+    if info.kind(module_type) != TK_MODULE:
+        return False
+    module_id: int = info.elem(module_type)
+    return info.types.mod_name[module_id] == "fs"
+
+
+def mir_context_m8_owned_expr[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """The value of `e` is owned (fresh, nobody else holds it): a call of user code, a
+    list display or comprehension, a copy m8_fixup has counted. Anything else - a
+    variable, a field, an element, a built-in that may give back an existing value
+    (`xs.pop()` of a list without REFS, `d.get(k)`, `max(xs)`) - is borrowed, and a
+    keeping consumer retains it: an unprovable case leaks, it never frees early."""
+    if e < 0:
+        return False
+    if self.m8_argv_expr(ast, info, e):
+        return True
+    k: int = ast.nodes[e].kind
+    if k == N_LAMBDA:
+        return True
+    if k == N_NAME:
+        name: str = ast.nodes[e].text
+        return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) >= 0
+    if k == N_IFEXP:
+        return self.temp_str(ast, info, e) or self.temp_list(ast, info, e) or mir_m8_callable(info, self.drops, self.cur_fi, info.syntax.node_type[e])
+    if k == N_ATTR:
+        # A field read from a fresh temporary receiver is an ownership
+        # transfer for strings, lists, and class-valued fields alike.
+        if self.m8_temp_field(ast, info, e) >= 0:
+            return True
+        if info.is_func(info.syntax.node_type[e]) and mir_is_bound_method(ast, info, e, info.syntax.node_type[ast.nodes[e].a]):
+            return True
+        return False
+    if k == N_FORMAT:
+        return self.temp_str(ast, info, e)
+    if k == N_LIST or k == N_DICT or k == N_DICTCOMP or k == N_SET:
+        return True
+    if self.is_list_binop(ast, info, e):
+        return True
+    if k == N_CALL:
+        if self.m8_fs_read(ast, info, e, "read_bytes") or self.m8_fs_read(ast, info, e, "list_dir"):
+            return True
+        fn0: int = ast.nodes[e].a
+        if mir_dict_projection(ast, info, e) or mir_list_dict_projection(ast, info, e, self.cur_fi) >= 0:
+            return True
+        if self.ffi_fresh_buffer(ast, info, fn0):
+            return True
+        # ONO-0541 follow-up: `set()` (the zero-argument builtin constructor call,
+        # distinct from a `{...}` display - N_SET/N_DICT above only cover the display
+        # form) always lowers to a fresh `new_dict 0` (lower_set_builtin), just as owned
+        # as a display - but as an N_CALL it reached none of the branches above, so
+        # m8_rewrite inserted a spurious extra `retain` on it (treating it as borrowed),
+        # inflating every set's count by one forever: the single matching `release` at
+        # its next rebind or function exit never brought it back to zero, so the
+        # RtCollDict (and everything in it) never freed, regardless of its contents.
+        # Checked ahead of the `own_managed_dict` guard below (not inside it): the call
+        # expression's own inferred type is an unresolved `set[?]` placeholder before
+        # unification with the assignment target's annotation (elem() reads back 0, not
+        # the target's T_INT/T_STR), so `own_managed_dict(info, self.drops, info.syntax.node_type[e])` is
+        # false here even for a perfectly ordinary `s: set[int] = set()` - checking the
+        # call shape directly instead sidesteps that. Confirmed empirically: `s:
+        # set[int] = set()` in a loop leaked every allocation (live == alloc); the same
+        # loop with `s: set[int] = {i, i + 1}` (a display, already covered above) freed
+        # all of them. `dict()` has no such call form (`dict()` is a compile error; the
+        # empty-dict literal is always `{}`, already N_DICT), so only `set()` needs this.
+        if ast.nodes[fn0].kind == N_NAME and ast.nodes[fn0].text == "set" and ast.nodes[e].n1 == 0:
+            return True
+    if own_managed_dict(info, self.drops, info.syntax.node_type[e]):
+        if k == N_CALL:
+            fn: int = ast.nodes[e].a
+            if ast.nodes[fn].kind == N_ATTR and ast.nodes[fn].text == "copy" and own_managed_dict(info, self.drops, info.syntax.node_type[ast.nodes[fn].a]):
+                return True
+    if k == N_LISTCOMP:
+        # ONO-0531: a set comprehension (an N_LISTCOMP node marked text=="set") is
+        # just as fresh as a list or dict comprehension - it lowers to `new_dict 0`
+        # the same as N_DICTCOMP (see lower_comp). It used to be excluded here,
+        # which made every set-comprehension result look borrowed.
+        return True
+    if self.m8_user_call(ast, info, e):
+        return True
+    if self.m8_owned_pop(ast, info, e) or self.m8_owned_dict_lookup(ast, info, e):
+        return True
+    t: int = info.syntax.node_type[e]
+    if t == T_STR or t == T_BYTES:
+        if self.m9_str_fresh(ast, info, e):
+            return True
+    elif k == N_SUBSCRIPT:
+        # The index operation already retained this result for its consumer.
+        return self.temp_index_element(ast, info, e)
+    if mir_m8_counted(info, self.drops, self.cur_fi, t) and self.m8_copy_expr(ast, info, e):
+        return self.m8_fresh_builtin(ast, info, e)
+    return False
+
+
+def mir_context_ffi_fresh_buffer[L](self: L, ast: Ast, info: TypeInfo, func: int) -> bool:
+    """Apply ffi_fresh_buffer on borrowed context; preserve existing argument/result ownership."""
+    if ast.nodes[func].kind == N_ATTR and info.syntax.node_type[ast.nodes[func].a] == T_STR:
+        method: str = ast.nodes[func].text
+        return method == "encode_utf8z" or method == "encode_utf16z"
+    return ast.nodes[func].kind == N_NAME and ast.nodes[func].text == "bytearray" and info.resolve_name(self.cur_fi, "bytearray") == -1 and info.find_fn("bytearray") < 0 and info.find_class("bytearray") < 0
+
+
+def mir_context_m9_str_fresh[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """MEM-M9: `e`, already known to have type `str` / `bytes`, is certainly a fresh
+    allocation (count word 0, nobody else holds it yet) and needs no `retain` where
+    it is kept: a literal (static, immortal: harmless either way), or `+` / `*` / `%`
+    concatenation and repetition (`str_concat`, `str_repeat`, `rt_str_percent_*`: every
+    one of them calls `alloc_obj`, never returns an operand unchanged -
+    `native/win_runtime.tg:745-764`, `:918-934`), or a slice (`str_slice`: "-> new
+    str"), or indexing a string or calling built-in chr() (a fresh character or an
+    immortal cached character), or converting an integer or float with built-in str().
+    Conservatively NOT covered here (treated as borrowed: an extra `retain`
+    that only leaks, never corrupts, MEMORY.md section 4): a plain call to a string /
+    bytes built-in method (`.upper()`, `str(x)`, f-string pieces via `__rt_concat`,
+    ...) that this lowerer does not otherwise prove fresh - MEM-M8 left the same kind
+    of gap for `xs.pop()`."""
+    k: int = ast.nodes[e].kind
+    if k == N_SUBSCRIPT:
+        return info.syntax.node_type[ast.nodes[e].a] == T_STR or self.temp_index_element(ast, info, e)
+    if k == N_CALL:
+        func: int = ast.nodes[e].a
+        if ast.nodes[func].kind == N_ATTR:
+            obj: int = ast.nodes[func].a
+            object_type: int = info.syntax.node_type[obj]
+            if info.kind(object_type) == TK_MODULE:
+                object_id: int = info.elem(object_type)
+                object_module: str = info.types.mod_name[object_id]
+                if object_module == "crypto" and ast.nodes[func].text == "sha256":
+                    return True
+        if ast.nodes[func].kind == N_NAME:
+            name: str = ast.nodes[func].text
+            if name == "chr" or name == "str":
+                if name == "str" and ast.nodes[e].n1 == 1:
+                    argument_node: int = ast.kid1(e, 0)
+                    arg_type: int = info.syntax.node_type[argument_node]
+                    if (arg_type == T_STR and info.resolve_name(self.cur_fi, name) == -1
+                            and info.find_fn(name) < 0 and info.find_class(name) < 0):
+                        # Identity preserves ownership: a borrowed source stays
+                        # borrowed, while an existing temporary owner transfers.
+                        return self.m8_owned_expr(ast, info, argument_node)
+                    if arg_type == T_INT or arg_type == info.t_float or info.kind(arg_type) == TK_CLASS:
+                        return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
+                if name == "chr":
+                    return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
+                # `str(x)` of another type: temp_str's own chr/str branch would call
+                # back here and recurse forever - this name is fully handled
+                # above, so stop instead of falling through to the delegation.
+                return False
+            if name == "repr" and ast.nodes[e].n1 == 1:
+                repr_argument: int = ast.kid1(e, 0)
+                repr_type: int = info.syntax.node_type[repr_argument]
+                if info.kind(repr_type) == TK_CLASS:
+                    # A user __repr__, like __str__, returns an owned result.
+                    return info.resolve_name(self.cur_fi, name) == -1 and info.find_fn(name) < 0 and info.find_class(name) < 0
+        # ONO-0511 follow-up: temp_str already proves fresh for a user method/
+        # function call and for the str builtin methods that return a new string
+        # (`.upper()`, `.lower()`, `.replace()`, `.strip()`-family, `.join()`,
+        # `.format()`) or hand the receiver back unchanged (handled the same way
+        # there, via temp_str's own recursion) - m8_owned_expr must agree with it,
+        # or a `return`/binding keep of the same expression inserts an extra
+        # `retain` that is never matched by a `release` (the leak this fixes).
+        # (Any N_NAME callee reaches here only via a user function/class path,
+        # never "chr"/"str", so temp_str cannot loop back into this branch.)
+        return self.temp_str(ast, info, e)
+    return k == N_STR or k == N_BINOP or k == N_SLICE
+
+
+def mir_context_m8_keep[L](self: L, ast: Ast, info: TypeInfo, e: int, dest_t: int, out: list[str]) -> None:
+    """The value of `e` (on top of the stack) is about to be kept by a place of type
+    `dest_t` (-1: of the value's own type): `retain` a borrowed one when either type is
+    counted. `v -> v`."""
+    if not self.drops.m8_on or e < 0:
+        return
+    t: int = info.syntax.node_type[e]
+    if not mir_m8_pointer(info, self.drops, t):
+        return
+    if not (mir_m8_counted(info, self.drops, self.cur_fi, t) or (dest_t >= 0 and mir_m8_counted(info, self.drops, self.cur_fi, dest_t)) or self.m8_counted_name(ast, info, e)):
+        return
+    if self.m8_owned_expr(ast, info, e):
+        return
+    out.append("retain")
+
+
+def mir_context_m8_counted_name[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """`e` reads a counted binding (of the current function, or a module variable): its
+    value has a count to protect even when its type is not a counted one (a binding
+    is shared by its own finding, e.g. `right` of type list[Cell])."""
+    if ast.nodes[e].kind != N_NAME:
+        return False
+    name: str = ast.nodes[e].text
+    if self.cur_fi > 0:
+        if info.find_var(self.cur_fi, name) >= 0 and not info.is_global_in(self.cur_fi, name):
+            return self.drops.is_counted(self.cur_fi, name)
+    return self.drops.is_counted(0, name)
+
+
+def mir_context_owned_dict_key[L](self: L, ast: Ast, info: TypeInfo, expr: int) -> bool:
+    """Whether the key expression produced a counted temporary."""
+    return info.syntax.node_type[expr] == T_STR and mir_m8_counted(info, self.drops, self.cur_fi, T_STR) and self.m8_owned_expr(ast, info, expr)
+
+
+def mir_context_save_dict_key[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> str:
+    """Keep the temporary key accessible while a table operation borrows it."""
+    if not self.owned_dict_key(ast, info, expr):
+        return ""
+    key: str = self.coll_tmp("dict_key")
+    out.append("store " + key)
+    out.append("load " + key)
+    return key
+
+
+def mir_context_release_saved_dict_key[L](self: L, key: str, out: list[str]) -> None:
+    """Release a temporary string key after the table has finished borrowing it."""
+    if key != "":
+        out.append("load " + key)
+        out.append("release")
+
+
+def mir_context_release_dict_key[L](self: L, ast: Ast, info: TypeInfo, expr: int, key: str, out: list[str]) -> None:
+    """Release a saved expression when it was an owning string key."""
+    if self.owned_dict_key(ast, info, expr):
+        self.release_saved_dict_key(key, out)
+
+
+def mir_context_temp_str[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """`e` gives a counted str / bytes that nothing else holds."""
+    if e < 0 or info.syntax.node_cast[e] == 1:
+        return False
+    t: int = info.syntax.node_type[e]
+    base: int = info.nonnull(t)
+    if (base != T_STR and base != T_BYTES) or not mir_m8_counted(info, self.drops, self.cur_fi, t):
+        return False
+    k: int = ast.nodes[e].kind
+    if k == N_STR:
+        return False  # a literal is immortal
+    if k == N_ATTR:
+        return self.m8_temp_field(ast, info, e) >= 0
+    if k == N_IFEXP:
+        # The merge transfers one owner if either arm produces one.
+        # Literals never need a release for themselves.
+        yes: int = ast.nodes[e].a
+        no: int = ast.nodes[e].c
+        return (ast.nodes[yes].kind != N_STR and self.m8_owned_expr(ast, info, yes)) or (ast.nodes[no].kind != N_STR and self.m8_owned_expr(ast, info, no))
+    if k == N_FORMAT:
+        text: str = ast.nodes[e].text
+        value: int = ast.nodes[e].a
+        conv: str = text[0:1]
+        vt: int = info.syntax.node_type[value]
+        if len(text) == 1:
+            # Without a spec, numeric conversions produce their own text.
+            if vt == T_INT or vt == info.t_float or (conv == "r" and vt == T_STR):
+                return True
+            return conv != "r" and self.temp_str(ast, info, value)
+        # With a spec: rt_str_fmt_int makes a new str; rt_str_fmt_str gives a new
+        # one or its input, so the input has to be a temporary itself.
+        if (vt == T_INT or vt == T_BOOL) and conv == "-":
+            return True
+        return self.format_text_temp(ast, info, value, conv)
+    if k == N_CALL:
+        func: int = ast.nodes[e].a
+        if self.m8_indirect_call(ast, info, func):
+            return True
+        if self.m8_fs_read(ast, info, e, "read_text"):
+            return True
+        if ast.nodes[func].kind == N_ATTR:
+            obj: int = ast.nodes[func].a
+            mname: str = ast.nodes[func].text
+            object_type: int = info.syntax.node_type[obj]
+            if info.kind(object_type) == TK_MODULE:
+                object_id: int = info.elem(object_type)
+                object_module: str = info.types.mod_name[object_id]
+                if object_module == "crypto" and mname == "sha256":
+                    return True
+            if self.m8_owned_pop(ast, info, e):
+                return True
+            if self.m8_owned_dict_lookup(ast, info, e):
+                return True
+            if info.kind(info.syntax.node_type[obj]) == TK_LIST and (mname == "decode_utf8" or mname == "decode_utf16"):
+                return True  # decoding produces an owned string or an immortal literal
+            if info.syntax.node_type[obj] != T_STR:
+                # ONO-0511: a method of a user class (not a str builtin) that
+                # returns str/bytes is owned the same way a direct function call
+                # is (m8_user_call: every user function's return is owned).
+                return self.m8_user_call(ast, info, e)
+            if mname == "strip" or mname == "lstrip" or mname == "rstrip" or mname == "join" or mname == "format":
+                return True  # a new slice / concatenation, or a literal
+            # rt_str_case_map / rt_str_m_replace may give the receiver back
+            # unchanged (no case change / no match), but each now retains it on
+            # that path too (compiler/rt/str_case.tg, compiler/rt/str.tg) - every
+            # exit hands back one extra owner, so this is always a temp, even
+            # when `obj` itself is a plain binding, not already a temp.
+            return mname == "upper" or mname == "lower" or mname == "replace"
+        if ast.nodes[func].kind == N_NAME:
+            name: str = ast.nodes[func].text
+            if name == "__ptext" and ast.nodes[e].n1 == 1:
+                arg: int = ast.kid1(e, 0)
+                if info.syntax.node_type[arg] == T_INT or mir_scalar_print_slice(ast, info, arg):
+                    return True
+                return self.temp_str(ast, info, arg)
+            if name == "chr" or name == "str":
+                return self.m9_str_fresh(ast, info, e)
+            # A direct call of a function of the program returns an owned value.
+            # Externs and built-ins follow their own contracts.
+            fi: int = info.find_fn(name)
+            return info.resolve_name(self.cur_fi, name) == -1 and info.find_class(name) < 0 and not ffi_is_extern(info, fi) and (mir_call_fresh_string(info, fi) or (self.m8_user_fn(info, fi) and not self.drops.rt_fn(fi)))
+        return False
+    if k != N_BINOP and k != N_SLICE and k != N_SUBSCRIPT:
+        return False
+    return self.m9_str_fresh(ast, info, e)
+
+
+def mir_context_format_text_temp[L](self: L, ast: Ast, info: TypeInfo, value: int, conv: str) -> bool:
+    """The text that a replacement field of `value` pads / cuts is a temporary."""
+    vt: int = info.syntax.node_type[value]
+    if vt == T_INT or vt == T_BOOL or (conv == "r" and vt == T_STR):
+        return True  # new, or a literal
+    return vt == T_STR and self.temp_str(ast, info, value)
+
+
+def mir_context_temp_obj[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """ONO-0512: `e` is a call (a constructor, or a user function/method) whose
+    result is a class instance nothing else holds. m8_user_call already
+    classifies such a call as owned (m8_owned_expr relies on it elsewhere),
+    but lower_args_held only ever asked temp_str/temp_list - neither matches
+    a class-typed result, so a constructor call used directly as a call
+    argument (e.g. draw(w, h, Geometry(cfg))) was never saved/released:
+    retained nowhere, released nowhere, leaked every call."""
+    if e < 0:
+        return False
+    if ast.nodes[e].kind != N_CALL:
+        return False
+    if info.kind(info.nonnull(info.syntax.node_type[e])) != TK_CLASS:
+        return False
+    # Any class-typed call produces a fresh owned object, including an
+    # imported constructor whose qualified name is not found by find_class.
+    return True
+
+
+def mir_context_m8_temp_field[L](self: L, ast: Ast, info: TypeInfo, e: int) -> int:
+    """A scalar or counted field read from an owned temporary receiver."""
+    obj: int = ast.nodes[e].a
+    receiver_t: int = self.typed(ast, info, obj)
+    if info.kind(receiver_t) != TK_CLASS or not self.drops.m8_on or self.drops.rt_fn(self.cur_fi):
+        return -1
+    if not mir_m8_counted(info, self.drops, self.cur_fi, receiver_t) and not self.m8_user_call(ast, info, obj):
+        return -1
+    if not self.temp_obj(ast, info, obj) and not self.temp_index_element(ast, info, obj):
+        return -1
+    field: int = info.find_field(info.elem(receiver_t), ast.nodes[e].text)
+    if field < 0:
+        return -1
+    t: int = info.classes.fld_type[field]
+    # A field read from a fresh temporary receiver transfers ownership for
+    # every counted field type, not only strings/bytes.  In particular,
+    # ``parse_ip_ex(text).ip`` returns a counted IpAddr field; omitting
+    # class-typed fields leaves both the temporary result and its field
+    # graph alive after the receiver is released.
+    if self.scalar_type(info, t) or mir_m8_counted(info, self.drops, self.cur_fi, t):
+        return field
+    return -1
+
+
+def mir_context_temp_dict[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """ONO-0531: `e` is a dict/set display or comprehension (all share the RtCollDict
+    runtime layout - see lower_comp/lower_set_display) whose value nothing else
+    holds yet. m8_owned_expr already classifies N_DICT/N_DICTCOMP/N_SET and a set
+    comprehension (an N_LISTCOMP node marked text=="set") as owned, but
+    lower_args_held only ever asked temp_str/temp_list/temp_obj - none of those
+    matches a dict-typed result, so a dict or set display/comprehension used
+    directly as a call argument (e.g. f({k: v for k in ks}), f({1, 2, 3})) was
+    never saved/released: retained nowhere, released nowhere, leaked every call."""
+    if e < 0:
+        return False
+    k: int = ast.nodes[e].kind
+    if k == N_DICT or k == N_DICTCOMP or k == N_SET:
+        return True
+    return k == N_LISTCOMP and ast.nodes[e].text == "set"
+
+
+def mir_context_temp_list[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """`e` produces a fresh list that only its consumer sees."""
+    if e < 0 or not self.drops.m8_on or self.drops.rt_fn(self.cur_fi) or info.syntax.node_cast[e] == 1:
+        return False
+    k: int = ast.nodes[e].kind
+    declared: int = info.syntax.node_type[e]
+    if k == N_IFEXP:
+        if info.kind(info.nonnull(declared)) != TK_LIST or not mir_m8_counted(info, self.drops, self.cur_fi, declared):
+            return False
+        return self.m8_owned_expr(ast, info, ast.nodes[e].a) or self.m8_owned_expr(ast, info, ast.nodes[e].c)
+    if k == N_LIST:
+        if star_count(ast, e) > 0:
+            return False
+        if ast.nodes[e].n1 == 0:
+            # An empty `[]` literal has no elements to inspect, so the type checker
+            # never had an element type to unify against the slot it fills unless it
+            # is an assignment target (MEMORY.md ONO-0504's known gap, worked around
+            # for `mark_refs` via `is_markrefs` at this literal's own lowering site).
+            # Here the gap instead made `info.elem(t)` resolve to an unknown type a
+            # few lines below, so `m8_ptr` answered "not a reference" and this whole
+            # temporary was treated as borrowed - leaking the list header `list_new`
+            # always allocates (MEMORY.md 1.1: "list[T] ... 2 blocks") every call like
+            # `f([])`. An empty display owns zero elements regardless of their
+            # never-resolved type, so the element-kind checks below do not apply:
+            # the list itself is still a fresh, counted value that needs releasing.
+            return True
+    elif k == N_CALL:
+        # User calls transfer a returned list. The checked str.split also
+        # produces a new list and owns its strings.
+        if not self.m8_user_call(ast, info, e) and not self.m8_split_owns_elements(ast, info, e) and not self.m8_owned_pop(ast, info, e) and not self.m8_fs_read(ast, info, e, "read_bytes") and not self.m8_fs_read(ast, info, e, "list_dir"):
+            return False
+    elif k == N_BINOP:
+        if not self.is_list_binop(ast, info, e):
+            return False
+    elif k != N_SLICE and (k != N_LISTCOMP or ast.nodes[e].text == "set"):
+        return False
+    t: int = info.nonnull(info.syntax.node_type[e])
+    if t < T_FIRST_COMPOUND or info.kind(t) != TK_LIST or info.is_array(t):
+        return False
+    et: int = info.elem(t)
+    if et == T_INT or et == T_BOOL or et == info.t_float:
+        return True
+    # ONO-0511 follow-up: a list of reference elements (str, object, another list, a
+    # managed dict) is marked REFS at the literal-display construction site via
+    # `mir_type_is_ref` (this file ~18271/26653), so `destroy`ing this temporary
+    # already cascades into releasing (or destroying) its elements per their own
+    # run-time count word - regardless of whether the element type itself is unique
+    # or shared (`m8_counted` answers that narrower question and is the wrong check
+    # here: a CL_UNIQUE class element is never "counted" but is still a child the
+    # destroy walk must visit). The display/comprehension/user-call shapes above
+    # already proved `e` fresh; only the scalar-only restriction here was stopping
+    # the release from firing for a ref-element list used as an unnamed temporary
+    # (e.g. a call argument built inline: `f([a(), b()])`).
+    return mir_m8_pointer(info, self.drops, et)
+
+
+def mir_context_temp_index_element[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """Indexing an owned temporary container transfers one count to the result."""
+    if ast.nodes[e].kind != N_SUBSCRIPT:
+        return False
+    source: int = ast.nodes[e].a
+    result: int = info.syntax.node_type[e]
+    # The fresh argv list owns counted strings even if the list is unique.
+    if self.m8_argv_expr(ast, info, source):
+        return result == T_STR and mir_m8_counted(info, self.drops, self.cur_fi, result)
+    t: int = info.syntax.node_type[source]
+    if info.kind(t) == TK_DICT:
+        return (own_counted_list_dict(info, self.drops, t) and result == info.value(t)
+                and mir_m8_counted(info, self.drops, self.cur_fi, t) and self.m8_owned_expr(ast, info, source))
+    if info.kind(t) != TK_LIST:
+        return False
+    if not mir_m8_counted(info, self.drops, self.cur_fi, t):
+        # A user call transfers its list even when the list type is unique.
+        # Its REFS slots own counted strings, so protect the selected string
+        # before releasing the source. A named list is still borrowed.
+        return (result == T_STR and info.elem(t) == T_STR and self.m8_refs_list(info, t)
+                and self.m8_user_call(ast, info, source))
+    if result != T_STR and result != T_BYTES:
+        # The REFS walk releases each child. Only transfer a list or object
+        # whose consumers participate in the same counting protocol.
+        if result != info.elem(t) or not self.m8_refs_list(info, t):
+            return False
+        if info.kind(result) != TK_LIST and info.kind(result) != TK_CLASS:
+            return False
+    return self.temp_list(ast, info, source)
+
+
+def mir_context_temp_save[L](self: L, out: list[str]) -> str:
+    """Keeps the value on top of the stack reachable while a consumer borrows it."""
+    name: str = "__tstr_" + int_to_str(self.tmp_depth)
+    self.tmp_depth += 1
+    out.append("store " + name)
+    out.append("load " + name)
+    return name
+
+
+def mir_context_save_temp_str[L](self: L, ast: Ast, info: TypeInfo, e: int, out: list[str]) -> str:
+    """Apply save_temp_str on borrowed context; preserve existing argument/result ownership."""
+    if not self.temp_str(ast, info, e):
+        return ""
+    return self.temp_save(out)
+
+
+def mir_context_save_temp_list[L](self: L, ast: Ast, info: TypeInfo, e: int, out: list[str]) -> str:
+    """The temporary list of a consumer that may hand out its elements (indexing, a
+    slice, a method). Destroying a list of references would release the element the
+    result still refers to, so only lists of scalars (or `[]`) are released here.
+    Call arguments go through `temp_list` with `param_safe` instead."""
+    if not self.temp_list(ast, info, e):
+        return ""
+    t: int = info.syntax.node_type[e]
+    if not (ast.nodes[e].kind == N_LIST and ast.nodes[e].n1 == 0):
+        et: int = info.elem(t)
+        if et != T_INT and et != T_BOOL and et != info.t_float:
+            return ""
+    return self.temp_save(out)
+
+
+def mir_context_temp_free[L](self: L, name: str, op: str, out: list[str]) -> None:
+    """`release` (str, bytes) or `destroy` (list) a saved temporary, if there is one."""
+    if name != "":
+        out.append("load " + name)
+        out.append(op)
+        self.tmp_depth -= 1
+
+
+def mir_context_temp_free_unless_result[L](self: L, name: str, out: list[str]) -> None:
+    """`release` a saved str unless the result on top of the stack is that very str
+    (the routine gave its operand back): then the result's consumer owns it."""
+    if name == "":
+        return
+    result: str = self.coll_tmp("tres")
+    keep: str = self.fresh_label("tkeep")
+    out.append("store " + result)
+    out.append("load " + name)
+    out.append("load " + result)
+    out.append("cmp_ne")
+    out.append("branch_false " + keep)
+    out.append("load " + name)
+    out.append("release")
+    out.append("label " + keep)
+    out.append("load " + result)
+    self.tmp_depth -= 1
+
+
+def mir_context_temp_free_all[L](self: L, names: list[str], out: list[str]) -> None:
+    """Apply temp_free_all on borrowed context; preserve existing argument/result ownership."""
+    for name in names:
+        self.temp_free(name, "release", out)
+
+
+def mir_context_param_field_store[L](self: L, ast: Ast, info: TypeInfo, node: int, owner: int, p: str) -> bool:
+    """Whether an initializer directly moves parameter p into a class field."""
+    if node < 0:
+        return False
+    k: int = ast.nodes[node].kind
+    if k == N_FUNCDEF and node != owner:
+        return False
+    if k == N_ASSIGN or k == N_ANNASSIGN:
+        target: int = ast.nodes[node].a
+        value: int = ast.nodes[node].b
+        if target >= 0 and value >= 0 and ast.nodes[target].kind == N_ATTR and ast.nodes[value].kind == N_NAME and ast.nodes[value].text == p and ast.nodes[target].text == p:
+            base: int = ast.nodes[target].a
+            bt: int = info.syntax.node_type[base]
+            if info.kind(bt) == TK_CLASS:
+                field: int = info.find_field(info.elem(bt), ast.nodes[target].text)
+                if field >= 0 and not self.drops.counted_type(info.classes.fld_type[field]):
+                    return True
+    i: int = 0
+    while i < ast.nodes[node].n1:
+        if self.param_field_store(ast, info, ast.kid1(node, i), owner, p):
+            return True
+        i += 1
+    i = 0
+    while i < ast.nodes[node].n2:
+        if self.param_field_store(ast, info, ast.kid2(node, i), owner, p):
+            return True
+        i += 1
+    if self.param_field_store(ast, info, ast.nodes[node].a, owner, p):
+        return True
+    if self.param_field_store(ast, info, ast.nodes[node].b, owner, p):
+        return True
+    return self.param_field_store(ast, info, ast.nodes[node].c, owner, p)
+
+
+def mir_context_param_safe[L](self: L, ast: Ast, info: TypeInfo, fi: int, j: int, t: int, seen: list[str]) -> bool:
+    """Parameter `j` of function `fi`, given a value of type `t`, never outlives the
+    call without a count of its own. A pair already in `seen` is taken as safe: any
+    unsafe use anywhere fails the whole query."""
+    if fi >= 0 and j == 1 and t == T_STR and info.functions.fn_name[fi] == "BaseException.__init__" and self.drops.rt_fn(fi):
+        # The runtime initializer explicitly retains the message in its field.
+        return True
+    if fi < 0 or not self.m8_user_fn(info, fi) or self.drops.rt_fn(fi) or ffi_is_extern(info, fi):
+        return False
+    node: int = info.functions.fn_node[fi]
+    if ast.nodes[node].kind != N_FUNCDEF or info.callables.fn_closure[fi] == 1 or j >= info.functions.fn_param_count[fi]:
+        return False
+    # A user decorator may replace the function.
+    if ast.nodes[node].c >= 0 and info.callables.fn_kind[fi] != FK_STATIC and info.callables.fn_kind[fi] != FK_CLASSMETHOD:
+        return False
+    vi: int = info.functions.fn_var_start[fi] + j
+    declared: int = info.bindings.var_type[vi]
+    if declared != t:
+        # A typed subclass and its base share the same owner-count convention.
+        if info.kind(t) != TK_CLASS or info.kind(declared) != TK_CLASS or not info.is_subclass(info.elem(t), info.elem(declared)) or not self.drops.counted_type(t) or not self.drops.counted_type(declared):
+            return False
+    key: str = info.functions.fn_name[fi] + ":" + int_to_str(j)
+    if str_list_contains(seen, key):
+        return True
+    seen.append(key)
+    return self.body_safe(ast, info, fi, node, info.bindings.var_name[vi], self.drops.counted_type(t), seen)
+
+
+def mir_context_body_safe[L](self: L, ast: Ast, info: TypeInfo, fi: int, owner: int, p: str, counted: bool, seen: list[str]) -> bool:
+    """Apply body_safe on borrowed context; preserve existing argument/result ownership."""
+    k: int = 0
+    while k < ast.nodes[owner].n2:
+        if not self.stmt_safe(ast, info, fi, ast.kid2(owner, k), p, counted, seen):
+            return False
+        k += 1
+    return True
+
+
+def mir_context_stmt_safe[L](self: L, ast: Ast, info: TypeInfo, fi: int, s: int, p: str, counted: bool, seen: list[str]) -> bool:
+    """Apply stmt_safe on borrowed context; preserve existing argument/result ownership."""
+    # Modes of use_safe: 0 the value may be kept (safe only for a counted type, which
+    # is retained there), 1 it is only borrowed, 2 `p` must not occur.
+    k: int = ast.nodes[s].kind
+    a: int = ast.nodes[s].a
+    b: int = ast.nodes[s].b
+    c: int = ast.nodes[s].c
+    if k == N_PASS or k == N_BREAK or k == N_CONTINUE or k == N_GLOBAL or k == N_NONLOCAL:
+        return True
+    if k == N_EXPR:
+        return self.use_safe(ast, info, fi, a, p, 1, counted, seen)
+    if k == N_RETURN:
+        return self.use_safe(ast, info, fi, a, p, 0, counted, seen)
+    if k == N_ASSERT:
+        return self.use_safe(ast, info, fi, a, p, 1, counted, seen) and self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+    if k == N_RAISE:
+        return self.use_safe(ast, info, fi, a, p, 2, counted, seen) and self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+    if k == N_FUNCDEF:
+        nested: int = info.find_fn_node(s)
+        if nested < 0 or not mir_is_closure_node(info, s) or c >= 0:
+            return False
+        captured_names: list[str] = info.captures_of(nested)
+        if not counted and str_list_contains(captured_names, p):
+            return False
+        for i in range(ast.nodes[s].n1):
+            default_node: int = ast.kid1(s, i)
+            default: int = ast.nodes[default_node].b
+            if not self.use_safe(ast, info, fi, default, p, 2, counted, seen):
+                return False
+        return True
+    if k == N_IF or k == N_WHILE or k == N_ELIF or k == N_FOR:
+        if k == N_FOR and ast.nodes[s].text == p:
+            return False
+        if not self.use_safe(ast, info, fi, a, p, 1, counted, seen):
+            return False
+        if k == N_IF:
+            i: int = 0
+            while i < ast.nodes[s].n1:
+                if not self.stmt_safe(ast, info, fi, ast.kid1(s, i), p, counted, seen):
+                    return False
+                i += 1
+        if k != N_ELIF and c >= 0 and not self.body_safe(ast, info, fi, c, p, counted, seen):
+            return False
+        return self.body_safe(ast, info, fi, s, p, counted, seen)
+    if k == N_TRY:
+        h: int = 0
+        while h < ast.nodes[s].n1:
+            if not self.body_safe(ast, info, fi, ast.kid1(s, h), p, counted, seen):
+                return False
+            h += 1
+        if b >= 0 and not self.body_safe(ast, info, fi, b, p, counted, seen):
+            return False
+        if c >= 0 and not self.body_safe(ast, info, fi, c, p, counted, seen):
+            return False
+        return self.body_safe(ast, info, fi, s, p, counted, seen)
+    if k == N_MATCH:
+        return self.match_safe(ast, info, fi, s, p, counted, seen)
+    if k == N_AUGASSIGN:
+        # `+=` / `*=` copy their operand; an object's special method is a call.
+        tk: int = ast.nodes[a].kind
+        tt: int = info.syntax.node_type[a]
+        if tt >= T_FIRST_COMPOUND and info.kind(tt) == TK_CLASS:
+            return self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+        if tk == N_ATTR or tk == N_SUBSCRIPT:
+            if not self.use_safe(ast, info, fi, ast.nodes[a].a, p, 1, counted, seen):
+                return False
+            if tk == N_SUBSCRIPT and not self.use_safe(ast, info, fi, ast.nodes[a].b, p, 0, counted, seen):
+                return False
+        return self.use_safe(ast, info, fi, b, p, 1, counted, seen)
+    if k != N_ASSIGN and k != N_ANNASSIGN:
+        return False
+    if b < 0:
+        return True
+    if k == N_ASSIGN and ast.nodes[s].n1 > 0:
+        return self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+    tk2: int = ast.nodes[a].kind
+    if tk2 == N_NAME:
+        bt: int = info.syntax.node_type[b]
+        if self.scalar_type(info, bt) or self.use_safe(ast, info, fi, b, p, 2, counted, seen):
+            return self.use_safe(ast, info, fi, b, p, 1, counted, seen)
+        if info.kind(bt) == TK_LIST and (info.elem(bt) == T_U8 or info.elem(bt) == T_U16):
+            # UTF code units carry no reference to the input text. Still check every
+            # use on the right so unknown calls cannot escape the argument.
+            param: int = info.find_var(fi, p)
+            if param >= 0 and info.bindings.var_type[param] == T_STR:
+                return self.use_safe(ast, info, fi, b, p, 1, counted, seen)
+        name: str = ast.nodes[a].text
+        bound: bool = self.drops.is_counted(fi, name)
+        if info.is_global_in(fi, name):
+            bound = self.drops.is_counted(0, name)
+        elif self.m8_owned_expr(ast, info, b) or (info.kind(bt) == TK_LIST and self.m8_fresh_builtin(ast, info, b)):
+            # A fresh result has its own local owner, even when that owner
+            # is unique. Prove its input uses rather than requiring the
+            # parameter to be absent (e.g. Holder(p) whose init copies p,
+            # or a scalar-list copy that needs no counted-element fixup).
+            # A borrowed alias such as local = p still needs a counted bind.
+            return self.use_safe(ast, info, fi, b, p, 0, counted, seen)
+        return (bound or name == p) and self.use_safe(ast, info, fi, b, p, 0, counted, seen)
+    if tk2 == N_ATTR or tk2 == N_SUBSCRIPT:
+        base: int = ast.nodes[a].a
+        bt: int = info.syntax.node_type[base]
+        stores: bool = False
+        if bt >= T_FIRST_COMPOUND:
+            if tk2 == N_ATTR:
+                stores = info.kind(bt) == TK_CLASS and info.find_field(info.elem(bt), ast.nodes[a].text) >= 0
+            else:
+                stores = info.kind(bt) == TK_LIST or info.kind(bt) == TK_DICT
+        if stores:
+            if tk2 == N_SUBSCRIPT and not self.use_safe(ast, info, fi, ast.nodes[a].b, p, 0, counted, seen):
+                return False
+            return self.use_safe(ast, info, fi, base, p, 1, counted, seen) and self.use_safe(ast, info, fi, b, p, 0, counted, seen)
+    return self.use_safe(ast, info, fi, a, p, 2, counted, seen) and self.use_safe(ast, info, fi, b, p, 2, counted, seen)
+
+
+def mir_context_match_safe[L](self: L, ast: Ast, info: TypeInfo, fi: int, stmt: int, p: str, counted: bool, seen: list[str]) -> bool:
+    """Check that a match only borrows a parameter used as its subject."""
+    subject: int = ast.nodes[stmt].a
+    borrows_param: bool = not self.use_safe(ast, info, fi, subject, p, 2, counted, seen)
+    if borrows_param:
+        if ast.nodes[subject].kind != N_NAME or ast.nodes[subject].text != p:
+            return False
+        st: int = info.syntax.node_type[subject]
+        scalar_list: bool = info.kind(st) == TK_LIST and not info.is_array(st) and self.scalar_type(info, info.elem(st))
+        if not scalar_list and not self.scalar_tuple(info, st):
+            return False
+    captures: list[str] = []
+    for i in range(ast.nodes[stmt].n2):
+        case_node: int = ast.kid2(stmt, i)
+        if ast.nodes[case_node].kind != N_CASE:
+            return False
+        pattern: int = ast.nodes[case_node].a
+        if borrows_param and not mir_pattern_borrows_sequence(ast, pattern):
+            return False
+        pattern_capture_names(ast, pattern, captures)
+        if str_list_contains(captures, p):
+            return False
+        if not self.use_safe(ast, info, fi, ast.nodes[case_node].b, p, 1, counted, seen):
+            return False
+        if not self.body_safe(ast, info, fi, case_node, p, counted, seen):
+            return False
+    return True
+
+
+def mir_context_scalar_tuple[L](self: L, info: TypeInfo, t: int) -> bool:
+    """A tuple whose slots do not carry any owned references."""
+    if info.kind(t) != TK_TUPLE:
+        return False
+    cell: int = t
+    while cell >= 0:
+        if not self.scalar_type(info, info.types.t_a[cell]):
+            return False
+        cell = info.types.t_b[cell]
+    return True
+
+
+def mir_context_scalar_type[L](self: L, info: TypeInfo, t: int) -> bool:
+    """Apply scalar_type on borrowed context; preserve existing argument/result ownership."""
+    return t == T_INT or t == T_BOOL or t == info.t_float
+
+
+def mir_context_use_safe[L](self: L, ast: Ast, info: TypeInfo, fi: int, e: int, p: str, mode: int, counted: bool, seen: list[str]) -> bool:
+    """Apply use_safe on borrowed context; preserve existing argument/result ownership."""
+    if e < 0:
+        return True
+    k: int = ast.nodes[e].kind
+    a: int = ast.nodes[e].a
+    b: int = ast.nodes[e].b
+    c: int = ast.nodes[e].c
+    if k == N_INT or k == N_STR or k == N_BOOL or k == N_NONE or k == N_BYTES or k == N_FLOAT:
+        return True
+    if k == N_NAME:
+        if ast.nodes[e].text != p:
+            return True
+        return mode == 1 or (mode == 0 and counted)
+    read: int = 2 if mode == 2 else 1
+    kept: int = 2 if mode == 2 else 0
+    if k == N_CALL:
+        return self.call_safe(ast, info, fi, e, p, mode, counted, seen)
+    if k == N_BINOP or k == N_COMPARE or k == N_UNARYOP or k == N_SUBSCRIPT or k == N_SLICE:
+        # An operand that is an object makes this a call of its special method.
+        m: int = read
+        at: int = info.syntax.node_type[a]
+        if at >= T_FIRST_COMPOUND and info.kind(at) == TK_CLASS:
+            m = 2
+        if (k == N_BINOP or k == N_COMPARE) and info.syntax.node_type[b] >= T_FIRST_COMPOUND and info.kind(info.syntax.node_type[b]) == TK_CLASS:
+            m = 2
+        if not self.use_safe(ast, info, fi, a, p, m, counted, seen):
+            return False
+        if k == N_UNARYOP:
+            return True
+        if k == N_SLICE:
+            if ast.nodes[e].n1 > 0 and not self.use_safe(ast, info, fi, ast.kid1(e, 0), p, m, counted, seen):
+                return False
+            if not self.use_safe(ast, info, fi, c, p, m, counted, seen):
+                return False
+        return self.use_safe(ast, info, fi, b, p, m, counted, seen)
+    if k == N_BOOLOP:
+        return self.use_safe(ast, info, fi, a, p, mode, counted, seen) and self.use_safe(ast, info, fi, b, p, mode, counted, seen)
+    if k == N_IFEXP:
+        return self.use_safe(ast, info, fi, a, p, mode, counted, seen) and self.use_safe(ast, info, fi, b, p, read, counted, seen) and self.use_safe(ast, info, fi, c, p, mode, counted, seen)
+    if k == N_FORMAT:
+        vt: int = info.syntax.node_type[a]
+        if vt >= T_FIRST_COMPOUND and info.kind(vt) == TK_CLASS:
+            return self.use_safe(ast, info, fi, a, p, 2, counted, seen)
+        return self.use_safe(ast, info, fi, a, p, mode, counted, seen)
+    if k == N_ATTR:
+        # Reading a scalar field straight off the parameter itself (`p.field`, not a
+        # chained/nested attribute) never lets any part of `p` outlive this statement:
+        # the field value is copied out, not aliased. Narrowed to the direct-name case
+        # only (base is literally `p`) so a nested chain (`p.child.field`) still falls
+        # back to the stricter `kept` mode for the inner attribute access on `p.child`.
+        if self.scalar_type(info, info.syntax.node_type[e]) and ast.nodes[a].kind == N_NAME and ast.nodes[a].text == p:
+            return True
+        return self.use_safe(ast, info, fi, a, p, kept, counted, seen)
+    if k == N_LIST or k == N_TUPLE or k == N_SET or k == N_DICT:
+        i: int = 0
+        while i < ast.nodes[e].n1:
+            if not self.use_safe(ast, info, fi, ast.kid1(e, i), p, kept, counted, seen):
+                return False
+            if k == N_DICT and not self.use_safe(ast, info, fi, ast.kid2(e, i), p, kept, counted, seen):
+                return False
+            i += 1
+        return True
+    return False
+
+
+def mir_context_args_safe[L](self: L, ast: Ast, info: TypeInfo, fi: int, e: int, p: str, mode: int, counted: bool, seen: list[str]) -> bool:
+    """Every argument of the call `e` is used in `mode`."""
+    i: int = 0
+    while i < ast.nodes[e].n1:
+        arg: int = ast.kid1(e, i)
+        if ast.nodes[arg].kind == N_KWARG:
+            arg = ast.nodes[arg].a
+        if not self.use_safe(ast, info, fi, arg, p, mode, counted, seen):
+            return False
+        i += 1
+    return True
+
+
+def mir_context_passed_safe[L](self: L, ast: Ast, info: TypeInfo, fi: int, e: int, targets: list[int], given: int, p: str, counted: bool, seen: list[str]) -> bool:
+    """The arguments of the call `e` of the functions `targets`."""
+    i: int = 0
+    while i < ast.nodes[e].n1:
+        arg: int = ast.kid1(e, i)
+        i += 1
+        if ast.nodes[arg].kind == N_KWARG:
+            if not self.use_safe(ast, info, fi, ast.nodes[arg].a, p, 2, counted, seen):
+                return False
+            continue
+        if not self.use_safe(ast, info, fi, arg, p, 1, counted, seen):
+            return False
+        if self.scalar_type(info, info.syntax.node_type[arg]) or self.use_safe(ast, info, fi, arg, p, 2, counted, seen):
+            continue
+        if len(targets) == 0:
+            return False
+        for target in targets:
+            if not self.param_safe(ast, info, target, i - 1 + given, info.syntax.node_type[arg], seen):
+                return False
+    return True
+
+
+def mir_context_call_safe[L](self: L, ast: Ast, info: TypeInfo, fi: int, e: int, p: str, mode: int, counted: bool, seen: list[str]) -> bool:
+    """Apply call_safe on borrowed context; preserve existing argument/result ownership."""
+    func: int = ast.nodes[e].a
+    if ast.nodes[func].kind == N_NAME and ast.nodes[func].text == p:
+        fn_value: int = info.resolve_name(fi, p)
+        if fn_value >= 0 and info.is_func(info.bindings.var_type[fn_value]):
+            return counted and self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+    if mode == 2:
+        # A method call used in a value that must not retain `p` still borrows
+        # its receiver.  The old fast path treated the whole attribute
+        # expression as an opaque value, so `p.scalar + p.display()` made a
+        # temporary constructor argument unsafe even when `display` only read
+        # `self`.  Validate the receiver as a borrowed method parameter and
+        # validate the explicit arguments as non-escaping values.
+        if ast.nodes[func].kind == N_ATTR:
+            obj2: int = ast.nodes[func].a
+            ot2: int = info.syntax.node_type[obj2]
+            if ot2 >= T_FIRST_COMPOUND and info.kind(ot2) == TK_CLASS:
+                if not self.use_safe(ast, info, fi, obj2, p, 1, counted, seen):
+                    return False
+                targets2: list[int] = self.method_targets(info, info.elem(ot2), ast.nodes[func].text)
+                k2: int = 0
+                while k2 < len(targets2):
+                    if not self.param_safe(ast, info, targets2[k2], 0, ot2, seen):
+                        return False
+                    k2 += 1
+                return self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+        return self.use_safe(ast, info, fi, func, p, 2, counted, seen) and self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+    targets: list[int] = []
+    if ast.nodes[func].kind == N_NAME:
+        name: str = ast.nodes[func].text
+        if info.resolve_name(fi, name) != -1:
+            return name != p and self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+        ci: int = info.find_class(name)
+        if ci >= 0:
+            init: int = info.find_method(ci, "__init__")
+            if init >= 0:
+                targets.append(init)
+            return self.passed_safe(ast, info, fi, e, targets, 1, p, counted, seen)
+        if info.find_fn(name) >= 0:
+            targets.append(info.find_fn(name))
+            return self.passed_safe(ast, info, fi, e, targets, 0, p, counted, seen)
+        # Built-ins: these may give an argument back ...
+        if name == "str" or name == "min" or name == "max":
+            return self.args_safe(ast, info, fi, e, p, mode, counted, seen)
+        # ... and these only read theirs.
+        if name == "len" or name == "range" or name == "print" or name == "__print" or name == "__ptext" or name == "ord" or name == "int" or name == "float" or name == "bool" or name == "repr" or name == "sorted" or name == "list" or name == "sum" or name == "isinstance" or name == "hash" or name == "abs" or name == "any" or name == "all":
+            return self.args_safe(ast, info, fi, e, p, 1, counted, seen)
+        return self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+    if ast.nodes[func].kind != N_ATTR:
+        return False
+    obj: int = ast.nodes[func].a
+    mname: str = ast.nodes[func].text
+    if ast.nodes[obj].kind == N_CALL and ast.nodes[ast.nodes[obj].a].kind == N_NAME and ast.nodes[ast.nodes[obj].a].text == "super":
+        if len(info.classes.class_mi) == 0 and info.functions.fn_class[fi] >= 0:
+            parent: int = info.parent_of(info.functions.fn_class[fi])
+            if parent >= 0 and info.find_method(parent, mname) >= 0:
+                targets.append(info.find_method(parent, mname))
+        return self.passed_safe(ast, info, fi, e, targets, 1, p, counted, seen)
+    ot: int = info.syntax.node_type[obj]
+    if ot == T_UNKNOWN and ast.nodes[obj].kind == N_NAME and info.find_class(ast.nodes[obj].text) >= 0:
+        fk: int = info.find_method(info.find_class(ast.nodes[obj].text), mname)
+        if fk < 0:
+            return self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+        targets.append(fk)
+        return self.passed_safe(ast, info, fi, e, targets, 1 if info.callables.fn_kind[fk] == FK_CLASSMETHOD else 0, p, counted, seen)
+    ok: int = info.kind(ot)
+    if ot >= T_FIRST_COMPOUND and ok == TK_CLASS:
+        if not self.use_safe(ast, info, fi, obj, p, 0, counted, seen):
+            return False
+        mi: int = info.find_method(info.elem(ot), mname)
+        if mi < 0:
+            return self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+        targets = self.method_targets(info, info.elem(ot), mname)
+        return self.passed_safe(ast, info, fi, e, targets, 0 if info.callables.fn_kind[mi] == FK_STATIC else 1, p, counted, seen)
+    if ot == T_STR or ot == T_BYTES:
+        return self.use_safe(ast, info, fi, obj, p, mode, counted, seen) and self.args_safe(ast, info, fi, e, p, 1, counted, seen)
+    if ot >= T_FIRST_COMPOUND and (ok == TK_LIST or ok == TK_SET or ok == TK_DICT):
+        if not self.use_safe(ast, info, fi, obj, p, 1, counted, seen):
+            return False
+        if ok == TK_LIST and mname == "copy":
+            # list.copy allocates a separate header and slot array. Keeping
+            # that result does not keep the receiver's list ownership;
+            # reference elements follow the existing copy/fixup protocol.
+            return self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+        if (ok == TK_LIST and (mname == "append" or mname == "insert")) or (ok == TK_SET and mname == "add") or (ok == TK_DICT and mname == "get"):
+            return self.args_safe(ast, info, fi, e, p, 0, counted, seen)
+        if mname == "extend" or mname == "index" or mname == "count" or mname == "remove" or mname == "discard":
+            return self.args_safe(ast, info, fi, e, p, 1, counted, seen)
+    return self.use_safe(ast, info, fi, obj, p, 2, counted, seen) and self.args_safe(ast, info, fi, e, p, 2, counted, seen)
+
+
+def mir_context_m8_fixup[L](self: L, ast: Ast, info: TypeInfo, e: int, out: list[str]) -> None:
+    """After `e` (see m8_copy_expr) has pushed its list: retain every element and mark
+    the list REFS. `list -> list`."""
+    lst: str = self.coll_tmp("m8_fix_l")
+    idx: str = self.coll_tmp("m8_fix_i")
+    head: str = self.fresh_label("m8fix")
+    done: str = self.fresh_label("m8fixend")
+    out.append("store " + lst)
+    out.append("iconst 0")
+    out.append("store " + idx)
+    out.append("label " + head)
+    out.append("load " + idx)
+    out.append("load " + lst)
+    out.append("list_len")
+    out.append("cmp_lt")
+    out.append("branch_false " + done)
+    out.append("load " + lst)
+    out.append("load " + idx)
+    out.append("list_index")
+    out.append("retain")
+    out.append("pop")
+    out.append("load " + idx)
+    out.append("iconst 1")
+    out.append("iadd")
+    out.append("store " + idx)
+    out.append("jump " + head)
+    out.append("label " + done)
+    out.append("load " + lst)
+    out.append("mark_refs")
+
+
+def mir_context_m8_retain_elems_of[L](self: L, src_tmp: str, out: list[str]) -> None:
+    """Retains every element of the list in variable `src_tmp` (stack-neutral): the
+    source of an extend / `+=` / slice store into a REFS list, whose routine copies
+    the words without counting them."""
+    idx: str = self.coll_tmp("m8_re_i")
+    head: str = self.fresh_label("m8re")
+    done: str = self.fresh_label("m8reend")
+    out.append("iconst 0")
+    out.append("store " + idx)
+    out.append("label " + head)
+    out.append("load " + idx)
+    out.append("load " + src_tmp)
+    out.append("list_len")
+    out.append("cmp_lt")
+    out.append("branch_false " + done)
+    out.append("load " + src_tmp)
+    out.append("load " + idx)
+    out.append("list_index")
+    out.append("retain")
+    out.append("pop")
+    out.append("load " + idx)
+    out.append("iconst 1")
+    out.append("iadd")
+    out.append("store " + idx)
+    out.append("jump " + head)
+    out.append("label " + done)
+
+
+def mir_context_m8_before_store[L](self: L, ast: Ast, info: TypeInfo, target: int, value: int, out: list[str]) -> None:
+    """`target = value` with the value on the stack, before lower_store: a variable
+    gets the marker `m8_owned` when the value is owned (m8_rewrite then does not retain
+    it); a field, a list element and a dict value retain a borrowed counted value."""
+    if not self.drops.m8_on or value < 0:
+        return
+    tk: int = ast.nodes[target].kind
+    dest_t: int = info.syntax.node_type[target]
+    field: int = -1
+    if tk == N_NAME:
+        r: int = info.resolve_name(self.cur_fi, ast.nodes[target].text)
+        if r >= 0:
+            dest_t = info.bindings.var_type[r]
+    elif tk == N_ATTR:
+        ot: int = self.typed(ast, info, ast.nodes[target].a)
+        if ot >= T_FIRST_COMPOUND and info.kind(ot) == TK_CLASS:
+            field = info.find_field(info.elem(ot), ast.nodes[target].text)
+            if field >= 0:
+                dest_t = info.classes.fld_type[field]
+    self.m8_mark_empty(ast, info, value, dest_t, out)
+    if tk == N_NAME:
+        if self.m8_owned_expr(ast, info, value):
+            out.append("m8_owned")
+    elif field >= 0:
+        self.m8_keep(ast, info, value, dest_t, out)
+    elif tk == N_SUBSCRIPT:
+        ct: int = info.syntax.node_type[ast.nodes[target].a]
+        if ct >= T_FIRST_COMPOUND and info.kind(ct) == TK_LIST:
+            self.m8_keep(ast, info, value, info.elem(ct), out)
+        elif ct >= T_FIRST_COMPOUND and info.kind(ct) == TK_DICT:
+            self.m8_keep(ast, info, value, info.value(ct), out)
+
+
+def mir_context_m8_ret_value[L](self: L, ast: Ast, info: TypeInfo, value: int, out: list[str]) -> None:
+    """A returned value (on the stack) is owned by the caller: `[]` of a REFS return
+    type is marked, a borrowed counted value retained."""
+    if not self.drops.m8_on:
+        return
+    if self.cur_fi > 0:
+        self.m8_mark_empty(ast, info, value, info.functions.fn_ret[self.cur_fi], out)
+    self.m8_keep(ast, info, value, -1, out)
+
+
+def mir_context_m8_mark_empty[L](self: L, ast: Ast, info: TypeInfo, value: int, dest_t: int, out: list[str]) -> None:
+    """An empty display `[]` has no element type of its own; kept by a place whose type
+    is a list of counted elements, it is marked REFS there (`list -> list`)."""
+    if value < 0 or dest_t < 0 or ast.nodes[value].kind != N_LIST or ast.nodes[value].n1 != 0:
+        return
+    if self.m8_refs_list(info, dest_t) and not self.m8_refs_list(info, info.syntax.node_type[value]):
+        out.append("mark_refs")
+
+
+def mir_context_trk_type_of[L](self: L, info: TypeInfo, name: str) -> int:
+    """Apply trk_type_of on borrowed context; preserve existing argument/result ownership."""
+    vi: int = info.find_var(self.cur_fi, name)
+    if vi < 0:
+        return T_UNKNOWN
+    return info.bindings.var_type[vi]
+
+
+def mir_context_trk_emit_drop[L](self: L, info: TypeInfo, t: int, out: list[str]) -> None:
+    """Apply trk_emit_drop on borrowed context; preserve existing argument/result ownership."""
+    self.label_counter = mir_emit_tracked_drop(info, t, self.label_counter, out)
+
+
+def mir_context_trk_snapshot[L](self: L) -> list[str]:
+    """Apply trk_snapshot on borrowed context; preserve existing argument/result ownership."""
+    out: list[str] = []
+    i: int = 0
+    while i < len(self.functions.tracked_live):
+        out.append(self.functions.tracked_live[i])
+        i += 1
+    return out
+
+
+def mir_context_trk_remove_live[L](self: L, name: str) -> None:
+    """Apply trk_remove_live on borrowed context; preserve existing argument/result ownership."""
+    kept: list[str] = []
+    i: int = 0
+    while i < len(self.functions.tracked_live):
+        if self.functions.tracked_live[i] != name:
+            kept.append(self.functions.tracked_live[i])
+        i += 1
+    self.functions.tracked_live = kept
+
+
+def mir_context_trk_drop_listed[L](self: L, info: TypeInfo, names: list[str], skip: str, out: list[str]) -> None:
+    """Drops `names` in reverse order (declaration / most-recent-ownership order),
+    skipping `skip` (the name a `return` just moved out, or "" for none)."""
+    i: int = len(names) - 1
+    while i >= 0:
+        name: str = names[i]
+        if name != skip:
+            out.append("load " + name)
+            self.trk_emit_drop(info, self.trk_type_of(info, name), out)
+        i -= 1
+
+
+def mir_context_trk_drop_remaining[L](self: L, info: TypeInfo, out: list[str]) -> None:
+    """DK_END: every value still owned when a function falls off its end, in
+    reverse declaration order."""
+    self.trk_drop_listed(info, self.functions.tracked_live, "", out)
+    self.functions.tracked_live = []
+
+
+def mir_context_trk_drop_remaining_module[L](self: L, info: TypeInfo, out: list[str]) -> None:
+    """DK_END at N_MODULE (program exit): unlike a function's locals, a bare
+    module-level `tracked()` scalar global is NOT dropped (confirmed against the
+    Rust-hosted oracle: `x = tracked("a")` at module scope prints nothing at exit),
+    but a tuple/list global that merely carries a tracked component still is
+    (oracle: `g = (tracked("a"), 1)` prints "drop a" at exit) -- this mirrors
+    OWNERSHIP.md 4.7's module-exit walk, which only names class instances and
+    lists (containers), not bare scalars."""
+    i: int = len(self.functions.tracked_live) - 1
+    while i >= 0:
+        name: str = self.functions.tracked_live[i]
+        t: int = self.trk_type_of(info, name)
+        if t != T_TRACKED:
+            out.append("load " + name)
+            self.trk_emit_drop(info, t, out)
+        i -= 1
+    self.functions.tracked_live = []
+
+
+def mir_context_trk_block_exits[L](self: L, ast: Ast, owner: int) -> bool:
+    """True when the last statement of `owner`'s body is `return` / `break` /
+    `continue`: nothing of it falls through to after the block."""
+    count: int = ast.nodes[owner].n2
+    if count == 0:
+        return False
+    last: int = ast.kid2(owner, count - 1)
+    lk: int = ast.nodes[last].kind
+    return lk == N_RETURN or lk == N_BREAK or lk == N_CONTINUE
+
+
+def mir_context_trk_drop_new[L](self: L, ast: Ast, owner: int, info: TypeInfo, snap: list[str], out: list[str]) -> None:
+    """Block scoping (OWNERSHIP.md 4.3): a value first owned inside an `if` arm that
+    falls through is dropped at the arm's own end, so after the whole `if` every
+    path agrees (the pre-arm snapshot) regardless of which arm ran."""
+    i: int = len(self.functions.tracked_live) - 1
+    while i >= 0:
+        name: str = self.functions.tracked_live[i]
+        if not str_list_contains(snap, name):
+            out.append("load " + name)
+            self.trk_emit_drop(info, self.trk_type_of(info, name), out)
+        i -= 1
+
+
+def mir_context_trk_check_no_growth[L](self: L, ast: Ast, stmt: int, snap: list[str]) -> None:
+    """A tracked-carrying value first bound inside a loop body is not supported yet
+    (ONO-0490): this compiler only decides, once, whether a reassignment needs to
+    drop an old value first, so a binding born in the loop would miss that drop from
+    its second iteration on. Loud, not silent: bind it before the loop instead."""
+    i: int = 0
+    while i < len(self.functions.tracked_live):
+        if not str_list_contains(snap, self.functions.tracked_live[i]):
+            self.fail(ast, stmt, "a tracked value first bound inside a loop body is not supported yet (ONO-0490): bind it before the loop")
+            return
+        i += 1
+
+
+def mir_context_trk_before_store[L](self: L, ast: Ast, info: TypeInfo, target: int, value: int, out: list[str], imports: list[str]) -> None:
+    """Before `lower_store` writes a plain-name assignment: drops the old value of a
+    tracked-carrying variable being reassigned (DK_OLD) and records the new one as
+    owned; when the right-hand side is itself a bare tracked-carrying variable, this
+    is a move, so that variable stops being owned. The value being stored is already
+    on the stack (untouched by any of this: each drop sequence is stack-neutral)."""
+    if ast.nodes[target].kind != N_NAME:
+        return
+    name: str = ast.nodes[target].text
+    tt: int = self.trk_type_of(info, name)
+    if not trk_is(info, tt):
+        return
+    if str_list_contains(self.functions.tracked_live, name):
+        out.append("load " + name)
+        self.trk_emit_drop(info, tt, out)
+    else:
+        self.functions.tracked_live.append(name)
+    if value >= 0 and ast.nodes[value].kind == N_NAME:
+        vname: str = ast.nodes[value].text
+        if vname != name and str_list_contains(self.functions.tracked_live, vname):
+            self.trk_remove_live(vname)
+
+
+def mir_context_trk_lower_list_set_drop[L](self: L, ast: Ast, info: TypeInfo, target: int, elem_t: int, out: list[str], imports: list[str]) -> None:
+    """`xs[i] = v` where the element type is tracked-carrying: the displaced element
+    is dropped first (OWNERSHIP.md 5.2 `list_set_drop`). The new value `v` is
+    already on the stack (pushed by the caller)."""
+    vtmp: str = self.fresh_temp("__trkv")
+    out.append("store " + vtmp)
+    self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
+    ltmp: str = self.fresh_temp("__trkls")
+    out.append("store " + ltmp)
+    self.lower_array_index(ast, info, self.typed(ast, info, ast.nodes[target].a), ast.nodes[target].b, out, imports)
+    itmp: str = self.fresh_temp("__trki")
+    out.append("store " + itmp)
+    out.append("load " + ltmp)
+    out.append("load " + itmp)
+    out.append("list_index")
+    self.trk_emit_drop(info, elem_t, out)
+    out.append("load " + vtmp)
+    out.append("load " + ltmp)
+    out.append("load " + itmp)
+    out.append("list_set")
