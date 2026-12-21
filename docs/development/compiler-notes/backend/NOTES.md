@@ -79,7 +79,7 @@ The Tigr backend emits list allocation, indexing, append, and
 zero-argument pop against the Linux list ABI. A list header contains the
 backing pointer, length, and capacity. Each element occupies eight
 bytes. The emitter copies the relocation-free prefix of `heap.s` from
-`linux_runtime.tg` and resolves helper calls as rel32 fixups. The produced
+`linux_bootstrap_runtime.tg` and resolves helper calls as rel32 fixups. The produced
 executable uses Linux syscalls for backing store allocation and growth.
 When IR uses `sys_argv`, the emitted entry reads argc and argv before
 creating its stack frame. The Linux `argv` helper builds the shared list

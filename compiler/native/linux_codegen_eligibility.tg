@@ -1,0 +1,310 @@
+"""Check POSIX x64 SSA eligibility before native emission.
+
+Borrow program metadata and MIR lines. Region scans preserve first-error order
+and mark encountered direct native calls in the caller's LinuxFfiCalls.used.
+The coordinator retains image construction, fallback diagnostics and runtime setup.
+
+LINUX_SSA_OPS is the existing shared allow-list. linux_ssa_op_allowed and the
+sized predicates classify instructions; linux_ssa_call_allowed classifies named
+calls. linux_ssa_region_ok and linux_ssa_program_ok return the first unsupported
+instruction while preserving the existing native-call usage marks.
+"""
+
+from linux_ffi_calls import LinuxFfiCalls, linux_ffi_call_index
+from win_codegen_model import WinProgram, win_ix
+from win_codegen_scan import win_arg, win_op
+from win_ffi import win_ffi_bulk_arity, win_ffi_width
+from win_sized import win_sx_arity
+
+LINUX_SSA_OPS: list[str] = [
+    "iconst", "bconst", "none", "sconst", "load", "store", "pop",
+    "iadd", "isub", "imul", "ifloordiv", "imod", "ineg",
+    "iand", "ior", "ixor", "ishl", "ishr", "inot",
+    # The shared SSA emitter uses the x64 shift instructions and Linux's configured shift error.
+    "u32_from_int", "u32_wshl", "u32_wshr", "u64_wshl", "u64_wshr", "u64_from_int", "u64_to_int",
+    "fx_from",
+    "cmp_eq", "cmp_ne", "cmp_lt", "cmp_le", "cmp_gt", "cmp_ge", "bool_not",
+    "get_attr", "set_attr", "class_def",
+    "return", "label", "jump", "branch_false", "branch_true",
+    # These shared SSA instructions use the pending exception cell allocated by this target.
+    "exc_label", "exc_check", "exc_throw", "exc_take", "exc_match",
+    "print_str", "eprint_str", "print_raw", "print_bool", "sys_argv",
+    # LINUXSSA-09: string/list/dict ops backed by linux_runtime.tg
+    # (LINUXSSA-04)'s real e.l_* routines.
+    "str_concat", "str_concat_list", "str_eq", "str_ne", "str_lt", "str_le", "str_gt", "str_ge",
+    "x64_strbuild_begin", "x64_strbuild_append_str", "x64_strbuild_append_int", "x64_strbuild_finish",
+    "str_repeat", "str_contains", "str_index", "str_slice", "str_slice_from",
+    "str_ord", "str_chr",
+    "list_new", "list_append", "list_index", "list_set", "list_pop", "list_clear",
+    "list_slice", "list_slice_from", "list_contains", "list_contains_str",
+    "list_len",
+    "new_dict", "dict_get", "dict_set", "dict_contains", "dict_len",
+    # LINUXSSA-10: str_len/str_byte, backed by linux_runtime.tg's new
+    # linux_rt_emit_str_len_ops (e.rf.l_str_len / e.rf.l_str_cp_at) -- the
+    # exact gap that blocked every dict[...] literal (see the caveat above).
+    "str_len", "str_byte",
+    # LINUXSSA-10: two more scan-time/trap ops found while actually
+    # compiling a dict[...] literal end to end (str_len/str_byte alone were
+    # NOT enough -- confirmed by trying): RtCollDict's class_def line is
+    # always followed by a `class_refs C HEX` line (ONO-0495's GC reference
+    # mask), a pure scan-time declaration win_codegen.tg's own win_cg_body
+    # treats as a no-op alongside class_def (win_codegen.tg:1773); and
+    # rt_coll_hd_missing_s's "key not found" trap compiles to `str_trap`
+    # (MIR) -> SSA_FAIL -> XM_FAIL, which is OS-independent itself (just
+    # moves the message pointer into rcx and jumps to e.l_fail, x64_emit.tg:
+    # 1201-1203) -- e.l_fail is already implemented on Linux since
+    # LINUXSSA-03, with the same documented limitation as every other Linux
+    # trap path (list/dict index-out-of-range, etc.): it exits with status
+    # 70 without printing the message (no rodata segment yet, LINUXSSA-05).
+    "class_refs", "str_trap",
+    # LINUXSSA-FP (this change): `extern_c` / `callback_c` are pure scan-time
+    # declarations with no runtime behaviour of their own -- ssa_build.tg's
+    # ssa_b_ffi already treats both as a no-op ("if op == "extern_c" or op ==
+    # "callback_c": return True", compiler/native/ssa_build.tg), the same
+    # shape as class_def/class_refs above, and that arm is OS-independent (no
+    # Windows call in it). Without this, merely IMPORTING a module that
+    # declares an `@extern` function (compiler/native/win_memrun.tg's
+    # kernel32.dll VirtualAlloc/VirtualProtect/etc., needed for `tigrc run
+    # --native` / `--mem-stats`) poisons the WHOLE program for Linux: an
+    # `@extern` `def` has no body to lower (pipeline_v2.tg's ffi_lower_def),
+    # so it becomes one `extern_c NAME DLL SYMBOL` line at the point of the
+    # declaration -- which, because win_memrun.tg's own declarations sit at
+    # ITS module's top level, ends up concatenated into tigrc.tg's own
+    # `p.functions.top` (module-level code is whole-program, not per-module) and is
+    # therefore scanned by `linux_ssa_region_ok(p, lines, p.functions.top)` on EVERY
+    # Linux build of tigrc.tg, whether or not `--native` is ever requested at
+    # run time (confirmed: the reported blocking line, "extern_c
+    # win_memrun.VirtualAlloc kernel32.dll VirtualAlloc", had no function-name
+    # prefix, i.e. linux_ssa_program_ok found it in `p.functions.top`, not inside some
+    # unreached function -- this is not a reachability problem at all).
+    # Allowing the declaration itself is therefore always safe. What is NOT
+    # allowed below is calling a Windows DLL, using an indirect C target,
+    # or taking a C callback address. Direct ELF imports are checked against
+    # the declaration's SONAME before the relevant regions are emitted.
+    "extern_c", "callback_c", "callback_addr",
+    # LINUXSSA-FP-RTCOLLDICT: `swap_attr` (MEMORY.md: `v obj -> old`, a
+    # set_attr that also pushes the value the field held) is the lowerer's
+    # choice over plain `set_attr` whenever the field being overwritten holds
+    # a uniquely-owned value that must be destroyed after the store
+    # (ONO-0495 step M2/M3) -- e.g. RtCollDict.__init__'s `self.keys = []`.
+    # This was missing from ssa_build.tg's shared ssa_b_line entirely (not a
+    # Windows-vs-Linux gap): get_attr and set_attr were each already there,
+    # but swap_attr -- their combination, same as native/win_codegen.tg's
+    # win_cg_line and interp/mir_interp.tg's op_swap_attr implement for the
+    # stack back end and the interpreter -- had no SSA lowering on EITHER
+    # OS. On Windows this was invisible: ssa_driver.tg's per-function
+    # fallback (ssa_fallback) quietly hands any function ssa_build.tg can't
+    # lower to the stack back end, so a program using swap_attr still built,
+    # just without SSA for that one function. Linux has no stack-back-end
+    # fallback wired in yet (see this file's header), so the exact same gap
+    # instead failed the whole-program eligibility scan. Fixed in
+    # ssa_build.tg's ssa_b_line (OS-independent); allowed here now that it
+    # has real SSA support on both back ends.
+    "swap_attr",
+    # LINUX-GC (this change): retain/release/destroy/mark_refs/list_swap
+    # (ONO-0495 MEMORY.md 5.1/section 4) now have real SSA lowering
+    # (ssa_build.tg's ssa_b_rare, OS-independent -- see that file's own
+    # comment) backed by a real Linux GC runtime (linux_build_image below
+    # wires up e.gc the same way win_pe.tg does for Windows, same WinGc
+    # module, same retain-count/object-layout conventions). Without these,
+    # no uniquely-owned list/dict/object/class instance construction or
+    # destruction could compile for Linux at all -- this was the real
+    # remaining blocker for the Linux self-hosting fixed-point milestone,
+    # not a Linux-only gap (ssa_build.tg had no lowering for these on EITHER
+    # back end before this change; see ssa_build.tg's own comment).
+    "retain", "release", "destroy", "mark_refs", "list_swap",
+    # LINUX-GAP-FLOAT: the SSA float instructions use XMM registers only (no libm);
+    # `fcall` (sin/cos/exp/log from a C library) stays unsupported on Linux.
+    "fconst", "fadd", "fsub", "fmul", "fdiv", "fneg", "fabs", "itof",
+    "fcmp_eq", "fcmp_ne", "fcmp_lt", "fcmp_le", "fcmp_gt", "fcmp_ge",
+    # LINUX-GAP-TUPLE/GLOBAL/CLOSURE: lowered by the shared ssa_build.tg with the
+    # same allocation routines as every other object; no OS call is involved.
+    "tuple_new", "tuple_get", "store_global", "fn_make", "fn_env", "fn_call", "call_virtual",
+    # LINUX-GAP-ISINSTANCE: shared lowering, class ids and ranges only.
+    "instance_of",
+    # LINUX-GAP-MEM: list address and str bytes for the C boundary (pure SSA).
+    "c_list_addr", "c_str_args",
+]
+
+def linux_ssa_op_allowed(op: str) -> bool:
+    i: int = 0
+    while i < len(LINUX_SSA_OPS):
+        if LINUX_SSA_OPS[i] == op:
+            return True
+        i += 1
+    return False
+
+def linux_sized_op(op: str) -> bool:
+    """True for every ONO-0424 instruction (scalar, byte-buffer uf_*, ytes_const)."""
+    return op == "bytes_const" or win_sx_arity(op) >= 0
+
+def linux_sized_scalar_op(op: str) -> bool:
+    """True for the fixed-width scalar instructions of ONO-0424 / ONO-0482
+    (`fx_*`, `cmp_ult` .. `cmp_uge`): the byte-buffer family (`buf_*`) and
+    `bytes_const` are not scalar and need the sized run-time and blobs."""
+    if op.startswith("buf_") or op == "bytes_const":
+        return False
+    return win_sx_arity(op) >= 0
+
+def linux_ssa_call_allowed(p: WinProgram, line: str) -> bool:
+    """`call NAME ARGC`: allowed when NAME is `print`/1 (-> e.l_print_int,
+    implemented), `str`/1 (-> e.l_int_to_str, implemented -- see
+    linux_runtime.tg's linux_rt_emit_str int_to_str block), `sys.exit`/1
+    (-> e.l_sys_exit, implemented), `fs.*`
+    and scalar mem.read/write with their required arity
+    (fs.* -> e.l_fs_*, implemented as of LINUXSSA-FILEIO-1 -- see
+    linux_runtime.tg's linux_rt_emit_files), a function or method of the
+    program (plain calls and non-virtual `C.M` method calls share the same
+    fn_names lookup, ssa_build.tg's ssa_b_call_named), or a class
+    constructor (-> e.l_alloc_obj, implemented). Everything else -- any
+    name that is none of the above -- is not."""
+    arg: str = win_arg(line)
+    name: str = win_op(arg)
+    argc_text: str = win_arg(arg)
+    if name == "print" and argc_text == "1":
+        return True
+    if name == "str" and argc_text == "1":
+        return True
+    if name == "sys.exit" and argc_text == "1":
+        return True
+    # Typed string-key/string-value dictionaries lower to the retained-value
+    # collection helper. It is a compiler runtime routine, not an OS call;
+    # allow the Linux SSA eligibility scan to reach its generated body.
+    if name == "rt_coll_hd_set_ss" and argc_text == "3":
+        return True
+    # `list[u8]` FFI packing releases its temporary C buffer through the
+    # already-emitted Linux l_free routine.  Keep this memory primitive on the
+    # same allow-list as scalar reads/writes; ssa_build.tg lowers it to
+    # ssa.foreign.l_free with the target's normal ownership convention.
+    if name == "mem.free" and argc_text == "1":
+        return True
+    if name == "mem.alloc" and argc_text == "1":
+        return True
+    # LINUX-GAP-MEM: linux_mem.tg's routines.
+    if (name == "mem.copy" or name == "mem.fill") and argc_text == "3":
+        return True
+    # DAOMAIVM-PREREQ-1: real page mappings, linux_mem.tg's linux_mem_map_emit.
+    if (name == "mem.map") and argc_text == "2":
+        return True
+    if name == "mem.protect" and argc_text == "3":
+        return True
+    if name == "mem.unmap" and argc_text == "2":
+        return True
+    if name == "mem.diff_row_u8" and argc_text == "5":
+        return True
+    if name == "mem.atomic_load" and argc_text == "1":
+        return True
+    if name == "mem.atomic_store" and argc_text == "2":
+        return True
+    if name == "mem.atomic_add" and argc_text == "2":
+        return True
+    if name == "mem.atomic_cas" and argc_text == "3":
+        return True
+    if name == "mem.fence" and argc_text == "0":
+        return True
+    # DAOMAIVM-PREREQ-5: a raw Linux syscall, linux_mem.tg's linux_mem_syscall_emit.
+    if name == "mem.linux_syscall" and argc_text == "7":
+        return True
+    bulk_arity: int = win_ffi_bulk_arity(name)
+    if bulk_arity != 0 and argc_text == str(bulk_arity):
+        return True
+    # Shared SSA emits the scalar loads/stores and their null checks directly.
+    if argc_text == "1" and win_ffi_width(name, "mem.read_") != "":
+        return True
+    if argc_text == "2" and win_ffi_width(name, "mem.write_") != "":
+        return True
+    if (name == "__rt_linux_tcp_connect" or name == "__rt_linux_unix_connect") and argc_text == "2":
+        return True
+    if name == "__rt_linux_tcp_listen" and argc_text == "2":
+        return True
+    if name == "__rt_linux_tcp_accept" and argc_text == "1":
+        return True
+    if (name == "__rt_linux_tcp_read_into" or name == "__rt_linux_file_read_into") and argc_text == "4":
+        return True
+    if (name == "__rt_linux_tcp_write_from" or name == "__rt_linux_file_write_from") and argc_text == "5":
+        return True
+    if (name == "__rt_linux_file_path_op" or name == "__rt_linux_file_publish") and argc_text == "2":
+        return True
+    if name == "__rt_linux_file_handle_op" and argc_text == "3":
+        return True
+    if name == "__rt_linux_tcp_close" and argc_text == "1":
+        return True
+    if name == "__rt_linux_poll_read" and argc_text == "3":
+        return True
+    if (name == "__rt_linux_monotonic_ms" or name == "__rt_host_monotonic_ms") and argc_text == "0":
+        return True
+    if ((name == "__rt_host_pid" or name == "__rt_host_platform") and argc_text == "0") or (name == "__rt_host_replace" and argc_text == "3") or (name == "__rt_host_write_executable" and argc_text == "2"):
+        return True
+    if (name == "__rt_worker_wait" and argc_text == "1") or (name == "__rt_worker_spawn" and argc_text == "3"):
+        return True
+    if (name == "__rt_host_cwd" or name == "__rt_host_stdout_ansi") and argc_text == "0":
+        return True
+    if name == "fs.exists" and argc_text == "1":
+        return True
+    if name == "fs.read_text" and argc_text == "1":
+        return True
+    if name == "fs.read_bytes" and argc_text == "1":
+        return True
+    if name == "fs.write_text" and argc_text == "2":
+        return True
+    if name == "fs.write_bytes" and argc_text == "2":
+        return True
+    if win_ix(p.functions.names, p.indexes.function_names, name) >= 0:
+        return True
+    if win_ix(p.classes.names, p.indexes.class_names, name) >= 0:
+        return True
+    return False
+
+def linux_ssa_region_ok(p: WinProgram, lines: list[str], idx: list[int], calls: LinuxFfiCalls) -> str:
+    """"" when every instruction at the line indexes in `idx` (one
+    function's body, or the module-level statements) is one the Linux SSA
+    pipeline's current routine set can actually execute; otherwise the
+    text of the first disallowed instruction (diagnostic: lets
+    linux_not_eligible name the actual missing op/call instead of only
+    saying "some instruction, somewhere")."""
+    k: int = 0
+    while k < len(idx):
+        line: str = lines[idx[k]]
+        op: str = win_op(line)
+        if op == "call":
+            if not linux_ssa_call_allowed(p, line):
+                return line
+        elif op == "call_c":
+            decl: int = linux_ffi_call_index(calls, line)
+            if decl < 0:
+                return line
+            calls.used[decl] = True
+        elif linux_sized_op(op):
+            # Every ONO-0424 instruction (fx_*, cmp_u*, buf_*, bytes_const) is
+            # emitted by the shared win_sx_emit; its trap stubs, byte-buffer
+            # routines and blobs are laid out by _posix_x64_build_image whenever
+            # the program has one.
+            pass
+        elif not linux_ssa_op_allowed(op):
+            return line
+        k += 1
+    return ""
+
+def linux_ssa_program_ok(p: WinProgram, lines: list[str], native_ffi: list[bool], calls: LinuxFfiCalls) -> str:
+    """"" when the WHOLE program (module level and every function not
+    flagged in `native_ffi`, see linux_native_ffi_functions) is eligible for
+    the SSA path; see this file's header for why the fallback granularity is
+    the whole program, not the function. Otherwise the text of the first
+    disallowed instruction found (module level first, then functions in
+    declaration order) -- see linux_ssa_region_ok."""
+    top_bad: str = linux_ssa_region_ok(p, lines, p.functions.top, calls)
+    if top_bad != "":
+        return top_bad
+    f: int = 0
+    while f < len(p.functions.names):
+        if not native_ffi[f]:
+            idx: list[int] = []
+            k: int = p.functions.first[f]
+            while k < p.functions.last[f]:
+                idx.append(k)
+                k += 1
+            fn_bad: str = linux_ssa_region_ok(p, lines, idx, calls)
+            if fn_bad != "":
+                return p.functions.names[f] + ": " + fn_bad
+        f += 1
+    return ""
