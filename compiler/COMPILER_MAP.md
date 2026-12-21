@@ -320,7 +320,8 @@ The Resource Inspector checkout still uses the historical module name. Keep
 - Remove a facade only after `rg` finds no direct importer and self-host tests pass.
 
 - `native/armv7_ssa.tg` keeps scalar, managed-list and snapshot declarations in bounded owner classes; public frame fields and lowering remain unchanged. `tests/armv7_frame_owner.tg` verifies constructor, populated fields and aliases. Windows strict allocation probes end live0 through100 iterations; Android ARMv7 emission parity and paired QEMU are verified, hardware remains pending.
-- `native/linux_runtime2.tg` allocates POSIX x64 runtime labels, preserves emission order and re-exports the runtime emitter helpers.
+- `native/linux_bootstrap_runtime.tg` contains the relocation-free byte blobs used by the bootstrap x64 emitter and its concatenated test driver.
+- `native/linux_runtime.tg` allocates POSIX x64 runtime labels, preserves emission order and re-exports the runtime emitter helpers.
   - `native/linux_runtime_memory.tg` owns raw and managed heap emission, managed and slot destruction adapters, and collection growth. Emitters borrow the assembler and target state and append code. The emitted allocators return owned storage. Free consumes an address and its associated size. Growth reads the current slot buffer through its owning collection and publishes the new pointer and capacity.
   - `native/linux_runtime_files.tg` owns path staging, file open and whole-file transfers. The emitted routines borrow paths, text and write lists. A short path borrows frame storage. A longer path uses an owned raw buffer that the release helper frees after open. File open transfers the descriptor to its caller, and whole-file reads return owned text or byte lists.
   - `native/linux_runtime_abi.tg` provides the shared write retry and trap emitters for stream output and file transfers. It uses the existing `PosixX64` syscall and adapter boundary.

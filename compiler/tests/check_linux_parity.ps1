@@ -67,7 +67,7 @@ foreach ($src in (Get-ChildItem (Join-Path $tests "win_test*.tg") | Sort-Object 
     if (-not (Test-Path $exe)) { Write-Host "WINFAIL $name (windows build)"; $counts.WINFAIL++; continue }
     $msg = & $Compiler build $src.FullName --target linux-x64 -o $elf 2>&1 | Out-String
     if (-not (Test-Path $elf)) {
-        $reason = ($msg -replace '(?s).*coverage: ', '' -replace '\s*\(see linux_runtime2.*', '').Trim()
+        $reason = ($msg -replace '(?s).*coverage: ', '' -replace '\s*\(see linux_runtime\.tg/.*', '').Trim()
         if ($reason.Length -gt 140) { $reason = $reason.Substring(0, 140) }
         Write-Host "NOBUILD $name : $reason"
         $counts.NOBUILD++
