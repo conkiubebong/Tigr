@@ -310,3 +310,4 @@ The Resource Inspector checkout still uses the historical module name. Keep
 - Remove a facade only after `rg` finds no direct importer and self-host tests pass.
 
 - `native/armv7_ssa.tg` keeps scalar, managed-list and snapshot declarations in bounded owner classes; public frame fields and lowering remain unchanged. `tests/armv7_frame_owner.tg` verifies constructor, populated fields and aliases. Windows strict allocation probes end live0 through100 iterations; Android ARMv7 emission parity and paired QEMU are verified, hardware remains pending.
+- `native/linux_codegen.tg`: `_posix_x64_build_image` borrows `input_lines` and owns the distinct rewritten MIR local `lines` through emission and error returns. `linux_rewrite_owner_lifetime.tg` checks real rewritten MIR, unchanged caller aliases, keyword wrapper calls and escaped diagnostics; repeated Linux/Android x86_64 cross-emission and native Linux parity evidence stays in coordination.
