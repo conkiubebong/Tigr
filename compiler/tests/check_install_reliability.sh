@@ -334,6 +334,37 @@ mkdir "$scratch/tag-fallback"
   echo 'PASS tagged registry fallback, digest and module identity'
 )
 
+mkdir "$scratch/release-metadata"
+(
+  cd "$scratch/release-metadata"
+  asset_url="https://api.github.com/repos/conkiubebong/$package/releases/assets/1"
+  cp "$scratch/valid.zip" fixture.zip
+  # GitHub payloads from before asset digests omit assets[].digest. The
+  # immutable update.json entry supplies it and the ZIP is still hashed.
+  printf '{"tag_name":"v0.0.1","assets":[{"name":"%s-v0.0.1.zip","url":"%s"}]}\n' \
+    "$package" "$asset_url" >fixture-release.json
+  fixture_manifest v0.0.1 "$malformed"
+  check_run 1 'release ZIP SHA-256 mismatch' "$fixture" -y "$package-0.0.1"
+  check_stages ''
+  test ! -e tigr.modules.lock
+  fixture_manifest v0.0.1 "$valid"
+  check_run 0 "Installed $package v0.0.1" "$fixture" -y "$package-0.0.1"
+  grep -Fxq "sha256 = \"$valid\"" tigr.modules.lock
+  check_stages "$package"
+  rm -rf modules tigr.modules.lock
+
+  # A tag whose update.json predates its own versions entry resolves that exact
+  # tag from the public registry manifest.
+  fixture_release "$valid"
+  printf '{"name":"%s","imports":["matrix_fixture"],"versions":{}}\n' "$package" >fixture-update.json
+  fixture_manifest v0.0.1 "$valid"
+  mv fixture-update.json fixture-registry.json
+  printf '{"name":"%s","imports":["matrix_fixture"],"versions":{}}\n' "$package" >fixture-update.json
+  check_run 0 "Installed $package v0.0.1" "$fixture" -y "$package-0.0.1"
+  check_stages "$package"
+  echo 'PASS release without asset digest and tag manifest predating its entry'
+)
+
 for round in 01 02 03; do
   mkdir "$scratch/round-$round"
   (
