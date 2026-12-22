@@ -1,0 +1,106 @@
+# The module repositories under compiler/modules are git submodules that track their
+# `main` branch. A submodule still records one commit, so every checkout of this repository
+# builds the same sources. This workflow moves those commits to the newest `main` of each
+# module, but only after the compiler builds with them: the self-build must reach its fixed
+# point and a native probe must run without leaking. A failure leaves `main` unchanged.
+# Pushes made with GITHUB_TOKEN do not start other workflows; run `release` by hand to test
+# the new pointers there.
+name: bump-modules
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bump-modules
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          submodules: recursive
+      - name: Move the module pointers to the newest main
+        id: bump
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git submodule update --remote
+          if ($LASTEXITCODE -ne 0) { throw "git submodule update --remote failed" }
+          $changed = @(git diff --name-only -- compiler/modules)
+          if ($changed.Count -eq 0) {
+            "changed=false" >> $env:GITHUB_OUTPUT
+            "No module has a newer main."
+            return
+          }
+          "changed=true" >> $env:GITHUB_OUTPUT
+          $summary = (git diff --submodule=log -- compiler/modules) -join "`n"
+          Set-Content -LiteralPath "$env:RUNNER_TEMP/bump-summary.txt" -Value $summary -Encoding utf8
+          $summary
+      - name: Download the latest released compiler as the seed
+        if: steps.bump.outputs.changed == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $seedTag = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select((.draft or .prerelease) | not) | select(any(.assets[]; .name | endswith("-windows-x64-embeddable.zip")))][0].tag_name'
+          if (-not $seedTag) { throw "no release has a Windows compiler to seed the build" }
+          gh release download $seedTag --repo $env:GITHUB_REPOSITORY --pattern "*-windows-x64-embeddable.zip" --pattern SHA256SUMS --dir seed
+          if ($LASTEXITCODE -ne 0) { throw "could not download the compiler seed" }
+          $archive = Get-ChildItem seed/*-windows-x64-embeddable.zip
+          $digest = (Get-FileHash -Algorithm SHA256 $archive.FullName).Hash.ToLowerInvariant()
+          if ("$digest  $($archive.Name)" -cnotin (Get-Content -LiteralPath seed/SHA256SUMS)) { throw "compiler seed checksum mismatch" }
+          Expand-Archive $archive.FullName seed/home
+          & seed/home/daomai.exe --version
+      - name: Build the compiler with the new modules until it reaches a fixed point
+        if: steps.bump.outputs.changed == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out | Out-Null
+          $paths = @()
+          foreach ($folder in @('cli','compiler','compiler/native','compiler/runtime','compiler/modules/tigr_pe','compiler/modules/tigr_bytesutil','compiler/modules/tigr_sha256','compiler/modules/tigr_checksums')) { $paths += @('--path', $folder) }
+          & seed/home/daomai.exe build compiler/main.tg @paths --no-cache -o out/stageA.exe
+          if ($LASTEXITCODE -ne 0) { throw "stage A failed" }
+          & out/stageA.exe build compiler/main.tg @paths --no-cache -o out/stageB.exe
+          if ($LASTEXITCODE -ne 0) { throw "stage B failed" }
+          & out/stageB.exe build compiler/main.tg @paths --no-cache -o out/stageC.exe
+          if ($LASTEXITCODE -ne 0) { throw "stage C failed" }
+          if ((Get-FileHash out/stageB.exe).Hash -ne (Get-FileHash out/stageC.exe).Hash) { throw "stage B and stage C differ" }
+      - name: Run and leak-check native programs with the new compiler
+        if: steps.bump.outputs.changed == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $paths = @('--path','compiler/tests')
+          foreach ($folder in @('cli','compiler','compiler/native','compiler/runtime','compiler/modules/tigr_pe','compiler/modules/tigr_bytesutil','compiler/modules/tigr_sha256','compiler/modules/tigr_checksums')) { $paths += @('--path', $folder) }
+          foreach ($probe in @('win_mem8_pop_at_refs', 'win_mem9_builtin_borrow_ownership', 'win_mem8_global_replacement')) {
+            & out/stageB.exe build "compiler/tests/$probe.tg" @paths --release --no-cache --mem-stats --mem-debug -o "out/$probe.exe"
+            if ($LASTEXITCODE -ne 0) { throw "$probe did not build" }
+            $log = "out/$probe.err"
+            & "./out/$probe.exe" 100 2> $log | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "$probe exited with $LASTEXITCODE" }
+            if (-not (Select-String -Path $log -Pattern 'live=0\b' -Quiet)) { throw "$probe leaked: $(Get-Content $log -Tail 1)" }
+          }
+      - name: Commit the new module pointers to main
+        if: steps.bump.outputs.changed == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add compiler/modules
+          $message = "Update modules to their newest main`n`n" + (Get-Content -LiteralPath "$env:RUNNER_TEMP/bump-summary.txt" -Raw)
+          git commit -m $message
+          if ($LASTEXITCODE -ne 0) { throw "git commit failed" }
+          git push origin HEAD:main
+          if ($LASTEXITCODE -ne 0) { throw "git push failed (main moved while the gate ran?)" }
