@@ -53,7 +53,7 @@ test "$nested" = 'pop ownership: PASS'
 grep -E '^mem: alloc=[0-9]+ free=[0-9]+ live=[0-9]+ ' nested.err
 grep -E '^interp timing phase=reset elapsed_ms=[0-9]+$' nested.err
 
-host=$("$compiler" run --no-cache --path "$tests/../native" \
+host=$("$compiler" run --no-cache --path "$tests/.." --path "$tests/../native" \
     "$tests/macos_x64_host_probe.tg" -- 'project thử.lock')
 grep -Fx 'PASS cwd, clock, process staging, atomic replace and unlink' <<<"$host"
 
