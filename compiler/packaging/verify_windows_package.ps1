@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 $binary = Join-Path $PackageDir 'daomai.exe'
 & "$PSScriptRoot/verify_version_provenance.ps1" -Binary $binary -Version $Version -SourceCommit $SourceCommit
 
-$runtime = Get-Item -LiteralPath (Join-Path $PackageDir 'rt') -Force
+$runtime = Get-Item -LiteralPath (Join-Path $PackageDir 'runtime') -Force
 if (-not $runtime.PSIsContainer -or ($runtime.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw "Expected a packaged runtime directory at $($runtime.FullName)"
 }
@@ -29,7 +29,7 @@ try {
         foreach ($entry in $expected) {
             $file = $files | Where-Object Name -CEQ $entry.Name
             if (-not $file -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw "Expected packaged runtime file rt/$($entry.Name) in $PackageDir"
+                throw "Expected packaged runtime file runtime/$($entry.Name) in $PackageDir"
             }
             $stream = $entry.Open()
             try {
@@ -38,7 +38,7 @@ try {
                 $stream.Dispose()
             }
             if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -cne $expectedHash) {
-                throw "Packaged runtime differs: rt/$($entry.Name) in $PackageDir"
+                throw "Packaged runtime differs: runtime/$($entry.Name) in $PackageDir"
             }
         }
     } finally {

@@ -47,6 +47,6 @@ packaged=("$home/runtime/"*)
 for module in "${expected[@]}"; do
   name=${module##*/}
   actual="$home/runtime/$name"
-  [[ -f "$actual" && ! -L "$actual" ]] && cmp -s "$module" "$actual" || fail "packaged runtime differs: rt/$name"
+  [[ -f "$actual" && ! -L "$actual" ]] && cmp -s "$module" "$actual" || fail "packaged runtime differs: runtime/$name"
 done
 echo "POSIX-PACKAGE-OK target=$target version=$version commit=$source_commit runtime_files=${#expected[@]}"
