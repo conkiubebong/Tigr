@@ -172,7 +172,7 @@ click, type, keyboard, touch, drag, wait, highlight and stress replay. Use `--we
 progressive enhancement is wanted. The upload runtime adds progress and
 cancellation while ordinary form/download behavior remains available to
 non-scripting clients.
-See the runnable [Web MCP example](modules/tigr_daomaiui/examples/web_mcp_project/README.md)
+See the runnable [Web MCP example](compiler/modules/tigr_daomaiui/examples/web_mcp_project/README.md)
 for the complete `app.tg` → `web-dev` → `bridge-mcp-web` workflow.
 
 ## Native targets
@@ -220,7 +220,7 @@ Download the [Tigr development and module-authoring skills](skills/) for writing
 | --- | --- |
 | [compiler/](compiler/) | Frontend, native code generation, runtime, tests and packaging |
 | [cli/](cli/) | DaoMai driver, project builds and module management |
-| [vendor/](vendor/) | Tigr source modules used to build the compiler |
+| [compiler/modules/](compiler/modules/) | Git submodules of the Tigr module repositories the compiler builds with (`git submodule update --init`) |
 | [tests/](tests/) | Conformance tests and fixtures |
 | [docs/](docs/) | Guides and compiler internals |
 | [specs/](specs/) | Specifications for the current release |

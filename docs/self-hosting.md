@@ -1,6 +1,6 @@
 # Building the self-hosted compiler
 
-Use an existing self-hosted `daomai` on your host. Run the following command from the repository root. The canonical compiler entry is `compiler/main.tg`; `compiler/tigrc.tg` remains a compatibility entry for older scripts. The user-facing `cli/daomai.tg` wrapper remains available. The vendor folders contain the compiler's source-level dependencies.
+Use an existing self-hosted `daomai` on your host. Run the following command from the repository root. The compiler entry is `compiler/main.tg`; the user-facing `cli/daomai.tg` wrapper remains available. `compiler/modules/` holds the compiler's source-level dependencies as git submodules, so clone with `git clone --recurse-submodules` or run `git submodule update --init` first.
 
 ```sh
 daomai build compiler/main.tg --path cli --path compiler --path compiler/native --path compiler/runtime --path compiler/modules/tigr_pe --path compiler/modules/tigr_bytesutil --path compiler/modules/tigr_sha256 --path compiler/modules/tigr_checksums -o daomai

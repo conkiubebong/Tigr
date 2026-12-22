@@ -22,7 +22,7 @@ Build the canonical compiler entrypoint with an existing DaoMai compiler. The [b
 | `native/` | Machine code generation: `x64/`, `arm64/`, `armv7/`, `riscv/`, `win/`, `linux/`, `macos/`, `ssa/`, `build/` |
 | `wasm/` | WebAssembly back end, browser host and demos |
 | `runtime/` | Runtime library: the standard modules that compiled programs import (`fs`, `json`, `time`, ...) |
-| `modules/` | Shared modules: DaoMaiUI and the PE, checksum and byte-utility libraries |
+| `modules/` | Git submodules, each tracking `main` of its own repository: `tigr_pe`, `tigr_bytesutil`, `tigr_sha256`, `tigr_checksums` and `tigr_daomaiui`. Run `git submodule update --init` after cloning. The `bump-modules` workflow moves the pinned commits to the newest `main` once the compiler still builds |
 | `packaging/` | Release staging and packaging |
 | `tools/` | Developer tools |
 | `tests/` | Compiler, package import and platform regression checks |

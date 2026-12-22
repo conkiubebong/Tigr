@@ -2,7 +2,7 @@
 
 | Directory | Contents |
 | --- | --- |
-| `compiler/` | Compiler written in Tigr as Python-style packages (`main.tg` plus `lexer/`, `parser/`, `typeck/`, `mir/`, `native/`, ...), `runtime/` standard library, `modules/` shared modules, tests and packaging |
+| `compiler/` | Compiler written in Tigr as Python-style packages (`main.tg` plus `lexer/`, `parser/`, `typeck/`, `mir/`, `native/`, ...), `runtime/` standard library, `modules/` shared modules (git submodules of the `tigr_*` repositories, tracking `main`), tests and packaging |
 | `cli/` | DaoMai command driver, project builds and module management |
 | `docs/` | Language reference, build instructions and developer notes |
 | `specs/` | Specifications for the current release |
