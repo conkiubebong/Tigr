@@ -1,6 +1,6 @@
 # compiler/tests/check_liveness.ps1  (RA-02)
 #
-# Standalone check of the precise liveness of the machine IR (compiler/native/x64_liveness.tg).
+# Standalone check of the precise liveness of the machine IR (compiler/native/x64/liveness.tg).
 # The module is opt-in: the compiler only runs it under --ssa-live-dump / --ssa-live-check, and the
 # register allocator does not use it. Not part of a check_all.ps1 gate.
 #

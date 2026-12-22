@@ -7,14 +7,14 @@ scratch=$(mktemp -d)
 printf 'x64 test artifacts: %s\n' "$scratch"
 
 compiler_paths=(
-    --path cli --path compiler --path compiler/pipeline --path compiler/native
-    --path compiler/interp --path compiler/wasm --path vendor/tigr_pe
-    --path vendor/tigr_bytesutil --path vendor/tigr_sha256 --path vendor/tigr_checksums
+    --path cli --path compiler --path compiler/native
+ --path compiler/modules/tigr_pe
+    --path compiler/modules/tigr_bytesutil --path compiler/modules/tigr_sha256 --path compiler/modules/tigr_checksums
 )
 # Build the current standalone frontend and the unchanged legacy implementation.
 timeout 120 "$tigr" build compiler/tests/x64_bootstrap_frontend.tg --target linux-x64 \
     --release --no-cache "${compiler_paths[@]}" -o "$scratch/frontend"
-sed -n '1,$p' compiler/native/linux_bootstrap_elf.tg compiler/native/linux_bootstrap_runtime.tg compiler/native/linux_x64.tg \
+sed -n '1,$p' compiler/native/linux/bootstrap/elf.tg compiler/native/linux/bootstrap/runtime.tg compiler/native/linux/x64.tg \
     compiler/tests/x64_backend_driver.tg > "$scratch/backend.tg"
 timeout 120 "$tigr" build "$scratch/backend.tg" --target linux-x64 \
     --release --no-cache "${compiler_paths[@]}" -o "$scratch/backend"

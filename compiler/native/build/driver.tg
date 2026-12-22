@@ -1,0 +1,493 @@
+import fs
+from pipeline.core import Compilation, compile_locate, int_to_str, mir_text_line, mod_display, pipeline_set_features, pipeline_set_runtime_target, path_dir, path_join
+from native.win.pe import WinBuild, win_build_image
+from native.win.memstats import WIN_MK_STR
+from native.linux.codegen.core import LinuxBuild, linux_build_image, macos_x64_build_image
+from native.arm64.codegen import Arm64Build, arm64_build_image
+from native.armv7.codegen import Armv7Build, armv7_build_image
+from native.ssa.driver import ssa_backend_options, ssa_backend_report, ssa_opt_switch
+from ownership.core import own_compile
+from ownership.model import OwnOptions
+from native.build.reporting import BuildReporting
+from __rt_host_artifact import host_write_executable
+from wasm.codegen import WasmBuild, wasm_build_module
+from native.uefi.x64 import UefiBuild, uefi_entry_valid, uefi_build_x64
+from native.build.cache import build_cache_compiler, build_cache_key, build_cache_matches, build_cache_record
+from native.build.mir_cache import mc_own_compile
+from __rt_host_lock import host_install_path
+
+
+def tigrc_mir_text(instrs: list[str]) -> str:
+    """The MIR as text, one instruction per line. Built in blocks: appending
+    every line to one growing string copies the whole text each time."""
+    text: str = ""
+    block: str = ""
+    count: int = 0
+    i: int = 0
+    n: int = len(instrs)
+    while i < n:
+        block = block + mir_text_line(instrs[i]) + "\n"
+        count += 1
+        if count == 200:
+            text = text + block
+            block = ""
+            count = 0
+        i += 1
+    return text + block
+
+# --- ONO-0457: `--explain-shared` ---
+def tigrc_print_lines(lines: list[str]) -> None:
+    k: int = 0
+    while k < len(lines):
+        print(lines[k])
+        k += 1
+
+class BuildInvocationScalars:
+    """Build switches and trace settings with no referenced storage."""
+
+    mem_stats: bool
+    mem_table: bool
+    mem_debug: bool
+    profile_alloc: bool  # resource-inspector: per-site allocation table
+    trace_ownership_sample: int
+    trace_ownership_kind: int
+    trace_ownership: bool  # ONO-TRACE-1: --trace-ownership
+    strict: bool
+    explain: bool
+    own_notes: bool
+    own_diff: bool  # ONO-0461 follow-up: `--own-diff`, observe-only
+    rt_report: bool
+    verbose: bool
+    quiet: bool
+    library: bool
+    incremental: bool
+    no_cache: bool
+    web: bool
+
+
+class BuildInvocation(BuildInvocationScalars):
+    """Command settings shared by all products in one build."""
+
+    # Bound the managed own fields so the existing class reference mask covers
+    # defaults, replacements and shared feature lists without widening policy.
+    emit_mir: str
+    emit_drops: str
+    trace_ownership_site: str
+    compiler_digest: str
+    features: list[str]
+    web_mode: str
+
+    def __init__(self) -> None:
+        self.emit_mir = ""
+        self.emit_drops = ""
+        self.mem_stats = False
+        self.mem_table = False
+        self.mem_debug = False
+        self.profile_alloc = False
+        self.trace_ownership_site = ""
+        self.trace_ownership_sample = 1
+        self.trace_ownership_kind = WIN_MK_STR
+        self.trace_ownership = False  # ONO-TRACE-1
+        self.strict = False
+        self.explain = False
+        self.own_notes = False
+        self.own_diff = False
+        self.rt_report = False
+        self.verbose = False
+        self.quiet = False
+        self.library = False
+        self.incremental = False
+        self.compiler_digest = ""
+        self.no_cache = False
+        self.features = []
+        self.web = False
+        self.web_mode = ""
+
+
+# --- WebAssembly: the run time (runtime/wasm_rt.tg) is compiled with the same front end and linked ---
+def wasm_find_runtime(paths: list[str]) -> str:
+    """The run time of the WebAssembly back end: runtime/wasm_rt.tg next to the compiler, or
+    in a folder above a search folder (the way the rt files are found)."""
+    bases: list[str] = []
+    args: list[str] = sys.argv
+    if len(args) > 0:
+        bases.append(path_dir(args[0]))
+    for extra in paths:
+        bases.append(extra)
+    names: list[str] = ["runtime/wasm_rt.tg", "compiler/runtime/wasm_rt.tg"]
+    for base in bases:
+        folder: str = base
+        going: bool = True
+        while going:
+            for name in names:
+                candidate: str = path_join(folder, name)
+                if fs.exists(candidate):
+                    return candidate
+            going = folder != ""
+            folder = path_dir(folder)
+    return ""
+
+def wasm_find_host(paths: list[str], name: str) -> str:
+    """Find a browser host asset next to compiler/wasm or a wasm --path root."""
+    bases: list[str] = []
+    args: list[str] = sys.argv
+    if len(args) > 0:
+        bases.append(path_dir(args[0]))
+    for extra in paths:
+        sibling: str = path_join(path_dir(extra), "host/" + name)
+        if fs.exists(sibling) and not fs.exists(sibling + "/"):
+            return sibling
+        parent: str = path_dir(path_dir(extra))
+        if parent not in bases:
+            bases.append(parent)
+    for base in bases:
+        candidates: list[str] = [path_join(base, "compiler/wasm/host/" + name),
+                                 path_join(base, "wasm/host/" + name),
+                                 path_join(base, "host/" + name)]
+        for candidate in candidates:
+            if fs.exists(candidate) and not fs.exists(candidate + "/"):
+                return candidate
+    return ""
+
+def wasm_write_web_package(output: str, module: list[int], paths: list[str]) -> str:
+    """Write a browser package directory and return its main WASM path."""
+    if not fs.exists(output + "/"):
+        if host_install_path(output, "", 2) == 0 or not fs.exists(output + "/"):
+            return ""
+    wasm_path: str = path_join(output, "app.wasm")
+    fs.write_bytes(wasm_path, module)
+    js_path: str = wasm_find_host(paths, "tigr_web.js")
+    if js_path == "":
+        return ""
+    fs.write_bytes(path_join(output, "tigr_web.js"), fs.read_bytes(js_path))
+    html_path: str = wasm_find_host(paths, "index.html")
+    if html_path == "":
+        return ""
+    fs.write_bytes(path_join(output, "index.html"), fs.read_bytes(html_path))
+    fs.write_text(path_join(output, "daomaiui.css"), "html,body{margin:0;min-height:100%;background:#111;color:#eee;}#tigr-canvas{display:block;max-width:100%;}\n")
+    return wasm_path
+
+def retire_driver_mir(comp: Compilation) -> None:
+    """Release the driver's private MIR after its final emission or diagnostic."""
+    comp.retire_mir()
+
+def retire_driver_compilation(comp: Compilation) -> None:
+    comp.retire_ast()
+    retire_driver_mir(comp)
+
+def compile_wasm_product(source_path: str, output: str, paths: list[str], target_name: str, profile: str,
+                         invocation: BuildInvocation, reporting: BuildReporting) -> int:
+    """`daomai build --target wasm32`: the program and the run time to one .wasm module."""
+    emit_mir: str = invocation.emit_mir
+    if invocation.library:
+        return reporting.fail("daomai build: shared libraries are not supported for " + target_name, 2)
+    if invocation.verbose:
+        reporting.started(target_name, profile, output)
+    pipeline_set_runtime_target("wasm")
+    opts: OwnOptions = OwnOptions()
+    opts.drops = invocation.emit_drops != ""
+    opts.notes = invocation.own_notes
+    opts.diff = invocation.own_diff  # ONO-0461 follow-up: `--own-diff`, observe-only
+    opts.strict = invocation.strict
+    opts.explain = invocation.explain
+    opts.lower = output != "" or emit_mir != ""
+    frontend_start: int = reporting.timestamp()
+    comp: Compilation = own_compile(source_path, paths, opts)
+    reporting.phase("frontend", frontend_start)
+    tigrc_print_lines(opts.note_lines)
+    if invocation.own_diff:
+        tigrc_print_lines(opts.diff_lines)
+    tigrc_print_lines(opts.explain_lines)
+    failed: int = len(comp.errors)
+    if failed > 0:
+        k: int = 0
+        while k < failed:
+            reporting.diagnostic(comp.errors[k])
+            k += 1
+        retire_driver_compilation(comp)
+        if reporting.format == "human":
+            print("daomai: " + int_to_str(failed) + " error(s), nothing written")
+        reporting.finished(False)
+        return 1
+    if invocation.emit_drops != "":
+        fs.write_text(invocation.emit_drops, opts.dump)
+    if emit_mir != "":
+        fs.write_text(emit_mir, tigrc_mir_text(comp.mir.instrs))
+    if output == "":
+        retire_driver_compilation(comp)
+        reporting.finished(True)
+        return 0
+    codegen_start: int = reporting.timestamp()
+    rt_path: str = wasm_find_runtime(paths)
+    if rt_path == "":
+        retire_driver_compilation(comp)
+        return reporting.fail("daomai: the WebAssembly run time runtime/wasm_rt.tg was not found next to the compiler or above a search folder", 1)
+    rt_opts: OwnOptions = OwnOptions()
+    rt_opts.lower = True
+    no_paths: list[str] = []
+    rt_comp: Compilation = own_compile(rt_path, no_paths, rt_opts)
+    if len(rt_comp.errors) > 0:
+        retire_driver_compilation(rt_comp)
+        retire_driver_compilation(comp)
+        return reporting.fail("daomai: internal: the WebAssembly run time does not compile: " + rt_comp.errors[0], 1)
+    rt_comp.retire_ast()
+    built: WasmBuild = WasmBuild()
+    module: list[int] = wasm_build_module(comp.mir.instrs, rt_comp.mir.instrs, built)
+    retire_driver_mir(rt_comp)
+    reporting.phase("codegen", codegen_start)
+    located: str = ""
+    if built.error != "":
+        located = compile_locate(comp, built.error)
+    retire_driver_compilation(comp)
+    if built.error != "":
+        if located != "":
+            return reporting.fail(located, 1)
+        return reporting.fail("daomai: " + source_path + ": " + mod_display(built.error), 1)
+    write_start: int = reporting.timestamp()
+    artifact: str = output
+    if invocation.web:
+        artifact = wasm_write_web_package(output, module, paths)
+        if artifact == "":
+            return reporting.fail("daomai build: --web could not locate compiler/wasm/host assets or create the output directory", 1)
+    else:
+        fs.write_bytes(output, module)
+    reporting.phase("write", write_start)
+    reporting.artifact(target_name, profile, artifact)
+    reporting.finished(True)
+    return 0
+# --- end WebAssembly ---
+
+def compile_native_locate(comp: Compilation, source_path: str, paths: list[str], opts: OwnOptions, error: str) -> str:
+    """`compile_locate` for a back-end error. A MIR cache hit has no syntax tree, so
+    the front end runs again to find the line."""
+    if comp.root < 0:
+        fresh: Compilation = own_compile(source_path, paths, opts)
+        located: str = compile_locate(fresh, error)
+        retire_driver_compilation(fresh)
+        return located
+    return compile_locate(comp, error)
+
+
+def finish_native_codegen(comp: Compilation, source_path: str, paths: list[str], opts: OwnOptions, error: str) -> str:
+    """Resolve a backend diagnostic before retiring the driver's AST and MIR."""
+    located: str = ""
+    if error != "":
+        located = compile_native_locate(comp, source_path, paths, opts, error)
+        if located == "":
+            located = "daomai: " + source_path + ": " + mod_display(error)
+    retire_driver_compilation(comp)
+    return located
+
+def compile_native_product(source_path: str, output: str, paths: list[str], ssa_args: list[str], target: str,
+                    target_name: str, profile: str, invocation: BuildInvocation, reporting: BuildReporting,
+                    bootstrap_compiler: bool = False) -> int:
+    """Compile one resolved product with the shared build settings."""
+    pipeline_set_features(invocation.features)
+    if target_name == "wasm32":
+        if invocation.incremental:
+            return reporting.fail("daomai build: --incremental is available for native images", 2)
+        return compile_wasm_product(source_path, output, paths, target_name, profile, invocation, reporting)
+    verbose: bool = invocation.verbose
+    quiet: bool = invocation.quiet
+    structured: bool = reporting.format == "json"
+    emit_drops: str = invocation.emit_drops
+    emit_mir: str = invocation.emit_mir
+    if verbose:
+        reporting.started(target_name, profile, output)
+    arm_target: bool = target_name == "macos-arm64" or target_name == "android-arm64" or target_name == "android-armv7"
+    if target == "uefi":
+        if invocation.library or invocation.mem_stats or invocation.mem_table or invocation.mem_debug or invocation.trace_ownership:
+            return reporting.fail("daomai build: UEFI supports applications without heap diagnostics", 2)
+        for flag in ssa_args:
+            if flag == "--backend=stack" or flag.startswith("--ssa-range="):
+                return reporting.fail("daomai build: UEFI requires the SSA backend for every function", 2)
+    if target == "android" or target_name == "macos-arm64":
+        # Android x86_64 shares the Android option restrictions.
+        for flag in ssa_args:
+            if flag != "--backend=ssa" and flag != "--ssa-no-opt" and flag != "--ssa-checked-int":
+                return reporting.fail("daomai build: " + target_name + " does not support " + flag, 2)
+    elif target == "linux" or target == "macos":
+        # POSIX x64 images have no legacy stack backend fallback.
+        for flag in ssa_args:
+            if flag == "--backend=stack" or flag.startswith("--ssa-range="):
+                os_name: str = "macOS" if target == "macos" else "Linux"
+                return reporting.fail("daomai: " + os_name + " requires the SSA backend for every function", 2)
+    # Each x64 result constructs a full set of SSA program tables. Only
+    # allocate the selected backend. ARM only needs the optimisation mask.
+    linux_result: LinuxBuild | None = None
+    result: WinBuild | None = None
+    ssa_problem: str = ""
+    arm_opt_off: int = 0
+    if arm_target:
+        if "--ssa-no-opt" in ssa_args:
+            arm_opt_off = ssa_opt_switch("--ssa-no-opt")
+    elif target == "linux" or target == "macos" or target_name == "android-x86_64":
+        linux_result = LinuxBuild()
+        linux_result.library = invocation.library
+        linux_result.android = target_name == "android-x86_64"
+        linux_result.host_compiler = bootstrap_compiler
+        ssa_problem = ssa_backend_options(linux_result.ssa, ssa_args)
+    else:
+        result = WinBuild()
+        result.mem_stats = invocation.mem_stats
+        result.mem_table = invocation.mem_table
+        result.mem_debug = invocation.mem_debug
+        result.profile_alloc = invocation.profile_alloc
+        result.trace_ownership_site = invocation.trace_ownership_site
+        result.trace_ownership_sample = invocation.trace_ownership_sample
+        result.trace_ownership_kind = invocation.trace_ownership_kind
+        result.trace_ownership = invocation.trace_ownership
+        result.library = invocation.library
+        ssa_problem = ssa_backend_options(result.ssa, ssa_args)
+    if ssa_problem != "":
+        return reporting.fail("daomai: " + ssa_problem, 2)
+    # --- ONO-0442: the front end with the ownership check between type checking and lowering ---
+    opts: OwnOptions = OwnOptions()
+    opts.drops = emit_drops != ""
+    opts.notes = invocation.own_notes
+    opts.diff = invocation.own_diff  # ONO-0461 follow-up: `--own-diff`, observe-only
+    opts.strict = invocation.strict  # ONO-0457
+    opts.explain = invocation.explain
+    opts.lower = output != "" or emit_mir != ""
+    opts.library = invocation.library
+    if target == "uefi":
+        opts.entry_symbol = "efi_main"
+    # Runtime support modules may have target-specific implementations while
+    # the user's source and imports remain unchanged (for example `import net`).
+    pipeline_set_runtime_target(target)
+    frontend_start: int = reporting.timestamp()
+    comp: Compilation = mc_own_compile(source_path, paths, opts, target, invocation.no_cache, invocation.rt_report)
+    reporting.phase("frontend", frontend_start)
+    if invocation.own_notes:
+        tigrc_print_lines(opts.note_lines)
+    if invocation.own_diff:
+        tigrc_print_lines(opts.diff_lines)  # ONO-0461 follow-up: `--own-diff`, observe-only
+    tigrc_print_lines(opts.explain_lines)  # ONO-0457
+    if invocation.rt_report and opts.rt_report != "":
+        print(opts.rt_report)  # ONO-0468
+    failed: int = len(comp.errors)
+    if failed > 0:
+        k: int = 0
+        while k < failed:
+            reporting.diagnostic(comp.errors[k])
+            k += 1
+        retire_driver_compilation(comp)
+        if reporting.format == "human":
+            print("daomai: " + int_to_str(failed) + " error(s), nothing written")
+        reporting.finished(False)
+        return 1
+    if target == "uefi" and not uefi_entry_valid(comp.checker.info):
+        retire_driver_compilation(comp)
+        return reporting.fail("daomai build: expected def efi_main(image: int, system_table: int) -> int", 1)
+    if emit_drops != "":
+        fs.write_text(emit_drops, opts.dump)
+    if emit_mir != "":
+        fs.write_text(emit_mir, tigrc_mir_text(comp.mir.instrs))
+    if output == "":
+        retire_driver_compilation(comp)
+        reporting.finished(True)
+        return 0
+    key: str = ""
+    if invocation.incremental:
+        cache_start: int = reporting.timestamp()
+        # Diagnostics that inspect the backend require executing it.
+        diagnostics: bool = False
+        for option in ssa_args:
+            if option == "--backend-stats" or option == "--ssa-live-check" or option.startswith("--ssa-dump=") or option.startswith("--ssa-live-dump="):
+                diagnostics = True
+        if not diagnostics:
+            if invocation.compiler_digest == "":
+                invocation.compiler_digest = build_cache_compiler()
+            flags: list[str] = [target_name, profile, str(invocation.library), str(invocation.mem_stats),
+                                str(invocation.mem_table), str(invocation.mem_debug), str(invocation.trace_ownership), invocation.trace_ownership_site, str(invocation.trace_ownership_sample), str(invocation.trace_ownership_kind), str(bootstrap_compiler)]
+            for option in ssa_args:
+                flags.append(option)
+            key = build_cache_key(invocation.compiler_digest, flags, comp.mir.instrs)
+        fresh: bool = build_cache_matches(output, key)
+        reporting.phase("cache", cache_start)
+        if fresh:
+            retire_driver_compilation(comp)
+            reporting.cache_hit(output, quiet)
+            reporting.artifact(target_name, profile, output)
+            reporting.finished(True)
+            return 0
+    codegen_start: int = reporting.timestamp()
+    if arm_target:
+        comp.retire_ast()
+        arm_image: list[int] = []
+        arm_error: str = ""
+        if target_name == "android-armv7":
+            result_v7: Armv7Build = Armv7Build()
+            result_v7.host_compiler = bootstrap_compiler
+            result_v7.opt_off = arm_opt_off
+            result_v7.library = invocation.library
+            arm_image = armv7_build_image(comp.mir.instrs, True, result_v7)
+            arm_error = result_v7.error
+        else:
+            arm_result: Arm64Build = Arm64Build()
+            arm_result.host_compiler = bootstrap_compiler
+            arm_result.opt_off = arm_opt_off
+            arm_result.library = invocation.library
+            arm_image = arm64_build_image(comp.mir.instrs, target, arm_result)
+            arm_error = arm_result.error
+        retire_driver_mir(comp)
+        reporting.phase("codegen", codegen_start)
+        if arm_error != "":
+            return reporting.fail("daomai: " + source_path + ": " + mod_display(arm_error), 1)
+        arm_write_start: int = reporting.timestamp()
+        host_write_executable(output, arm_image)
+        build_cache_record(output, key, arm_image)
+        reporting.phase("write", arm_write_start)
+        reporting.artifact(target_name, profile, output)
+        reporting.finished(True)
+        return 0
+    if linux_result is not None:
+        posix_image: list[int] = []
+        if target == "macos":
+            posix_image = macos_x64_build_image(comp.mir.instrs, linux_result)
+        else:
+            posix_image = linux_build_image(comp.mir.instrs, linux_result)
+        reporting.phase("codegen", codegen_start)
+        linux_error: str = finish_native_codegen(comp, source_path, paths, opts, linux_result.error)
+        if linux_error != "":
+            return reporting.fail(linux_error, 1)
+        if not quiet:
+            if structured and linux_result.ssa.stats != 0:
+                reporting.backend_stats(linux_result.ssa.n_ssa, linux_result.ssa.n_fallback, linux_result.ssa.code_ssa)
+            elif not structured:
+                ssa_backend_report(linux_result.ssa)
+        linux_write_start: int = reporting.timestamp()
+        if invocation.library:
+            fs.write_bytes(output, posix_image)
+        else:
+            host_write_executable(output, posix_image)
+        build_cache_record(output, key, posix_image)
+        reporting.phase("write", linux_write_start)
+        reporting.artifact(target_name, profile, output)
+        reporting.finished(True)
+        return 0
+    assert result is not None
+    image: list[int] = []
+    if target == "uefi":
+        firmware: UefiBuild = UefiBuild()
+        image = uefi_build_x64(comp.mir.instrs, result.ssa, firmware)
+        result.error = firmware.error
+    else:
+        image = win_build_image(comp.mir.instrs, result)
+    reporting.phase("codegen", codegen_start)
+    win_error: str = finish_native_codegen(comp, source_path, paths, opts, result.error)
+    if win_error != "":
+        return reporting.fail(win_error, 1)
+    if not quiet:
+        if structured and result.ssa.stats != 0:
+            reporting.backend_stats(result.ssa.n_ssa, result.ssa.n_fallback, result.ssa.code_ssa)
+        elif not structured:
+            ssa_backend_report(result.ssa)
+    win_write_start: int = reporting.timestamp()
+    fs.write_bytes(output, image)
+    build_cache_record(output, key, image)
+    del image
+    reporting.phase("write", win_write_start)
+    reporting.artifact(target_name, profile, output)
+    reporting.finished(True)
+    return 0

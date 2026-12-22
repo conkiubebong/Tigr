@@ -1,0 +1,376 @@
+"""POSIX x64 allocation, deallocation and collection growth emitters.
+
+The caller supplies the assembler, runtime labels and heap state addresses.
+Linux and Darwin select their existing arena geometry through PosixX64.
+"""
+
+from native.posix.x64 import PosixX64, POSIX_EXIT, POSIX_MMAP, POSIX_MREMAP, POSIX_MUNMAP, posix_x64_call
+from native.win.rtlib.model import TargetEnv, WIN_OBJ_HEADER, WIN_TAG_DICT, WIN_TAG_STR
+from native.win.x64 import X64Asm, X64_ADD, X64_CC_A, X64_CC_B, X64_CC_BE, X64_CC_E, X64_CC_GE, X64_CC_L, X64_CC_NE
+from native.win.x64 import X64_CMP, X64_CMP_RM, X64_I_ADD, X64_I_AND, X64_I_CMP, X64_I_SUB, X64_R10, X64_R11, X64_R14
+from native.win.x64 import X64_R8, X64_R9, X64_RAX, X64_RBX, X64_RCX, X64_RDI, X64_RDX, X64_RSI, X64_S_SHL, X64_S_SHR
+
+LINUX_MREMAP_MAYMOVE: int = 1
+
+# A raw slot or temporary buffer at most 64 KiB of user payload uses its
+# rounded 16-byte size class. `mem.alloc` adds its 16-byte header before this
+# routine, hence the internal cutoff is 64 KiB + 16. Larger buffers retain the
+# Linux mapping grow/free path. The previous 1 KiB cutoff made every 8 KiB
+# socket buffer a dedicated mmap, so a
+# long-lived connection fan-out consumed one VMA per buffer and hit Linux's
+# max_map_count long before RAM was exhausted.
+LINUX_RAW_POOL_LIMIT: int = 65552
+LINUX_RAW_POOL_HEAD_BYTES: int = (LINUX_RAW_POOL_LIMIT // 16) * 8
+# Refill the process-lifetime arena in large chunks.  mmap is lazy for
+# anonymous pages, while a larger extent keeps the number of VMAs bounded for
+# many simultaneously-live pooled buffers.  The size is intentionally a
+# power-of-two and is independent of the exact size class.
+LINUX_RAW_ARENA_BYTES: int = 67108864
+# Darwin keeps the pre-existing allocator geometry until it has an equivalent
+# VMA/RSS gate.  PosixX64 has labels only for macOS libSystem adapters; Linux
+# uses the empty-label direct-syscall path.
+MACOS_RAW_POOL_LIMIT: int = 1024
+MACOS_RAW_POOL_HEAD_BYTES: int = (MACOS_RAW_POOL_LIMIT // 16) * 8
+MACOS_RAW_ARENA_BYTES: int = 1048576
+# The private size word precedes the existing reference-count word.
+LINUX_MANAGED_HEADER: int = 8 + WIN_OBJ_HEADER
+# Decimal strings have immutable byte length and are always ASCII.
+LINUX_STR_EXACT_SIZE: int = 1024
+
+LINUX_PROT_READ: int = 1
+LINUX_PROT_WRITE: int = 2
+LINUX_MAP_PRIVATE: int = 2
+LINUX_MAP_ANONYMOUS: int = 32
+
+LINUX_EXIT_OOM: int = 71  # matches win_runtime.tg's HeapAlloc-failure status
+
+def linux_rt_emit_alloc_body(a: X64Asm, ops: PosixX64, label: int, header: int, cursor: int, limit: int, raw_heads: int, heap_lock: int) -> None:
+    """Emit a zero-filled Linux allocator using volatile registers for pooled blocks.
+
+    Managed blocks store their size before the existing count word. A fresh
+    arena region is already zeroed, and a recycled slot must be cleared.
+    """
+    pool_limit: int = LINUX_RAW_POOL_LIMIT
+    arena_bytes: int = LINUX_RAW_ARENA_BYTES
+    if len(ops.labels) != 0:
+        pool_limit = MACOS_RAW_POOL_LIMIT
+        arena_bytes = MACOS_RAW_ARENA_BYTES
+    large: int = a.new_label()
+    fallback: int = a.new_label()
+    have_space: int = a.new_label()
+    unused_class: int = a.new_label()
+    finish: int = a.new_label()
+    oom: int = a.new_label()
+    lock_wait: int = a.new_label()
+    lock_acquired: int = a.new_label()
+    lock_pause: int = a.new_label()
+    recycled: int = a.new_label()
+    initialized: int = a.new_label()
+    a.bind(label)
+    # The arena cursor and raw free-list are process-global. Serialize their
+    # mutations so pthreads cannot take the same slot or overlap cursor ranges.
+    # Linux clears an unlinked slot after releasing the pool lock.
+    a.lea_rip(X64_R11, heap_lock)
+    a.bind(lock_wait)
+    if len(ops.labels) == 0:
+        # An occupied lock only needs a shared read. Repeated locked CAS
+        # operations otherwise bounce its cache line between waiting CPUs.
+        a.load(X64_RAX, X64_R11, 0)
+        a.alu_ri(X64_I_CMP, X64_RAX, 0)
+        a.jcc(X64_CC_NE, lock_pause)
+    a.mov_ri(X64_RAX, 0)
+    a.mov_ri(X64_RDX, 1)
+    a.lock_cmpxchg(X64_R11, 0, X64_RDX)
+    a.jcc(X64_CC_E, lock_acquired)
+    a.bind(lock_pause)
+    a.b(0xF3)  # pause
+    a.b(0x90)
+    a.jmp(lock_wait)
+    a.bind(lock_acquired)
+    if header == 0:
+        a.alu_ri(X64_I_CMP, X64_RCX, 0)
+        a.jcc(X64_CC_E, large)
+    else:
+        a.alu_ri(X64_I_ADD, X64_RCX, header)
+        a.jcc(X64_CC_B, oom)
+    a.alu_ri(X64_I_CMP, X64_RCX, pool_limit)
+    a.jcc(X64_CC_A, large)
+    a.lea(X64_R9, X64_RCX, 15)
+    a.alu_ri(X64_I_AND, X64_R9, -16)
+    a.lea_rip(X64_R10, raw_heads)
+    a.mov_rr(X64_R8, X64_R9)
+    a.shift_ri(X64_S_SHR, X64_R8, 4)
+    a.loadx(X64_R11, X64_R10, X64_R8, 3, -8)
+    a.alu_ri(X64_I_CMP, X64_R11, 0)
+    a.jcc(X64_CC_E, unused_class)
+    a.load(X64_RAX, X64_R11, 0)
+    a.storex(X64_R10, X64_R8, 3, -8, X64_RAX)
+    if len(ops.labels) == 0:
+        # Unlinking transfers exclusive ownership to this caller. Clearing
+        # its payload needs no shared allocator state or locked cache line.
+        a.mov_rr(X64_RAX, X64_R11)
+        a.jmp(recycled)
+    else:
+        a.push(X64_RDI)
+        a.mov_rr(X64_RDI, X64_R11)
+        a.mov_rr(X64_RCX, X64_R9)
+        a.shift_ri(X64_S_SHR, X64_RCX, 3)
+        a.mov_ri(X64_RAX, 0)
+        a.b(0xFC)  # cld
+        a.b(0xF3)  # rep stosq
+        a.b(0x48)
+        a.b(0xAB)
+        a.pop(X64_RDI)
+        a.mov_rr(X64_RAX, X64_R11)
+        a.jmp(finish)
+    a.bind(unused_class)
+    a.load_rip(X64_RAX, cursor)
+    a.leax(X64_R8, X64_RAX, X64_R9, 0, 0)
+    a.load_rip(X64_RDX, limit)
+    a.alu_rr(X64_CMP, X64_R8, X64_RDX)
+    a.jcc(X64_CC_BE, have_space)
+
+    # The Linux syscall uses RDI and RSI, which generated callers expect to
+    # survive. Preserve the size in R9 across the mmap argument setup.
+    a.push(X64_RDI)
+    a.push(X64_RSI)
+    a.push(X64_R9)
+    a.mov_ri(X64_RDI, 0)
+    a.mov_ri(X64_RSI, arena_bytes)
+    a.mov_ri(X64_RDX, LINUX_PROT_READ + LINUX_PROT_WRITE)
+    a.mov_ri(X64_R10, LINUX_MAP_PRIVATE + LINUX_MAP_ANONYMOUS)
+    a.mov_ri(X64_R8, -1)
+    a.mov_ri(X64_R9, 0)
+    posix_x64_call(a, ops, POSIX_MMAP)
+    a.pop(X64_R9)
+    a.pop(X64_RSI)
+    a.pop(X64_RDI)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, fallback)
+    a.lea(X64_RDX, X64_RAX, arena_bytes)
+    a.store_rip(limit, X64_RDX)
+    a.leax(X64_R8, X64_RAX, X64_R9, 0, 0)
+    a.bind(have_space)
+    a.store_rip(cursor, X64_R8)
+    a.bind(finish)
+    a.lea_rip(X64_R11, heap_lock)
+    a.mov_ri(X64_RDX, 0)
+    a.store(X64_R11, 0, X64_RDX)
+    a.bind(initialized)
+    if header != 0:
+        a.store(X64_RAX, 0, X64_R9)
+        a.alu_ri(X64_I_ADD, X64_RAX, header)
+    a.ret()
+
+    if len(ops.labels) == 0:
+        a.bind(recycled)
+        a.lea_rip(X64_R11, heap_lock)
+        a.mov_ri(X64_RDX, 0)
+        a.store(X64_R11, 0, X64_RDX)
+        a.mov_rr(X64_R8, X64_RAX)
+        a.push(X64_RDI)
+        a.mov_rr(X64_RDI, X64_RAX)
+        a.mov_rr(X64_RCX, X64_R9)
+        a.shift_ri(X64_S_SHR, X64_RCX, 3)
+        a.mov_ri(X64_RAX, 0)
+        a.b(0xFC)  # cld
+        a.b(0xF3)  # rep stosq
+        a.b(0x48)
+        a.b(0xAB)
+        a.pop(X64_RDI)
+        a.mov_rr(X64_RAX, X64_R8)
+        a.jmp(initialized)
+
+    a.bind(fallback)
+    # Reserve a page for a managed fallback so free can distinguish it from
+    # an arena slot. The raw fallback keeps the original rounded length.
+    if header != 0:
+        a.mov_ri(X64_RCX, 4096)
+    else:
+        a.mov_rr(X64_RCX, X64_R9)
+    a.bind(large)
+    if len(ops.labels) == 0:
+        # Dedicated mappings have no shared pool state. Release the lock
+        # before entering the kernel, including the arena fallback path.
+        a.lea_rip(X64_R11, heap_lock)
+        a.mov_ri(X64_RDX, 0)
+        a.store(X64_R11, 0, X64_RDX)
+    a.push(X64_RDI)
+    a.push(X64_RSI)
+    a.mov_rr(X64_RSI, X64_RCX)
+    a.mov_ri(X64_RDI, 0)
+    a.mov_ri(X64_RDX, LINUX_PROT_READ + LINUX_PROT_WRITE)
+    a.mov_ri(X64_R10, LINUX_MAP_PRIVATE + LINUX_MAP_ANONYMOUS)
+    a.mov_ri(X64_R8, -1)
+    a.mov_ri(X64_R9, 0)
+    posix_x64_call(a, ops, POSIX_MMAP)
+    a.mov_rr(X64_R9, X64_RSI)
+    a.pop(X64_RSI)
+    a.pop(X64_RDI)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, initialized if len(ops.labels) == 0 else finish)
+    a.bind(oom)
+    a.mov_ri(X64_RDI, LINUX_EXIT_OOM)
+    posix_x64_call(a, ops, POSIX_EXIT)
+    a.int3()
+
+def linux_rt_emit_heap(a: X64Asm, e: TargetEnv, cursor: int, limit: int, raw_heads: int, heap_lock: int) -> None:
+    """Emit the Linux allocators and the size-aware raw deallocator."""
+    # alloc(rcx = size) returns a zero-filled block, or exits 71.
+    linux_rt_emit_alloc_body(a, e.posix, e.l_alloc, 0, cursor, limit, raw_heads, heap_lock)
+    # The runtime-private size precedes the count at p - 8. The public
+    # managed pointer layout matches the Windows runtime.
+    linux_rt_emit_alloc_body(a, e.posix, e.l_alloc_obj, LINUX_MANAGED_HEADER, cursor, limit, raw_heads, heap_lock)
+
+    # free(rcx = block, rdx = original length): recycle a raw slot or unmap.
+    unmap: int = a.new_label()
+    done: int = a.new_label()
+    returned: int = a.new_label()
+    lock_wait: int = a.new_label()
+    lock_acquired: int = a.new_label()
+    lock_pause: int = a.new_label()
+    pool_limit: int = LINUX_RAW_POOL_LIMIT
+    if len(e.posix.labels) != 0:
+        pool_limit = MACOS_RAW_POOL_LIMIT
+    a.bind(e.l_free)
+    a.alu_ri(X64_I_CMP, X64_RCX, 0)
+    a.jcc(X64_CC_E, returned if len(e.posix.labels) == 0 else done)
+    a.mov_rr(X64_R9, X64_RDX)
+    if len(e.posix.labels) == 0:
+        # A null or dedicated mapping never owns the pool lock. In
+        # particular, a null free must not unlock another thread's pool.
+        a.alu_ri(X64_I_CMP, X64_RDX, 0)
+        a.jcc(X64_CC_E, unmap)
+        a.alu_ri(X64_I_CMP, X64_RDX, pool_limit)
+        a.jcc(X64_CC_A, unmap)
+    a.lea_rip(X64_R8, heap_lock)
+    a.bind(lock_wait)
+    if len(e.posix.labels) == 0:
+        a.load(X64_RAX, X64_R8, 0)
+        a.alu_ri(X64_I_CMP, X64_RAX, 0)
+        a.jcc(X64_CC_NE, lock_pause)
+    a.mov_ri(X64_RAX, 0)
+    a.mov_ri(X64_RDX, 1)
+    a.lock_cmpxchg(X64_R8, 0, X64_RDX)
+    a.jcc(X64_CC_E, lock_acquired)
+    a.bind(lock_pause)
+    a.b(0xF3)  # pause
+    a.b(0x90)
+    a.jmp(lock_wait)
+    a.bind(lock_acquired)
+    a.mov_rr(X64_RDX, X64_R9)
+    if len(e.posix.labels) > 0:
+        a.alu_ri(X64_I_CMP, X64_RDX, 0)
+        a.jcc(X64_CC_E, unmap)
+        a.alu_ri(X64_I_CMP, X64_RDX, pool_limit)
+        a.jcc(X64_CC_A, unmap)
+    a.alu_ri(X64_I_ADD, X64_RDX, 15)
+    a.shift_ri(X64_S_SHR, X64_RDX, 4)
+    a.lea_rip(X64_R8, raw_heads)
+    a.loadx(X64_RAX, X64_R8, X64_RDX, 3, -8)
+    a.store(X64_RCX, 0, X64_RAX)
+    a.storex(X64_R8, X64_RDX, 3, -8, X64_RCX)
+    a.jmp(done)
+    a.bind(unmap)
+    a.push(X64_RDI)
+    a.push(X64_RSI)
+    a.mov_rr(X64_RDI, X64_RCX)
+    a.mov_rr(X64_RSI, X64_RDX)
+    posix_x64_call(a, e.posix, POSIX_MUNMAP)
+    a.pop(X64_RSI)
+    a.pop(X64_RDI)
+    if len(e.posix.labels) == 0:
+        a.jmp(returned)
+    a.bind(done)
+    a.lea_rip(X64_R8, heap_lock)
+    a.mov_ri(X64_RDX, 0)
+    a.store(X64_R8, 0, X64_RDX)
+    a.bind(returned)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+
+def linux_rt_emit_free_managed(a: X64Asm, e: TargetEnv, label: int) -> None:
+    """Return managed storage after shared destruction has finished with it."""
+    exact: int = a.new_label()
+    a.bind(label)
+    # The shared destructor passes the count word, just before the tag.
+    a.load(X64_RDX, X64_RCX, WIN_OBJ_HEADER)
+    a.alu_ri(X64_I_AND, X64_RDX, 255 + LINUX_STR_EXACT_SIZE)
+    a.alu_ri(X64_I_CMP, X64_RDX, WIN_TAG_STR + LINUX_STR_EXACT_SIZE)
+    a.jcc(X64_CC_E, exact)
+    a.alu_ri(X64_I_SUB, X64_RCX, 8)
+    a.load(X64_RDX, X64_RCX, 0)
+    a.jmp(e.l_free)
+
+    a.bind(exact)
+    # For exact-length strings the count word is the start of the raw slot.
+    a.load(X64_RDX, X64_RCX, WIN_OBJ_HEADER + 8)
+    a.alu_ri(X64_I_ADD, X64_RDX, WIN_OBJ_HEADER + 16)
+    a.jmp(e.l_free)
+
+
+def linux_rt_emit_free_slots(a: X64Asm, e: TargetEnv, label: int) -> None:
+    """Release a destroyed list or dict's backing slots using its final capacity."""
+    free: int = a.new_label()
+    a.bind(label)
+    a.load(X64_R8, X64_RDX, 0)
+    a.alu_ri(X64_I_AND, X64_R8, 0xFF)
+    a.load(X64_RDX, X64_RDX, 16)
+    a.shift_ri(X64_S_SHL, X64_RDX, 3)
+    a.alu_ri(X64_I_CMP, X64_R8, WIN_TAG_DICT)
+    a.jcc(X64_CC_NE, free)
+    a.shift_ri(X64_S_SHL, X64_RDX, 1)
+    a.bind(free)
+    a.jmp(e.l_free)
+
+def linux_rt_grow(a: X64Asm, e: TargetEnv, shift: int) -> None:
+    """Grow a full slot buffer and publish its new base.
+
+    A small slot or failed remap uses allocate, copy and release. The owning
+    collection in rbx remains valid throughout. Slots contain words; aliases
+    reload the backing pointer from the owner. The stride is 2**shift.
+    """
+    pool_limit: int = LINUX_RAW_POOL_LIMIT
+    if len(e.posix.labels) != 0:
+        pool_limit = MACOS_RAW_POOL_LIMIT
+    room: int = a.new_label()
+    a.load(X64_RAX, X64_RBX, 8)
+    a.op_rm(X64_CMP_RM, X64_RAX, X64_RBX, 16)
+    a.jcc(X64_CC_L, room)
+    # Only the owner holds the slot address. Aliases resolve through the
+    # owner after a move. Only dedicated mappings can be passed to mremap.
+    ready: int = a.new_label()
+    copy: int = a.new_label()
+    a.load(X64_RDI, X64_RBX, 24)
+    a.load(X64_RSI, X64_RBX, 16)
+    a.shift_ri(X64_S_SHL, X64_RSI, shift)
+    a.alu_ri(X64_I_CMP, X64_RSI, pool_limit)
+    a.jcc(X64_CC_BE, copy)
+    a.mov_rr(X64_RDX, X64_RSI)
+    a.shift_ri(X64_S_SHL, X64_RDX, 1)
+    a.mov_ri(X64_R10, LINUX_MREMAP_MAYMOVE)
+    posix_x64_call(a, e.posix, POSIX_MREMAP)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_GE, ready)
+    a.bind(copy)
+    a.load(X64_RCX, X64_RBX, 16)  # old capacity
+    a.shift_ri(X64_S_SHL, X64_RCX, shift + 1)  # new byte size (doubled)
+    a.call(e.l_alloc)
+    a.mov_rr(X64_R14, X64_RAX)  # new block ptr
+    a.mov_rr(X64_RDI, X64_RAX)  # dest
+    a.load(X64_RSI, X64_RBX, 24)  # src = old slots ptr
+    a.load(X64_RCX, X64_RBX, 8)  # length (only live elements, not full old capacity)
+    a.shift_ri(X64_S_SHL, X64_RCX, shift)
+    a.rep_movsb()
+    a.load(X64_RCX, X64_RBX, 24)  # old slots ptr, to free
+    a.load(X64_RDX, X64_RBX, 16)  # old capacity -- STILL unchanged here
+    a.shift_ri(X64_S_SHL, X64_RDX, shift)  # -> byte length, for Linux's l_free
+    a.call(e.l_free)
+    a.mov_rr(X64_RAX, X64_R14)
+    a.bind(ready)
+    a.store(X64_RBX, 24, X64_RAX)
+    a.load(X64_RAX, X64_RBX, 16)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RAX)
+    a.store(X64_RBX, 16, X64_RAX)
+    a.bind(room)

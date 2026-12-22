@@ -52,10 +52,10 @@ $peRepo = Join-Path $newRepos "tigr-pe"
 $bytesRepo = Join-Path $newRepos "tigr-bytesutil"
 $shaRepo = Join-Path $newRepos "tigr-sha256"
 $checksumsRepo = Join-Path $newRepos "tigr-checksums"
-if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "vendor\tigr_pe" }
-if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "vendor\tigr_bytesutil" }
-if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "vendor\tigr_sha256" }
-if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "vendor\tigr_checksums" }
+if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "compiler\modules\tigr_pe" }
+if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "compiler\modules\tigr_bytesutil" }
+if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "compiler\modules\tigr_sha256" }
+if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "compiler\modules\tigr_checksums" }
 $work = Join-Path $repo ".scratch\win-native\fixedpoint"
 New-Item -ItemType Directory -Force $work | Out-Null
 if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }

@@ -99,7 +99,7 @@ exception path.
 
 ## Update (next pass, after `f41817e`): the per-site live set already exists — it is discarded, not missing
 
-Re-reading `OwnershipChecker` (`compiler/pipeline/ownership.tg`) before starting
+Re-reading `OwnershipChecker` (`compiler/ownership/core.tg`) before starting
 the CL_UNIQUE implementation found that step 4 above ("reuse the owned-locals
 set the lowerer already tracks") does not need `own_dataflow.tg` or any new
 analysis at all: the checker **already computes exactly the per-statement
@@ -180,22 +180,22 @@ logic — recorded here so the next pass does not lose time rediscovering it:
 - The same path convention makes `Get-ModulePaths`'s `NewRepos` resolve to
   `E:\.scratch\new-repos`, which does not exist. Fix: `New-Item -ItemType
   Junction -Path E:\.scratch\new-repos -Target E:\github\Tigr\vendor` (the
-  worktree's own `vendor/tigr_pe` etc. are git-tracked and up to date; the
+  worktree's own `compiler/modules/tigr_pe` etc. are git-tracked and up to date; the
   old `E:\github\Tigr\.scratch\new-repos` cache is stale — it is missing
-  `PE_SUBSYSTEM_EFI_APPLICATION`, which `compiler/native/uefi_x64.tg` now
+  `PE_SUBSYSTEM_EFI_APPLICATION`, which `compiler/native/uefi/x64.tg` now
   references, causing a `module has no top-level name` error). This junction
   is shared infrastructure at a path outside any repo; safe to leave for
   other agents hitting the same issue.
 - `check_selfhost_fixedpoint.ps1`'s hardcoded module-path list (used for
   `tigr run tigrc.tg --`, the Rust-hosted-oracle interpreter path) is missing
   `compiler/wasm` (needed for `wasm_codegen.tg`, pulled in via
-  `native/compile_driver.tg`) — `check_common.ps1`'s `Get-ModulePaths`
+  `native/build/driver.tg`) — `check_common.ps1`'s `Get-ModulePaths`
   (used by `bootstrap_from_seed.ps1`) already includes it; prefer the latter.
 - No working `<control>\.scratch\bin-sh2\tigr.exe` (the "Rust-hosted oracle"
   interpreter) was found anywhere on this machine. Every `daomai.exe`/
   `tigr.exe` found instead is itself a **native** Tigr-compiled binary; its
   bundled `rt/*.tg` can be overlaid with the current worktree's
-  `compiler/rt/*.tg` (copy, do not touch the shared toolchain at
+  `compiler/runtime/*.tg` (copy, do not touch the shared toolchain at
   `DaoMaiViewPhone-Tigr\work\toolchains\daomai-current` in place — overlay a
   private copy instead), but it still cannot run `tigr run <file> --`
   (interpreted mode) on current `tigrc.tg`: it traps with `unsupported
@@ -246,7 +246,7 @@ direct-`destroy` case above: Tigr tracks two disjoint kinds of locals.
   needed for this category, because the mechanism was already
   live-set-agnostic (it releases unconditionally at `return` too).
 
-Fix (implemented, `compiler/pipeline/pipeline_v2.tg`, `exc_rewrite`'s
+Fix (implemented, `compiler/pipeline/v2.tg`, `exc_rewrite`'s
 `func_end` handling): when a function's unwind pad is needed, release every
 MEM-M8-tracked local and parameter of that function right after
 `exc_label exc_unwind_N`, before the existing `none; return`. The function
@@ -390,7 +390,7 @@ change). But `compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg`
 The correction above concluded the fix needs "the CFG/dataflow path instead"
 (`compiler/pipeline/own_dataflow.tg`, built on `feat/ownership-redesign-proposal`,
 commits `402a2a7`/`97f4b80`/`f0c7d9d`/`9ab3745`). Before implementing that,
-I read `compiler/pipeline/pipeline_v2.tg:16068-16079` (the `DropInfo` class
+I read `compiler/pipeline/v2.tg:16068-16079` (the `DropInfo` class
 header, ONO-0504/M5) and confirmed something more specific than "not wired":
 
 > `DK_JUMP` (break/continue), `DK_ELSE` (the implicit else of an `if` with no

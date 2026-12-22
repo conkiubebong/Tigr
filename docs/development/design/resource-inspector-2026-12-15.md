@@ -2,7 +2,7 @@
 
 ## Why the current `--mem-stats-table` cannot answer "which line leaked"
 
-`compiler/native/win_memstats.tg` already counts allocations by **kind**
+`compiler/native/win/memstats.tg` already counts allocations by **kind**
 (str/list/dict/object/...) and by **class** (one bucket per user class, see
 `WIN_MEM_CLASSES`). The *alloc* side of that table is trustworthy: the kind/class
 code is stashed into a fixed `.bss` word right before the call to `alloc`

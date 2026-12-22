@@ -12,7 +12,7 @@ why that keeps happening, what Rust does instead, and sketches a redesign.
 ## 1. What Tigr does today
 
 Ownership is decided **while lowering**, by a family of recognizer functions in
-`compiler/pipeline/pipeline_v2.tg`: `m8_owned_expr`, `temp_str`, `temp_list`, `use_safe`,
+`compiler/pipeline/v2.tg`: `m8_owned_expr`, `temp_str`, `temp_list`, `use_safe`,
 `stmt_safe`, `call_safe`, and others (a search for `m8_` and `*_safe` in that file is the full
 list; there is no single registry of them, which is itself part of the problem). Each one
 pattern-matches a *specific AST shape* - "a call whose result is passed straight into another
@@ -20,7 +20,7 @@ call", "a `.replace()`/`.upper()`/`.lower()` result rebound into a loop variable
 display containing a constructor call", "a field store whose RHS came from a parameter" - and
 decides, for *that shape only*, whether a `retain`/`release`/`destroy` is needed.
 
-Backing this is a **static classifier** (`compiler/pipeline/ownership.tg`) that gives every type
+Backing this is a **static classifier** (`compiler/ownership/core.tg`) that gives every type
 one of four classes (confirmed at `ownership.tg:116-119`):
 
 | Class | Meaning |

@@ -1,0 +1,196 @@
+# compiler/native/win/rtlib/core.tg
+#
+# The minimal runtime of the Windows x64 back end (ONO-0389, ONO-0391), emitted as
+# machine code into every image by `win_rt_emit`. No Rust, no C: the only
+# things outside the image are fourteen kernel32 imports: ExitProcess,
+# GetStdHandle, WriteFile, GetProcessHeap, HeapAlloc, HeapFree, and for the
+# command line and files (ONO-0409) GetCommandLineW, WideCharToMultiByte,
+# MultiByteToWideChar, CreateFileW, ReadFile, CloseHandle, GetFileSizeEx,
+# GetFileAttributesW.
+#
+# Every routine follows the Windows x64 ABI: arguments in rcx, rdx, r8, r9;
+# result in rax; rbx, rsi, rdi, r12-r14 preserved; the caller provides 32
+# bytes of shadow space and a 16-byte aligned stack. Framed routines use
+# one fixed frame (see win_rt_enter); the few leaf routines touch only
+# volatile registers.
+#
+# Value model (shared with win_codegen.tg). A value is one 64-bit word:
+#   int / bool / None   the number itself (False = None = 0)
+#   str                 pointer to [1][byte length][bytes...]
+#   list                pointer to [2][length][capacity][pointer to 8-byte slots]
+#   dict                pointer to [3][length][capacity][pointer to 16-byte (key, value) entries]
+#   object              pointer to [4][class id][field slots...]
+# ONO-0494 (step M1 of MEMORY.md): every object above, and tuples, closures and
+# exceptions, has a count word at p - 8 in front of the layout shown (see the block
+# "ONO-0494" below); slot blocks and buffers do not.
+# Strings store UTF-8 bytes. Text length, indexing and slicing count code points.
+# Raw buffers and managed objects use the process heap. Ownership drops and
+# collection growth return retired allocations through the runtime free path.
+#
+# What was adapted from the Linux back end (origin/work:
+# native/linux/bootstrap/runtime.tg, linux_x64.tg): the [data, length, capacity]
+# collection header, linear-scan dicts with 16-byte entries, doubling
+# growth, backwards integer formatting, and the exit statuses 70 (runtime
+# error) and 71 (out of memory). The code itself is new: that runtime is a
+# pre-assembled System V byte blob built on mmap/write syscalls.
+#
+# Nothing runs at import time. Top-level names start with `win_rt_` / `TargetEnv`.
+
+from native.win.x64 import X64Asm
+from native.posix.x64 import PosixX64
+from native.host.platform import HOST_WINDOWS_X64
+from native.win.rtlib.model import *
+from native.win.rtlib.abi import *
+from native.win.rtlib.dict import win_rt_emit_coll, win_rt_emit_dict, win_rt_find_word
+from native.win.rt_emit.faults import win_rt_emit_faults, win_rt_fault_kinds, win_rt_fault_write
+from native.win.rt_emit.io import win_rt_emit_io
+from native.win.rtlib.files import win_rt_emit_files
+from native.win.rtlib.list import win_rt_emit_list
+from native.win.rtlib.memory import win_rt_collection_new, win_rt_emit_alloc, win_rt_emit_heap
+from native.win.rtlib.process import win_rt_emit_argv, win_rt_emit_entry, win_rt_emit_library_entry
+from native.win.rtlib.process import win_rt_emit_sys_exit
+from native.win.rtlib.process import WIN_STACK_GUARANTEE, win_rt_entry_guard
+# Re-export the string emitters and metadata for existing native callers.
+from native.win.rtlib.strings import win_rt_emit_str, win_rt_emit_str2, win_rt_emit_str_ono0418, win_rt_emit_concat_list
+from native.win.rtlib.strings import win_rt_emit_ascii_pattern_count, win_rt_emit_short_ascii_count
+from native.win.rtlib.strings_utf8 import WIN_AND_RM, WIN_STR_CACHE_SLOTS, WIN_STR_CACHE_BYTES, WIN_STR_CHAR_SIZE
+from native.win.rtlib.strings_utf8 import win_str_tag_of, win_str_chars_table, win_rt_append_u64
+from native.win.rtlib.strings_utf8 import win_str_tag_and, win_str_store_one_char_tag, win_str_char_entry
+from native.win.rtlib.strings_utf8 import win_str_test_ascii, win_str_skip_cont, win_rt_utf8_byte
+from native.win.rtlib.strings_utf8 import win_rt_emit_str_len, win_rt_emit_cp_off, win_rt_emit_cp_at
+from native.win.rtlib.strings_utf8 import win_rt_emit_ord_index, win_rt_emit_str_index, win_rt_emit_str_slice
+from native.win.rtlib.strings_utf8 import win_rt_declare_string_index, win_rt_emit_string_index
+from native.win.x64 import X64_RSP, X64_I_SUB, X64_CC_NE
+# --- ONO-0467: --mem-stats (native/win/memstats.tg); every hook emits nothing without the option ---
+from native.win.memstats import WinMemStats, win_mem_declare, win_mem_emit, win_mem_kind, win_mem_coll_kind, win_mem_grow_kind
+from native.win.memstats import win_mem_alloc_enter, win_mem_alloc_ok, win_mem_free_enter, win_mem_at_sys_exit, win_mem_at_fail
+from native.win.memstats import WIN_MK_STR, WIN_MK_BUFFER
+# --- end ONO-0467 ---
+# --- ONO-0495: retain / release / destroy, step M2 of MEMORY.md ---
+from native.win.gc import WinGc, win_gc_declare, win_gc_emit
+from native.win.gc import WIN_GC_LIST_PACKED_PAYLOAD
+# --- end ONO-0495 ---
+# --- Phase 1 ownership tracer: --trace-ownership (ONO-TRACE-1) ---
+from native.win.memstats import WIN_MEM_NEXT_KIND
+from native.win.trace import WinTrace, win_trace_declare, win_trace_emit, win_trace_alloc
+from native.win.trace import win_trace_at_sys_exit, win_trace_at_fail
+# --- end ONO-TRACE-1 ---
+
+def win_rt_declare(a: X64Asm, e: TargetEnv) -> None:
+    """Create the labels of all runtime routines (before any code refers
+    to them)."""
+    e.l_fail = a.new_label()
+    e.l_write = a.new_label()
+    e.l_print_int = a.new_label()
+    e.l_print_str = a.new_label()
+    e.l_print_bool = a.new_label()
+    e.l_int_to_str = a.new_label()
+    e.l_alloc = a.new_label()
+    e.l_free = a.new_label()
+    if e.iat_replace != 0:
+        e.l_host_replace = a.new_label()
+    e.l_alloc_obj = a.new_label()  # ONO-0494
+    e.l_str_concat = a.new_label()
+    e.l_str_index = a.new_label()
+    e.l_str_index_valid = a.new_label()
+    e.l_str_slice = a.new_label()
+    e.l_str_eq = a.new_label()
+    e.l_str_cmp = a.new_label()
+    e.l_str_repeat = a.new_label()
+    e.l_str_ord = a.new_label()
+    e.l_str_chr = a.new_label()
+    e.l_str_contains = a.new_label()
+    e.l_list_new = a.new_label()
+    e.l_list_append = a.new_label()
+    e.l_list_get = a.new_label()
+    e.l_list_set = a.new_label()
+    e.l_list_pop = a.new_label()
+    e.l_list_pop_string = a.new_label()
+    e.l_list_clear_refs = a.new_label()
+    e.l_list_slice = a.new_label()
+    e.l_list_contains = a.new_label()
+    e.l_list_contains_str = a.new_label()
+    e.l_dict_new = a.new_label()
+    e.l_dict_find = a.new_label()
+    e.l_dict_get = a.new_label()
+    e.l_dict_set = a.new_label()
+    e.l_dict_contains = a.new_label()
+    e.l_fail_file = a.new_label()
+    e.l_wide = a.new_label()
+    e.l_file_open = a.new_label()
+    e.l_file_write = a.new_label()
+    e.l_fs_read_text = a.new_label()
+    e.l_fs_read_bytes = a.new_label()
+    e.l_fs_write_text = a.new_label()
+    e.l_fs_write_bytes = a.new_label()
+    e.l_fs_exists = a.new_label()
+    e.l_sys_exit = a.new_label()
+    e.l_argv = a.new_label()
+    # --- ONO-0418: strings ---
+    e.l_str_concat_list = a.new_label()
+    e.l_fail1 = a.new_label()
+    e.l_eprint_str = a.new_label()
+    e.l_print_raw = a.new_label()  # ONO-0456
+    e.l_dict_get_int = a.new_label()
+    e.l_dict_set_int = a.new_label()
+    e.l_dict_contains_int = a.new_label()
+    e.l_dict_del = a.new_label()
+    e.l_dict_del_int = a.new_label()
+    e.l_dict_key_at = a.new_label()
+    e.l_dict_value_at = a.new_label()
+    win_rt_declare_0439(a, e)  # ONO-0439
+    win_mem_declare(a, e.ms)  # ONO-0467
+    win_gc_declare(a, e.gc)  # ONO-0495
+    win_trace_declare(a, e.tr)  # ONO-TRACE-1
+
+def win_rt_emit(a: X64Asm, e: TargetEnv) -> None:
+    """Append every runtime routine to `a` (labels from win_rt_declare)."""
+    win_rt_emit_io(a, e)
+    win_rt_emit_heap(a, e)
+    win_rt_emit_str(a, e)
+    win_rt_emit_str2(a, e)
+    win_rt_emit_list(a, e)
+    win_rt_emit_dict(a, e)
+    win_rt_emit_files(a, e)
+    win_rt_emit_sys_exit(a, e)
+    win_rt_emit_argv(a, e)
+    win_rt_emit_str_ono0418(a, e)
+    win_rt_emit_coll(a, e)
+    win_rt_emit_0439(a, e)  # ONO-0439
+    win_mem_emit(a, e.ms)  # ONO-0467
+    win_gc_emit(a, e.gc, e.rf.g_cache, e.l_free, e.l_free, e.l_fail, e.msg_index, e.ms, e.g_exc, e.tr)  # ONO-0495, ONO-0504 (M6), ONO-TRACE-1
+    win_trace_emit(a, e.tr, e.ms)  # ONO-TRACE-1
+
+WIN_PAGE: int = 4096
+
+def win_rt_stack_sub(a: X64Asm, n: int, counter: int, scratch: int) -> None:
+    """`sub rsp, n`, touching each page on the way down when n is a page or more:
+    Windows commits a thread's stack through one guard page, and a frame that jumps
+    over it faults (ONO-0439; about 510 locals or parameters). Clobbers `counter` and
+    `scratch` only when n >= 4096."""
+    if n < WIN_PAGE:
+        if n > 0:
+            a.alu_ri(X64_I_SUB, X64_RSP, n)
+        return
+    pages: int = n // WIN_PAGE
+    again: int = a.new_label()
+    a.mov_ri(counter, pages)
+    a.bind(again)
+    a.alu_ri(X64_I_SUB, X64_RSP, WIN_PAGE)
+    a.load(scratch, X64_RSP, 0)
+    a.alu_ri(X64_I_SUB, counter, 1)
+    a.jcc(X64_CC_NE, again)
+    rest: int = n - pages * WIN_PAGE
+    if rest > 0:
+        a.alu_ri(X64_I_SUB, X64_RSP, rest)
+
+def win_rt_declare_0439(a: X64Asm, e: TargetEnv) -> None:
+    win_rt_declare_string_index(a, e)
+    e.rf.l_fault_veh = a.new_label()
+    e.rf.l_fault_uef = a.new_label()
+    e.depth.enable(a)
+
+def win_rt_emit_0439(a: X64Asm, e: TargetEnv) -> None:
+    win_rt_emit_string_index(a, e)
+    win_rt_emit_faults(a, e)
+    e.depth.emit_runtime(a, e.rf.msg_stack, e.l_fail)

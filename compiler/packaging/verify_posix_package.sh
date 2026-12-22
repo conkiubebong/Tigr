@@ -36,17 +36,17 @@ reported_commit=$(sed -n 's/^Build commit: //p' <<<"$output")
 [[ $reported_commit == "$source_commit" ]] || fail "expected Build commit: $source_commit; --version reported: $output"
 grep -Exq 'Build source: (clean|dirty)' <<<"$output" || fail "missing build source state: $output"
 
-[[ -d "$home/rt" && ! -L "$home/rt" ]] || fail 'missing packaged runtime directory'
+[[ -d "$home/runtime" && ! -L "$home/runtime" ]] || fail 'missing packaged runtime directory'
 work=$(mktemp -d "${TMPDIR:-/tmp}/tigr-posix-runtime.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-git -c core.autocrlf=false -C "$repo" archive "$source_commit" compiler/rt | tar -xf - -C "$work"
+git -c core.autocrlf=false -C "$repo" archive "$source_commit" compiler/runtime | tar -xf - -C "$work"
 shopt -s dotglob nullglob
-expected=("$work/compiler/rt/"*.tg)
-packaged=("$home/rt/"*)
+expected=("$work/compiler/runtime/"*.tg)
+packaged=("$home/runtime/"*)
 [[ ${#expected[@]} -gt 0 && ${#packaged[@]} -eq ${#expected[@]} ]] || fail 'packaged runtime file count differs from source'
 for module in "${expected[@]}"; do
   name=${module##*/}
-  actual="$home/rt/$name"
+  actual="$home/runtime/$name"
   [[ -f "$actual" && ! -L "$actual" ]] && cmp -s "$module" "$actual" || fail "packaged runtime differs: rt/$name"
 done
 echo "POSIX-PACKAGE-OK target=$target version=$version commit=$source_commit runtime_files=${#expected[@]}"

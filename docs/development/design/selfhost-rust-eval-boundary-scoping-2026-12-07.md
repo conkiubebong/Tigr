@@ -14,7 +14,7 @@ the two pieces of real work that remain.
 Entry point: `tigr dev self-host-compile <input.tg> -o <output>`
 (`crates/tigr_cli/src/self_host.rs::self_host_compile`, G8 Stage-6, ONO-0264).
 
-1. Reads `compiler/pipeline/pipeline_v2.tg` (`find_pipeline_path()` prefers
+1. Reads `compiler/pipeline/v2.tg` (`find_pipeline_path()` prefers
    `pipeline_v2.tg` over the older `pipeline/main.tg`), strips its own trailing
    `main()` call, and splices in a wrapper that embeds the *input* source as an
    escaped string literal and calls `Pipeline().compile(source)`.
@@ -48,7 +48,7 @@ The question is whether this command *is* "the self-hosting loop" — it is not.
 `compiler/tigrc.tg` ("tigrc: the Tigr compiler written in Tigr", ONO-0409) is a
 **second, separate, far more complete pipeline**, built from the same front end
 (`pipeline_v2.tg`) but a completely different, 100%-Tigr back end:
-`compiler/native/win_pe.tg` → `win_codegen.tg` (stack backend, default) and/or
+`compiler/native/win/pe.tg` → `win_codegen.tg` (stack backend, default) and/or
 `ssa_driver.tg` + `x64_mir.tg`/`x64_regalloc.tg`/`x64_emit.tg` (optimizing SSA
 backend, `--backend=ssa`, ONO-0431) → `pe_writer.tg` (hand-written PE32+ writer,
 `.scratch/new-repos/tigr-pe`). Zero Cranelift, zero Rust evaluator, zero `ir_bridge.rs`
@@ -107,7 +107,7 @@ header lists its exact source set) and from `check_selfhost_fixedpoint.ps1`'s
 **Conclusion: the compiler's own source has no dependency on any of the Rust-backed
 stdlib modules (crypto/TLS/sqlite-equivalent) the existing zero-Rust audit tracks.**
 Those modules (`win_test_stdmods_crypto.tg`, `win_test_stdmods_net.tg`, etc., and the
-now-self-hosted `rt/crypto.tg` SHA-256 / `rt/net.tg` TCP wrappers per `ONO-SHA256-WIRE`
+now-self-hosted `runtime/crypto.tg` SHA-256 / `runtime/net.tg` TCP wrappers per `ONO-SHA256-WIRE`
 and `ONO-SOCKET-WIRE`, both DONE) are *test programs* the compiler can compile, not
 things the compiler needs in order to compile itself. The zero-Rust-stdlib tracks
 (`TDB-0..TDB-10` for `tigr-db`, the crypto/net wiring already done) are therefore
@@ -116,7 +116,7 @@ blocks a pure-native-exe self-host loop (it's already running one, for Windows).
 
 The only FFI/`@extern`-only feature actually used anywhere in this corpus is
 Windows `kernel32.dll`/`ws2_32.dll` calls inside *test programs*
-(`win_test_ffi_*.tg`) and `tigr-db`'s OS file layer (`rt/tigr_db_os.tg`) — not inside
+(`win_test_ffi_*.tg`) and `tigr-db`'s OS file layer (`runtime/tigr_db_os.tg`) — not inside
 the compiler's own self-hosting chain.
 
 ## 4. The real, narrower gap (and why the Rust path should NOT be "fixed")

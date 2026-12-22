@@ -262,7 +262,7 @@ the caller did not request when redaction is enabled.
 
 ## Skeleton and implementation order
 
-`compiler/daomaiui/dui_debug_adapter.tg` is intentionally schema-only. It
+`compiler/modules/daomaiui/dui_debug_adapter.tg` is intentionally schema-only. It
 defines tool/capability identifiers and the plain-data request/result records;
 it does not import `dui_ui`, mutate a `Ui`, open a socket, or claim that an
 inspection tree already exists. The next implementation slices are:

@@ -94,8 +94,8 @@ explicit enhanced backend for client-side or realtime features. The shared UI
 tree/layout/style representation should feed both. When a feature is
 backend-specific, record it as a capability or an explicit port gap instead of
 silently changing the shared API. See
-`compiler/daomaiui/docs/WEB_ZERO_JS.md` for the contract and gates.
-Use `compiler/daomaiui/docs/WEB_CAPABILITY_ROADMAP.md` as the complete Web
+`compiler/modules/daomaiui/docs/WEB_ZERO_JS.md` for the contract and gates.
+Use `compiler/modules/daomaiui/docs/WEB_CAPABILITY_ROADMAP.md` as the complete Web
 capability checklist; do not silently mark a native-only feature as portable.
 Run `compiler/tests/check_web_assets.ps1` to verify that server output has no
 script tag or JavaScript asset, while enhanced output links only the requested
@@ -301,7 +301,7 @@ Run bounded stress scenarios in the debug build. Use a fixed seed and virtual ti
 
 After each scenario collect the result, final tree, screenshot, event trace, and available metrics such as frame time, node count, repaint count, memory, and error/crash status. A failed step must identify the node and preserve the smallest reproducible scenario in the port work notes.
 
-The native headless contract in `compiler/daomaiui/dui_debug_scenario.tg`
+The native headless contract in `compiler/modules/daomaiui/dui_debug_scenario.tg`
 supports deterministic `click`, `key`, `type`, `touch`, `drag` and `wait`
 steps with bounded `seed`, `repeat` and virtual `timeout` accounting. Run
 `test_dui_debug_scenario.tg` before wiring a transport; it proves the scenario

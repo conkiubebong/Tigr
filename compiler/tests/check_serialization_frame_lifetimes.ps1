@@ -10,9 +10,9 @@ $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 $OutputDirectory = (Resolve-Path -LiteralPath $OutputDirectory).Path
 $paths = @()
-foreach ($dir in @('cli', 'compiler', 'compiler/pipeline', 'compiler/native',
-    'compiler/interp', 'compiler/wasm', 'vendor/tigr_pe', 'vendor/tigr_bytesutil',
-    'vendor/tigr_sha256', 'vendor/tigr_checksums')) {
+foreach ($dir in @('cli', 'compiler', 'compiler/native',
+    'compiler/modules/tigr_pe', 'compiler/modules/tigr_bytesutil',
+    'compiler/modules/tigr_sha256', 'compiler/modules/tigr_checksums')) {
     $paths += @('--path', (Join-Path $repo $dir))
 }
 foreach ($fixture in @('json_serialization_lifetime', 'armv7_frame_owner', 'arm64_frame_lifetime')) {

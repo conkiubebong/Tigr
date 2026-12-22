@@ -24,7 +24,7 @@ progress as of this commit:
    (`N_CALL` whose callee is a plain name, not an attribute access).
 
 All three are variations on one theme: **a classifier function somewhere in
-`compiler/pipeline/pipeline_v2.tg` enumerates the AST shapes it recognizes as "this
+`compiler/pipeline/v2.tg` enumerates the AST shapes it recognizes as "this
 call's result is an owned temporary", and misses a shape.** The miss is silent: no
 trap, no wrong output, no crash — the program runs correctly and leaks slowly. It was
 only found by running a real workload under `--mem-stats` and noticing `str free=0`

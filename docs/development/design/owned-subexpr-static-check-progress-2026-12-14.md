@@ -3,7 +3,7 @@
 Follow-up to `owned-subexpr-release-gap-2026-12-14.md` (branch `feat/leak-gate-infra`).
 That design proposed: "a simple forward dataflow over the already-built MIR... reuse
 whatever under/can reachability machinery `MIR.md:726-737` describes for exception
-padding." Having now read the actual lowering code (`compiler/pipeline/pipeline_v2.tg`,
+padding." Having now read the actual lowering code (`compiler/pipeline/v2.tg`,
 `MirLowerer`, `m8_rewrite`, `m8_owned_expr`, `temp_str`, `temp_list`), that reuse does
 not work, for a structural reason worth recording so the next person does not retry it:
 
@@ -44,7 +44,7 @@ for every `self.lower_expr(ast, info, X, out, imports)` call, it checks whether 
 `save_temp_str` / `save_temp_list` / `temp_free` / `temp_save` / `m8_keep` /
 `m8_owned_expr` / `m8_user_call` / `save_dict_key` / `release_dict_key` appears within
 6 lines either side. Run: `python audit_owned_subexpr_sites.py
-compiler/pipeline/pipeline_v2.tg` (use the real Python at
+compiler/pipeline/v2.tg` (use the real Python at
 `C:\Users\Admin\AppData\Local\Programs\Python\Python312\python.exe`, not the Store
 alias). Current result: **104 call sites found, 78 flagged** (no bracketing marker
 nearby). This is *not* a pass/fail gate — most flagged sites are very likely correct

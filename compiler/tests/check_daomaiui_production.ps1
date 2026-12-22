@@ -32,7 +32,7 @@ print("DAOMAIUI FACADE DEBUG PASSED")
 #endif
 '@ | Set-Content -LiteralPath $source -Encoding ascii
 
-$common = @('build', $source, '--path', (Join-Path $repo 'compiler'), '--path', (Join-Path $repo 'compiler/daomaiui'), '-o')
+$common = @('build', $source, '--path', (Join-Path $repo 'compiler'), '--path', (Join-Path $repo 'compiler/modules/daomaiui'), '-o')
 $production = Join-Path $root.FullName 'production.exe'
 $debug = Join-Path $root.FullName 'debug.exe'
 & $Compiler @($common + @($production, '--no-cache'))
@@ -53,7 +53,7 @@ if ($debugOutput -notcontains 'DAOMAIUI FACADE CORE PASSED' -or $debugOutput -no
 }
 
 $web = Join-Path $root.FullName 'web'
-& $Compiler build $source --web --path (Join-Path $repo 'compiler') --path (Join-Path $repo 'compiler/daomaiui') --path (Join-Path $repo 'compiler/wasm/lib') -o $web --no-cache
+& $Compiler build $source --web --path (Join-Path $repo 'compiler') --path (Join-Path $repo 'compiler/modules/daomaiui') --path (Join-Path $repo 'compiler/wasm/lib') -o $web --no-cache
 if ($LASTEXITCODE -ne 0) { throw "production web build failed ($LASTEXITCODE)" }
 foreach ($name in @('app.wasm', 'tigr_web.js', 'index.html', 'daomaiui.css')) {
     if (-not (Test-Path -LiteralPath (Join-Path $web $name))) { throw "web package is missing $name" }

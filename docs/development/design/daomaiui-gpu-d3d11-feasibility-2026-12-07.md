@@ -30,14 +30,14 @@ exact GUIDs for the whole minimal-window path, and a phased implementation plan.
 - `docs/gpu_renderer_design.md` (the renderer design, GPUI read-through, D3D11 path §4, GLES §6, phases §7)
 - `docs/gpu_ffi_gaps.md` (the compiler-gap inventory, G1–G13, with test sketches)
 
-**Neither file is on `main` today.** `compiler/daomaiui/DESIGN.md` §6.4 still says *"Not written
+**Neither file is on `main` today.** `compiler/modules/daomaiui/DESIGN.md` §6.4 still says *"Not written
 now (compiler first)"*, and `repos/tigr/docs/` has no `gpu_*.md`. They do exist, intact, at
 `.scratch/new-repos/DaomaiUI/docs/{gpu_renderer_design.md,gpu_ffi_gaps.md}` (a staging copy for
 DaomaiUI's eventual repo split) and in git history on `main` at the commits above. They appear to
 have been dropped somewhere in the later `ONO-DAOMAIUI-MERGE` commit (`1a4d1652`, "merge DaomaiUI
-into compiler/daomaiui") rather than genuinely superseded — `DESIGN.md`'s own §6.4 cross-references
+into compiler/modules/daomaiui") rather than genuinely superseded — `DESIGN.md`'s own §6.4 cross-references
 them by name as if they still existed. **Recommend the lead restore both files into
-`compiler/daomaiui/docs/` (or wherever the merge intended) as a separate, trivial fix** — it is
+`compiler/modules/daomaiui/docs/` (or wherever the merge intended) as a separate, trivial fix** — it is
 pure doc recovery, not a decision, and today anyone reading `DESIGN.md` 6.4 is sent to a 404.
 
 This document does not re-derive that study. It independently re-confirms its central technical claim
@@ -52,7 +52,7 @@ agree with the prior study's header-checked ones — see §3.
 Two independent FFI surfaces exist, and D3D11 would ride on the Rust-hosted one (the more capable of
 the two — see below):
 
-**Self-hosted native backend** (`compiler/native/win_ffi.tg`, `win_codegen.tg`; MIR text ops
+**Self-hosted native backend** (`compiler/native/win/ffi/core.tg`, `win_codegen.tg`; MIR text ops
 documented in `compiler/MIR.md` "Added by ONO-0422"): `extern_c NAME DLL SYMBOL` (DLL import),
 `call_c NAME N RET` (direct call), `call_c_indirect NAME N RET` (**call through a code address on the
 operand stack** — this is the primitive a vtable call needs), `callback_c F RET PARAMS` (C calls back
@@ -134,7 +134,7 @@ Confirmed concretely, not by inference:
   codegen (not read in this session, but exercised by the passing `ffi.rs`/`g3_conformance.rs` test
   suite) compiles into an indirect call through a register-held address rather than an IAT slot.
 - The self-hosted backend's equivalent, `win_ffi_emit_call(..., indirect: bool, ...)` in
-  `compiler/native/win_ffi.tg`, was read in full: for `indirect=True` it loads the code address
+  `compiler/native/win/ffi/core.tg`, was read in full: for `indirect=True` it loads the code address
   off the stack, null-checks it (traps with source location rather than jumping to address 0 — a
   real robustness detail, not just a happy-path demo), and calls it with the Win64 convention
   (`win_ffi_call_reg`), exactly the "read the slot, call it with `this` first" pattern COM needs.
@@ -230,7 +230,7 @@ wrote. The remaining D3D11 work (a window/swap-chain/`Present` loop, an actual d
 shader, the full ten-method `UiGpuDevice` interface) is renderer engineering that the prior
 `gpu_renderer_design.md`/`gpu_ffi_gaps.md` study already scoped in detail (§0) — none of it is
 gated on an FFI capability Tigr lacks. The two things worth doing next, in order: (a) have the lead
-restore the two missing design-doc files to `compiler/daomaiui/docs/` per §0, since they are the
+restore the two missing design-doc files to `compiler/modules/daomaiui/docs/` per §0, since they are the
 actual implementation plan and this document only re-confirms their FFI premise; (b) get the owner's
 decision on shader compilation (`gpu_renderer_design.md` §4.3: run-time `D3DCompile` vs. embedded
 bytecode vs. a self-hosted compiler) before any drawing code is written, since that's a policy call,

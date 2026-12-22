@@ -108,7 +108,7 @@ foreach ($c in $cases) {
     if (-not (Test-Path $src)) { Write-Host "SKIP  $name  (no $src)"; continue }
     $paths = @()
     foreach ($p in $c[2]) { $paths += @("--path", (Join-Path $mods $p)) }
-    $paths += @("--path", (Join-Path $compilerDir "rt"), "--path", (Split-Path $src -Parent), "--path", (Join-Path $repo "vendor\tigr_bytesutil"))
+    $paths += @("--path", (Join-Path $compilerDir "rt"), "--path", (Split-Path $src -Parent), "--path", (Join-Path $repo "compiler\modules\tigr_bytesutil"))
     $exe = Join-Path $out "$name.exe"
     $wasm = Join-Path $out "$name.wasm"
     foreach ($old in @($exe, $wasm)) { if (Test-Path $old) { Remove-Item $old -Force } }

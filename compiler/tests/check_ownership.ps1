@@ -1,6 +1,6 @@
 # compiler/tests/check_ownership.ps1  (ONO-0415)
 #
-# Acceptance check of the self-hosted ownership checker (compiler/pipeline/ownership.tg).
+# Acceptance check of the self-hosted ownership checker (compiler/ownership/core.tg).
 #
 # 1. `tigr run own_runner.tg` runs the production pipeline and checker modules.
 #    Explicit front-end overrides retain the concatenated runner.
@@ -208,22 +208,22 @@ if ($Compiler -ne "") {
 $newRepos = Join-Path $control ".scratch\new-repos"
 $parentScratchRepos = Join-Path (Split-Path $control -Parent) ".scratch\new-repos"
 if (-not (Test-Path $newRepos) -and (Test-Path $parentScratchRepos)) { $newRepos = $parentScratchRepos }
-# TDB-2: $selfHosting itself (NOT compiler/rt) added so a win_test_*.tg program (tests/) can
-# `from rt.tigr_db_btree import ...` (a dotted import, resolved as rt/tigr_db_btree.tg below a
-# search folder) across directories. compiler/rt is deliberately not added directly: its
+# TDB-2: $selfHosting itself (NOT compiler/runtime) added so a win_test_*.tg program (tests/) can
+# `from rt.tigr_db_btree import ...` (a dotted import, resolved as runtime/tigr_db_btree.tg below a
+# search folder) across directories. compiler/runtime is deliberately not added directly: its
 # generically named files (random.tg, json.tg, time.tg, crypto.tg, re.tg, str.tg, fs.tg,
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
 # program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
-$compilerRoots = @($selfHosting, (Join-Path $repo "cli"), (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), (Join-Path $repo "vendor\tigr_pe"), (Join-Path $repo "vendor\tigr_bytesutil"), (Join-Path $repo "vendor\tigr_sha256"), (Join-Path $repo "vendor\tigr_checksums"))
+$compilerRoots = @($selfHosting, (Join-Path $repo "cli"), (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), (Join-Path $repo "compiler\modules\tigr_pe"), (Join-Path $repo "compiler\modules\tigr_bytesutil"), (Join-Path $repo "compiler\modules\tigr_sha256"), (Join-Path $repo "compiler\modules\tigr_checksums"))
 $peRepo = Join-Path $newRepos "tigr-pe"
 $bytesRepo = Join-Path $newRepos "tigr-bytesutil"
 $shaRepo = Join-Path $newRepos "tigr-sha256"
 $checksumsRepo = Join-Path $newRepos "tigr-checksums"
-if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "vendor\tigr_pe" }
-if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "vendor\tigr_bytesutil" }
-if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "vendor\tigr_sha256" }
-if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "vendor\tigr_checksums" }
+if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "compiler\modules\tigr_pe" }
+if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "compiler\modules\tigr_bytesutil" }
+if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "compiler\modules\tigr_sha256" }
+if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "compiler\modules\tigr_checksums" }
 $libPaths = @($peRepo, $bytesRepo, $shaRepo, $checksumsRepo, $selfHosting)
 $ownershipModuleRoots = @($compilerRoots + $libPaths | Select-Object -Unique)
 # The ownership driver starts a second `tigr run` for the concatenated checker

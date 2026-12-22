@@ -25,7 +25,7 @@ overflow in '+'` / `'-'` / `'*'`, unless the SSA range-analysis optimizer
 (`ssa_range.tg`) has already proven the specific operation can't overflow for
 the values it can see, in which case it tags the instruction `aux = 1` and
 the trap-generating check in the code generator is elided
-(`compiler/native/x64_emit.tg:1149-1153`, trap kinds `XE_T_OVF_ADD` /
+(`compiler/native/x64/emit.tg:1149-1153`, trap kinds `XE_T_OVF_ADD` /
 `XE_T_OVF_SUB` / `XE_T_OVF_MUL`). This is an unconditional *trap*, not a
 catchable exception (`xe_trap_is_exception` in `x64_emit.tg` does not list
 these kinds) — status 70, not status 1.
@@ -60,7 +60,7 @@ software (no native 128-bit ALU), extended to 128 bits: `-(-2**127)`,
 infinity, i.e. Python semantics, *not* C/Rust truncating division. `%` takes
 the sign of the **divisor**, not the dividend (also Python semantics).
 Confirmed directly in the constant-division rewrite's own comment
-(`compiler/native/ssa_div.tg:6-18`): for a power-of-two divisor `d = 2**k`,
+(`compiler/native/ssa/div.tg:6-18`): for a power-of-two divisor `d = 2**k`,
 `x // d` is `x >> k` (arithmetic shift, rounds down by construction) and
 `x % d` is `x & (d-1)` (never negative); for a general constant divisor the
 Granlund–Montgomery magic-multiply algorithm is used with an explicit sign
@@ -251,7 +251,7 @@ here:
    (`compiler/native/*.tg`) has no thread/spawn/channel builtins at all.
    The only concrete artifact reserved for future threading there is register
    `r15`, set aside for "the per-thread run-time context" per ADR-0020
-   (`compiler/native/x64_regalloc.tg:45`) — no cross-thread publication
+   (`compiler/native/x64/regalloc.tg:45`) — no cross-thread publication
    ordering is defined because nothing publishes across threads in that
    backend yet.
 

@@ -345,7 +345,7 @@ calls through its existing native-only FFI diagnostic.
 `mem.cstr(s)` returns a raw address to a fresh UTF-8 buffer with a NUL byte.
 `mem.wstr(s)` returns a raw address to a fresh UTF-16LE buffer with a NUL unit.
 The caller releases either address with `mem.free`. The helpers use the encoders in
-`compiler/rt/utf.tg` and the existing native memory operations on both back ends.
+`compiler/runtime/utf.tg` and the existing native memory operations on both back ends.
 The MIR interpreter does not execute these memory operations.
 
 ## Linux ELF64 self-hosted native bootstrap (ONO-0264)

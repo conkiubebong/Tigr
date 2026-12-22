@@ -9,16 +9,16 @@ primitives.
 | Area | Current evidence | Consequence |
 | --- | --- | --- |
 | Native FFI | `docs/ffi.md`; `@extern("C", dll=...)` and callbacks are native-only | Win32 and libc functions can be reached, but signatures and platform support are manual |
-| Files | `compiler/rt/fs.tg`, `fs_posix.tg` | File-backed fixtures and reports are available; files are not stdin/stdout streams |
-| TCP/IPC | `compiler/rt/net.tg`, `net_posix.tg`, `linuxnet.tg` | TCP exists for the supported native targets; Unix-domain support is only an internal Linux primitive and is not a public `net` API |
+| Files | `compiler/runtime/fs.tg`, `fs_posix.tg` | File-backed fixtures and reports are available; files are not stdin/stdout streams |
+| TCP/IPC | `compiler/runtime/net.tg`, `net_posix.tg`, `linuxnet.tg` | TCP exists for the supported native targets; Unix-domain support is only an internal Linux primitive and is not a public `net` API |
 | Stdio input | native runtime has output paths, but no portable Tigr `stdin` byte-stream module | A Tigr MCP stdio loop cannot be implemented portably today |
-| JSON | `compiler/rt/json.tg` and `pipeline_v2.tg` stdmod dispatch | Current self-hosted JSON support is scalar-oriented; arbitrary JSON-RPC objects/arrays are not a general dynamic value API |
+| JSON | `compiler/runtime/json.tg` and `pipeline_v2.tg` stdmod dispatch | Current self-hosted JSON support is scalar-oriented; arbitrary JSON-RPC objects/arrays are not a general dynamic value API |
 | MCP | no existing MCP JSON-RPC transport/server | The repository must not claim full MCP support from the prototype |
 
 ## Minimal implementation chosen
 
 `tools/daomaiui_mcp_transport/` contains a host-side Python stdio envelope.
-It is intentionally separate from `compiler/daomaiui` and does not import or
+It is intentionally separate from `compiler/modules/daomaiui` and does not import or
 modify `dui_ui.tg`. The host dispatcher now has a localhost-only
 `SocketProvider` with a token handshake; the DaomaiUI-side provider is still a
 separate implementation step.

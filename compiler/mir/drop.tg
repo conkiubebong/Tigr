@@ -1,0 +1,385 @@
+"""Rewrite counted bindings and emit static drops, tracked drops and the module exit walk.
+
+Borrow the drop metadata and input MIR. Rewrites return new lists and emitters append to their output.
+"""
+
+from mir.reachability import mir_arg_of, mir_op_of
+from ownership.bridge import DropInfo
+from ownership.drops import own_managed_dict
+from parser.core import str_list_contains
+from lexer.text_utils import int_to_str, text_ends_with
+from typeck.model import T_BYTES, T_FIRST_COMPOUND, T_STR, T_TRACKED, TK_CLASS, TK_FUNC, TK_LIST, TK_TUPLE, TypeInfo
+
+def mir_m8_pointer(info: TypeInfo, drops: DropInfo, t: int) -> bool:
+    """Whether the type is represented by a reference with a count word."""
+    t = info.nonnull(t)
+    if t == T_STR or t == T_BYTES:
+        return True
+    if t < T_FIRST_COMPOUND:
+        return False
+    k: int = info.kind(t)
+    if k == TK_LIST:
+        return not info.is_array(t)
+    return k == TK_CLASS or k == TK_FUNC or own_managed_dict(info, drops, t)
+
+def mir_m8_counted(info: TypeInfo, drops: DropInfo, fi: int, t: int) -> bool:
+    """A value of type `t` is counted here: never inside an rt routine, whose types
+    are erased (`list[int]` there is any list; it follows MEMORY.md 5.3 by hand)."""
+    if not drops.m8_on or drops.rt_fn(fi):
+        return False
+    return mir_m8_pointer(info, drops, t) and drops.counted_type(t)
+
+def mir_m8_callable(info: TypeInfo, drops: DropInfo, fi: int, t: int) -> bool:
+    """True when a function value at this site follows the owner-count protocol."""
+    return info.is_func(info.nonnull(t)) and mir_m8_counted(info, drops, fi, t)
+
+def mir_emit_destroy_names(names: list[str], out: list[str]) -> None:
+    """ONO-0504 (M5): `destroy` each name in `names`, in order. `destroy` skips `None`
+    (MEMORY.md 5.1), so a variable that was never bound on this path is harmless."""
+    i: int = 0
+    while i < len(names):
+        out.append("load " + names[i])
+        out.append("destroy")
+        i += 1
+
+def mir_emit_destroy_old(drop_info: DropInfo, anchor: int, out: list[str]) -> None:
+    """ONO-0504 (M5): DK_OLD, at a reassignment, before the new value is stored."""
+    mir_emit_destroy_names(drop_info.old_at(anchor), out)
+
+def mir_emit_destroy_ret(drop_info: DropInfo, anchor: int, out: list[str]) -> None:
+    """ONO-0504 (M5): DK_RET, before a `return` instruction."""
+    mir_emit_destroy_names(drop_info.ret_at(anchor), out)
+
+def mir_emit_destroy_end(drop_info: DropInfo, anchor: int, out: list[str]) -> None:
+    """ONO-0504 (M5): DK_END, at a function/module/loop-body/if-arm falling through."""
+    mir_emit_destroy_names(drop_info.end_at(anchor), out)
+
+def mir_emit_destroy_del(drop_info: DropInfo, anchor: int, out: list[str]) -> None:
+    """ONO-0504 (M5): DK_DEL, at a plain `del x` statement."""
+    mir_emit_destroy_names(drop_info.del_at(anchor), out)
+
+def m8_rewrite(drop_info: DropInfo, lines: list[str], fi: int, top_level: bool) -> list[str]:
+    """Return a new MIR stream with the counted binding protocol for function `fi`.
+
+    For module code (`top_level`, fi 0), skip the enclosed function bodies.
+    Initialize counted locals to None and release them before each return.
+    A store retains a borrowed value unless marked `m8_owned`. Counted globals
+    publish the incoming owner before releasing the displaced owner. Unique
+    globals are excluded: their reclamation requires a checked borrow proof.
+    """
+    local_names: list[str] = drop_info.counted_names(fi, False)
+    param_names: list[str] = drop_info.counted_names(fi, True)
+    global_names: list[str] = drop_info.counted_names(0, False)
+    out: list[str] = []
+    owned_next: bool = False
+    depth: int = 0
+    i: int = 0
+    n: int = len(lines)
+    while i < n:
+        line: str = lines[i]
+        op: str = mir_op_of(line)
+        if op == "m8_owned":
+            owned_next = True
+        else:
+            inside: bool = top_level and depth > 0
+            if op == "func_begin":
+                depth += 1
+                out.append(line)
+                if not top_level:
+                    k0: int = 0
+                    while k0 < len(local_names):
+                        out.append("none")
+                        out.append("store " + local_names[k0])
+                        k0 += 1
+            elif op == "func_end":
+                depth -= 1
+                out.append(line)
+            elif inside:
+                out.append(line)
+            elif (op == "store_global" or (top_level and op == "store")) and str_list_contains(global_names, mir_arg_of(line)):
+                if not owned_next:
+                    out.append("retain")
+                # The count formerly owned by the global moves into an internal
+                # transfer slot. Store the incoming owner before release can run
+                # user code through a destructor. This slot is consumed here;
+                # it is not an additional counted binding or a scope-end drop.
+                displaced: str = "__m8_global_old_" + int_to_str(fi) + "_" + int_to_str(i)
+                out.append("load " + mir_arg_of(line))
+                out.append("store " + displaced)
+                out.append(line)
+                out.append("load " + displaced)
+                out.append("release")
+            elif op == "store" and str_list_contains(local_names, mir_arg_of(line)):
+                if not owned_next:
+                    out.append("retain")
+                out.append("load " + mir_arg_of(line))
+                out.append("release")
+                out.append(line)
+            elif op == "store" and str_list_contains(param_names, mir_arg_of(line)):
+                if not owned_next:
+                    out.append("retain")
+                out.append(line)
+            elif op == "return" and not top_level:
+                k1: int = 0
+                while k1 < len(local_names):
+                    out.append("load " + local_names[k1])
+                    out.append("release")
+                    k1 += 1
+                out.append(line)
+            else:
+                out.append(line)
+            owned_next = False
+        i += 1
+    return out
+
+def m8_exit_globals(drop_info: DropInfo, instrs: list[str]) -> list[str]:
+    """Return counted module bindings in metadata order, including imported globals."""
+    names: list[str] = drop_info.counted_names(0, False)
+    if len(names) == 0:
+        return names
+    top: list[str] = []
+    depth: int = 0
+    i: int = 0
+    while i < len(instrs):
+        op: str = mir_op_of(instrs[i])
+        if op == "func_begin":
+            depth += 1
+        elif op == "func_end":
+            depth -= 1
+        # Module initialisers are flattened into the entry stream.  Bindings
+        # declared by the entry module use `store`, while bindings declared by
+        # an imported module retain their qualified name and use `store_global`.
+        # The exit walk must see both forms, otherwise an imported counted
+        # singleton (for example tigr_net's Windows state holder) survives
+        # until process teardown and its `__del__` is never reached.
+        elif depth == 0 and (op == "store" or op == "store_global"):
+            top.append(mir_arg_of(instrs[i]))
+        i += 1
+    counted: list[str] = []
+    for name in names:
+        if str_list_contains(top, name):
+            counted.append(name)
+    return counted
+
+def mir_class_exit_globals(info: TypeInfo, counted: list[str]) -> list[str]:
+    """Return the counted module globals whose values have class layout."""
+    out: list[str] = []
+    for name in counted:
+        slot: int = info.resolve_name(0, name)
+        if slot >= 0 and info.kind(info.bindings.var_type[slot]) == TK_CLASS:
+            out.append(name)
+    return out
+
+def mir_imported_exit_globals(drops: DropInfo, instrs: list[str]) -> list[str]:
+    """Return qualified module-level DK_END values from imported modules.
+
+    Imported modules are flattened into one MIR stream, but their module roots
+    are different AST nodes.  ``end_at(root)`` covers the entry module only, so
+    qualified names identify the imported module globals without moving ordinary
+    function-local rows into ``__exit_walk``.
+    """
+    out: list[str] = []
+    # A flattened imported module can construct a class result directly
+    # into a qualified global without a DK_END row. Restrict this fallback
+    # to calls that are explicitly declared classes; function-returning
+    # globals may have borrowed ownership and are not safe to destroy here.
+    class_names: list[str] = []
+    z: int = 0
+    while z < len(instrs):
+        if mir_op_of(instrs[z]) == "class_def" and "__del__" in instrs[z]:
+            cn: str = mir_arg_of(instrs[z])
+            if not str_list_contains(class_names, cn):
+                class_names.append(cn)
+        z += 1
+    depth: int = 0
+    k: int = 0
+    while k < len(instrs):
+        op0: str = mir_op_of(instrs[k])
+        if op0 == "func_begin":
+            depth += 1
+        elif op0 == "func_end":
+            depth -= 1
+        elif depth == 0 and (op0 == "store" or op0 == "store_global") and k > 0:
+            bound: str = mir_arg_of(instrs[k])
+            prev: str = instrs[k - 1]
+            if mir_op_of(prev) == "call":
+                callee: str = mir_arg_of(prev)
+                qualified0: bool = False
+                q: int = 0
+                while q + 1 < len(callee):
+                    if callee[q] == ':' and callee[q + 1] == ':':
+                        qualified0 = True
+                        break
+                    q += 1
+                if qualified0 and (str_list_contains(class_names, callee) or text_ends_with(bound, "::state") or text_ends_with(bound, "::_NET_STATE")) and not str_list_contains(out, bound):
+                    out.append(bound)
+        k += 1
+    i: int = 0
+    while i < len(drops.transfer.end_name):
+        # `module_exit` records the module AST node as its anchor.  Function
+        # and block end rows must never be moved into the process exit walk.
+        name: str = drops.transfer.end_name[i]
+        # Imported module globals are qualified in the flattened MIR.  This
+        # fallback also covers loaders that clone module roots into a separate
+        # AST arena, where the anchor kind is not visible from the entry AST.
+        qualified: bool = False
+        j: int = 0
+        while j + 1 < len(name):
+            if name[j] == ':' and name[j + 1] == ':':
+                qualified = True
+                break
+            j += 1
+        if qualified and not str_list_contains(out, name):
+            out.append(name)
+        i += 1
+    return out
+
+def mir_emit_release_global(name: str, instrs: list[str]) -> None:
+    """Release the count held by a global and clear its owning slot first."""
+    instrs.append("load " + name)
+    instrs.append("none")
+    instrs.append("store_global " + name)
+    instrs.append("release")
+
+def mir_emit_destroy_global(name: str, instrs: list[str]) -> None:
+    """Force-destroy a class root at process exit after all user code stopped.
+    Counted class roots can retain their own storage graph; a final exit walk
+    must not leave that graph behind merely because the protocol count has an
+    extra borrowed edge from a constructor return."""
+    instrs.append("load " + name)
+    instrs.append("none")
+    instrs.append("store_global " + name)
+    instrs.append("destroy")
+
+def mir_emit_exit_walk_function(drop_info: DropInfo, runtime_exit_lists: list[str], root: int, counted: list[str], class_drops: list[str], module_drops: list[str], call_roots: list[str], instrs: list[str]) -> None:
+    """Release counted module bindings, run static module drops, then free the
+    runtime tables those drops may still use (ONO-0506, MEMORY.md M7).
+    The static list describes module fall-through, so an early exit can miss
+    a unique global that would be deleted later. Unbound slots are zero."""
+    instrs.append("func_begin __exit_walk")
+    for name in counted:
+        if not str_list_contains(class_drops, name):
+            mir_emit_release_global(name, instrs)
+    # Class-valued globals are counted bindings too.  They used to be sent
+    # through `destroy` here so their field graph would be walked at exit,
+    # but that violates the binding protocol when two globals alias the same
+    # object: the first name still has another owner and --mem-debug quite
+    # correctly traps.  Release each global ownership instead; the final
+    # release enters the ordinary destruction walk and cascades class fields.
+    for name in class_drops:
+        mir_emit_release_global(name, instrs)
+    # A module-level call result is an owning binding even when the source
+    # omitted an annotation and therefore produced no DK_END row. Release
+    # these roots before static module drops; unlike destroy, release also
+    # preserves aliasing when another root still owns the value.
+    for name in call_roots:
+        if not str_list_contains(counted, name) and not str_list_contains(module_drops, name):
+            mir_emit_release_global(name, instrs)
+    drops: list[str] = drop_info.end_at(root)
+    for name in module_drops:
+        if not str_list_contains(drops, name):
+            drops.append(name)
+    mir_emit_destroy_names(drops, instrs)
+    for name in runtime_exit_lists:
+        if not str_list_contains(drops, name) and not str_list_contains(counted, name):
+            mir_emit_release_global(name, instrs)
+    instrs.append("none")
+    instrs.append("return")
+    instrs.append("func_end __exit_walk")
+
+def mir_emit_exit_walk_call(out: list[str]) -> None:
+    """ONO-0506 (M7): `call __exit_walk 0` and discards its `None` result. Emitted
+    right before every instruction that can end the program (an explicit
+    `sys.exit`, or `exc_die`'s `call sys.exit` for a trap / uncaught exception) so
+    that the `mem:` line those paths print (native/win/memstats.tg,
+    win_mem_at_sys_exit) already reports the walk's frees -- MEMORY.md 8 M7's
+    "the leak line after the walk"."""
+    out.append("call __exit_walk 0")
+    out.append("pop")
+
+# ONO-0490: 	racked(label) uses the label's string representation. These
+# routines identify tracked values and emit their drop messages with existing MIR.
+def trk_is(info: TypeInfo, t: int) -> bool:
+    """True when a value of type `t` carries a `tracked()` value: `tracked` itself, a
+    tuple with such a component, or a list of such elements. Not dict values or class
+    fields (not exercised; a program that needs them is rejected elsewhere, or - for a
+    class field - simply never drops it, matching every other class field today)."""
+    if t == T_TRACKED:
+        return True
+    if t < T_FIRST_COMPOUND:
+        return False
+    k: int = info.kind(t)
+    if k == TK_LIST:
+        return trk_is(info, info.elem(t))
+    if k == TK_TUPLE:
+        n: int = info.tuple_len(t)
+        i: int = 0
+        while i < n:
+            if trk_is(info, info.tuple_elem(t, i)):
+                return True
+            i += 1
+        return False
+    return False
+
+def mir_emit_tracked_drop(info: TypeInfo, t: int, label_counter: int, out: list[str]) -> int:
+    """Consumes the value of type `t` (trk_is(info, t) must be True) sitting on top
+    of the stack, dropping every tracked-carrying part of it. Returns the updated
+    MIR temporary and label counter."""
+    if t == T_TRACKED:
+        # ONO-0490: print_raw / print_str are expressions (`str -> None`): each
+        # pushes its None result, which a bare statement's own trailing `pop`
+        # ordinarily discards. Here there is no enclosing statement, so this
+        # drop glue pops it itself to stay stack-neutral.
+        out.append("sconst drop ")
+        out.append("print_raw")
+        out.append("pop")
+        out.append("print_str")
+        out.append("pop")
+        return label_counter
+    k: int = info.kind(t)
+    if k == TK_TUPLE:
+        tmp: str = "__trkt_" + int_to_str(label_counter)
+        label_counter += 1
+        out.append("store " + tmp)
+        n: int = info.tuple_len(t)
+        i: int = 0
+        while i < n:
+            et: int = info.tuple_elem(t, i)
+            if trk_is(info, et):
+                out.append("load " + tmp)
+                out.append("tuple_get " + int_to_str(i))
+                label_counter = mir_emit_tracked_drop(info, et, label_counter, out)
+            i += 1
+        return label_counter
+    if k == TK_LIST:
+        et: int = info.elem(t)
+        ltmp: str = "__trkl_" + int_to_str(label_counter)
+        label_counter += 1
+        out.append("store " + ltmp)
+        itmp: str = "__trki_" + int_to_str(label_counter)
+        label_counter += 1
+        out.append("iconst 0")
+        out.append("store " + itmp)
+        label_counter += 1
+        loop_l: str = "trkdrop_" + int_to_str(label_counter)
+        label_counter += 1
+        end_l: str = "trkdropend_" + int_to_str(label_counter)
+        out.append("label " + loop_l)
+        out.append("load " + itmp)
+        out.append("load " + ltmp)
+        out.append("list_len")
+        out.append("cmp_lt")
+        out.append("branch_false " + end_l)
+        out.append("load " + ltmp)
+        out.append("load " + itmp)
+        out.append("list_index")
+        label_counter = mir_emit_tracked_drop(info, et, label_counter, out)
+        out.append("load " + itmp)
+        out.append("iconst 1")
+        out.append("iadd")
+        out.append("store " + itmp)
+        out.append("jump " + loop_l)
+        out.append("label " + end_l)
+        return label_counter
+    # Not trackedish: the caller (trk_is-gated) should not reach here.
+    return label_counter

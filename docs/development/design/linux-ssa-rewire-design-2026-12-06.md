@@ -9,11 +9,11 @@ pipeline entirely, consuming raw Cranelift-IR JSON text as input instead (a
 hidden Rust/Cranelift dependency)". That is **not what the file does**, and the
 distinction matters for scoping the real work:
 
-- `compiler/native/linux_x64.tg` (+ `linux_elf.tg`, `linux_runtime.tg`) is
+- `compiler/native/linux/x64.tg` (+ `linux_elf.tg`, `linux_runtime.tg`) is
   **pure Tigr**, zero Rust. It parses the exact same flat, line-oriented
   stack-machine MIR text format documented in `compiler/MIR.md` and
-  produced by `compiler/pipeline/pipeline_v2.tg` — the identical input
-  `compiler/native/win_codegen.tg` (the Windows **stack** back end, the
+  produced by `compiler/pipeline/v2.tg` — the identical input
+  `compiler/native/win/codegen/core.tg` (the Windows **stack** back end, the
   `--backend=stack` default) consumes. `win_codegen.tg` itself says so: "the
   idea of a push/pop stack machine over the hardware stack is adapted from
   [linux_x64.tg]" (`win_codegen.tg:13-16`), and `win_x64.tg:11-16` repeats the
@@ -59,7 +59,7 @@ on that corrected understanding.
 
 ## 1. What `linux_x64.tg` currently does, and what must be preserved
 
-Evidence is from `compiler/native/linux_x64.tg`, `linux_elf.tg`,
+Evidence is from `compiler/native/linux/x64.tg`, `linux_elf.tg`,
 `linux_runtime.tg` as they exist on branch `sh/linux-merge` (not yet merged to
 `main`; this worktree's `sh/linux-ssa-design` branch was cut from `main` before
 that merge, so these files are not present on disk here — read via
@@ -115,7 +115,7 @@ untracked).
 
 ## 2. The SSA pipeline's actual interface (Windows side)
 
-Traced from `compiler/native/ssa_driver.tg`, `win_codegen.tg`,
+Traced from `compiler/native/ssa/driver.tg`, `win_codegen.tg`,
 `win_runtime.tg`, `win_pe.tg`, `x64_mir.tg`, `x64_regalloc.tg`, `x64_emit.tg`,
 `win_x64.tg`, and documented in `README_WIN.md:1241-1335` (ONO-0431/0441).
 

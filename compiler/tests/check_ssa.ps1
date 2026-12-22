@@ -69,9 +69,9 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 if ($Compiler -eq "") { $Compiler = Join-Path $repo ".scratch\win-native\fixedpoint\tigrc2.exe" }
 if (-not (Test-Path $Compiler)) { Write-Host "check_ssa: native compiler not found: $Compiler (run check_selfhost_fixedpoint.ps1 first, or give -Compiler)"; exit 99 }
 $Compiler = (Resolve-Path $Compiler).Path
-# TDB-2: self_hosting itself (NOT compiler/rt) added so a win_test_*.tg program (tests/) can
-# `from rt.tigr_db_btree import ...` (a dotted import, resolved as rt/tigr_db_btree.tg below a
-# search folder) across directories. compiler/rt is deliberately not added directly: its
+# TDB-2: self_hosting itself (NOT compiler/runtime) added so a win_test_*.tg program (tests/) can
+# `from rt.tigr_db_btree import ...` (a dotted import, resolved as runtime/tigr_db_btree.tg below a
+# search folder) across directories. compiler/runtime is deliberately not added directly: its
 # generically named files (random.tg, json.tg, time.tg, crypto.tg, re.tg, str.tg, fs.tg,
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
 # program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins

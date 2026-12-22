@@ -3,14 +3,14 @@
 ## Root cause (confirmed by reading code, not guessed)
 
 Every closure, capturing or not, is heap-allocated via `fn_make`
-(`compiler/native/win_codegen.tg:2024-2060`, tag `WIN_GC_TAG_CLOSURE = 6`,
-`compiler/native/win_gc.tg:74-79`). The **destroy walk already handles this tag
+(`compiler/native/win/codegen/core.tg:2024-2060`, tag `WIN_GC_TAG_CLOSURE = 6`,
+`compiler/native/win/gc.tg:74-79`). The **destroy walk already handles this tag
 correctly** (`win_gc.tg:420-435`, `d_k_closure`): it walks the capture slots masked
 as refs and releases each one through the normal worklist, exactly like a list or a
 tuple. So the runtime GC machinery for closures is not the gap.
 
 The gap is in the ownership *type system*, one layer up. `OwnershipChecker.owned()`
-(`compiler/pipeline/ownership.tg:1039-1047`) is the single predicate that decides
+(`compiler/ownership/core.tg:1039-1047`) is the single predicate that decides
 whether a type "has move semantics and a destructor" at all:
 
 ```
@@ -23,7 +23,7 @@ def owned(self, info: TypeInfo, t: int) -> bool:
 
 `TK_FUNC` (closures/function values, ONO-0421) is not in this list. Every other
 classification function used by the lowerer chains off `owned()` or off
-`MirLowerer.m8_ptr()` (`compiler/pipeline/pipeline_v2.tg:16523-16532`, which also only
+`MirLowerer.m8_ptr()` (`compiler/pipeline/v2.tg:16523-16532`, which also only
 recognizes `T_STR`/`T_BYTES`/`TK_LIST`(non-array)/`TK_CLASS`/`mir_managed_dict`). A
 closure-typed value is therefore invisible to the whole counted/CL_SHARED/CL_UNIQUE
 machinery: no drop point is ever generated for it, it is never a "ref" child when

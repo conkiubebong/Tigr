@@ -30,7 +30,7 @@ Peak RSS is roughly flat after the first build, but the 16.49 MiB spread from bu
 ## Gates run
 
 - Canonical interpreted entry: `daomai-latest.exe run ... compiler/main.tg --help` — pass.
-- Direct `pipeline_v2` importer scan — no direct importer remains outside `pipeline/pipeline.tg` and one documentation comment in `win_prepare_frontend.tg`.
+- Direct `pipeline_v2` importer scan — no direct importer remains outside `pipeline/core.tg` and one documentation comment in `win_prepare_frontend.tg`.
 - Native artifact build — pass for debug and release.
 - Native artifact self-run — not passed: the generated binary reports unsupported instruction `call __rt_host_cwd 0`. This remains a blocker for self-host/native verification and release.
 

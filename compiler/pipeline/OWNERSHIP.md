@@ -15,7 +15,7 @@ strict-mode decisions are unchanged.
 
 The self-hosted pipeline (`pipeline.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
 `MirLowerer`) allocates and never frees. This document describes the stage that makes
-freeing possible: `pipeline/ownership.tg`, a port of the Rust-hosted ownership checker
+freeing possible: `ownership/core.tg`, a port of the Rust-hosted ownership checker
 (`crates/tigr_sema/src/ownership.rs`, read at commit `b84c50f`) to the arena AST and the type
 tables of the self-hosted front end (written against `pipeline_v2.tg` at commit `aa6d0f6`).
 
@@ -440,7 +440,7 @@ ONO-0409) but every function named here still exists. 33 edit points in 15 files
 `pipeline_v2.tg` 14, new or own files 3, callers 5, Windows back end 5, WebAssembly back
 end 6.
 
-**A. `pipeline/pipeline_v2.tg` (14)**
+**A. `pipeline/v2.tg` (14)**
 
 - [ ] A1 Declare `class OwnershipInfo` next to `TypeInfo`: the result tables of section 2
       (`hoist_*`, `rec_*`, `tmp_*`, `drop_*`, `drops_at`, `tmp_name`). It must live here
@@ -487,7 +487,7 @@ A1-A14 (the lowerer), B3, C2-C5, D and E are still open.
 - [ ] B1 New `pipeline/compile.tg`: `Compilation`, `compile_program` with the new stage -
       `oc.check(ast, root, checker.info)` after `checker.check`, its `errors` reported like
       type errors, `lowerer.lower(..., oc.out)`.
-- [ ] B2 `pipeline/ownership.tg`: move the result tables into `self.out: OwnershipInfo`
+- [ ] B2 `ownership/core.tg`: move the result tables into `self.out: OwnershipInfo`
       (mechanical: `self.drop_*` -> `self.out.drop_*`, ...); give `err_at` the per-file line
       mapping of `ModuleLoader.sources` so that messages name the right file.
 - [ ] B3 `MIR.md`: sections 5.1 and 5.2 of this file (instructions, glue, `__own_tN`), and
@@ -503,24 +503,24 @@ A1-A14 (the lowerer), B3, C2-C5, D and E are still open.
 
 **D. Windows back end (5)**
 
-- [ ] D1 `native/win_codegen.tg` `win_scan`: register the field name of `set_attr_drop`
+- [ ] D1 `native/win/codegen/core.tg` `win_scan`: register the field name of `set_attr_drop`
       like `get_attr` / `set_attr`; take the function name of `func_begin __drop.D` as is.
 - [ ] D2 `win_cg_line`: `drop_local`, `drop_value` (`None` test, then `call` of the glue
       label, or of `l_free_list` for `D = list`), `free_obj` (`l_free`), `free_list`.
 - [ ] D3 `win_cg_line`: `set_attr_drop`, `list_set_drop`, `dict_set_drop` (read the old
       value, store, `None` test, glue call).
-- [ ] D4 `native/win_runtime.tg`: `WinEnv.l_free_list` + `win_rt_declare`; the routine in
+- [ ] D4 `native/win/rtlib/core.tg`: `WinEnv.l_free_list` + `win_rt_declare`; the routine in
       `win_rt_emit_list` (two `l_free` calls); `dict_set` variant that returns the old value.
 - [ ] D5 `win_runtime.tg` / `README_WIN.md`: the header comment "memory is never returned".
 
 **E. WebAssembly back end (6)**
 
-- [x] (done in the rewritten back end, `rt/wasm_rt.tg` and `wasm/wasm_body.tg`; see `wasm/README_WASM.md`) E1 `wasm/wasm_runtime.tg` `wasm_rt_emit_core`: replace the bump `rt.alloc` with a
+- [x] (done in the rewritten back end, `runtime/wasm_rt.tg` and `wasm/body.tg`; see `wasm/README_WASM.md`) E1 `wasm/wasm_runtime.tg` `wasm_rt_emit_core`: replace the bump `rt.alloc` with a
       free-list allocator (block header with the size; first fit or size classes; zero on
       reuse) and add `rt.free`.
 - [x] E2 `WasmRt` + `wasm_rt_declare`: `f_free`, `f_free_list`; emit `rt.free_list`.
 - [x] E3 `wasm_rt_emit_coll`: growing a list or dict frees the old backing store.
-- [x] E4 `wasm/wasm_codegen.tg` `wasm_scan`: as D1 (`wasm_scan_field`).
+- [x] E4 `wasm/codegen.tg` `wasm_scan`: as D1 (`wasm_scan_field`).
 - [x] E5 `wasm_cg_line`: the seven instructions, as D2 and D3.
 - [x] E6 `README_WASM.md`: memory model.
 
@@ -717,7 +717,7 @@ file.
 | class fields (nullable, self-referential) | as section 4.5: a field is a place; `None` is a fresh value with an empty drop |
 | chained assignment `a = b = v` | the first target owns, the others are borrows (a note) |
 | `with` | not analysed: a note (the type checker of both compilers rejects it) |
-| run-time support modules (`compiler/rt/*.tg`) | analysed like user code since ONO-0468 (section 13); four functions carry a manual contract. Until then: not analysed, one note per function |
+| run-time support modules (`compiler/runtime/*.tg`) | analysed like user code since ONO-0468 (section 13); four functions carry a manual contract. Until then: not analysed, one note per function |
 
 ### 11.4 Not checked
 
@@ -726,7 +726,7 @@ pass: `file:line: note: ownership not checked: <what>: <detail>`, counted per `<
 `tigrc --own-notes` prints them; the dump lists them and the counts. Over the 836 corpus
 programs `tigrc` accepts: 7,796 notes for run-time support functions (169 programs) and one
 for a jump out of `try` / `finally`; nothing else. The compiler's own sources (compiling
-`tigrc.tg`): 0 errors, 40 notes (all `rt/str.tg` functions), 726 drop points, 290
+`tigrc.tg`): 0 errors, 40 notes (all `runtime/str.tg` functions), 726 drop points, 290
 temporaries.
 
 ### 11.5 Drop kinds added
@@ -946,10 +946,10 @@ contract sits next to the code, and `check_ownership.ps1` (13.4) fails when the 
 
 | function | contract | effect on a caller |
 |---|---|---|
-| `rt_coll_list_extend` (`rt/collections.tg`) | takes no ownership; returns None; each element of `ys` gets a second owner (`xs`) | with owned elements: a "not checked" note, so the element type is shared (12.2 rule 4) |
+| `rt_coll_list_extend` (`runtime/collections.tg`) | takes no ownership; returns None; each element of `ys` gets a second owner (`xs`) | with owned elements: a "not checked" note, so the element type is shared (12.2 rule 4) |
 | `rt_coll_list_iadd` | as `extend`, for `xs += ys` | the same note |
 | `rt_coll_list_imul` | `xs *= n`: each element gets `n - 1` more owners (or loses its owner for `n <= 0`) | the same note |
-| `rt_random_choice` (`rt/random.tg`) | takes no ownership; returns an element word that `xs` still owns (a borrow) | binding it is E0406; used in place (`len(...)`, `for`) it is no hoisted temporary and is never dropped |
+| `rt_random_choice` (`runtime/random.tg`) | takes no ownership; returns an element word that `xs` still owns (a borrow) | binding it is E0406; used in place (`len(...)`, `for`) it is no hoisted temporary and is never dropped |
 
 The other routines that move element words (`concat`, `repeat`, slices, `sorted`, `pop_at`, the
 dict routines) are not manual: their results are fresh lists whose elements follow the

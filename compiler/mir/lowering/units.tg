@@ -1,0 +1,234 @@
+"""Complete module/function/class MIR lifecycle drivers.
+
+Generic L is a borrowed lowerer. AST, type tables, output/import buffers and all
+receiver state retain their existing owners. Only lower returns owned Mir lists.
+State save/restore, exit handling, labels and errors follow the original bodies;
+existing drop, call, class-layout and pattern owners remain authoritative.
+"""
+
+from ast.kind import N_RETURN, N_LAMBDA, N_FUNCDEF
+from ast.model import Ast
+from mir.model import Mir
+from typeck.model import TypeInfo, FK_STATIC, FK_CLASSMETHOD
+from mir.drop import m8_exit_globals, mir_class_exit_globals, m8_rewrite, mir_imported_exit_globals, mir_m8_pointer
+from mir.reachability import mir_op_of, mir_arg_of
+from parser.core import str_list_contains
+from mir.lowering.calls import mir_emit_closure_prologue
+from mir.class_layout import mir_emit_class_layout, mir_emit_default_object_text
+from mir.pattern_lifetime import mir_retire_interp_star_captures
+from loader.core import method_fn_name
+
+def mir_unit_lower[L](self: L, ast: Ast, root: int, info: TypeInfo) -> Mir:
+    """Lowers the N_MODULE node `root` of `ast`, which `info` describes."""
+    instrs: list[str] = []
+    imports: list[str] = []
+    i: int = 0
+    while i < ast.nodes[root].n2:
+        self.lower_stmt(ast, info, ast.kid2(root, i), instrs, imports)
+        i += 1
+    cleanup: list[str] = []
+    if self.library:
+        self.trk_drop_remaining_module(info, cleanup)
+    else:
+        self.trk_drop_remaining_module(info, instrs)  # ONO-0490: DK_END at N_MODULE (program exit)
+    counted: list[str] = []
+    class_drops: list[str] = []
+    module_drops: list[str] = []
+    call_roots: list[str] = []
+    if self.drops.m8_on:
+        # Only module-level stores go through the binding protocol here.
+        # Build the exit walk afterwards so its slot clears are raw stores.
+        if not self.library:
+            counted = m8_exit_globals(self.drops, instrs)
+            class_drops = mir_class_exit_globals(info, counted)
+        instrs = m8_rewrite(self.drops, instrs, 0, True)
+    module_drops = mir_imported_exit_globals(self.drops, instrs)
+    depth_calls: int = 0
+    k_calls: int = 0
+    while k_calls < len(instrs):
+        op_calls: str = mir_op_of(instrs[k_calls])
+        if op_calls == "func_begin":
+            depth_calls += 1
+        elif op_calls == "func_end":
+            depth_calls -= 1
+        elif depth_calls == 0 and (op_calls == "store" or op_calls == "store_global") and k_calls > 0:
+            prev_calls: str = instrs[k_calls - 1]
+            if mir_op_of(prev_calls) == "call":
+                callee_calls: str = mir_arg_of(prev_calls)
+                managed_call: bool = False
+                ci_calls: int = info.find_class(callee_calls)
+                if ci_calls >= 0:
+                    managed_call = True
+                fi_calls: int = info.find_fn(callee_calls)
+                if fi_calls >= 0 and mir_m8_pointer(info, self.drops, info.functions.fn_ret[fi_calls]):
+                    managed_call = True
+                if "::" in callee_calls and managed_call:
+                    bound_calls: str = mir_arg_of(instrs[k_calls])
+                    if not bound_calls.startswith("__") and not str_list_contains(call_roots, bound_calls):
+                        call_roots.append(bound_calls)
+        k_calls += 1
+    if self.library:
+        instrs.append("func_begin __library_detach")
+        for instruction in cleanup:
+            instrs.append(instruction)
+        self.emit_exit_walk_call(instrs)
+        instrs.append("none")
+        instrs.append("return")
+        instrs.append("func_end __library_detach")
+    else:
+        self.emit_exit_walk_call(instrs)  # ONO-0506 (M7): same walk as sys.exit / an uncaught exception
+    self.emit_exit_walk_function(root, counted, class_drops, module_drops, call_roots, instrs)
+    self.lower_function_values(info, instrs, imports)
+    if len(self.functions.dflt_globals) > 0:
+        instrs = self.dflt_prelude(instrs)  # ONO-0470
+    # ONO-0419: the exception markers become instructions.
+    if self.exc_used and self.error == "":
+        instrs = self.exc_finish(info, instrs)
+    mir: Mir = Mir()
+    mir.instrs = instrs
+    mir.imports = imports
+    return mir
+
+def mir_unit_body_ends_with_return[L](self: L, ast: Ast, owner: int) -> bool:
+    """Borrow L and AST; return whether the final body statement is an explicit return."""
+    count: int = ast.nodes[owner].n2
+    if count > 0:
+        last: int = ast.kid2(owner, count - 1)
+        if ast.nodes[last].kind == N_RETURN:
+            return True
+    return False
+
+def mir_unit_lower_function[L](self: L, ast: Ast, info: TypeInfo, node: int, name: str, out: list[str], imports: list[str]) -> None:
+    """Borrow L/AST/type tables/output buffers; preserve the existing nested-function state save/restore."""
+    # ONO-0427: closures are lowered while their enclosing function is: the state of the
+    # enclosing function (ONO-0417 cur_fi, ONO-0420 cur_fn / cur_recv) is put back at the end.
+    outer_fi: int = self.cur_fi
+    outer_fn: int = self.cur_fn
+    outer_recv: str = self.functions.receiver
+    # ONO-0429: nor are the `try` statements of the enclosing function this body's.
+    outer_open: int = self.exc_open
+    outer_fin_base: int = self.exc_fin_base
+    outer_cur_base: int = self.exc_cur_base
+    outer_iter_base: int = self.m8_iter_base
+    outer_interp_star: bool = self.interp_star_capture
+    self.interp_star_capture = False
+    outer_trk: list[str] = self.trk_snapshot()  # ONO-0490: a closure has its own scope
+    self.functions.tracked_live = []
+    self.exc_open = 0
+    self.exc_fin_base = len(self.regions.finally_node)
+    self.exc_cur_base = len(self.regions.current)
+    self.m8_iter_base = len(self.loops.iterators)
+    self.cur_fi = info.find_fn_node(node)
+    if self.cur_fi < 0:
+        self.cur_fi = info.find_fn(name)
+    is_closure: bool = self.cur_fi >= 0 and info.callables.fn_closure[self.cur_fi] == 1
+    header: str = "func_begin " + name
+    if is_closure:
+        header = header + " __env"
+    p: int = 0
+    while p < ast.nodes[node].n1:
+        pnode: int = ast.kid1(node, p)
+        header = header + " " + ast.nodes[pnode].text
+        p += 1
+    m8_start: int = len(out)  # MEM-M8: this function's code starts here
+    out.append(header)
+    if node == self.native_str_count_node:
+        # The interpreter and generic native path still execute the same body.
+        out.append("label __native_str_count")
+    elif node == self.native_dict_hash_node:
+        out.append("label __native_dict_hash")
+    elif node == self.native_dict_probe_node:
+        out.append("label __native_dict_probe")
+    elif node == self.native_dict_find_word_node:
+        out.append("label __native_dict_find_word")
+    elif node == self.native_dict_new_index_node:
+        out.append("label __native_dict_new_index")
+    elif node == self.native_dict_index_insert_node:
+        out.append("label __native_dict_index_insert")
+    # ONO-0420: which function this is (super(), cls(...)); a closure is not a method.
+    self.cur_fn = self.cur_fi
+    self.functions.receiver = ""
+    if self.cur_fn > 0 and info.functions.fn_class[self.cur_fn] >= 0 and info.callables.fn_kind[self.cur_fn] != FK_STATIC and ast.nodes[node].n1 > 0 and not is_closure:
+        recv_node: int = ast.kid1(node, 0)
+        self.functions.receiver = ast.nodes[recv_node].text
+    if is_closure:
+        mir_emit_closure_prologue(info, self.cur_fi, out)
+    self.lower_array_params(info, out)  # ONO-0472
+    if ast.nodes[node].kind == N_LAMBDA:
+        self.lower_expr(ast, info, ast.nodes[node].b, out, imports)
+        self.m8_keep(ast, info, ast.nodes[node].b, -1, out)  # MEM-M8: a returned value is owned
+        out.append("return")
+    else:
+        self.lower_body(ast, info, node, out, imports)
+        if not self.body_ends_with_return(ast, node):
+            self.trk_drop_remaining(info, out)  # ONO-0490: DK_END, falling off the end
+            self.emit_destroy_end(node, out)  # ONO-0504 (M5): DK_END at N_FUNCDEF
+            out.append("none")
+            out.append("return")
+    out.append("func_end " + name)
+    if (self.drops.m8_on or self.interp_star_capture) and self.cur_fi >= 0:
+        seg: list[str] = []
+        q: int = m8_start
+        while q < len(out):
+            seg.append(out[q])
+            q += 1
+        while len(out) > m8_start:
+            out.pop()
+        if self.interp_star_capture:
+            seg = mir_retire_interp_star_captures(self.drops, seg, self.cur_fi)
+        else:
+            seg = m8_rewrite(self.drops, seg, self.cur_fi, False)
+        q = 0
+        while q < len(seg):
+            out.append(seg[q])
+            q += 1
+    self.cur_fi = outer_fi
+    self.cur_fn = outer_fn
+    self.functions.receiver = outer_recv
+    self.functions.tracked_live = outer_trk  # ONO-0490
+    self.exc_open = outer_open
+    self.exc_fin_base = outer_fin_base
+    self.exc_cur_base = outer_cur_base
+    self.m8_iter_base = outer_iter_base
+    self.interp_star_capture = outer_interp_star
+
+def mir_unit_lower_array_params[L](self: L, info: TypeInfo, out: list[str]) -> None:
+    """At function entry: a parameter that holds an array and has an element stored in the
+    body is copied, so that the store does not change the caller's array."""
+    if self.cur_fi <= 0:
+        return
+    pn: int = info.functions.fn_param_count[self.cur_fi]
+    k: int = 0
+    while k < pn:
+        vi: int = info.functions.fn_var_start[self.cur_fi] + k
+        if info.is_array(info.bindings.var_type[vi]) and info.array_is_written(vi):
+            out.append("load " + info.bindings.var_name[vi])
+            out.append("iconst 0")
+            out.append("list_slice_from")
+            out.append("store " + info.bindings.var_name[vi])
+        k += 1
+
+def mir_unit_lower_class[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """The methods of a class, its default __str__ / __repr__ when the program needs
+    them, then `class_def C Owned.fields instance,methods [Base]`."""
+    cls_name: str = ast.nodes[stmt].text
+    ci: int = info.find_class(cls_name)
+    method_parts: list[str] = []  # joined by mir_join (see the fields below)
+    k: int = 0
+    while k < ast.nodes[stmt].n2:
+        member: int = ast.kid2(stmt, k)
+        if ast.nodes[member].kind == N_FUNCDEF:
+            fname: str = method_fn_name(ast, cls_name, member)
+            fi: int = info.find_fn(fname)
+            if fi < 0 or (info.callables.fn_kind[fi] != FK_STATIC and info.callables.fn_kind[fi] != FK_CLASSMETHOD):
+                method_parts.append(fname[len(cls_name) + 1:len(fname)])
+            self.lower_def_defaults(ast, info, member, out, imports)  # ONO-0470
+            self.lower_function(ast, info, member, fname, out, imports)
+        k += 1
+    if ci >= 0 and info.obj_str and info.find_method(ci, "__str__") < 0:
+        mir_emit_default_object_text(cls_name, "__str__", out)
+        method_parts.append("__str__")
+    if ci >= 0 and info.obj_repr and info.find_method(ci, "__repr__") < 0:
+        mir_emit_default_object_text(cls_name, "__repr__", out)
+        method_parts.append("__repr__")
+    mir_emit_class_layout(info, self.drops, self.cur_fi, cls_name, ci, method_parts, self.interpreter, out)

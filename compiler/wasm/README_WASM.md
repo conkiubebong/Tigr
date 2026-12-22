@@ -11,7 +11,7 @@ Every byte of the module is written by Tigr code; no Binaryen, wabt or Emscripte
 app.tg
   -> front end (lexer, parser, type checker, ownership check, lowering)   compiler/pipeline/
   -> typed MIR                                                             compiler/MIR.md
-  -> + the MIR of the run time, compiler/rt/wasm_rt.tg, compiled by the same front end
+  -> + the MIR of the run time, compiler/runtime/wasm_rt.tg, compiled by the same front end
   -> wasm_program.tg  first pass: functions, classes and their layout, externs, callbacks
      wasm_emit.tg     the method, fixed-width integers, checked arithmetic
      wasm_body.tg     one instruction at a time, blocks and loops, constructors, dispatch
@@ -30,8 +30,8 @@ node compiler/wasm/host/serve.mjs                                  # then open
 #   http://127.0.0.1:8080/compiler/wasm/host/index.html?wasm=/app.wasm&arg=one   (a browser)
 ```
 
-`daomai` finds the run time as `rt/wasm_rt.tg` next to the compiler (the release packages
-carry the whole `compiler/rt` folder as `rt`), or above any `--path` folder.
+`daomai` finds the run time as `runtime/wasm_rt.tg` next to the compiler (the release packages
+carry the whole `compiler/runtime` folder as `rt`), or above any `--path` folder.
 
 ## Program model: `_start`, events, idle
 
@@ -140,7 +140,7 @@ end of memory, the pending exception, the call depth, the class tables); 128..64
 the cached one-character strings; then the module-level variables (8 bytes each), the data segment
 (string literals with an immortal count word, class tables, dispatch tables) and the heap.
 
-**Allocator (`rt/wasm_rt.tg`).** A block is an 8-byte size word and a payload of 8 + 16 k bytes (up to
+**Allocator (`runtime/wasm_rt.tg`).** A block is an 8-byte size word and a payload of 8 + 16 k bytes (up to
 504) or 2^k - 8, so blocks are multiples of 16 bytes and payloads are 8 modulo 16. Sizes have one free
 list each; `wrt_alloc` pops, or takes bytes from the end of the heap and calls `memory.grow` (at least a
 quarter more) when it is full; `wrt_free` pushes. Reused blocks are zeroed. `mem.alloc` blocks are 16-byte
@@ -148,7 +148,7 @@ aligned and `mem.free` returns them. Growing a list or a byte buffer frees the o
 
 **Counted objects.** The front end counts strings, lists, objects, tuples and closures with `retain`,
 `release` and `destroy` (MEMORY.md): the count word sits before the object (0 is one owner, negative is
-immortal). The run time follows the protocol of `native/win_gc.tg` exactly: `release` at 0 destroys,
+immortal). The run time follows the protocol of `native/win/gc.tg` exactly: `release` at 0 destroys,
 `destroy` runs `__del__` once (an exception raised by it is dropped, a resurrection stops the destruction),
 walks the children with the reference masks of `class_refs` / the `REFS` flag of a list, and frees every
 block. Memory therefore stays bounded for programs whose garbage is a counted object: a million iterations
@@ -168,7 +168,7 @@ calls are `call`, `call_virtual` goes through a per-method table indexed by the 
 overflow in '+'`, status 70; division and modulo floor; zero divisors are the `ZeroDivisionError` that
 ends with status 1 where nobody catches it). The fixed-width types, `wrapping_*`, `saturating_*`, rotates,
 `popcnt` / `clz` / `ctz` / `bswap`, byte buffers and `float` use the same instructions and messages. Floats
-are `f64` operations on the bits; printing and parsing are the Tigr routines of `compiler/rt/float*.tg`, so
+are `f64` operations on the bits; printing and parsing are the Tigr routines of `compiler/runtime/float*.tg`, so
 the text equals the Windows output byte for byte. A call depth of 100,000 is a trap (`trap: stack overflow`).
 
 ## What is not available on a page
@@ -238,7 +238,7 @@ list code). The Windows executables include the PE headers and the whole run tim
 
 - **Garbage cycles and unreleased kinds.** Memory is bounded for everything the front end counts
   (strings, lists, objects, tuples, closures) and for the temporary strings the back end frees itself.
-  Dicts and sets are objects of `rt/collections.tg`. Cycles leak (as on Windows). A program that keeps
+  Dicts and sets are objects of `runtime/collections.tg`. Cycles leak (as on Windows). A program that keeps
   allocating values the MIR never releases still grows: there is no collector, and the back end only frees
   the temporary strings it can prove are temporaries.
 - **`@extern("C")` into DLLs, files, sockets.** Refused. A file API for pages (a virtual file system or File
@@ -248,5 +248,5 @@ list code). The Windows executables include the PE headers and the whole run tim
   The overflow is `trap: stack overflow` (status 70), the same message, but earlier than on Windows.
 - **Math.** `math.sin` / `cos` / `exp` / `log` use the engine's functions; the last digit can differ from the
   C library used by the Windows executable.
-- **Reproduce.** `daomai build --target wasm32` needs `rt/wasm_rt.tg` next to the compiler or above a `--path`
-  folder (the release packages copy `compiler/rt` as `rt`).
+- **Reproduce.** `daomai build --target wasm32` needs `runtime/wasm_rt.tg` next to the compiler or above a `--path`
+  folder (the release packages copy `compiler/runtime` as `rt`).

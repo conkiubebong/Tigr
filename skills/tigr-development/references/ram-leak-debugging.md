@@ -3,7 +3,7 @@
 This is a methodology for finding and fixing *new, not-yet-discovered* variants of
 Tigr's ownership-classifier leak class — not a list of patterns to avoid (see
 `ownership-gotchas.md` for the catalog of shapes found so far). The classifier in
-`compiler/pipeline/pipeline_v2.tg` recognizes specific AST shapes as "this value is
+`compiler/pipeline/v2.tg` recognizes specific AST shapes as "this value is
 owned, needs a release" case by case; an unrecognized shape silently leaks instead of
 erroring. New shapes will keep surfacing until the architectural fix (a post-MIR
 dataflow pass, proposed on `feat/ownership-redesign-proposal`) lands. Until then, this
@@ -16,7 +16,7 @@ tools and steps below are the ones that actually worked there, not a theoretical
 - **`--mem-stats` / `--mem-stats-table`** (build flags). Prints `mem: alloc=N free=N
   live=N peak=B` at exit. **Trust only the summary line for `str`/`object`/`tuple`/
   `exception`.** The per-kind table's polymorphic destroy loop
-  (`compiler/native/win_gc.tg:316,526,543`) tags every free through it as
+  (`compiler/native/win/gc.tg:316,526,543`) tags every free through it as
   `WIN_MK_UNKNOWN` instead of the real kind, so those kinds show `free=0` in the table
   even when they are being released correctly. `list`/`list.slots`/`dict.rt`/`bytes`
   have dedicated typed free sites and are fine in the table. Confirm this yourself before

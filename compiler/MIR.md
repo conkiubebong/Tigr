@@ -1,13 +1,13 @@
 # The typed MIR of the self-hosted pipeline (ONO-0391)
 
 This is the contract between the front end written in Tigr
-(`pipeline/pipeline.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
+(`pipeline/core.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
 `MirLowerer`) and its consumers:
 
-- `native/win_codegen.tg`, the Windows x64 back end written in Tigr. It
+- `native/win/codegen/core.tg`, the Windows x64 back end written in Tigr. It
   accepts exactly the instructions listed here; anything else is a compile
   error (`unsupported MIR instruction: ...`).
-- `wasm/wasm_codegen.tg` and its files, the WebAssembly back end (`daomai build --target wasm32`,
+- `wasm/codegen.tg` and its files, the WebAssembly back end (`daomai build --target wasm32`,
   `wasm/README_WASM.md`). It implements every instruction of this file except the calls into C
   libraries (`call_c` of an `@extern` that names a DLL, `call_c_indirect`) and the file system
   (`fs.*`); the statements below that "the WebAssembly back end does not know" an instruction are
@@ -365,7 +365,7 @@ Nothing above was changed or removed. A program without `@extern`,
 The instructions of this section are named `*_c*` / `c_*` because they are
 calls and addresses of the platform C convention; calls of Tigr function
 values (ONO-0421) are a different matter and have their own instructions.
-Implemented by the Windows back end (`native/win_ffi.tg`); the WebAssembly
+Implemented by the Windows back end (`native/win/ffi/core.tg`); the WebAssembly
 back end and the Rust bridge do not know them.
 
 ### Declarations (module level, before the first use)
@@ -453,7 +453,7 @@ Copy-on-assignment needs nothing: the block is never mutated, so sharing it is a
 | `tuple_get K` | `tuple -> v` | element K (0-based); K is a constant the type checker has checked against the length, so there is no run-time check |
 | `store_global NAME` | `v ->` | store into the module-level variable NAME from inside a function that declares `global NAME`. A function that only reads a global keeps using `load NAME` (a name the function never `store`s is not one of its locals) |
 
-`tuple_new`, `tuple_get` and `store_global` are implemented by `native/win_codegen.tg`
+`tuple_new`, `tuple_get` and `store_global` are implemented by `native/win/codegen/core.tg`
 (`win_cg_tuple_line`); the WebAssembly back end and `ir_bridge.rs` do not know them.
 
 ### Source features lowered to existing instructions (plus the three above)
@@ -514,7 +514,7 @@ Copy-on-assignment needs nothing: the block is never mutated, so sharing it is a
 
 ### New instructions
 
-Only an rt file (`compiler/rt/<feature>.tg`, see README_WIN.md) produces them;
+Only an rt file (`compiler/runtime/<feature>.tg`, see README_WIN.md) produces them;
 they come from the calls `__rt_byte`, `__rt_concat` and `__rt_trap`, which the type
 checker accepts only inside such a file.
 
@@ -534,7 +534,7 @@ checker accepts only inside such a file.
 
 ### Source features lowered to calls of rt functions
 
-The front end loads `rt/str.tg` into the program when it uses one of these, and the
+The front end loads `runtime/str.tg` into the program when it uses one of these, and the
 calls are ordinary `call F N` (the receiver of a method is the first argument):
 
 - `s.m(args)` -> `call rt_str_m_<m> N` (missing default arguments are pushed by the
@@ -661,7 +661,7 @@ result types have the same type, whatever they capture.
 
 ### How code written in Tigr calls a function value
 
-A run-time routine written in Tigr (a `compiler/rt/*.tg` function, e.g. a
+A run-time routine written in Tigr (a `compiler/runtime/*.tg` function, e.g. a
 `sorted(xs, key=f)` helper) takes the function as an ordinary parameter,
 annotated `Callable[[T], K]` or left to inference, and calls it as `f(x)`:
 the type checker gives the parameter its function type and the lowerer
@@ -712,7 +712,7 @@ none of them produces exactly the instructions it produced before.
 
 An exception is an object of an exception class, a class that derives from
 `BaseException`. ONO-0429: the 23 built-in exception classes are ordinary
-classes (ONO-0420) written in Tigr, `rt/exc.tg`; the front end makes that file
+classes (ONO-0420) written in Tigr, `runtime/exc.tg`; the front end makes that file
 part of a program that uses exceptions (a `try`, a `raise`, or a class derived
 from a built-in exception class), with `require_rt("exc")`, and puts its
 classes before the classes of the program. `BaseException` has the field
@@ -898,7 +898,7 @@ end with status 70 where this section says 1.
 ## Added by ONO-0423 (2026-12-02): collections
 
 (Merged by ONO-0429: the branch's `trap` instruction is main's `str_trap`, the run-time
-file is loaded with `require_rt("collections")` like `rt/str.tg`, and `d.items()` and
+file is loaded with `require_rt("collections")` like `runtime/str.tg`, and `d.items()` and
 `key=` exist.)
 
 ### New instructions
@@ -925,13 +925,13 @@ Everything else (list `insert remove index count extend pop(i) copy sort
 reverse`, `+`, `*`, `==`, slices with a step, slice assignment, `del` of a
 slice, `min max sum any all sorted reversed abs`, `list(...)`, dict methods,
 `print` of lists, `key=` / `reverse=`, ...) is an ordinary `call F N` of a
-function written in Tigr in `rt/collections.tg`, whose names all start with
+function written in Tigr in `runtime/collections.tg`, whose names all start with
 `rt_coll_`. The type checker asks for the file with
 `require_rt("collections")` wherever it accepts a construct whose lowering
-calls a routine (the same mechanism as `rt/str.tg`, ONO-0418: `compile_program`
+calls a routine (the same mechanism as `runtime/str.tg`, ONO-0418: `compile_program`
 loads the file as module `__rt_collections` and checks the program again), and
 the reachability pass keeps the routines the program reaches. Besides the
-primitives of `rt/str.tg` the file may call `__rt_dict_key(d, i)` /
+primitives of `runtime/str.tg` the file may call `__rt_dict_key(d, i)` /
 `__rt_dict_value(d, i)` (-> `dict_key_at` / `dict_value_at`) and the
 reinterpretations `__rt_as_str`, `__rt_as_list`, `__rt_as_dict`,
 `__rt_as_sdict`, `__rt_word` (no instruction); a run-time failure is
@@ -1084,7 +1084,7 @@ ONO-0429: the branch's instruction `trap` is gone; the support code stops with
 There are no instructions for `//`, `%`, `**`, rounding, conversion to `int`
 or to and from text: those are calls of functions written in Tigr.
 
-### Run-time support written in Tigr (`compiler/rt/*.tg`)
+### Run-time support written in Tigr (`compiler/runtime/*.tg`)
 
 ONO-0429: the support files are rt files of ONO-0418, asked for by the type
 checker with `require_rt` (`TypeChecker.float_use`) where a float type or
@@ -1274,7 +1274,7 @@ and ONO-0429 ("Exceptions and traps") say about them.
 | `fx_floordiv T` with a zero divisor | `ZeroDivisionError` | `integer division or modulo by zero` |
 | `fx_mod T` with a zero divisor | `ZeroDivisionError` | `integer modulo by zero` |
 | `fx_shl T` `fx_shr T` `fx_wshl T` `fx_wshr T` with a negative count | `ValueError` | `negative shift count` |
-| `range(a, b, 0)` (`rt_coll_range_check`, a `raise` in `rt/collections.tg`) | `ValueError` | `range() arg 3 must not be zero` |
+| `range(a, b, 0)` (`rt_coll_range_check`, a `raise` in `runtime/collections.tg`) | `ValueError` | `range() arg 3 must not be zero` |
 
 They follow the scheme of ONO-0419: where the error can be caught
 (`exc_mir_raises`, `exc_expand` of `pipeline.tg`) the front end tests the
@@ -1297,7 +1297,7 @@ back end is in `native/README_WIN.md`, section ONO-0437.
 No instruction is added or removed, and the dict instructions keep their stack
 effects. What changed is what a dict is at run time in a program compiled by
 `compile_program` (`tigrc <file> -o`, `tigrc run`, `tigrc run --native`, both
-back ends): an object of the class `RtCollDict` of `rt/collections.tg`, an
+back ends): an object of the class `RtCollDict` of `runtime/collections.tg`, an
 insertion-ordered hash table (index table of 2^k slots with linear probing,
 dense key / value / hash columns, tombstones removed by a rebuild). After
 lowering, `hd_rewrite` (in `pipeline.tg`) replaces every dict instruction by
@@ -1316,7 +1316,7 @@ the call of the routine with the same operands in the same order:
 
 `new_dict N` with N > 0 is no longer emitted there: a display with entries is
 built with `new_dict 0` and one `dict_set` per entry (`MirLowerer.hd_on`). The
-type checker loads `rt/collections.tg` whenever the program has a dict or set
+type checker loads `runtime/collections.tg` whenever the program has a dict or set
 type (`hd_uses_dicts`). `dict_key_at i` is the i-th live entry: a table that
 holds tombstones is compacted first. The WebAssembly driver
 (`tests/wasm_driver.tg`) lowers without `compile_program` and keeps the
@@ -1348,9 +1348,9 @@ one by one and do not hash the key; the hash column holds 0 for its live
 entries and the first rebuild (the 9th entry, or a compaction) hashes them
 (`strk` says whether the keys are strs). `rt_coll_range_check` and
 `rt_coll_range_list`, which raise `ValueError` (ONO-0437), moved from
-`rt/collections.tg` to `rt/range.tg` (`require_rt("range")` for `range(...)`
+`runtime/collections.tg` to `runtime/range.tg` (`require_rt("range")` for `range(...)`
 with a non-literal step in a loop and for `range(...)` as a value): with the
-`raise` in collections.tg, every program with a dict loaded `rt/exc.tg` and was
+`raise` in collections.tg, every program with a dict loaded `runtime/exc.tg` and was
 lowered with the exception machinery (the compiler compiling itself: 3.4 s ->
 4.3 s).
 
@@ -1410,9 +1410,9 @@ The wasm back end does not implement `print_raw`.
 ## Added by ONO-0463 (2026-12-03): `u128` and `i128`
 
 No instruction is added. A value of `u128` or `i128` is a reference to an immutable object
-of the class `RtWide` of `rt/wide.tg` (four 32-bit limbs of the 128-bit two's-complement
+of the class `RtWide` of `runtime/wide.tg` (four 32-bit limbs of the 128-bit two's-complement
 pattern), held in an ordinary value slot like any object; every operation is a `call` of a
-routine of `rt/wide.tg` or `rt/wide_exc.tg` (loaded with `require_rt("wide")` /
+routine of `runtime/wide.tg` or `runtime/wide_exc.tg` (loaded with `require_rt("wide")` /
 `require_rt("wide_exc")`, kept by `mir_reach` when called). `S` below is `iconst 0` for
 `u128`, `iconst 1` for `i128`.
 
@@ -1420,7 +1420,7 @@ routine of `rt/wide.tg` or `rt/wide_exc.tg` (loaded with `require_rt("wide")` /
 |---|---|
 | literal (also `-literal`, `W(literal)`, an element of a list display in a typed slot) | `iconst w3` `iconst w2` `iconst w1` `iconst w0` `call rt_wide_make 4` (limbs of the pattern, highest first) |
 | `a + b`, `-`, `*` | `S` `call rt_wide_add 3` / `rt_wide_sub` / `rt_wide_mul` |
-| `a // b`, `%`, `a << n`, `>>` | `S` `call rt_wide_div 3` / `rt_wide_mod` / `rt_wide_shl` / `rt_wide_shr` (`rt/wide_exc.tg`: ZeroDivisionError, ValueError) |
+| `a // b`, `%`, `a << n`, `>>` | `S` `call rt_wide_div 3` / `rt_wide_mod` / `rt_wide_shl` / `rt_wide_shr` (`runtime/wide_exc.tg`: ZeroDivisionError, ValueError) |
 | `&` `\|` `^`, `~x`, `-x` (`i128`) | `call rt_wide_and 2` / `rt_wide_or` / `rt_wide_xor`, `call rt_wide_not 1`, `call rt_wide_neg 1` |
 | `==` / `!=` | `call rt_wide_eq 2` (then `bool_not`) |
 | `<` `<=` `>` `>=` | `S` `call rt_wide_cmp 3` `iconst 0` `cmp_lt` (`cmp_le` ..) |
@@ -1455,7 +1455,7 @@ No new instruction. What changes for consumers:
   Alone, an `fdiv` with a zero divisor writes `ZeroDivisionError: float division by zero`
   to standard error and ends with status 1 (was `trap: float division by zero`, 70), in the
   Windows back end and in the interpreter.
-- The other float-domain errors are `raise` statements in the rt files (`rt/float.tg`,
+- The other float-domain errors are `raise` statements in the rt files (`runtime/float.tg`,
   `float_divmod.tg`, `float_pow.tg`), with CPython 3.11's class and message: int() / round()
   / math.floor / ceil / trunc of NaN (`ValueError: cannot convert float NaN to integer`) or
   of an infinity (`OverflowError: cannot convert float infinity to integer`), `int / int`
@@ -1508,19 +1508,19 @@ No new instruction. New shapes of existing ones:
 - These variables are not seen by the ownership analysis: the value is shared by every call (and
   by every object a constructor stores it into). The task that lowers drops must treat
   `__dflt_N` values as never freed.
-- `repr()` of a str, `!r` of a str in an f-string: `call rt_repr_str 1` (rt/repr.tg). `%r` is
+- `repr()` of a str, `!r` of a str in an f-string: `call rt_repr_str 1` (runtime/repr.tg). `%r` is
   handled inside `rt_str_percent`. print / str / repr of a list, repr of a dict or set, a list,
   dict or set in an f-string: `iconst <code> call rt_coll_pyrepr 2` (the code of
   `pyrepr_code`); `rt_coll_repr` / `rt_coll_list_repr` (the Rust-hosted oracle's form, without
   quotes) are gone. print / str / repr of a tuple, a tuple in an f-string: the lowerer builds the
   text with `tuple_get k` and `str_concat` (`(a, b)`, `(a,)`), each element by its repr.
 - `s.split(sep)` whose separator is not a non-empty string literal: `call rt_str_split_checked 2`
-  (rt/str_split.tg, raises `ValueError: empty separator`).
+  (runtime/str_split.tg, raises `ValueError: empty separator`).
 
 ## ONO-0482 (2026-12-03): methods of the fixed-width integer types
 
 `T` is a fixed-width type name written after the instruction (`u8` .. `u64`, `usize`, `i8` .. `i64`,
-`isize`; `u128` / `i128` have their own routines, `rt/wide.tg`). New instructions, interpreter opcodes
+`isize`; `u128` / `i128` have their own routines, `runtime/wide.tg`). New instructions, interpreter opcodes
 153 .. 159:
 
 | Instruction | Stack | Meaning |
@@ -1545,8 +1545,8 @@ and result lists of `callback_c`; the back ends already had them (`win_ffi_exten
 
 A `list[u8]` `list[i8]` `list[u16]` `list[i16]` `list[u32]` `list[i32]` argument is not
 `c_list_addr` (its slots are 8 bytes, C wants the elements packed). The packing routines
-receive the list header as an `int`. The address-keyed cache in `rt/ffipack_cache.tg` uses
-the common copy routines in `rt/ffipack.tg`:
+receive the list header as an `int`. The address-keyed cache in `runtime/ffipack_cache.tg` uses
+the common copy routines in `runtime/ffipack.tg`:
 
 ```
 copy_narrow_buffer(name, buf, n)
@@ -1565,7 +1565,7 @@ that need an independent lifetime use `mem.alloc` and `mem.free`.
 The other targets keep the address-keyed cache for the duration of the process.
 `s.encode_utf8z()` / `s.encode_utf16z()` are `call rt_utf_encode8z 1` / `call rt_utf_encode16z 1`;
 `buf.decode_utf8([limit])` / `buf.decode_utf16([limit])` are `call rt_utf_decode8 2` /
-`call rt_utf_decode16 2` with `iconst -1` when no limit is given (`rt/utf.tg`).
+`call rt_utf_decode16 2` with `iconst -1` when no limit is given (`runtime/utf.tg`).
 
 ## Added by ONO-0487: multiple inheritance (2026-12-03)
 

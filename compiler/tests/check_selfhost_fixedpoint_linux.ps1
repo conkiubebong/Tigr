@@ -26,9 +26,9 @@ $work = (Resolve-Path -LiteralPath $work).Path
 Write-Host "Linux self-host logs: $work"
 
 $modulePaths = @(
-    "cli", "compiler", "compiler/pipeline", "compiler/native", "compiler/interp",
-    "compiler/wasm", "compiler/wasm/lib", "compiler/rt", "vendor/tigr_pe",
-    "vendor/tigr_bytesutil", "vendor/tigr_sha256", "vendor/tigr_checksums"
+    "cli", "compiler", "compiler/native", 
+    "compiler/wasm/lib", "compiler/runtime", "compiler/modules/tigr_pe",
+    "compiler/modules/tigr_bytesutil", "compiler/modules/tigr_sha256", "compiler/modules/tigr_checksums"
 ) | ForEach-Object { Join-Path $repo $_ }
 $source = Join-Path $selfHosting "main.tg"
 $windowsModules = foreach ($path in $modulePaths) { "--path"; $path }

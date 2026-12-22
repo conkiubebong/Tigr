@@ -128,15 +128,15 @@ The inspection code is opt-in at compile time. For a standalone source file,
 pass the feature directly; a manifest is only needed for package selection:
 
 ```sh
-daomai build app.tg --features ui-debug --path compiler --path compiler/daomaiui -o app-debug
-daomai build app.tg --path compiler --path compiler/daomaiui -o app
+daomai build app.tg --features ui-debug --path compiler --path compiler/modules/daomaiui -o app-debug
+daomai build app.tg --path compiler --path compiler/modules/daomaiui -o app
 ```
 
 The second command has debug disabled by default. The feature flag is the only
 switch needed; no project TOML manifest is required for this workflow.
 
 Applications can use `from daomaiui import Ui`; the same facade exposes the debug bridge and
-overlay only under `#if feature("ui-debug")`. See the [DaomaiUI inspector acceptance matrix](compiler/daomaiui/docs/MCP_UI_INSPECTOR_ACCEPTANCE.md),
+overlay only under `#if feature("ui-debug")`. See the [DaomaiUI inspector acceptance matrix](compiler/modules/daomaiui/docs/MCP_UI_INSPECTOR_ACCEPTANCE.md),
 the [debug adapter design](docs/development/design/daomaiui-mcp-debug-adapter-2026-12-16.md),
 and the [`tigr-anything` UI porting skill](skills/tigr-anything/SKILL.md) for the
 current workflow. The host-side dispatcher and app-side authenticated bridge

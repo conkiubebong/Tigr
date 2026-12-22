@@ -26,16 +26,16 @@ separately as `tigr-daomaidbt` and does **not** need anything in this document.
   conformance.md` §5) and native OS threads/mutex/condvar (same doc §2-4) exist **only** in
   the Rust-hosted interpreter (`crates/tigr_rt`, `crates/tigr_eval`). The self-hosted native
   x64 backend (`compiler/native/*.tg`) has zero equivalent; `r15` is reserved for a future
-  per-thread context but unused (`compiler/native/x64_regalloc.tg:45`, ADR-0020).
+  per-thread context but unused (`compiler/native/x64/regalloc.tg:45`, ADR-0020).
 - No SIMD language feature; only internal SSE2 scalar ops exist in the backend
   (`x64_mir.tg:48-104`, `x64_emit.tg:831,889,898,1047,1067`). General vectorization is itself
   scoped-only (`docs/development/design/simd-pgo-scoping-2026-12-07.md`), not a DaoMaiVM-
   specific gap, so it is **not** reprioritized by this document.
-- ARM64 and ARMv7 native backends already exist and ship (`compiler/native/arm64_codegen.tg`,
+- ARM64 and ARMv7 native backends already exist and ship (`compiler/native/arm64/codegen.tg`,
   `arm64_asm.tg`, `arm64_ssa.tg`, `arm64_heap.tg`, `arm64_output.tg`, `armv7_*.tg`) — real
   cross-architecture codegen precedent, just not packaged as a reusable library; it is
   compiler-internal `.tg` source under `compiler/`, not an importable module.
-- `compiler/rt/exc.tg:87-112`: a trap ends an **executable** process unconditionally; only a
+- `compiler/runtime/exc.tg:87-112`: a trap ends an **executable** process unconditionally; only a
   `daomai build --lib` build pre-checks operands and raises a catchable `Exception` instead.
   Relevant to any emulator code that wants to turn a guest fault into a catchable host-side
   event rather than crashing the emulator process.

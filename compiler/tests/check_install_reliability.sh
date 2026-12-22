@@ -186,8 +186,8 @@ if [[ $host == windows ]]; then
   features=(--features matrix-windows)
 fi
 paths=(--path "$(host_path "$overlay")")
-for folder in compiler compiler/native compiler/pipeline compiler/interp compiler/wasm \
-  vendor/tigr_pe vendor/tigr_bytesutil vendor/tigr_sha256 vendor/tigr_checksums; do
+for folder in compiler compiler/native \
+  compiler/modules/tigr_pe compiler/modules/tigr_bytesutil compiler/modules/tigr_sha256 compiler/modules/tigr_checksums; do
   paths+=(--path "$folder")
 done
 (

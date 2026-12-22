@@ -1,0 +1,153 @@
+"""Emit C declarations, argument conversions, calls, and packed-list cleanup."""
+
+from ast.model import Ast
+from ffi.types import FFI_EXTERN, FFI_CALLBACK, FFI_INDIRECT
+from ffi.abi import ffi_abi_of, ffi_is_callback_address, ffi_pack_width
+from lexer.text_utils import int_to_str
+from typeck.model import T_ISIZE, T_STR, T_USIZE, TypeInfo, fx_signed
+
+def ffi_declared_abi(info: TypeInfo, t: int) -> str:
+    """Encode a target-independent C type for an extern declaration."""
+    if t == T_USIZE:
+        return "usize"
+    if t == T_ISIZE:
+        return "isize"
+    return ffi_abi_of(info, t)
+
+
+def ffi_lower_def(ast: Ast, info: TypeInfo, node: int, out: list[str]) -> bool:
+    """The declaration instruction of an FFI function. True when the function has no
+    body to lower (an `@extern`)."""
+    name: str = ast.nodes[node].text
+    fi: int = info.find_fn(name)
+    kind: int = info.ffi.kind_of(fi)
+    if kind == FFI_EXTERN:
+        if info.functions.fn_node[fi] == node and not (node in ast.ffi_unreferenced):
+            at: int = info.ffi.find(fi)
+            signature: str = ffi_declared_abi(info, info.functions.fn_ret[fi])
+            for p in range(info.functions.fn_param_count[fi]):
+                signature = signature + "," + ffi_declared_abi(info, info.bindings.var_type[info.functions.fn_var_start[fi] + p])
+            out.append("extern_c " + name + " " + info.ffi.dlls[at] + " " + info.ffi.symbols[at] + " " + signature)
+        return True
+    if kind == FFI_INDIRECT:
+        return True
+    if kind == FFI_CALLBACK:
+        params: str = ""
+        p: int = 0
+        while p < info.functions.fn_param_count[fi]:
+            if p > 0:
+                params = params + ","
+            vi: int = info.functions.fn_var_start[fi] + p
+            params = params + ffi_abi_of(info, info.bindings.var_type[vi])
+            p += 1
+        out.append("callback_c " + name + " " + ffi_abi_of(info, info.functions.fn_ret[fi]) + " " + params)
+    return False
+
+def ffi_emit_callback_address(ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> bool:
+    """Emit the native entry address when the call is callback_address."""
+    if not ffi_is_callback_address(info, ast, expr):
+        return False
+    target: int = ast.kid1(expr, 0)
+    out.append("callback_addr " + ast.nodes[target].text)
+    return True
+
+
+def ffi_emit_direct_argument(t: int, list_argument: bool, out: list[str]) -> int:
+    """Convert a nonpacked argument on the stack and return its C word count."""
+    if t == T_STR:
+        out.append("c_str_args")
+        return 2
+    if list_argument:
+        out.append("c_list_addr")
+    return 1
+
+
+def ffi_emit_call(info: TypeInfo, fi: int, kind: int, name: str, words: int, out: list[str]) -> None:
+    """Emit the call after its C words have been pushed."""
+    ret: str = ffi_abi_of(info, info.functions.fn_ret[fi])
+    if kind == FFI_INDIRECT:
+        # The first word is the code address, not a C argument.
+        out.append("call_c_indirect " + name + " " + int_to_str(words - 1) + " " + ret)
+    else:
+        out.append("call_c " + name + " " + int_to_str(words) + " " + ret)
+
+
+def ffi_mem_float_arity(name: str) -> int:
+    if name == "read_f32" or name == "read_f64":
+        return 1
+    if name == "write_f32" or name == "write_f64":
+        return 2
+    return 0
+
+
+def ffi_emit_mem_float(name: str, out: list[str]) -> None:
+    """Emit a float access after the raw address and any value are pushed."""
+    if name == "read_f64":
+        out.append("call mem.read_u64 1")
+    elif name == "read_f32":
+        out.append("call mem.read_u32 1")
+        out.append("call rt_float_f32_from_bits 1")
+    elif name == "write_f64":
+        out.append("call mem.write_u64 2")
+    else:
+        out.append("call rt_float_f32_bits 1")
+        out.append("call mem.write_u32 2")
+
+
+def ffi_emit_pack(et: int, windows_storage: bool, hold: bool, lst: str, blk: str, cnt: str,
+                  capacity: str, out: list[str], packed: list[str]) -> None:
+    """Push the packed address and record seven fields for post-call cleanup."""
+    width: str = int_to_str(ffi_pack_width(et))
+    out.append("store " + lst)
+    out.append("load " + lst)
+    out.append("list_len")
+    out.append("store " + cnt)
+    out.append("load " + lst)
+    out.append("iconst " + width)
+    if windows_storage:
+        out.append("call rt_ffipack_win_pack 2")
+    else:
+        out.append("call rt_ffipack_pack 2")
+    out.append("store " + blk)
+    if windows_storage:
+        out.append("load " + lst)
+        out.append("call rt_ffipack_win_capacity 1")
+        out.append("store " + capacity)
+    out.append("load " + blk)
+    packed.append(lst)
+    packed.append(blk)
+    packed.append(cnt)
+    packed.append(width)
+    packed.append("1" if fx_signed(et) else "0")
+    packed.append("1" if hold else "0")
+    packed.append(capacity)
+
+
+def ffi_lower_unpack(packed: list[str], windows_storage: bool, out: list[str]) -> None:
+    """After the call (its result on the stack): what C wrote is copied back into each
+    packed list before releasing the argument owner."""
+    unpack: str = "call rt_ffipack_unpack 5"
+    if windows_storage:
+        unpack = "call rt_ffipack_win_unpack 6"
+    k: int = 0
+    while k + 6 < len(packed):
+        out.append("load " + packed[k])
+        out.append("load " + packed[k + 1])
+        out.append("load " + packed[k + 2])
+        out.append("iconst " + packed[k + 3])
+        out.append("iconst " + packed[k + 4])
+        if windows_storage:
+            out.append("load " + packed[k + 6])
+        out.append(unpack)
+        out.append("pop")
+        out.append("load " + packed[k])
+        out.append("load " + packed[k + 1])
+        if windows_storage:
+            out.append("call rt_ffipack_win_forget 2")
+        else:
+            out.append("call rt_ffipack_forget 2")
+        out.append("pop")
+        if packed[k + 5] == "1":
+            out.append("load " + packed[k])
+            out.append("release")
+        k += 7

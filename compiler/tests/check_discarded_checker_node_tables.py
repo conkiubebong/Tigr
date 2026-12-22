@@ -49,7 +49,7 @@ def main() -> None:
     runs: int = int(args[2])
     mode: str = args[3]
     assert runs > 0 and (mode == "error" or mode == "control" or mode == "recheck" or mode == "mir")
-    paths: list[str] = ["compiler", "compiler/pipeline", "compiler/rt"]
+    paths: list[str] = ["compiler", "compiler/pipeline", "compiler/runtime"]
     for _ in range(runs):
         check(args[1], paths, mode, args[4])
     print("OK " + mode)
@@ -63,7 +63,7 @@ def build_probe(compiler, root, source, binary):
         str(compiler), "build", str(source), "--strict", "--release",
         "--no-cache", "--mem-stats-table", "-o", str(binary),
     ]
-    for path in ("compiler", "compiler/pipeline", "compiler/rt"):
+    for path in ("compiler", "compiler/pipeline", "compiler/runtime"):
         command.extend(("--path", path))
     subprocess.run(command, cwd=root, check=True)
 

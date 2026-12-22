@@ -258,5 +258,5 @@ import slot for matching declarations under both stack and SSA.
 - `f32_bits(x: float) -> int` rounds to IEEE binary32, ties to even, and returns the
   unsigned bit pattern. `f32_from_bits(n: int) -> float` widens the binary32 encoded
   by the low 32 bits and quiets signaling NaNs.
-- Both built-ins load `rt/float_f32.tg` and use the same runtime functions as
+- Both built-ins load `runtime/float_f32.tg` and use the same runtime functions as
   `mem.write_f32` and `mem.read_f32`.

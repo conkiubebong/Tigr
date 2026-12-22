@@ -7,7 +7,7 @@ Pushing a tag `vX.Y.Z` that matches `DAOMAI_VERSION` runs the [release workflow]
 To build the same assets locally on Windows:
 
 ```sh
-daomai build compiler/packaging/build_release.tg --path compiler/packaging --path compiler/rt --path vendor/tigr_bytesutil --path vendor/tigr_checksums --path vendor/tigr_sha256 -o build_release.exe
+daomai build compiler/packaging/build_release.tg --path compiler/packaging --path compiler/runtime --path compiler/modules/tigr_bytesutil --path compiler/modules/tigr_checksums --path compiler/modules/tigr_sha256 -o build_release.exe
 build_release.exe --seed daomai.exe --output <empty-dir> --makensis makensis.exe
 ```
 
@@ -43,7 +43,7 @@ commit for a runtime check.
 | [verify_release_assets.sh](verify_release_assets.sh) | Enforces the exact 11-file manifest, checksums, source archive prefix/content and source revision. |
 | [verify_version_provenance.ps1](verify_version_provenance.ps1) / [`.sh`](verify_version_provenance.sh) | Requires version, full source commit and clean/dirty state in `--version`. |
 | [verify_windows_package.ps1](verify_windows_package.ps1) | Checks the exact `Build commit` line and compares the ZIP and installed `rt/` file sets and SHA-256 hashes with the selected revision. Windows smoke checks both asset digests before use and requires matching executable hashes for the installed and ZIP copies. |
-| [verify_posix_package.sh](verify_posix_package.sh) | Checks Linux and macOS native architecture, the exact `Build commit` line, and the packaged `rt/` file set and bytes against `compiler/rt` exported from the selected revision. |
+| [verify_posix_package.sh](verify_posix_package.sh) | Checks Linux and macOS native architecture, the exact `Build commit` line, and the packaged `rt/` file set and bytes against `compiler/runtime` exported from the selected revision. |
 | [android_release_gate.sh](android_release_gate.sh) | Tests the exact Android archive on an ABI-matching self-hosted device. |
 
 Git writes the ZIP and `.tar.gz` archives, which records the execute bit of the POSIX command. The installer payload also holds `windows/user-path.ps1` and the NSIS notice in `LICENSES/NSIS-COPYING.txt`, and the uninstaller lists the payload files and directories explicitly.

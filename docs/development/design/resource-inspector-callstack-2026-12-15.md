@@ -14,7 +14,7 @@ clean (see "Not done" in the base doc — this is explicitly a *later* pass).
 
 ## 1. What the runtime already tracks that this reuses
 
-`compiler/native/win_runtime.tg` already maintains a **global call-depth
+`compiler/native/win/rtlib/core.tg` already maintains a **global call-depth
 counter**, `e.rf.g_depth`, a single `.bss` word incremented by
 `win_rt_depth_enter` in every framed (program) function's prologue and
 decremented by `win_rt_depth_leave` before its `leave; ret`

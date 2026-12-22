@@ -1,0 +1,1547 @@
+"""Check statements, propagate assignment types and validate closure captures.
+
+C is the calling TypeChecker. The checker keeps its inference tables, diagnostics
+and runtime requirements across recursive checks. Borrow the same AST for
+statement visits and in-place reflection rewrites. Capture scans append to the
+caller's lists. Results are scalar values or an existing exception class name.
+"""
+
+from ast.kind import *
+from ast.model import Ast, comp_targets, seqpat_star, star_count
+from pipeline.exception_rules import exc_is_stmt
+from parser.core import call_has_kwargs, str_list_contains
+from lexer.text_utils import int_to_str
+from typeck.declarations import coll_key_ok
+from typeck.expressions import int_binop_instr, set_op_name
+from typeck.patterns import pattern_assigns, pattern_binds, pattern_bool_mask, pattern_irrefutable
+from typeck.patterns import pattern_sequence_element, pattern_tuple_rest
+from typeck.protocols import cp_binop_dunder, cp_rewrite_reflect_stmt
+from typeck.model import *
+
+
+# --- ONO-0417: helpers shared by the type checker and the lowerer ---
+
+def for_source(ast: Ast, info: TypeInfo, stmt: int) -> int:
+    """What the `for` statement `stmt` iterates: 0 = a list or str, 1 =
+    `enumerate(...)`, 2 = `zip(...)` (the built-ins, not functions of the program)."""
+    it: int = ast.nodes[stmt].a
+    if ast.nodes[it].kind != N_CALL:
+        return 0
+    func: int = ast.nodes[it].a
+    if ast.nodes[func].kind != N_NAME:
+        return 0
+    name: str = ast.nodes[func].text
+    if info.find_fn(name) >= 0 or info.find_class(name) >= 0:
+        return 0
+    if name == "enumerate":
+        return 1
+    if name == "zip":
+        return 2
+    return 0
+
+def has_call(ast: Ast, node: int) -> bool:
+    """True when the expression `node` contains a call (so evaluating it twice could
+    be observed)."""
+    if node < 0:
+        return False
+    if ast.nodes[node].kind == N_CALL:
+        return True
+    if has_call(ast, ast.nodes[node].a) or has_call(ast, ast.nodes[node].b) or has_call(ast, ast.nodes[node].c):
+        return True
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        if has_call(ast, ast.kid1(node, k)):
+            return True
+        k += 1
+    return False
+
+# --- end ONO-0417 ---
+
+# Statement bodies and control flow
+
+def check_unit[C](self: C, ast: Ast, root: int, fi: int) -> None:
+    """One pass over the module-level code (fi = 0) or over the body of function fi."""
+    self.info.inf_reader = fi  # ONO-0464
+    self.cur_fn = fi
+    if fi == 0:
+        k: int = 0
+        while k < ast.nodes[root].n2:
+            stmt: int = ast.kid2(root, k)
+            skind: int = ast.nodes[stmt].kind
+            if skind != N_CLASSDEF and skind != N_FUNCDEF:
+                self.check_stmt(ast, stmt)
+            k += 1
+        self.info.inf_reader = -1
+        return
+    self.ret_values = 0
+    self.check_defaults(ast, self.info.functions.fn_node[fi], fi)
+    self.check_body(ast, self.info.functions.fn_node[fi])
+    if ast.nodes[self.info.functions.fn_node[fi]].kind == N_LAMBDA:
+        self.check_return_value(ast, ast.nodes[self.info.functions.fn_node[fi]].b)
+    if self.ret_values == 0 and self.info.functions.fn_ret[fi] == T_UNKNOWN:
+        # No `return <value>` anywhere: the function returns None.
+        self.info.set_ret(fi, T_NONE)
+        self.changes += 1
+    self.info.inf_reader = -1
+
+
+def check_defaults[C](self: C, ast: Ast, node: int, fi: int) -> None:
+    """The default values of the parameters of function `fi` (literals): each must
+    fit its parameter, and gives the parameter its type when nothing else does."""
+    p: int = self.info.functions.fn_required[fi]
+    count: int = self.info.functions.fn_param_count[fi]
+    while p < count:
+        pnode: int = ast.kid1(node, p)
+        dnode: int = ast.nodes[pnode].b
+        if dnode >= 0:
+            # ONO-0470: a default is evaluated when the def runs: at module level (or in
+            # the class body) for a top-level def or a method, in the enclosing
+            # function for a nested def.
+            saved_fn: int = self.cur_fn
+            self.cur_fn = 0
+            if self.info.callables.fn_closure[fi] == 1 and self.info.callables.fn_parent[fi] > 0:
+                self.cur_fn = self.info.callables.fn_parent[fi]
+            dt: int = self.expr(ast, dnode)
+            self.cur_fn = saved_fn
+            vi: int = self.info.functions.fn_var_start[fi] + p
+            old: int = self.info.bindings.var_type[vi]
+            dt = self.float_coerce(ast, dnode, dt, self.float_decl(self.declared.variables, vi), False)
+            merged: int = self.info.unify(old, dt)
+            if merged < 0:
+                self.err(ast, dnode, "the default value of `" + ast.nodes[pnode].text + "` is " + self.tn(dt) + ", the parameter is " + self.tn(old))
+            elif merged != old and merged != T_NONE:
+                self.info.set_var(vi, merged)
+                self.changes += 1
+        p += 1
+
+
+def check_body[C](self: C, ast: Ast, owner: int) -> None:
+    """Check the statements of a body in source order."""
+    k: int = 0
+    while k < ast.nodes[owner].n2:
+        self.check_stmt(ast, ast.kid2(owner, k))
+        k += 1
+
+
+def check_cond[C](self: C, ast: Ast, cond: int) -> None:
+    """Check the truth value of a condition."""
+    # ONO-0423: any value with a truth value; ONO-0420: an object too (truth_ok).
+    self.check_truth(ast, cond)
+
+
+def check_stmt[C](self: C, ast: Ast, stmt: int) -> None:
+    """Record the inference site and dispatch a statement in the current unit."""
+    kind: int = ast.nodes[stmt].kind
+    self.info.inf_at = stmt  # ONO-0464
+    if self.check_stmt_ext(ast, stmt):
+        return
+    if kind == N_ASSIGN:
+        # (ONO-0424: an integer literal takes the fixed-width type of its slot.)
+        vt: int = self.expr_for(ast, ast.nodes[stmt].b, ast.nodes[stmt].a)
+        self.store_value = ast.nodes[stmt].b
+        self.assign_to(ast, ast.nodes[stmt].a, vt)
+        self.store_value = -1
+        self.flow_into(ast, ast.nodes[stmt].b, self.slot_type(ast, ast.nodes[stmt].a))
+    elif kind == N_ANNASSIGN:
+        target: int = ast.nodes[stmt].a
+        if ast.nodes[target].kind == N_ATTR and ast.nodes[stmt].b >= 0:
+            # --- ONO-0439: `self.a: T = v` is `self.a = v` (the field's type is T) ---
+            fvt: int = self.expr_for(ast, ast.nodes[stmt].b, target)
+            self.store_value = ast.nodes[stmt].b
+            self.assign_to(ast, target, fvt)
+            self.store_value = -1
+            self.flow_into(ast, ast.nodes[stmt].b, self.slot_type(ast, target))
+        elif ast.nodes[target].kind != N_NAME:
+            self.err(ast, target, "unsupported annotated assignment target: " + kind_name(ast.nodes[target].kind))
+        elif ast.nodes[stmt].b >= 0:
+            avt: int = self.expr_for(ast, ast.nodes[stmt].b, target)
+            avt = self.widen_literal(ast, ast.nodes[stmt].b, ast.nodes[stmt].c, avt)
+            self.store_value = ast.nodes[stmt].b
+            self.assign_to(ast, target, avt)
+            self.store_value = -1
+            self.flow_into(ast, ast.nodes[stmt].b, self.slot_type(ast, target))
+    elif kind == N_AUGASSIGN:
+        tt: int = self.expr(ast, ast.nodes[stmt].a)
+        at: int = self.expr(ast, ast.nodes[stmt].b)
+        op: str = ast.nodes[stmt].text
+        if ast.nodes[ast.nodes[stmt].a].kind == N_SUBSCRIPT and self.info.is_array(self.info.syntax.node_type[ast.nodes[ast.nodes[stmt].a].a]):
+            # ONO-0472: as in the Rust-hosted compiler, an element of an array is stored with `a[i] = a[i] + v`
+            self.err(ast, stmt, "augmented assignment to an element of an array is not supported yet (planned for G2)")
+        if tt != T_UNKNOWN and at != T_UNKNOWN:
+            good: bool = tt == T_INT and at == T_INT and int_binop_instr(op) != ""
+            if op == "+" and tt == T_STR and at == T_STR:
+                good = True
+            if tt == T_BOOL and at == T_BOOL and (op == "&" or op == "|" or op == "^"):
+                good = True
+            if is_fixed_width(tt) and fx_binop_ok(op, tt, at):
+                good = True
+            if is_wide(tt) and wide_binop_ok(op, tt, at):
+                good = True
+                self.wide_use(wide_needs_exc(op))  # ONO-0463
+            if op == "+" and tt == T_BYTES and at == T_BYTES:
+                good = True
+            if self.coll_augassign_ok(op, tt, at) and not has_call(ast, ast.nodes[stmt].a):
+                good = True
+                self.require_rt("collections")
+            if self.float_augassign(ast, stmt, op, tt, at):
+                good = True
+                self.float_use_op(op, tt == self.info.t_float)
+            if not good and self.cp_object_augassign(ast, stmt, op, tt, at):  # ONO-0458
+                good = True
+            if not good:
+                self.err(ast, ast.nodes[stmt].b, "unsupported operand types for `" + op + "=`: " + self.tn(tt) + " and " + self.tn(at))
+    elif kind == N_EXPR and self.cp_reflect_stmt(ast, stmt):
+        pass  # ONO-0458: setattr / delattr
+    elif kind == N_EXPR:
+        self.expr(ast, ast.nodes[stmt].a)
+    elif kind == N_RETURN:
+        if ast.nodes[stmt].a >= 0:
+            self.check_return_value(ast, ast.nodes[stmt].a)
+    elif kind == N_IF:
+        self.check_cond(ast, ast.nodes[stmt].a)
+        self.check_body(ast, stmt)
+        e: int = 0
+        while e < ast.nodes[stmt].n1:
+            elif_node: int = ast.kid1(stmt, e)
+            self.check_cond(ast, ast.nodes[elif_node].a)
+            self.check_body(ast, elif_node)
+            e += 1
+        if ast.nodes[stmt].c >= 0:
+            self.check_body(ast, ast.nodes[stmt].c)
+    elif kind == N_WHILE:
+        self.check_cond(ast, ast.nodes[stmt].a)
+        self.check_body(ast, stmt)
+    elif kind == N_FOR:
+        iter_node: int = ast.nodes[stmt].a
+        # ONO-0423: lists, str, dicts (their keys) and range(...).
+        et: int = self.iter_elem(ast, iter_node)
+        self.set_var_type(ast, iter_node, ast.nodes[stmt].text, et)
+        self.check_body(ast, stmt)
+    elif kind == N_FUNCDEF and self.info.find_fn_node(stmt) >= 0:
+        self.check_nested_def(ast, stmt)
+    elif kind == N_MATCH:
+        self.check_match(ast, stmt)
+    elif kind == N_NONLOCAL:
+        self.err(ast, stmt, "`" + ast.nodes[stmt].text + "` is not supported: a closure captures the value of a variable when it is created and cannot assign it (the Rust-hosted compiler rejects `" + ast.nodes[stmt].text + "` too); keep the state in a list or an object")
+    elif kind == N_FUNCDEF or kind == N_CLASSDEF:
+        self.err(ast, stmt, "nested definitions are not supported")
+    elif kind == N_FROM_IMPORT:
+        # ModuleLoader resolves the top-level `from` lines and takes them out of the
+        # merged program; one that arrives here was not resolved.
+        self.err(ast, stmt, "`from " + ast.nodes[stmt].text + " import ...` is only supported at the top level of a file compiled through the module loader (compile_program)")
+    # --- ONO-0419: exceptions ---
+    elif exc_is_stmt(kind):
+        self.exc_check_stmt(ast, stmt, kind)
+    # --- end ONO-0419 ---
+
+
+def check_stmt_ext[C](self: C, ast: Ast, stmt: int) -> bool:
+    """check_stmt for the forms of ONO-0417; False when `stmt` is not one."""
+    kind: int = ast.nodes[stmt].kind
+    if kind == N_ASSIGN:
+        if ast.nodes[stmt].n1 == 0:
+            return False
+        vt: int = self.expr(ast, ast.nodes[stmt].b)
+        self.assign_to(ast, ast.nodes[stmt].a, vt)
+        k: int = 0
+        while k < ast.nodes[stmt].n1:
+            self.assign_to(ast, ast.kid1(stmt, k), vt)
+            k += 1
+        return True
+    if kind == N_FOR:
+        if ast.nodes[stmt].b < 0 and ast.nodes[stmt].c < 0 and for_source(ast, self.info, stmt) == 0:
+            return False
+        self.check_for_ext(ast, stmt)
+        return True
+    if kind == N_WHILE:
+        if ast.nodes[stmt].c < 0:
+            return False
+        self.check_cond(ast, ast.nodes[stmt].a)
+        self.check_body(ast, stmt)
+        self.check_body(ast, ast.nodes[stmt].c)
+        return True
+    if kind == N_GLOBAL:
+        if self.cur_fn != 0:
+            g: int = 0
+            while g < ast.nodes[stmt].n1:
+                gnode: int = ast.kid1(stmt, g)
+                if self.info.find_var(0, ast.nodes[gnode].text) < 0:
+                    self.err(ast, gnode, "`global " + ast.nodes[gnode].text + "`: there is no module-level variable `" + ast.nodes[gnode].text + "`")
+                elif self.info.find_var(self.cur_fn, ast.nodes[gnode].text) >= 0:
+                    self.err(ast, gnode, "`" + ast.nodes[gnode].text + "` is a parameter and cannot be declared global")
+                g += 1
+        return True
+    if kind == N_DEL:
+        target: int = ast.nodes[stmt].a
+        if ast.nodes[target].kind == N_SUBSCRIPT or ast.nodes[target].kind == N_SLICE:
+            self.check_del(ast, stmt)  # ONO-0423
+        elif ast.nodes[target].kind != N_NAME or self.lookup(ast.nodes[target].text) < 0:
+            self.err(ast, stmt, "`del` supports a variable, `del xs[i]`, `del xs[a:b]` and `del d[k]` only")
+        return True
+    return False
+
+
+def check_return_value[C](self: C, ast: Ast, value: int) -> None:
+    """`return value` (or the body of a lambda) in the current function."""
+    rt: int = self.expr(ast, value)
+    self.ret_values += 1
+    self.info.syntax.ret_fn.append(self.cur_fn)
+    self.info.syntax.ret_val.append(value)
+    if self.cur_fn != 0:
+        rt = self.float_coerce(ast, value, rt, self.float_decl(self.declared.returns, self.cur_fn), True)
+        old: int = self.info.functions.fn_ret[self.cur_fn]
+        merged: int = self.info.unify(old, rt)
+        if merged < 0:
+            self.err(ast, value, "cannot return " + self.tn(rt) + " from a function returning " + self.tn(old))
+        elif merged != old:
+            self.info.set_ret(self.cur_fn, merged)
+            self.changes += 1
+        now: int = self.info.functions.fn_ret[self.cur_fn]
+        self.flow_into(ast, value, now)
+
+
+def check_nested_def[C](self: C, ast: Ast, stmt: int) -> None:
+    """A nested `def` statement: creates the closure and binds its name."""
+    fi: int = self.info.find_fn_node(stmt)
+    vt: int = self.info.fn_value_type(fi, 0)
+    name: str = ast.nodes[stmt].text
+    self.set_var_type(ast, stmt, name, vt)
+    vi: int = self.info.find_var(self.cur_fn, name)
+    if vi >= 0:
+        slot: int = self.info.bindings.var_type[vi]
+        self.push_fn(ast, fi, 0, slot, stmt)
+
+# Assignment and type flow
+
+def set_var_type[C](self: C, ast: Ast, at: int, name: str, vt: int) -> None:
+    """A value of type `vt` is stored into variable `name` of the current scope."""
+    vi: int = self.info.find_var(self.cur_fn, name)
+    if vi < 0 and self.cur_fn != 0 and self.info.is_global_in(self.cur_fn, name):
+        vi = self.info.find_var(0, name)
+        if vi < 0:
+            # (reported at the `global` statement)
+            return
+    if vi < 0:
+        self.err(ast, at, "internal: variable `" + name + "` was not declared")
+        return
+    old: int = self.info.bindings.var_type[vi]
+    vt = self.float_coerce(ast, self.store_value, vt, self.float_decl(self.declared.variables, vi), True)
+    merged: int = self.info.unify(old, vt)
+    if merged < 0:
+        self.err(ast, at, "cannot assign " + self.tn(vt) + " to `" + name + "` of type " + self.tn(old))
+    elif merged != old:
+        self.info.set_var(vi, merged)
+        self.changes += 1
+
+
+def assign_to[C](self: C, ast: Ast, target: int, vt: int) -> None:
+    """A value of type `vt` is stored into the assignment target `target`."""
+    tk: int = ast.nodes[target].kind
+    if tk == N_NAME:
+        self.set_var_type(ast, target, ast.nodes[target].text, vt)
+    elif tk == N_ATTR:
+        ot: int = self.expr(ast, ast.nodes[target].a)
+        if ot == T_UNKNOWN:
+            return
+        if self.info.kind(ot) != TK_CLASS:
+            self.err(ast, target, "cannot assign to a field of " + self.tn(ot))
+            return
+        oci: int = self.info.elem(ot)
+        fx: int = self.info.find_field(oci, ast.nodes[target].text)
+        # --- ONO-0420: classes --- a property setter.
+        if fx < 0:
+            setter: int = self.info.find_method(oci, ast.nodes[target].text + ".setter")
+            if setter >= 0:
+                self.special_arg(ast, target, setter, vt)
+                return
+        # --- end ONO-0420 ---
+        if fx < 0:
+            self.err(ast, target, "class `" + self.tn(ot) + "` has no field `" + ast.nodes[target].text + "`")
+            return
+        old: int = self.info.classes.fld_type[fx]
+        vt = self.float_coerce(ast, self.store_value, vt, self.float_decl(self.declared.fields, fx), True)
+        merged: int = self.info.unify(old, vt)
+        if merged < 0:
+            self.err(ast, target, "cannot assign " + self.tn(vt) + " to field `" + ast.nodes[target].text + "` of type " + self.tn(old))
+        elif merged != old:
+            self.info.set_field(fx, merged)
+            self.changes += 1
+    elif tk == N_SUBSCRIPT:
+        ct: int = self.expr(ast, ast.nodes[target].a)
+        xt: int = self.expr(ast, ast.nodes[target].b)
+        if ct == T_UNKNOWN:
+            return
+        ck: int = self.info.kind(ct)
+        if ck == TK_LIST:
+            if xt != T_INT and xt != T_USIZE and xt != T_UNKNOWN:  # ONO-0463: usize too
+                self.err(ast, target, "a list index must be int, found " + self.tn(xt))
+            if self.info.is_array(ct):
+                self.array_const_index(ast, target, ct)  # ONO-0472
+                self.note_array_store(ast, ast.nodes[target].a)
+            old_elem: int = self.info.elem(ct)
+            vt = self.float_coerce(ast, self.store_value, vt, old_elem, False)
+            new_elem: int = self.info.unify(old_elem, vt)
+            if new_elem < 0:
+                self.err(ast, target, "cannot store " + self.tn(vt) + " into " + self.tn(ct))
+            elif new_elem != old_elem:
+                lt: int = self.info.list_of(new_elem)
+                self.refine(ast, ast.nodes[target].a, lt)
+        elif ck == TK_DICT:
+            old_key: int = self.info.elem(ct)
+            old_val: int = self.info.value(ct)
+            vt = self.float_coerce(ast, self.store_value, vt, old_val, False)
+            new_key: int = self.info.unify(old_key, xt)
+            new_val: int = self.info.unify(old_val, vt)
+            if new_key < 0 or new_val < 0:
+                self.err(ast, target, "cannot store " + self.tn(xt) + ": " + self.tn(vt) + " into " + self.tn(ct))
+            elif not coll_key_ok(new_key) and new_key != T_UNKNOWN:
+                self.err(ast, target, "dict keys must be str, int or bool, found " + self.tn(new_key))
+            elif new_key != old_key or new_val != old_val:
+                dt: int = self.info.dict_of(new_key, new_val)
+                self.refine(ast, ast.nodes[target].a, dt)
+        elif self.special_method(ct, "__setitem__") >= 0:
+            # --- ONO-0420: classes --- obj[i] = v is obj.__setitem__(i, v).
+            fs_: int = self.special_method(ct, "__setitem__")
+            if self.info.functions.fn_param_count[fs_] != 3:
+                self.err(ast, target, "`" + self.info.functions.fn_name[fs_] + "` must take self, an index and a value")
+            else:
+                self.unify_param(ast, target, fs_, 1, xt)
+                self.unify_param(ast, target, fs_, 2, vt)
+        else:
+            self.err(ast, target, "cannot assign to an element of " + self.tn(ct))
+    elif tk == N_SLICE:
+        self.coll_assign_slice(ast, target, vt)  # ONO-0423
+    elif tk == N_TUPLE:
+        self.assign_unpack(ast, target, vt)
+    elif tk == N_STARRED:
+        self.err(ast, target, "starred assignment target must be in a list or tuple")  # ONO-0484
+    else:
+        self.err(ast, target, "unsupported assignment target: " + kind_name(tk))
+
+
+def refine[C](self: C, ast: Ast, target: int, t: int) -> None:
+    """The container expression `target` turned out to have the more complete type
+    `t` (an element type became known): record it on the variable or field."""
+    tk: int = ast.nodes[target].kind
+    if tk == N_NAME:
+        vi: int = self.lookup(ast.nodes[target].text)
+        if vi >= 0:
+            old: int = self.info.bindings.var_type[vi]
+            merged: int = self.info.unify(old, t)
+            if merged >= 0 and merged != old:
+                self.info.set_var(vi, merged)
+                self.changes += 1
+    elif tk == N_ATTR:
+        ot: int = self.info.syntax.node_type[ast.nodes[target].a]
+        if self.info.kind(ot) == TK_CLASS:
+            oci: int = self.info.elem(ot)
+            fx: int = self.info.find_field(oci, ast.nodes[target].text)
+            if fx >= 0:
+                old_f: int = self.info.classes.fld_type[fx]
+                merged_f: int = self.info.unify(old_f, t)
+                if merged_f >= 0 and merged_f != old_f:
+                    self.info.set_field(fx, merged_f)
+                    self.changes += 1
+
+
+def note_array_store[C](self: C, ast: Ast, container: int) -> None:
+    """An element of the array held by `container` is stored: when it is a plain
+    variable, record it (a parameter that is stored into is copied at function entry)."""
+    if ast.nodes[container].kind == N_NAME:
+        vi: int = self.lookup(ast.nodes[container].text)
+        if vi >= 0 and self.info.is_array(self.info.bindings.var_type[vi]):
+            self.info.note_array_written(vi)
+
+
+def slot_type[C](self: C, ast: Ast, target: int) -> int:
+    """The type of the place the assignment target `target` stands for."""
+    tk: int = ast.nodes[target].kind
+    if tk == N_NAME:
+        vi: int = self.info.find_var(self.cur_fn, ast.nodes[target].text)
+        if vi < 0 and self.cur_fn != 0 and self.info.is_global_in(self.cur_fn, ast.nodes[target].text):
+            # ONO-0427: a module-level variable assigned through `global` (ONO-0417).
+            vi = self.info.find_var(0, ast.nodes[target].text)
+        if vi >= 0:
+            return self.info.bindings.var_type[vi]
+        return T_UNKNOWN
+    if tk == N_ATTR or tk == N_SUBSCRIPT:
+        ot: int = self.info.syntax.node_type[ast.nodes[target].a]
+        if ot < T_FIRST_COMPOUND:
+            return T_UNKNOWN
+        ok: int = self.info.kind(ot)
+        if tk == N_ATTR and ok == TK_CLASS:
+            fx: int = self.field_of(ot, ast.nodes[target].text)
+            if fx >= 0:
+                return self.info.classes.fld_type[fx]
+        if tk == N_SUBSCRIPT and ok == TK_LIST:
+            return self.info.elem(ot)
+        if tk == N_SUBSCRIPT and ok == TK_DICT:
+            return self.info.value(ot)
+    return T_UNKNOWN
+
+
+def flow_into[C](self: C, ast: Ast, value: int, slot: int) -> None:
+    """The value of expression `value` is stored into a place of type `slot`: what
+    the slot's type knows about a function type flows back to the function the
+    value comes from (its parameter and result types)."""
+    if slot < T_FIRST_COMPOUND:
+        return
+    sk: int = self.info.kind(slot)
+    vk: int = ast.nodes[value].kind
+    # --- ONO-0472: a list display stored into an array slot has the array's length ---
+    if vk == N_LIST and self.info.is_array(slot) and ast.nodes[value].n1 != self.info.array_len(slot):
+        self.err(ast, value, "an array of length " + int_to_str(self.info.array_len(slot)) + " cannot hold a list display of " + int_to_str(ast.nodes[value].n1) + " elements")
+    # A list (a variable, a call result) is not an array: the two have different value semantics.
+    if self.info.is_array(slot) and vk != N_LIST and vk != N_IFEXP and vk != N_KWARG and value < len(self.info.syntax.node_type):
+        avt: int = self.info.syntax.node_type[value]
+        if avt >= T_FIRST_COMPOUND and self.info.kind(avt) == TK_LIST and not self.info.is_array(avt):
+            self.err(ast, value, "cannot store " + self.tn(avt) + " where " + self.tn(slot) + " is expected")
+    # --- end ONO-0472 ---
+    # ONO-0427: through the forms of ONO-0417 (keyword argument, `x if c else y`,
+    # tuple display).
+    if vk == N_KWARG:
+        self.flow_into(ast, ast.nodes[value].a, slot)
+        return
+    if vk == N_IFEXP:
+        self.flow_into(ast, ast.nodes[value].a, slot)
+        self.flow_into(ast, ast.nodes[value].c, slot)
+        return
+    if vk == N_TUPLE:
+        if sk == TK_TUPLE and self.info.tuple_len(slot) == ast.nodes[value].n1:
+            te: int = 0
+            while te < ast.nodes[value].n1:
+                self.flow_into(ast, ast.kid1(value, te), self.info.tuple_elem(slot, te))
+                te += 1
+        return
+    if sk == TK_FUNC:
+        if vk == N_LAMBDA:
+            self.push_fn(ast, self.info.find_fn_node(value), 0, slot, value)
+        elif vk == N_NAME:
+            name: str = ast.nodes[value].text
+            r: int = self.info.resolve_name(self.cur_fn, name)
+            if r >= 0:
+                old: int = self.info.bindings.var_type[r]
+                m: int = self.info.unify(old, slot)
+                if m >= 0 and m != old:
+                    self.info.set_var(r, m)
+                    self.changes += 1
+            elif r <= -2:
+                self.push_fn(ast, -2 - r, 0, slot, value)
+            else:
+                tf: int = self.info.top_function(name)
+                if tf > 0:
+                    self.push_fn(ast, tf, 0, slot, value)
+        elif vk == N_ATTR:
+            ot: int = self.info.syntax.node_type[ast.nodes[value].a]
+            if ot >= T_FIRST_COMPOUND and self.info.kind(ot) == TK_CLASS:
+                if self.field_of_checked(ot, ast.nodes[value].text) >= 0:  # ONO-0475
+                    self.refine(ast, value, slot)
+                else:
+                    bm: int = self.method_of(ot, ast.nodes[value].text)
+                    if bm >= 0:
+                        self.push_fn(ast, bm, 1, slot, value)
+        elif vk == N_CALL:
+            callee: int = ast.nodes[value].a
+            if ast.nodes[callee].kind == N_NAME and self.info.resolve_name(self.cur_fn, ast.nodes[callee].text) == -1:
+                cf: int = self.info.top_function(ast.nodes[callee].text)
+                if cf > 0:
+                    old_r: int = self.info.functions.fn_ret[cf]
+                    mr: int = self.info.unify(old_r, slot)
+                    if mr >= 0 and mr != old_r:
+                        self.info.set_ret(cf, mr)
+                        self.changes += 1
+        elif vk == N_SUBSCRIPT:
+            container: int = ast.nodes[value].a
+            ct: int = self.info.syntax.node_type[container]
+            if ct >= T_FIRST_COMPOUND and self.info.kind(ct) == TK_LIST:
+                old_e: int = self.info.elem(ct)
+                me: int = self.info.unify(old_e, slot)
+                if me >= 0:
+                    new_lt: int = self.info.list_of(me)
+                    self.refine(ast, container, new_lt)
+            elif ct >= T_FIRST_COMPOUND and self.info.kind(ct) == TK_DICT:
+                old_v: int = self.info.value(ct)
+                mv: int = self.info.unify(old_v, slot)
+                if mv >= 0:
+                    dkey: int = self.info.elem(ct)
+                    new_dt: int = self.info.dict_of(dkey, mv)
+                    self.refine(ast, container, new_dt)
+    elif sk == TK_LIST and vk == N_LIST:
+        et: int = self.info.elem(slot)
+        k: int = 0
+        while k < ast.nodes[value].n1:
+            self.flow_into(ast, ast.kid1(value, k), et)
+            k += 1
+    elif sk == TK_DICT and vk == N_DICT:
+        vt: int = self.info.value(slot)
+        j: int = 0
+        while j < ast.nodes[value].n2:
+            self.flow_into(ast, ast.kid2(value, j), vt)
+            j += 1
+
+
+def push_fn[C](self: C, ast: Ast, fi: int, skip: int, ft: int, at: int) -> None:
+    """Function `fi` (without its first `skip` parameters) is used where a value of
+    type `ft` is expected: unify its parameter and result types with `ft`'s."""
+    if not self.info.is_func(ft) or fi < 0:
+        return
+    params: list[int] = self.info.func_params(ft)
+    count: int = self.info.functions.fn_param_count[fi] - skip
+    what: str = self.info.fn_display(fi)
+    if len(params) != count:
+        self.err(ast, at, what + " takes " + int_to_str(count) + " argument(s); a function of type " + self.tn(ft) + " is expected here")
+        return
+    start: int = self.info.functions.fn_var_start[fi] + skip
+    k: int = 0
+    while k < count:
+        vi: int = start + k
+        old: int = self.info.bindings.var_type[vi]
+        m: int = self.info.unify(old, params[k])
+        if m < 0:
+            self.err(ast, at, what + " does not fit " + self.tn(ft) + ": its parameter " + int_to_str(k + 1) + " is " + self.tn(old))
+        elif m != old:
+            self.info.set_var(vi, m)
+            self.changes += 1
+        k += 1
+    old_r: int = self.info.functions.fn_ret[fi]
+    want_r: int = self.info.value(ft)
+    mr: int = self.info.unify(old_r, want_r)
+    if mr < 0:
+        self.err(ast, at, what + " does not fit " + self.tn(ft) + ": it returns " + self.tn(old_r))
+    elif mr != old_r:
+        self.info.set_ret(fi, mr)
+        self.changes += 1
+
+# Augmented assignment and field updates
+
+def float_augassign[C](self: C, ast: Ast, stmt: int, op: str, tt: int, at: int) -> bool:
+    """True when `target op= value` (types `tt` and `at`) is a float operation, or
+    the int `**=`."""
+    if not self.float_arith(op):
+        return False
+    tf: int = self.info.t_float
+    value: int = ast.nodes[stmt].b
+    if tt == tf:
+        if at == tf:
+            return True
+        if at == T_INT or at == T_BOOL:
+            self.info.syntax.node_cast[value] = 1
+            return True
+        return False
+    if op == "**" and tt == T_INT and at == T_INT:
+        # (A negative literal exponent would make the result a float.)
+        return not self.float_negative_literal(ast, value)
+    return False
+
+
+def coll_augassign_ok[C](self: C, op: str, tt: int, at: int) -> bool:
+    """Return whether the collection accepts this augmented assignment."""
+    if self.info.kind(tt) == TK_SET:
+        return set_op_name(op) != "" and self.coll_binop(op, tt, at) > 0  # ONO-0440
+    if self.info.kind(tt) != TK_LIST or self.info.is_array(tt):  # ONO-0472
+        return False
+    if op == "+":
+        return self.info.unify(tt, at) >= 0
+    return op == "*" and at == T_INT
+
+
+def cp_object_augassign[C](self: C, ast: Ast, stmt: int, op: str, tt: int, at: int) -> bool:
+    """`target op= value` with an object target: target = target.__op__(value)."""
+    r: int = self.cp_object_binop(ast, stmt, op, tt, at)
+    if r == -2:
+        return False
+    same: bool = r == T_UNKNOWN or r == tt
+    if not same and self.is_class(r):
+        rc: int = self.info.elem(r)
+        tc: int = self.info.elem(tt)
+        same = self.info.is_subclass(rc, tc)
+    if not same:
+        self.err(ast, stmt, "`" + op + "=`: " + cp_binop_dunder(op) + " of " + self.tn(tt) + " gives " + self.tn(r) + ", which cannot be stored back")
+    return True
+
+
+def cp_reflect_stmt[C](self: C, ast: Ast, stmt: int) -> bool:
+    """The statements `setattr(o, "f", v)` (becomes `o.f = v`) and `delattr(o, "f")`
+    (checked, then nothing: the Rust-hosted compiler keeps the field). False for
+    any other statement."""
+    call: int = ast.nodes[stmt].a
+    if ast.nodes[call].kind != N_CALL:
+        return False
+    func: int = ast.nodes[call].a
+    if ast.nodes[func].kind != N_NAME:
+        return False
+    name: str = ast.nodes[func].text
+    if name != "setattr" and name != "delattr":
+        return False
+    if self.info.find_fn(name) >= 0 or self.info.find_class(name) >= 0 or self.lookup(name) >= 0:
+        return False
+    want: int = 2
+    if name == "setattr":
+        want = 3
+    if ast.nodes[call].n1 != want or call_has_kwargs(ast, call):
+        return False
+    obj: int = ast.kid1(call, 0)
+    ot: int = self.expr(ast, obj)
+    fname: str = self.cp_reflect_field(ast, ast.kid1(call, 1), ot, name)
+    if fname == "":
+        return True
+    if self.field_of(ot, fname) < 0:
+        self.err(ast, call, "'" + self.tn(ot) + "' has no field '" + fname + "'")
+        return True
+    cp_rewrite_reflect_stmt(ast, stmt, call, name, obj, fname)
+    self.check_stmt(ast, stmt)
+    return True
+
+# Iteration
+
+def is_range_call[C](self: C, ast: Ast, node: int) -> bool:
+    """`range(...)` naming the built-in (not a function or class of the program)."""
+    if ast.nodes[node].kind != N_CALL:
+        return False
+    func: int = ast.nodes[node].a
+    if ast.nodes[func].kind != N_NAME or ast.nodes[func].text != "range":
+        return False
+    return self.info.find_fn("range") < 0 and self.info.find_class("range") < 0
+
+
+def check_range[C](self: C, ast: Ast, node: int) -> None:
+    """Check the range arguments and record the result type."""
+    argc: int = ast.nodes[node].n1
+    if argc < 1 or argc > 3:
+        self.err(ast, node, "range() takes 1 to 3 arguments, " + int_to_str(argc) + " given")
+    k: int = 0
+    while k < argc:
+        arg: int = ast.kid1(node, k)
+        at: int = self.expr(ast, arg)
+        if at != T_INT and at != T_UNKNOWN:
+            self.err(ast, arg, "range() needs int arguments, found " + self.tn(at))
+        k += 1
+    lt: int = self.info.list_of(T_INT)
+    self.info.set_node(node, lt)
+
+
+def iter_elem[C](self: C, ast: Ast, iter_node: int) -> int:
+    """Element type of the iterable of a `for` loop or comprehension clause: a list,
+    a str (one-character strings), a dict (its keys) or `range(...)` (no list is
+    built)."""
+    if self.is_range_call(ast, iter_node):
+        self.check_range(ast, iter_node)
+        if ast.nodes[iter_node].n1 == 3:
+            self.require_rt("collections")  # the step is checked and compared at run time
+            self.require_rt("range")  # --- ONO-0440: rt_coll_range_check is in runtime/range.tg ---
+        return T_INT
+    it: int = self.expr(ast, iter_node)
+    if it == T_UNKNOWN:
+        return T_UNKNOWN
+    if it == T_STR:
+        return T_STR
+    ik: int = self.info.kind(it)
+    if ik == TK_LIST or ik == TK_DICT or ik == TK_SET:  # ONO-0440: TK_SET
+        return self.info.elem(it)
+    self.err(ast, iter_node, "cannot iterate over " + self.tn(it))
+    return T_UNKNOWN
+
+
+def elem_of_iterable[C](self: C, ast: Ast, node: int, it: int) -> int:
+    """Element type of a `for` over a value of type `it` (a list or a str)."""
+    if it == T_UNKNOWN:
+        return T_UNKNOWN
+    if it == T_STR:
+        return T_STR
+    if self.info.kind(it) == TK_LIST or self.info.keyed(it):  # ONO-0440: keyed (dict, set)
+        return self.info.elem(it)
+    self.err(ast, node, "cannot iterate over " + self.tn(it))
+    return T_UNKNOWN
+
+
+def check_for_ext[C](self: C, ast: Ast, stmt: int) -> None:
+    """A `for` with a tuple target, an `else` block, or `enumerate(...)` /
+    `zip(...)` as its iterable."""
+    src: int = for_source(ast, self.info, stmt)
+    it_node: int = ast.nodes[stmt].a
+    et: int = T_UNKNOWN
+    if src == 0:
+        et = self.iter_elem(ast, it_node)
+    else:
+        argc: int = ast.nodes[it_node].n1
+        parts: list[int] = []
+        if call_has_kwargs(ast, it_node):
+            self.err(ast, it_node, "keyword arguments are not supported here")
+        if src == 1:
+            if argc < 1 or argc > 2:
+                self.err(ast, it_node, "enumerate() takes 1 or 2 arguments, " + int_to_str(argc) + " given")
+            else:
+                first: int = ast.kid1(it_node, 0)
+                ex: int = self.elem_of_iterable(ast, first, self.expr(ast, first))
+                if argc == 2:
+                    st: int = self.expr(ast, ast.kid1(it_node, 1))
+                    if st != T_INT and st != T_UNKNOWN:
+                        self.err(ast, ast.kid1(it_node, 1), "the start of enumerate() must be int, found " + self.tn(st))
+                parts.append(T_INT)
+                parts.append(ex)
+        else:
+            if argc < 1:
+                self.err(ast, it_node, "zip() needs at least one argument")
+            k: int = 0
+            while k < argc:
+                zarg: int = ast.kid1(it_node, k)
+                parts.append(self.elem_of_iterable(ast, zarg, self.expr(ast, zarg)))
+                k += 1
+        if len(parts) > 0:
+            et = self.info.tuple_of(parts)
+    if ast.nodes[stmt].b >= 0:
+        self.assign_to(ast, ast.nodes[stmt].b, et)
+    else:
+        self.set_var_type(ast, it_node, ast.nodes[stmt].text, et)
+    self.check_body(ast, stmt)
+    if ast.nodes[stmt].c >= 0:
+        self.check_body(ast, ast.nodes[stmt].c)
+
+# Slice assignment and deletion
+
+def slice_bounds_ok[C](self: C, ast: Ast, sl: int) -> None:
+    """Check the types of the supplied slice bounds."""
+    if ast.nodes[sl].b >= 0:
+        lo: int = self.expr(ast, ast.nodes[sl].b)
+        if lo != T_INT and lo != T_UNKNOWN:
+            self.err(ast, ast.nodes[sl].b, "a slice bound must be int, found " + self.tn(lo))
+    if ast.nodes[sl].c >= 0:
+        hi: int = self.expr(ast, ast.nodes[sl].c)
+        if hi != T_INT and hi != T_UNKNOWN:
+            self.err(ast, ast.nodes[sl].c, "a slice bound must be int, found " + self.tn(hi))
+
+
+def coll_assign_slice[C](self: C, ast: Ast, target: int, vt: int) -> None:
+    """`xs[a:b] = ys`."""
+    self.require_rt("collections")
+    ct: int = self.expr(ast, ast.nodes[target].a)
+    self.slice_bounds_ok(ast, target)
+    if ast.nodes[target].n1 > 0:
+        self.err(ast, target, "assignment to a slice with a step is not supported")
+        return
+    if ct == T_UNKNOWN:
+        return
+    if self.info.kind(ct) != TK_LIST:
+        self.err(ast, target, "cannot assign to a slice of " + self.tn(ct))
+        return
+    merged: int = self.info.unify(ct, vt)
+    if merged < 0:
+        self.err(ast, target, "cannot assign " + self.tn(vt) + " to a slice of " + self.tn(ct))
+    elif merged != ct:
+        self.refine(ast, ast.nodes[target].a, merged)
+
+
+def check_del[C](self: C, ast: Ast, stmt: int) -> None:
+    """`del xs[i]`, `del xs[a:b]`, `del d[k]`."""
+    target: int = ast.nodes[stmt].a
+    tk: int = ast.nodes[target].kind
+    ct: int = self.expr(ast, ast.nodes[target].a)
+    self.require_rt("collections")
+    if tk == N_SLICE:
+        self.slice_bounds_ok(ast, target)
+        if ast.nodes[target].n1 > 0:
+            self.err(ast, target, "`del` of a slice with a step is not supported")
+        if ct != T_UNKNOWN and self.info.kind(ct) != TK_LIST:
+            self.err(ast, target, "cannot delete a slice of " + self.tn(ct))
+        return
+    xt: int = self.expr(ast, ast.nodes[target].b)
+    if ct == T_UNKNOWN:
+        return
+    ck: int = self.info.kind(ct)
+    if ck == TK_LIST:
+        if xt != T_INT and xt != T_USIZE and xt != T_UNKNOWN:  # ONO-0463: usize too
+            self.err(ast, target, "a list index must be int, found " + self.tn(xt))
+    elif ck == TK_DICT:
+        dkt: int = self.info.elem(ct)
+        if xt != T_UNKNOWN and self.info.unify(dkt, xt) < 0:
+            self.err(ast, target, self.tn(xt) + " is not a key of " + self.tn(ct))
+    else:
+        self.err(ast, target, "cannot delete an element of " + self.tn(ct))
+
+# Unpacking
+
+def assign_unpack[C](self: C, ast: Ast, target: int, vt: int) -> None:
+    """`a, b, ... = value` with `value` of type `vt`."""
+    if vt == T_UNKNOWN:
+        return
+    count: int = ast.nodes[target].n1
+    if self.unpack_ext(ast, target, vt):
+        return  # ONO-0484: a list, or a starred target
+    # --- ONO-0472: an array unpacks into as many targets as it has elements ---
+    if self.info.is_array(vt):
+        if self.info.array_len(vt) != count:
+            self.err(ast, target, "cannot unpack " + self.tn(vt) + " into " + int_to_str(count) + " targets")
+            return
+        saved_store: int = self.store_value
+        self.store_value = -1
+        ak: int = 0
+        while ak < count:
+            self.assign_to(ast, ast.kid1(target, ak), self.info.elem(vt))
+            ak += 1
+        self.store_value = saved_store
+        return
+    # --- end ONO-0472 ---
+    if self.info.kind(vt) != TK_TUPLE:
+        self.err(ast, target, "cannot unpack " + self.tn(vt) + " into " + int_to_str(count) + " targets (only a tuple can be unpacked)")
+        return
+    n: int = self.info.tuple_len(vt)
+    if n != count:
+        self.err(ast, target, "cannot unpack " + self.tn(vt) + " (" + int_to_str(n) + " elements) into " + int_to_str(count) + " targets")
+        return
+    k: int = 0
+    while k < count:
+        self.assign_to(ast, ast.kid1(target, k), self.info.tuple_elem(vt, k))
+        k += 1
+
+
+def star_target[C](self: C, ast: Ast, target: int) -> int:
+    """The index of the starred item of the tuple target `target`, -1 when there is
+    none, -2 after an error."""
+    star: int = -1
+    k: int = 0
+    while k < ast.nodes[target].n1:
+        item: int = ast.kid1(target, k)
+        if ast.nodes[item].kind == N_STARRED:
+            if star >= 0:
+                self.err(ast, item, "multiple starred expressions in assignment")
+                return -2
+            if ast.nodes[ast.nodes[item].a].kind != N_NAME:
+                self.err(ast, item, "a starred assignment target must be a name")
+                return -2
+            star = k
+        k += 1
+    return star
+
+
+def unpack_ext[C](self: C, ast: Ast, target: int, vt: int) -> bool:
+    """`a, b = xs` with a list `xs` (its length is checked at run time by
+    runtime/unpack.tg, unless the value is a list display of the right length) and the
+    starred target `a, *b, c = v` (b takes a new list) of a list, a tuple or an
+    array. False for the forms assign_unpack handles itself."""
+    star: int = self.star_target(ast, target)
+    if star == -2:
+        return True
+    count: int = ast.nodes[target].n1
+    vk: int = self.info.kind(vt)
+    is_list: bool = vk == TK_LIST and not self.info.is_array(vt)
+    if star < 0 and not is_list:
+        return False
+    self.info.note_unpack(target, vt)
+    value: int = self.store_value
+    saved_store: int = self.store_value
+    self.store_value = -1
+    if is_list:
+        display_ok: bool = star < 0 and value >= 0 and ast.nodes[value].kind == N_LIST and ast.nodes[value].n1 == count and star_count(ast, value) == 0
+        if not display_ok and not self.require_rt("unpack"):
+            self.store_value = saved_store
+            return True  # (typed once runtime/unpack.tg is part of the program)
+        self.unpack_items(ast, target, star, vt, -1, 0)
+    elif vk == TK_LIST:
+        # an array: its length is known
+        al: int = self.info.array_len(vt)
+        if al < count - 1:
+            self.err(ast, target, "not enough values to unpack (expected at least " + int_to_str(count - 1) + ", got " + int_to_str(al) + ")")
+        else:
+            self.unpack_items(ast, target, star, vt, -1, 0)
+    elif vk == TK_TUPLE:
+        tl: int = self.info.tuple_len(vt)
+        if tl < count - 1:
+            self.err(ast, target, "not enough values to unpack (expected at least " + int_to_str(count - 1) + ", got " + int_to_str(tl) + ")")
+        else:
+            self.unpack_items(ast, target, star, vt, star, tl - (count - 1))
+    else:
+        self.err(ast, target, "cannot unpack " + self.tn(vt) + " into " + int_to_str(count) + " targets (a tuple, a list or an array can be unpacked)")
+    self.store_value = saved_store
+    return True
+
+
+def unpack_items[C](self: C, ast: Ast, target: int, star: int, vt: int, tstar: int, rest: int) -> None:
+    """Types of the items of the tuple target: element types of the list / array `vt`,
+    or (tstar >= 0) of the tuple `vt`, whose `rest` elements from `tstar` on go to the
+    starred name."""
+    count: int = ast.nodes[target].n1
+    tl: int = 0
+    if self.info.kind(vt) == TK_TUPLE:
+        tl = self.info.tuple_len(vt)
+    k: int = 0
+    while k < count:
+        item: int = ast.kid1(target, k)
+        if self.info.kind(vt) != TK_TUPLE:
+            if k == star:
+                self.assign_to(ast, ast.nodes[item].a, self.info.list_of(self.info.elem(vt)))
+            else:
+                self.assign_to(ast, item, self.info.elem(vt))
+        elif k == star:
+            et: int = T_UNKNOWN
+            e: int = tstar
+            while e < tstar + rest:
+                merged: int = self.info.unify(et, self.info.tuple_elem(vt, e))
+                if merged < 0:
+                    self.err(ast, item, "the starred target would take elements of different types from " + self.tn(vt))
+                    return
+                et = merged
+                e += 1
+            if et != T_UNKNOWN:
+                self.assign_to(ast, ast.nodes[item].a, self.info.list_of(et))
+        else:
+            idx: int = k
+            if star >= 0 and k > star:
+                idx = tl - (count - k)
+            self.assign_to(ast, item, self.info.tuple_elem(vt, idx))
+        k += 1
+
+# Exceptions
+
+def exc_check_stmt[C](self: C, ast: Ast, stmt: int, kind: int) -> None:
+    """Dispatch try, raise and assert statements."""
+    if kind == N_TRY:
+        self.exc_check_try(ast, stmt)
+    elif kind == N_RAISE:
+        self.exc_check_raise(ast, stmt)
+    elif kind == N_ASSERT:
+        self.check_cond(ast, ast.nodes[stmt].a)
+        if ast.nodes[stmt].b >= 0:
+            mt: int = self.expr(ast, ast.nodes[stmt].b)
+            if mt != T_STR and mt != T_UNKNOWN:
+                self.err(ast, ast.nodes[stmt].b, "the message of `assert` must be a str, found " + self.tn(mt))
+    elif kind == N_WITH:
+        self.err(ast, stmt, "`with` is not supported (the Rust-hosted compiler does not handle it reliably either); call the enter and exit methods and use `try` / `finally`")
+
+
+def exc_check_raise[C](self: C, ast: Ast, stmt: int) -> None:
+    """Validate a raised exception or a bare raise."""
+    value: int = ast.nodes[stmt].a
+    if ast.nodes[stmt].b >= 0:
+        self.err(ast, ast.nodes[stmt].b, "`raise ... from` is not supported (the Rust-hosted compiler defers it too)")
+        return
+    if value < 0:
+        if self.exc_handlers == 0:
+            self.err(ast, stmt, "a bare `raise` is only valid inside the body of an `except` clause")
+        return
+    if ast.nodes[value].kind == N_NAME:
+        cname: str = ast.nodes[value].text
+        ci: int = self.info.find_class(cname)
+        if ci >= 0 and self.lookup(cname) < 0:
+            # `raise C` is `raise C()`. The type on the statement node tells the
+            # lowerer to construct the object.
+            if not self.info.exc_is_class(ci):
+                self.err(ast, value, "`" + cname + "` is not an exception class; only a class derived from BaseException can be raised")
+            else:
+                init: int = self.info.find_method(ci, "__init__")
+                if init >= 0 and self.info.functions.fn_required[init] > 1:
+                    self.err(ast, value, "the __init__ of `" + cname + "` needs arguments: write `raise " + cname + "(...)`")
+                else:
+                    self.exc_construct_check(ast, value, ci, 0)
+            raised: int = self.info.class_of(ci)
+            self.info.set_node(value, raised)
+            self.info.set_node(stmt, raised)
+            return
+    t: int = self.expr(ast, value)
+    if t != T_UNKNOWN and not self.info.exc_is_type(t):
+        self.err(ast, value, "`raise` needs an exception instance or an exception class, found a value of type " + self.tn(t))
+
+
+def exc_construct_check[C](self: C, ast: Ast, node: int, ci: int, argc: int) -> None:
+    """`C(...)` of an exception class whose constructor is the built-in one
+    (BaseException.__init__: no argument or one `str` message): what the
+    Rust-hosted compiler does not accept either."""
+    init: int = self.info.find_method(ci, "__init__")
+    if init < 0 or self.info.functions.fn_class[init] != self.info.exc_root:
+        return
+    cname: str = self.info.classes.cls_name[ci]
+    if self.info.exc_is_sub(cname, "SystemExit") or self.info.exc_is_sub(cname, "KeyboardInterrupt"):
+        self.err(ast, node, "raising `" + cname + "` (a SystemExit or KeyboardInterrupt class) is not supported; use sys.exit")
+    elif argc == 1 and self.info.exc_is_sub(cname, "KeyError"):
+        self.err(ast, node, "a message for `" + cname + "` is not supported (a KeyError class reports the repr of its key); raise it without an argument")
+
+
+def exc_common[C](self: C, first: str, second: str) -> str:
+    """The nearest class that both exception classes derive from."""
+    common: int = self.info.common_base(self.info.find_class(first), self.info.find_class(second))
+    if common < 0:
+        return "BaseException"
+    return self.info.classes.cls_name[common]
+
+
+def exc_check_try[C](self: C, ast: Ast, stmt: int) -> None:
+    """Check the try body, handlers, else and finally clauses."""
+    handlers: int = ast.nodes[stmt].n1
+    else_node: int = ast.nodes[stmt].b
+    finally_node: int = ast.nodes[stmt].c
+    if handlers == 0 and finally_node < 0:
+        self.err(ast, stmt, "`try` needs at least one `except` clause or a `finally` clause")
+    if handlers == 0 and else_node >= 0:
+        self.err(ast, else_node, "the `else` of a `try` needs an `except` clause")
+    self.check_body(ast, stmt)
+    # Classes named by the clauses so far (E0603 of the Rust-hosted compiler: a
+    # clause whose classes are all caught already can never run).
+    covered: list[str] = []
+    bare_seen: bool = False
+    h: int = 0
+    while h < handlers:
+        handler: int = ast.kid1(stmt, h)
+        listed: int = ast.nodes[handler].n1
+        bound: str = ast.nodes[handler].text
+        common: str = ""
+        good: bool = True
+        if bare_seen:
+            self.err(ast, handler, "a bare `except:` must be the last clause")
+        if listed == 0:
+            bare_seen = True
+            if bound != "":
+                self.err(ast, handler, "`except` with `as` needs an exception class")
+        else:
+            reachable: bool = False
+            j: int = 0
+            while j < listed:
+                cnode: int = ast.kid1(handler, j)
+                cname: str = ast.nodes[cnode].text
+                ci: int = -1
+                if ast.nodes[cnode].kind == N_NAME:
+                    ci = self.info.find_class(cname)
+                if ci < 0 or not self.info.exc_is_class(ci):
+                    self.err(ast, cnode, "the type of an `except` clause must be an exception class or a tuple of exception classes; `" + cname + "` is not one")
+                    good = False
+                else:
+                    ctype: int = self.info.class_of(ci)
+                    self.info.set_node(cnode, ctype)
+                    i2: int = 0
+                    while i2 < j:
+                        earlier: int = ast.kid1(handler, i2)
+                        if ast.nodes[earlier].text == cname:
+                            self.err(ast, cnode, "`" + cname + "` is listed twice in this `except` clause")
+                            reachable = True
+                        i2 += 1
+                    caught: bool = False
+                    c: int = 0
+                    while c < len(covered):
+                        if self.info.exc_is_sub(cname, covered[c]):
+                            caught = True
+                        c += 1
+                    if not caught:
+                        reachable = True
+                    if common == "":
+                        common = cname
+                    else:
+                        common = self.exc_common(common, cname)
+                j += 1
+            if good:
+                if not reachable:
+                    self.err(ast, ast.kid1(handler, 0), "this `except` clause can never run: an earlier clause already catches all of its exception classes")
+                j = 0
+                while j < listed:
+                    lnode: int = ast.kid1(handler, j)
+                    covered.append(ast.nodes[lnode].text)
+                    j += 1
+        if bound != "" and good and common != "":
+            common_ci: int = self.info.find_class(common)
+            bound_type: int = self.info.class_of(common_ci)
+            self.set_var_type(ast, handler, bound, bound_type)
+        self.exc_handlers += 1
+        self.check_body(ast, handler)
+        self.exc_handlers -= 1
+        h += 1
+    if else_node >= 0:
+        self.check_body(ast, else_node)
+    if finally_node >= 0:
+        self.exc_finally_exits(ast, finally_node, 0)
+        self.check_body(ast, finally_node)
+
+
+def exc_finally_exits[C](self: C, ast: Ast, owner: int, loops: int) -> None:
+    """Reports the `return`, `break` and `continue` statements that would leave the
+    `finally` block whose statements (or nested blocks) `owner` holds; `loops`
+    counts the loops entered inside the block."""
+    k: int = 0
+    while k < ast.nodes[owner].n2:
+        stmt: int = ast.kid2(owner, k)
+        kind: int = ast.nodes[stmt].kind
+        if kind == N_RETURN:
+            self.err(ast, stmt, "`return` cannot leave a `finally` block")
+        elif kind == N_BREAK or kind == N_CONTINUE:
+            if loops == 0:
+                self.err(ast, stmt, "`break` and `continue` cannot leave a `finally` block")
+        elif kind == N_WHILE or kind == N_FOR:
+            self.exc_finally_exits(ast, stmt, loops + 1)
+            if ast.nodes[stmt].c >= 0:
+                self.exc_finally_exits(ast, ast.nodes[stmt].c, loops)
+        elif kind == N_IF or kind == N_TRY:
+            self.exc_finally_exits(ast, stmt, loops)
+            e: int = 0
+            while e < ast.nodes[stmt].n1:
+                self.exc_finally_exits(ast, ast.kid1(stmt, e), loops)
+                e += 1
+            if kind == N_TRY and ast.nodes[stmt].b >= 0:
+                self.exc_finally_exits(ast, ast.nodes[stmt].b, loops)
+            if ast.nodes[stmt].c >= 0:
+                self.exc_finally_exits(ast, ast.nodes[stmt].c, loops)
+        elif kind == N_MATCH or kind == N_CASE:
+            self.exc_finally_exits(ast, stmt, loops)
+        k += 1
+
+# Match statements and pattern bindings
+
+def check_match[C](self: C, ast: Ast, stmt: int) -> None:
+    """Check case coverage, pattern bindings, guards and bodies in order."""
+    subject: int = ast.nodes[stmt].a
+    st: int = self.expr(ast, subject)
+    final_seen: bool = False
+    mask: int = 0
+    subject_ci: int = -1
+    if st >= T_FIRST_COMPOUND and self.info.kind(st) == TK_CLASS:
+        subject_ci = self.info.elem(st)
+    c: int = 0
+    while c < ast.nodes[stmt].n2:
+        case_node: int = ast.kid2(stmt, c)
+        if ast.nodes[case_node].kind != N_CASE:
+            self.err(ast, case_node, "unsupported in `match`: " + ast.nodes[case_node].text)
+            c += 1
+            continue
+        pat: int = ast.nodes[case_node].a
+        if final_seen:
+            self.err(ast, pat, "unreachable case: an earlier case matches every value")
+        self.check_pattern(ast, pat, st)
+        guard: int = ast.nodes[case_node].b
+        if guard >= 0:
+            self.check_cond(ast, guard)
+        else:
+            if pattern_irrefutable(ast, self.info, pat, subject_ci):
+                final_seen = True
+            mask = mask | pattern_bool_mask(ast, pat)
+        self.check_body(ast, case_node)
+        c += 1
+    if st == T_BOOL and not final_seen and mask != 3:
+        missing: str = "False"
+        if mask == 2:
+            missing = "True"
+        elif mask == 0:
+            missing = "True, False"
+        self.err(ast, subject, "non-exhaustive `match` on a bool: not covered: " + missing)
+
+
+def check_pattern[C](self: C, ast: Ast, p: int, st: int) -> None:
+    """Checks pattern `p` against a subject of type `st`; captures get type `st`."""
+    k: int = ast.nodes[p].kind
+    if k == N_NAME:
+        if ast.nodes[p].text != "_":
+            self.set_var_type(ast, p, ast.nodes[p].text, st)
+        return
+    if k == N_PAT_BAD:
+        self.err(ast, p, "unsupported pattern: " + ast.nodes[p].text + " (the Rust-hosted compiler does not accept it either; supported: literals, names, `_`, `|`, guards, `Class(field=pattern)` and sequence patterns `[a, *rest]`)")
+        return
+    if k == N_PAT_OR:
+        j: int = 0
+        while j < ast.nodes[p].n1:
+            alt: int = ast.kid1(p, j)
+            if pattern_binds(ast, alt):
+                self.err(ast, alt, "the alternatives of an or-pattern cannot bind names")
+            self.check_pattern(ast, alt, st)
+            j += 1
+        return
+    if st == T_UNKNOWN:
+        return
+    if k == N_PAT_SEQ:
+        self.seqpat_check(ast, p, st)  # ONO-0484
+        return
+    if k == N_INT or k == N_UNARYOP or k == N_STR or k == N_BOOL:
+        lt: int = self.expr(ast, p)
+        if lt != st:
+            self.err(ast, p, "a pattern of type " + self.tn(lt) + " cannot match a value of type " + self.tn(st))
+        return
+    if k == N_NONE:
+        self.expr(ast, p)
+        if st != T_NONE:
+            # (Also for a class: the Rust-hosted compiler rejects it, E1002.)
+            self.err(ast, p, "the pattern None cannot match a value of type " + self.tn(st))
+        return
+    if k == N_PAT_CLASS:
+        ci: int = self.info.find_class(ast.nodes[p].text)
+        if ci < 0:
+            self.err(ast, p, "`" + ast.nodes[p].text + "` in a class pattern is not a class")
+            return
+        # ONO-0427: the class of the subject, one of its base classes (matches every
+        # object) or one of its subclasses (ONO-0420; tested with `instance_of`).
+        if st < T_FIRST_COMPOUND or self.info.kind(st) != TK_CLASS:
+            self.err(ast, p, "a `" + ast.nodes[p].text + "(...)` pattern cannot match a value of type " + self.tn(st))
+            return
+        sci: int = self.info.elem(st)
+        if not self.info.is_subclass(ci, sci) and not self.info.is_subclass(sci, ci):
+            self.err(ast, p, "a `" + ast.nodes[p].text + "(...)` pattern cannot match a value of type " + self.tn(st) + ": neither class inherits from the other")
+            return
+        if ast.nodes[p].a < -1:
+            self.err(ast, p, "positional sub-patterns need a @dataclass, which is not supported; write `" + ast.nodes[p].text + "(field=pattern)`")
+        jj: int = 0
+        while jj < ast.nodes[p].n1:
+            sub: int = ast.kid1(p, jj)
+            if ast.nodes[sub].kind == N_PAT_KW:
+                fx: int = self.info.find_field_checked(ci, ast.nodes[sub].text)  # ONO-0475
+                inner: int = ast.nodes[sub].a
+                if fx < 0:
+                    self.err(ast, sub, "class `" + ast.nodes[p].text + "` has no field `" + ast.nodes[sub].text + "`")
+                elif ast.nodes[inner].kind == N_PAT_CLASS:
+                    self.err(ast, inner, "nested class patterns are not supported (the Rust-hosted compiler rejects them too)")
+                else:
+                    self.check_pattern(ast, inner, self.info.classes.fld_type[fx])
+            jj += 1
+        return
+    self.err(ast, p, "unsupported pattern")
+
+
+def seqpat_check[C](self: C, ast: Ast, p: int, st: int) -> None:
+    """A sequence pattern against a subject of type `st`: a list (length checked at
+    run time) or a tuple (length known here). A str or bytes subject never matches
+    (as in CPython); the captures get the element type all the same."""
+    n: int = ast.nodes[p].n1
+    star: int = seqpat_star(ast, p)
+    if st >= T_FIRST_COMPOUND and self.info.kind(st) == TK_TUPLE:
+        self.seqpat_check_tuple(ast, p, st)
+        return
+    et: int = pattern_sequence_element(self.info, st)
+    if et < 0:
+        self.err(ast, p, "a sequence pattern cannot match a value of type " + self.tn(st) + " (a list or a tuple)")
+        return
+    if et == T_UNKNOWN:
+        return
+    j: int = 0
+    while j < n:
+        sub: int = ast.kid1(p, j)
+        if j == star:
+            if ast.nodes[sub].text != "_":
+                self.set_var_type(ast, sub, ast.nodes[sub].text, self.info.list_of(et))
+        else:
+            self.check_pattern(ast, sub, et)
+        j += 1
+
+
+def seqpat_check_tuple[C](self: C, ast: Ast, p: int, st: int) -> None:
+    """Check tuple pattern items and bindings for a compatible arity."""
+    n: int = ast.nodes[p].n1
+    star: int = seqpat_star(ast, p)
+    tl: int = self.info.tuple_len(st)
+    fixed: int = n
+    if star >= 0:
+        fixed = n - 1
+    if (star < 0 and tl != n) or tl < fixed:
+        return  # never matches (lower_pattern jumps over the case)
+    j: int = 0
+    while j < n:
+        sub: int = ast.kid1(p, j)
+        if j == star:
+            rest: int = pattern_tuple_rest(self.info, st, star, tl - fixed)
+            if rest < 0:
+                self.err(ast, sub, "the starred name `" + ast.nodes[sub].text + "` would take elements of different types from " + self.tn(st))
+                return
+            if ast.nodes[sub].text != "_" and rest != T_UNKNOWN:
+                self.set_var_type(ast, sub, ast.nodes[sub].text, self.info.list_of(rest))
+        else:
+            idx: int = j
+            if star >= 0 and j > star:
+                idx = tl - (n - j)
+            self.check_pattern(ast, sub, self.info.tuple_elem(st, idx))
+        j += 1
+
+# Assignments and closure capture checks
+
+def subtree_lo[C](self: C, ast: Ast, node: int) -> int:
+    """The smallest node index in the subtree of `node`. A subtree is the range
+    [subtree_lo(node), node]: the parser makes a node after its children."""
+    lo: int = node
+    a: int = ast.nodes[node].a
+    if a >= 0:
+        la: int = self.subtree_lo(ast, a)
+        if la < lo:
+            lo = la
+    b: int = ast.nodes[node].b
+    if b >= 0:
+        lb: int = self.subtree_lo(ast, b)
+        if lb < lo:
+            lo = lb
+    c: int = ast.nodes[node].c
+    if c >= 0:
+        lc: int = self.subtree_lo(ast, c)
+        if lc < lo:
+            lo = lc
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        l1: int = self.subtree_lo(ast, ast.kid1(node, k))
+        if l1 < lo:
+            lo = l1
+        k += 1
+    k = 0
+    while k < ast.nodes[node].n2:
+        l2: int = self.subtree_lo(ast, ast.kid2(node, k))
+        if l2 < lo:
+            lo = l2
+        k += 1
+    return lo
+
+
+def assigns_in_body[C](self: C, ast: Ast, owner: int, v: str, assigns: list[int], loops: list[int]) -> None:
+    """Collect assignments to v and enclosing loop sites from the body."""
+    k: int = 0
+    while k < ast.nodes[owner].n2:
+        self.assigns_in(ast, ast.kid2(owner, k), v, assigns, loops)
+        k += 1
+
+
+def assigns_in[C](self: C, ast: Ast, stmt: int, v: str, assigns: list[int], loops: list[int]) -> None:
+    """Collects the statements that assign `v` (not inside nested functions) and the
+    loops, below statement `stmt`."""
+    kind: int = ast.nodes[stmt].kind
+    if kind == N_ASSIGN or kind == N_ANNASSIGN or kind == N_AUGASSIGN:
+        # ONO-0427: also tuple targets and `a = b = v` (ONO-0417).
+        target: int = ast.nodes[stmt].a
+        hit: bool = self.target_names(ast, target, v)
+        if kind == N_ASSIGN:
+            x: int = 0
+            while x < ast.nodes[stmt].n1:
+                if self.target_names(ast, ast.kid1(stmt, x), v):
+                    hit = True
+                x += 1
+        if hit:
+            assigns.append(stmt)
+    elif kind == N_DEL:
+        if self.target_names(ast, ast.nodes[stmt].a, v):
+            assigns.append(stmt)
+    elif kind == N_FOR:
+        loops.append(stmt)
+        if ast.nodes[stmt].text == v:
+            assigns.append(stmt)
+        elif ast.nodes[stmt].b >= 0 and ast.nodes[ast.nodes[stmt].b].kind == N_TUPLE and self.target_names(ast, ast.nodes[stmt].b, v):
+            assigns.append(stmt)
+        self.assigns_in_body(ast, stmt, v, assigns, loops)
+        if ast.nodes[stmt].c >= 0:
+            self.assigns_in_body(ast, ast.nodes[stmt].c, v, assigns, loops)
+    elif kind == N_WHILE:
+        loops.append(stmt)
+        self.assigns_in_body(ast, stmt, v, assigns, loops)
+        if ast.nodes[stmt].c >= 0:
+            self.assigns_in_body(ast, ast.nodes[stmt].c, v, assigns, loops)
+    elif kind == N_IF:
+        self.assigns_in_body(ast, stmt, v, assigns, loops)
+        e: int = 0
+        while e < ast.nodes[stmt].n1:
+            self.assigns_in_body(ast, ast.kid1(stmt, e), v, assigns, loops)
+            e += 1
+        if ast.nodes[stmt].c >= 0:
+            self.assigns_in_body(ast, ast.nodes[stmt].c, v, assigns, loops)
+    elif kind == N_FUNCDEF:
+        if ast.nodes[stmt].text == v:
+            assigns.append(stmt)
+    elif kind == N_MATCH:
+        c: int = 0
+        while c < ast.nodes[stmt].n2:
+            case_node: int = ast.kid2(stmt, c)
+            if ast.nodes[case_node].kind == N_CASE:
+                pattern_assigns(ast, ast.nodes[case_node].a, v, assigns)
+                self.assigns_in_body(ast, case_node, v, assigns, loops)
+            c += 1
+    # --- ONO-0419: `try`; `except C as v` assigns v before the clause body (the
+    # node of the first class name precedes every node of the body) ---
+    elif kind == N_TRY:
+        self.assigns_in_body(ast, stmt, v, assigns, loops)
+        h: int = 0
+        while h < ast.nodes[stmt].n1:
+            handler: int = ast.kid1(stmt, h)
+            if ast.nodes[handler].text == v and ast.nodes[handler].n1 > 0:
+                assigns.append(ast.kid1(handler, 0))
+            self.assigns_in_body(ast, handler, v, assigns, loops)
+            h += 1
+        if ast.nodes[stmt].b >= 0:
+            self.assigns_in_body(ast, ast.nodes[stmt].b, v, assigns, loops)
+        if ast.nodes[stmt].c >= 0:
+            self.assigns_in_body(ast, ast.nodes[stmt].c, v, assigns, loops)
+    # --- end ONO-0419 ---
+
+
+def target_names[C](self: C, ast: Ast, target: int, v: str) -> bool:
+    """True when the assignment target `target` (a name, or a tuple of targets,
+    ONO-0417) stores into the variable `v`."""
+    tk: int = ast.nodes[target].kind
+    if tk == N_NAME:
+        return ast.nodes[target].text == v
+    if tk == N_STARRED:
+        return self.target_names(ast, ast.nodes[target].a, v)  # ONO-0484
+    if tk == N_TUPLE:
+        k: int = 0
+        while k < ast.nodes[target].n1:
+            if self.target_names(ast, ast.kid1(target, k), v):
+                return True
+            k += 1
+    return False
+
+
+def comp_assigns[C](self: C, ast: Ast, pnode: int, v: str, assigns: list[int], loops: list[int]) -> None:
+    """ONO-0429: a comprehension (ONO-0423) assigns its targets once per element:
+    its `for` clauses that name `v` count as assignments and the comprehension as a
+    loop. Looks at the nodes of the function `pnode` but not at those of the
+    functions nested in it (they have their own variables)."""
+    lo: int = self.subtree_lo(ast, pnode)
+    node: int = pnode - 1
+    while node >= lo:
+        kind: int = ast.nodes[node].kind
+        if kind == N_FUNCDEF or kind == N_LAMBDA:
+            node = self.subtree_lo(ast, node)
+        elif kind == N_COMPFOR:
+            if str_list_contains(comp_targets(ast.nodes[node].text), v):
+                assigns.append(node)
+        elif kind == N_LISTCOMP or kind == N_DICTCOMP:
+            loops.append(node)
+        node -= 1
+
+
+def check_captures[C](self: C, ast: Ast) -> None:
+    """A closure copies the variables it captures when it is created. That equals
+    Python's late binding only if the variable is assigned before the closure is
+    created and never again while the closure can run: the rule of the Rust-hosted
+    compiler (E0404), checked here statement-wise."""
+    fi: int = 1
+    while fi < len(self.info.functions.fn_name):
+        parent: int = self.info.callables.fn_parent[fi]
+        if self.info.callables.fn_closure[fi] == 1 and parent > 0 and not self.info.fn_dead(fi):  # ONO-0464
+            made: int = self.info.functions.fn_node[fi]
+            pnode: int = self.info.functions.fn_node[parent]
+            caps: list[str] = self.info.captures_of(fi)
+            ci: int = 0
+            while ci < len(caps):
+                v: str = caps[ci]
+                vi: int = self.info.find_var(parent, v)
+                if vi >= 0:
+                    self.check_capture(ast, made, pnode, parent, vi, v)
+                ci += 1
+        fi += 1
+
+
+def check_capture[C](self: C, ast: Ast, made: int, pnode: int, parent: int, vi: int, v: str) -> None:
+    """Check assignment order and loop sites for one captured variable."""
+    assigns: list[int] = []
+    loops: list[int] = []
+    self.assigns_in_body(ast, pnode, v, assigns, loops)
+    self.comp_assigns(ast, pnode, v, assigns, loops)
+    before: bool = vi - self.info.functions.fn_var_start[parent] < self.info.functions.fn_param_count[parent]
+    where: str = "the closure made on line " + int_to_str(ast.nodes[made].line)
+    bad: bool = False
+    k: int = 0
+    while k < len(assigns):
+        at: int = assigns[k]
+        if at > made:
+            self.err(ast, at, "`" + v + "` is captured by " + where + " and assigned again here; a closure keeps the value it captured when it was made, so this is rejected (E0404 in the Rust-hosted compiler)")
+            bad = True
+        else:
+            before = True
+        k += 1
+    if not bad:
+        j: int = 0
+        while j < len(loops):
+            loop: int = loops[j]
+            lo: int = self.subtree_lo(ast, loop)
+            if lo <= made and made < loop:
+                k = 0
+                while k < len(assigns):
+                    at2: int = assigns[k]
+                    if lo <= at2 and at2 < loop:
+                        self.err(ast, at2, "`" + v + "` is captured by " + where + " and assigned again in the loop that makes the closure; a closure keeps the value it captured when it was made, so this is rejected (E0404 in the Rust-hosted compiler)")
+                    k += 1
+            j += 1
+    if not before and not bad:
+        self.err(ast, made, "`" + v + "` is captured by this closure before it is assigned")

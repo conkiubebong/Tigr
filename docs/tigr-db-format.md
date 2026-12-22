@@ -5,7 +5,7 @@ Status: format version 1, encode/decode implemented and tested. This document tr
 implementer-facing byte layout, plus the specific choices TDB-1 made where the design doc
 left a choice open. The reference implementation (pure, in-memory encode/decode, no file
 I/O) is `compiler/tests/tigrdb_format_vectors.tg`; see that file's header comment for
-why it lives there rather than under `compiler/rt/` (packaging is an open decision for
+why it lives there rather than under `compiler/runtime/` (packaging is an open decision for
 the lead, design doc section 10 item 1, to be made before TDB-2).
 
 All integers little-endian unless stated otherwise. Page ids are `u32`. Default page size is
@@ -162,8 +162,8 @@ raw bytes matches Tigr's own ordering.
 
 - **`bytes`**: identity.
 - **`str`**: UTF-8 of the string's code points (byte order == code-point order, the same
-  property `compiler/rt/utf.tg`'s UTF-8 encoder relies on for other purposes). TDB-1's
-  encoder/decoder are self-contained in the test file rather than calling into `rt/utf.tg`,
+  property `compiler/runtime/utf.tg`'s UTF-8 encoder relies on for other purposes). TDB-1's
+  encoder/decoder are self-contained in the test file rather than calling into `runtime/utf.tg`,
   because the `__rt_*` primitives that file is written with are restricted by the
   self-hosted compiler to files already recognised as `rt` files (`require_rt`), which this
   standalone test file deliberately is not (section "why not under rt/" above). `ord()`/

@@ -1,6 +1,6 @@
 # compiler/tests/check_memstats.ps1  (ONO-0467, step M0 of MEMORY.md)
 #
-# Acceptance check of `tigrc --mem-stats` (native/win_memstats.tg). For every program of
+# Acceptance check of `tigrc --mem-stats` (native/win/memstats.tg). For every program of
 # check_native_win.ps1 (same list, same win_args_<name>.txt command lines):
 #   plain = tigrc.exe <program> -o plain.exe                 (no option)
 #   stats = tigrc.exe <program> -o stats.exe --mem-stats     run twice
@@ -53,14 +53,14 @@ $scratch = Join-Path $repo (".scratch\" + $ScratchName)
 $outDir = Join-Path $scratch "out"
 New-Item -ItemType Directory -Force $outDir | Out-Null
 if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }
-# TDB-2: self_hosting itself (NOT compiler/rt) added so a win_test_*.tg program (tests/) can
-# `from rt.tigr_db_btree import ...` (a dotted import, resolved as rt/tigr_db_btree.tg below a
-# search folder) across directories. compiler/rt is deliberately not added directly: its
+# TDB-2: self_hosting itself (NOT compiler/runtime) added so a win_test_*.tg program (tests/) can
+# `from rt.tigr_db_btree import ...` (a dotted import, resolved as runtime/tigr_db_btree.tg below a
+# search folder) across directories. compiler/runtime is deliberately not added directly: its
 # generically named files (random.tg, json.tg, time.tg, crypto.tg, re.tg, str.tg, fs.tg,
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
 # program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
-$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"), (Join-Path $repo "vendor\tigr_pe"), (Join-Path $repo "vendor\tigr_bytesutil"), (Join-Path $repo "vendor\tigr_sha256"), (Join-Path $repo "vendor\tigr_checksums"))
+$modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), $selfHosting, (Join-Path $newRepos "tigr-pe"), (Join-Path $newRepos "tigr-bytesutil"), (Join-Path $newRepos "tigr-sha256"), (Join-Path $newRepos "tigr-checksums"), (Join-Path $repo "compiler\modules\tigr_pe"), (Join-Path $repo "compiler\modules\tigr_bytesutil"), (Join-Path $repo "compiler\modules\tigr_sha256"), (Join-Path $repo "compiler\modules\tigr_checksums"))
 
 function Quote-Arg([string]$s) { return '"' + $s + '"' }
 

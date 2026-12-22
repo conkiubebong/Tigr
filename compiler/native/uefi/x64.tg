@@ -1,0 +1,109 @@
+"""Generate an x64 EFI application with no operating-system imports."""
+
+from pe_writer import PE_SUBSYSTEM_EFI_APPLICATION, pe_new, pe_layout, pe_emit
+from pipeline.core import TypeInfo, T_INT
+from native.win.codegen.core import WinProgram, win_scan, win_op, win_arg, win_cg_ssa_begin, win_cg_ssa_cover
+from native.win.rtlib.core import TargetEnv
+from native.win.ffi.core import win_ffi_width
+from native.win.x64 import X64Asm
+from native.ssa.ir import SsaBackend
+from native.ssa.driver import ssa_backend_function
+
+
+class UefiBuild:
+    """Result of emitting an EFI application."""
+
+    error: str
+
+    def __init__(self) -> None:
+        self.error = ""
+
+
+def uefi_entry_valid(info: TypeInfo) -> bool:
+    """Require the two-word firmware entry signature and an EFI status result."""
+    for fi in range(len(info.functions.fn_name)):
+        if info.functions.fn_name[fi] == "efi_main" and info.functions.fn_param_count[fi] == 2 and info.functions.fn_ret[fi] == T_INT:
+            start: int = info.functions.fn_var_start[fi]
+            return info.bindings.var_type[start] == T_INT and info.bindings.var_type[start + 1] == T_INT
+    return False
+
+
+def uefi_body_error(program: WinProgram, lines: list[str]) -> str:
+    """Reject MIR that depends on an OS, managed heap, or module startup."""
+    top: list[str] = []
+    for index in program.functions.top:
+        top.append(lines[index])
+    if len(top) != 0 and (len(top) != 2 or top[0] != "call __exit_walk 0" or top[1] != "pop"):
+        return "UEFI does not support executable statements at module scope"
+    opcodes: list[str] = ["iconst", "bconst", "none", "load", "store", "pop", "dup",
+                          "label", "jump", "branch_true", "branch_false", "return",
+                          "iadd", "isub", "imul", "ifloordiv", "imod", "ineg",
+                          "iand", "ior", "ixor", "ishl", "ishr", "inot",
+                          "cmp_eq", "cmp_ne", "cmp_lt", "cmp_le", "cmp_gt", "cmp_ge",
+                          "call_c_indirect"]
+    for fi in range(len(program.functions.names)):
+        for index in range(program.functions.first[fi], program.functions.last[fi]):
+            line: str = lines[index]
+            op: str = win_op(line)
+            if op in opcodes:
+                continue
+            if op == "call":
+                name: str = win_op(win_arg(line))
+                if name in program.functions.names or win_ffi_width(name, "mem.read_") != "" or win_ffi_width(name, "mem.write_") != "":
+                    continue
+            return "UEFI does not support " + line + " in " + program.functions.names[fi]
+    return ""
+
+
+def uefi_build_x64(lines: list[str], ssa: SsaBackend, built: UefiBuild) -> list[int]:
+    """Compile reachable scalar Tigr functions with the UEFI x64 calling convention."""
+    program: WinProgram = win_scan(lines)
+    if program.error != "":
+        built.error = program.error
+        return []
+    built.error = uefi_body_error(program, lines)
+    if built.error != "":
+        return []
+    a: X64Asm = X64Asm(4096)
+    env: TargetEnv = TargetEnv()
+    env.l_fail = a.new_label()
+    env.l_fail1 = env.l_fail
+    env.sized.msgs = [0, 0, 0, 0]
+    program.l_none = env.l_fail
+    # Raw-memory and indirect-call traps use the fail label without reading
+    # their diagnostics or calling an operating system.
+    for message in program.data.strings:
+        program.data.string_rvas.append(0)
+    for name in program.functions.names:
+        program.functions.labels.append(a.new_label())
+    ssa.enabled = 1
+    ssa.top_state = 3
+    win_cg_ssa_begin(program, ssa)
+    win_cg_ssa_cover(a, program, ssa, lines)
+    entry: int = -1
+    for fi in range(len(program.functions.names)):
+        name: str = program.functions.names[fi]
+        a.bind(program.functions.labels[fi])
+        if name == "efi_main":
+            entry = a.here()
+        if not ssa_backend_function(ssa, a, env, lines, program.functions.first[fi], program.functions.last[fi],
+                                    name, program.functions.parameters[fi]):
+            built.error = "UEFI " + name + ": " + ssa.report.rows.fallback_reasons[-1]
+            return []
+    if entry < 0:
+        built.error = "missing efi_main"
+        return []
+    a.bind(env.l_fail)
+    a.b(0x0f)
+    a.b(0x0b)  # ud2
+    a.resolve()
+    if a.error != "":
+        built.error = a.error
+        return []
+    pe = pe_new(PE_SUBSYSTEM_EFI_APPLICATION)
+    pe.image_base = 0x400000
+    pe.dos_stub = False
+    pe_layout(pe, len(a.code))
+    image: list[int] = pe_emit(pe, a.code, entry)
+    built.error = pe.error
+    return image

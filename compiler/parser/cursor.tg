@@ -1,0 +1,219 @@
+"""Token traversal, diagnostics and AST construction shared by parser grammar modules."""
+
+from ast.model import Ast, ast_limit_text
+from lexer.text_utils import int_to_str
+from lexer.token import Token
+
+
+class ParserCursor:
+    """Holds the token position, diagnostics and AST arena for one parser."""
+
+    tokens: list[Token]
+    pos: int
+    ast: Ast
+    # ONO-0438: strict front end: the syntax errors (`file:line: message`), the file
+    # being parsed and the line of the last error (one mistake gives one message).
+    errors: list[str]
+    file: str
+    err_line: int
+    # The located "program too large" error once the arena is full ("" before; limit_check).
+    limit_message: str
+
+    def __init__(self) -> None:
+        self.tokens = []
+        self.pos = 0
+        self.ast = Ast()
+        self.errors = []
+        self.limit_message = ""
+        self.file = "<input>"
+        self.err_line = -1
+
+    def peek_kind(self) -> str:
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos].kind
+        return "EOF"
+
+    def peek_value(self) -> str:
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos].value
+        return ""
+
+    def advance(self) -> str:
+        """Consumes the current token and returns (a copy of) its text."""
+        v: str = ""
+        if self.pos < len(self.tokens):
+            v = self.tokens[self.pos].value
+            self.pos += 1
+        return v
+
+    def eat(self, kind: str) -> None:
+        if self.peek_kind() == kind:
+            self.pos += 1
+
+    def at(self, kind: str) -> bool:
+        return self.peek_kind() == kind
+
+    def at_kw(self, kw: str) -> bool:
+        return self.peek_kind() == "KEYWORD" and self.peek_value() == kw
+
+    def skip_newlines(self) -> None:
+        while self.at("NEWLINE"):
+            self.advance()
+
+    # --- ONO-0438: strict front end: errors, expectations, recovery ---
+    # The parser accepts nothing it does not understand: a missing `:`, `)` or name, a
+    # statement that does not end where it should, a missing block, a stray token are
+    # reported here (the messages are those of the Rust-hosted parser, E0100 - E0103)
+    # instead of being skipped.
+
+    def tok_line(self) -> int:
+        """1-based line of the current token (of the last consumed one at the end)."""
+        if self.pos < len(self.tokens) and self.tokens[self.pos].kind != "EOF":
+            return self.tokens[self.pos].line + 1
+        return self.cur_line()
+
+    def error(self, message: str) -> None:
+        if self.ast.full_line > 0:
+            # The syntax-tree arena is full: the nodes the parser got since are stand-ins,
+            # so this message may be a consequence of that; the limit is reported instead.
+            self.limit_check()
+            return
+        line: int = self.tok_line()
+        if line != self.err_line:
+            self.err_line = line
+            self.errors.append(self.file + ":" + int_to_str(line) + ": " + message)
+
+    def limit_check(self) -> None:
+        """Once the syntax-tree arena has reached AST_NODE_LIMIT (Ast.add): reports it, once,
+        at the line where it happened, and skips the rest of the input, so parsing ends
+        promptly and the compilation stops on the error (fuzz finding stress_many_fields:
+        a program too large for the compiler's memory must be a located error, not a
+        `trap: out of memory`)."""
+        if self.ast.full_line == 0:
+            return
+        if self.limit_message == "":
+            self.limit_message = self.file + ":" + int_to_str(self.ast.full_line) + ": " + ast_limit_text()
+            self.errors.append(self.limit_message)
+        self.pos = len(self.tokens)
+
+    def describe_tok(self) -> str:
+        k: str = self.peek_kind()
+        if k == "NEWLINE" or k == "DEDENT" or k == "INDENT":
+            return "end of line"
+        if k == "EOF":
+            return "end of file"
+        if k == "IDENT":
+            return "identifier `" + self.peek_value() + "`"
+        if k == "KEYWORD":
+            return "keyword `" + self.peek_value() + "`"
+        if k == "INT" or k == "FLOAT":
+            return "number `" + self.peek_value() + "`"
+        if k == "STR" or k == "BYTES" or k == "BADSTR" or k == "FSTR_BEGIN":
+            return "a string literal"
+        if self.peek_value() == "":
+            return "the end of the expression"
+        return "`" + self.peek_value() + "`"
+
+    def need(self, kind: str, what: str) -> bool:
+        """Consumes a token of `kind`; reports `expected <what>` when there is none."""
+        if self.peek_kind() == kind:
+            self.pos += 1
+            return True
+        self.error("expected `" + what + "`, found " + self.describe_tok())
+        return False
+
+    def need_name(self, what: str) -> str:
+        """The identifier here (consumed); reports `expected <what>` when there is none."""
+        if self.at("IDENT"):
+            return self.advance()
+        self.error("expected " + what + ", found " + self.describe_tok())
+        return ""
+
+    def strict_skip_to(self, close: str) -> None:
+        """Skips to the closing bracket `close` of the list being parsed (not consumed)."""
+        depth: int = 0
+        while not self.at("EOF") and not self.at("NEWLINE"):
+            k: str = self.peek_kind()
+            if depth == 0 and k == close:
+                return
+            if k == "LPAREN" or k == "LBRACK" or k == "LBRACE":
+                depth += 1
+            elif k == "RPAREN" or k == "RBRACK" or k == "RBRACE":
+                depth -= 1
+            self.pos += 1
+        # The bracket was consumed by what went wrong before: the rest of the file is
+        # given up (the error is reported), so that no list waits for it for ever.
+        self.pos = len(self.tokens) - 1
+
+    def list_sep(self, close: str, what: str) -> None:
+        """After an item of a bracketed list: a `,` (consumed) or the closing bracket."""
+        if self.at("COMMA"):
+            self.pos += 1
+        elif not self.at(close):
+            self.error("expected `" + what + "`, found " + self.describe_tok())
+            self.strict_skip_to(close)
+
+    def list_comma(self) -> None:
+        """A `,` where an item of a list is expected (`f(,)`, `[1,, 2]`)."""
+        self.error("expected an expression, found `,`")
+        self.pos += 1
+
+    def kind_at(self, off: int) -> str:
+        """Kind of the token `off` places after the current one."""
+        p: int = self.pos + off
+        if p < len(self.tokens):
+            return self.tokens[p].kind
+        return "EOF"
+
+    def value_at(self, off: int) -> str:
+        p: int = self.pos + off
+        if p < len(self.tokens):
+            return self.tokens[p].value
+        return ""
+
+    def mod_parse_dotted_rest(self, name: str) -> str:
+        """`name` and the `.part`s that follow it (a class of a module: `m.C`)."""
+        while name != "" and self.at("DOT") and self.kind_at(1) == "IDENT":
+            self.advance()
+            name = name + "." + self.advance()
+        return name
+
+    def skip_balanced(self) -> None:
+        """Consumes a bracketed group starting at the current `(`, `[` or `{`."""
+        depth: int = 0
+        while not self.at("EOF"):
+            k: str = self.peek_kind()
+            if k == "LPAREN" or k == "LBRACK" or k == "LBRACE":
+                depth += 1
+            elif k == "RPAREN" or k == "RBRACK" or k == "RBRACE":
+                depth -= 1
+            self.advance()
+            if depth <= 0:
+                return
+
+    def cur_line(self) -> int:
+        """1-based source line of the most recently consumed token."""
+        p: int = self.pos - 1
+        if p < 0:
+            p = 0
+        if p < len(self.tokens):
+            return self.tokens[p].line + 1
+        return 0
+
+    def mk(self, kind: int, text: str, a: int, b: int, c: int) -> int:
+        line: int = self.cur_line()
+        return self.ast.add(kind, text, a, b, c, line)
+
+    def mk_lists(self, kind: int, text: str, a: int, b: int, c: int, items1: list[int], items2: list[int]) -> int:
+        line: int = self.cur_line()
+        return self.ast.add_lists(kind, text, a, b, c, items1, items2, line)
+
+    def mk_list1(self, kind: int, text: str, a: int, items1: list[int]) -> int:
+        none: list[int] = []
+        line: int = self.cur_line()
+        return self.ast.add_lists(kind, text, a, -1, -1, items1, none, line)
+
+    def mk_body(self, kind: int, text: str, a: int, body: list[int]) -> int:
+        none: list[int] = []
+        line: int = self.cur_line()
+        return self.ast.add_lists(kind, text, a, -1, -1, none, body, line)

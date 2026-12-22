@@ -45,9 +45,9 @@ $scratch = Join-Path $repo ".scratch\interp"
 $outDir = Join-Path $scratch "out"
 New-Item -ItemType Directory -Force $outDir | Out-Null
 if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }
-# TDB-2: self_hosting itself (NOT compiler/rt) added so a win_test_*.tg program (tests/) can
-# `from rt.tigr_db_btree import ...` (a dotted import, resolved as rt/tigr_db_btree.tg below a
-# search folder) across directories. compiler/rt is deliberately not added directly: its
+# TDB-2: self_hosting itself (NOT compiler/runtime) added so a win_test_*.tg program (tests/) can
+# `from rt.tigr_db_btree import ...` (a dotted import, resolved as runtime/tigr_db_btree.tg below a
+# search folder) across directories. compiler/runtime is deliberately not added directly: its
 # generically named files (random.tg, json.tg, time.tg, crypto.tg, re.tg, str.tg, fs.tg,
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
 # program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
@@ -69,7 +69,7 @@ foreach ($p in $modulePaths) { $pathArgs += @("--path", (Quote-Arg $p)) }
 $names = Get-ProgramNames $testsDir $Only
 # The packed UTF-8 and UTF-16 fixture exercises the VM's Windows FFI adapters.
 # Keep the remaining FFI cases outside this parity gate until verified individually.
-# ONO-0459: the stdmods programs that reach the operating system through rt/time.tg, rt/fs.tg or the clock seed of rt/random.tg.
+# ONO-0459: the stdmods programs that reach the operating system through runtime/time.tg, runtime/fs.tg or the clock seed of runtime/random.tg.
 $stdmodsC = @("win_test_stdmods_fs", "win_test_stdmods_fs_trap_list", "win_test_stdmods_fs_trap_remove", "win_test_stdmods_import", "win_test_stdmods_time", "win_test_stdmods_random_unseeded", "win_test_stdmods_net")
 $stdmodsC += @("win_test_floatgaps_mem")  # ONO-0489: mem.alloc / mem.read_f32 ...
 $stdmodsC += @("win_test_tigr_db_readonly")  # TDB-2: tigr_db_os.tg's positioned file I/O is @extern (kernel32)

@@ -97,45 +97,45 @@ else is a pointer `p` to a heap block of 8-byte words:
 
 | Kind | Block at `p` | Blocks | Where |
 |---|---|---|---|
-| `str` | `[tag][byte length][UTF-8 bytes]`. Tag word: bits 0..7 kind 1, bit 8 ASCII, bit 9 COUNTED, bits 32..63 number of code points; a str built at run time from non-ASCII parts has neither flag until the first `len` / index scans it and **writes the tag** | 1 | `native/win_runtime.tg:1877-1886`, `:47-54`, `:2125-2132`; e.g. `:665-668`, `:681-684` |
-| `bytes` | the shape of `str`, flagged ASCII (= "indexed by byte") | 1 | `MIR.md:984-987`, `native/win_sized.tg:142-151` |
-| `list[T]`, `bytearray` | `[2][length][capacity][pointer to slots]` and a separate slot block of 8-byte words; capacity at least 4, doubled when full, the old slot block is freed | 2 | `native/win_runtime.tg:524-546`, `:499-522`, `:1049-1093` |
-| `dict`, `set` | an object of class `RtCollDict`: fields `live mask keys vals hashes index strk`; the four columns are `list[int]`, keys and values are raw words whatever their type; a deleted entry has 0 in `keys` / `vals` | 1 + 4 lists = 9 | `rt/collections.tg:706-722`, `:914-917`, `MIR.md:1287-1320`, `pipeline/pipeline.tg:17815` |
-| object | `[4][class id][one slot per field]`, 16 + 8 * slots bytes | 1 | `native/win_codegen.tg:952-955` |
-| tuple | `[5][n][v1 .. vn]`, never written after `tuple_new` | 1 | `native/win_codegen.tg:1500-1503`, `MIR.md:434-441` |
-| function value, closure, bound method | `[6][code address][K][capture 0 ..]`; captures are copied in by value at `fn_make` (there are no cell objects); a bound method is a closure whose capture 0 is the receiver | 1 | `native/win_codegen.tg:1550-1576`, `MIR.md:625-639` |
-| exception | an ordinary object of a class deriving from `BaseException` (one field, `__exc_msg`); the pending exception is one global word | 1 | `rt/exc.tg:12-19`, `native/win_codegen.tg:998-1024`, `native/win_pe.tg:306` |
+| `str` | `[tag][byte length][UTF-8 bytes]`. Tag word: bits 0..7 kind 1, bit 8 ASCII, bit 9 COUNTED, bits 32..63 number of code points; a str built at run time from non-ASCII parts has neither flag until the first `len` / index scans it and **writes the tag** | 1 | `native/win/rtlib/core.tg:1877-1886`, `:47-54`, `:2125-2132`; e.g. `:665-668`, `:681-684` |
+| `bytes` | the shape of `str`, flagged ASCII (= "indexed by byte") | 1 | `MIR.md:984-987`, `native/win/sized.tg:142-151` |
+| `list[T]`, `bytearray` | `[2][length][capacity][pointer to slots]` and a separate slot block of 8-byte words; capacity at least 4, doubled when full, the old slot block is freed | 2 | `native/win/rtlib/core.tg:524-546`, `:499-522`, `:1049-1093` |
+| `dict`, `set` | an object of class `RtCollDict`: fields `live mask keys vals hashes index strk`; the four columns are `list[int]`, keys and values are raw words whatever their type; a deleted entry has 0 in `keys` / `vals` | 1 + 4 lists = 9 | `runtime/collections.tg:706-722`, `:914-917`, `MIR.md:1287-1320`, `pipeline/core.tg:17815` |
+| object | `[4][class id][one slot per field]`, 16 + 8 * slots bytes | 1 | `native/win/codegen/core.tg:952-955` |
+| tuple | `[5][n][v1 .. vn]`, never written after `tuple_new` | 1 | `native/win/codegen/core.tg:1500-1503`, `MIR.md:434-441` |
+| function value, closure, bound method | `[6][code address][K][capture 0 ..]`; captures are copied in by value at `fn_make` (there are no cell objects); a bound method is a closure whose capture 0 is the receiver | 1 | `native/win/codegen/core.tg:1550-1576`, `MIR.md:625-639` |
+| exception | an ordinary object of a class deriving from `BaseException` (one field, `__exc_msg`); the pending exception is one global word | 1 | `runtime/exc.tg:12-19`, `native/win/codegen/core.tg:998-1024`, `native/win/pe.tg:306` |
 
 - The kind word of every kind except `str` is written and, according to `native/README_WIN.md:201-203`,
   read by nobody (not re-verified routine by routine). The class id of an object is read (`exc_match`,
-  `native/win_codegen.tg:1031-1042`; virtual calls).
+  `native/win/codegen/core.tg:1031-1042`; virtual calls).
 - Generators do not exist: `yield`, `await`, `async` are rejected by the parser
-  (`pipeline/pipeline.tg:3089-3090`). `for` walks a list by index (`MIR.md:228-233`); there is no
+  (`pipeline/core.tg:3089-3090`). `for` walks a list by index (`MIR.md:228-233`); there is no
   iterator object.
 
 ### 1.2 Where memory comes from, and what never moves
 
 - One allocator: `alloc(size)` = `HeapAlloc(process heap, HEAP_ZERO_MEMORY, size)`, status 71 when it
-  fails; `free(block)` = `HeapFree` (`native/win_runtime.tg:629-656`). `free` has three callers, all for
-  buffers (`native/win_runtime.tg:517`, `:1512`, `native/win_sized.tg:905`). No object is ever freed.
+  fails; `free(block)` = `HeapFree` (`native/win/rtlib/core.tg:629-656`). `free` has three callers, all for
+  buffers (`native/win/rtlib/core.tg:517`, `:1512`, `native/win/sized.tg:905`). No object is ever freed.
   `mem.alloc` / `mem.free` of the C boundary are separate routines on the same heap
-  (`native/win_ffi.tg:485-517`).
+  (`native/win/ffi/core.tg:485-517`).
 - Static objects, all in `.rdata`: string literals and run-time messages with an exact tag
-  (`native/win_pe.tg:112-121`, `:186-189`, `native/win_runtime.tg:1919-1934`), the 129 one-character strings
-  (128 ASCII characters and `""`, 24 bytes each: `native/win_runtime.tg:1936-1950`, `:1904`, `:1974-1980`)
-  and `bytes` literals (`native/win_sized.tg:142-151`). Nothing in a static object says that it is static.
+  (`native/win/pe.tg:112-121`, `:186-189`, `native/win/rtlib/core.tg:1919-1934`), the 129 one-character strings
+  (128 ASCII characters and `""`, 24 bytes each: `native/win/rtlib/core.tg:1936-1950`, `:1904`, `:1974-1980`)
+  and `bytes` literals (`native/win/sized.tg:142-151`). Nothing in a static object says that it is static.
 - The code-point cache: 8 entries `[str address][code point][byte offset]` in `.bss`, slot
-  `(address >> 4) & 7`, used only for non-ASCII strings (`native/win_runtime.tg:2136-2205`). It is keyed
+  `(address >> 4) & 7`, used only for non-ASCII strings (`native/win/rtlib/core.tg:2136-2205`). It is keyed
   by address and assumes a `str` is never freed (`:1894-1895`).
-- The stack back end does not zero the locals of a function (`native/win_codegen.tg:1665-1675`).
-- Every function counts nested calls and traps at 100,000 (`native/win_runtime.tg:2040-2056`,
+- The stack back end does not zero the locals of a function (`native/win/codegen/core.tg:1665-1675`).
+- Every function counts nested calls and traps at 100,000 (`native/win/rtlib/core.tg:2040-2056`,
   `native/README_WIN.md:2475-2481`). A recursive drop function per type, as proposed in
   `pipeline/OWNERSHIP.md:316-350`, therefore traps on a long linked list (`OWNERSHIP.md:581-583` notes the recursion).
 - Normal end: the entry calls the module-level code, then `ExitProcess(0)`
-  (`native/win_runtime.tg:1738-1753`). `sys.exit` is `ExitProcess` directly, with no unwinding
+  (`native/win/rtlib/core.tg:1738-1753`). `sys.exit` is `ExitProcess` directly, with no unwinding
   (`:1530-1534`). A trap writes its message and calls `ExitProcess(70)` (`:550-575`).
-- The three executors: the stack back end (`native/win_codegen.tg`); the SSA back end, which allocates
-  through the same `alloc` (`native/ssa_build.tg:317-328`); the interpreter, whose values are indexes into
+- The three executors: the stack back end (`native/win/codegen/core.tg`); the SSA back end, which allocates
+  through the same `alloc` (`native/ssa/build.tg:317-328`); the interpreter, whose values are indexes into
   host arenas `strs`, `lists`, `objs`, `fns` (`interp/mir_interp.tg`). Ownership diagnostic runs reclaim
   destroyed runtime string/container slots and reuse them; ordinary runs retain the historical behavior
   until the interpreter root set is complete. MIR literals remain pinned as immortal slots.
@@ -144,7 +144,7 @@ else is a pointer `p` to a heap block of 8-byte words:
 
 ### 1.3 The classifier today
 
-- Classes `CL_UNIQUE`, `CL_SHARED`, `CL_UNCHECKED`, `CL_PLAIN` (`pipeline/ownership.tg:108-111`); queries
+- Classes `CL_UNIQUE`, `CL_SHARED`, `CL_UNCHECKED`, `CL_PLAIN` (`ownership/core.tg:108-111`); queries
   `type_class`, `binding_class`, `temp_class`, `drop_class` (`:4673-4714`); `drop_observable` says whether
   dropping a type can run a `__del__` (`:1471`).
 - **Only list and class values are classified.** `str`, `dict`, `set`, tuples and function values are
@@ -213,7 +213,7 @@ size today is 8 modulo 16 (list header 32 -> 40, tuple of 2, objects with an eve
 16 bytes when it is 0 modulo 16 (objects with an odd number of fields, closures without captures); strings
 on average 8. Every static object grows by 8 bytes of `.rdata`. To be measured in M1 (peak, image size).
 
-**Strings.** The lazy tag write (`native/win_runtime.tg:2125-2132`) stays; it touches the kind word, not
+**Strings.** The lazy tag write (`native/win/rtlib/core.tg:2125-2132`) stays; it touches the kind word, not
 the count word. **Code-point cache:** `free_obj` of a `str` without the ASCII flag compares the entry
 at `(p >> 4) & 7` with `p` and zeroes it when equal: one load and one compare per freed non-ASCII string,
 nothing for ASCII strings (they are never cached, `:2138`). **Static strings:** `win_add_str`,
@@ -399,7 +399,7 @@ head was saved), as in CPython.
 
 **What the classifier must export in addition** (nothing for M5; the rest by step):
 
-1. `drop_observable(type)` as a public query (exists, `pipeline/ownership.tg:1471`), and the order of first
+1. `drop_observable(type)` as a public query (exists, `ownership/core.tg:1471`), and the order of first
    binding of the locals of a function (M6).
 2. `rt/*.tg` analysed, its five findings fixed (M4), or its functions declared "manual" (5.3).
 3. `dict` and `set` as owned types like `list`; tuples and closures with an owned component no longer
@@ -443,19 +443,19 @@ headers. Per class, each back end emits a *descriptor* in `.rdata`, indexed by c
 `under` / `can` analysis (`MIR.md:726-737`) every `__del__` is a root that is `under`, because the run
 time catches what it raises.
 
-| Entry point (emitted by `native/win_runtime.tg`) | Contract |
+| Entry point (emitted by `native/win/rtlib/core.tg`) | Contract |
 |---|---|
 | `rt.alloc_obj(size) -> p` | zero-filled; count word 0 at `p - 8` |
 | `rt.retain(p)`, `rt.release(p)`, `rt.destroy(p)` | as the instructions; keep every register a leaf routine keeps today |
 | `rt.exit_walk()` | 3.3; called by the entry point after the module-level code and by `sys.exit` |
 | `rt.mem_report()` | section 7; only in images built with `--mem-stats` |
 
-Primitives for rt files (resolved by `rt_primitive`, `pipeline/pipeline.tg:10299`): `__rt_retain(w)`,
+Primitives for rt files (resolved by `rt_primitive`, `pipeline/core.tg:10299`): `__rt_retain(w)`,
 `__rt_release(w)`, `__rt_refs(xs) -> bool` (the `REFS` flag), `__rt_mark_refs(xs)`.
 
 ### 5.3 The run-time library in Tigr is type-erased
 
-`rt/collections.tg` moves elements as `int` in `list[int]` (`MIR.md:930-937`), so no inference can count
+`runtime/collections.tg` moves elements as `int` in `list[int]` (`MIR.md:930-937`), so no inference can count
 for it. Rule: **an rt routine that copies an element word into a second place retains it, and one that
 drops an element word releases it, when the list has `REFS`**; a routine that returns one of its parameters
 retains it; new lists copy the flag of their source. A dict or set marks its `keys` / `vals` columns at
@@ -469,14 +469,14 @@ and checked by the leak counter on a test program per routine.
 
 | Executor | What changes | Files |
 |---|---|---|
-| Stack back end | the instructions of 5.1 (inline `retain` / `release` fast path: load `[p-8]`, test, add or call); object, tuple and closure creation through `rt.alloc_obj`; descriptors and the `global_refs` table; the entry and `sys.exit` call `rt.exit_walk` | `native/win_codegen.tg` (`:952-955`, `:1500-1503`, `:1571-1576`, `win_cg_line`), `native/win_runtime.tg` (allocation in every routine that makes an object, the list routines for `REFS`, new routines), `native/win_pe.tg` (`:112-121`, tables, counters in `.bss`), `native/win_sized.tg` (`:142-151`, lists made by `buf_new`), `native/win_ffi.tg` (objects made from C data, if any: not verified) |
-| SSA back end (interface only; its files are being rewritten on `sh/ssa2`) | lower `retain`, `release`, `destroy`, `swap_attr`, `list_swap`, `mark_refs` and the masks, as calls of `rt.retain` / `rt.release` / `rt.destroy` or inline; allocate objects with `rt.alloc_obj` (today `ssa_b_alloc`, `native/ssa_build.tg:317-328`, calls `alloc`). `release` and `destroy` of an observable type are calls with unknown effects (they run user code); of any type they end the lifetime of the value. Until then a function that contains a new instruction falls back to the stack back end (the existing per-function fallback, `native/README_WIN.md:2049`) | after the merge of `sh/ssa2` |
+| Stack back end | the instructions of 5.1 (inline `retain` / `release` fast path: load `[p-8]`, test, add or call); object, tuple and closure creation through `rt.alloc_obj`; descriptors and the `global_refs` table; the entry and `sys.exit` call `rt.exit_walk` | `native/win/codegen/core.tg` (`:952-955`, `:1500-1503`, `:1571-1576`, `win_cg_line`), `native/win/rtlib/core.tg` (allocation in every routine that makes an object, the list routines for `REFS`, new routines), `native/win/pe.tg` (`:112-121`, tables, counters in `.bss`), `native/win/sized.tg` (`:142-151`, lists made by `buf_new`), `native/win/ffi/core.tg` (objects made from C data, if any: not verified) |
+| SSA back end (interface only; its files are being rewritten on `sh/ssa2`) | lower `retain`, `release`, `destroy`, `swap_attr`, `list_swap`, `mark_refs` and the masks, as calls of `rt.retain` / `rt.release` / `rt.destroy` or inline; allocate objects with `rt.alloc_obj` (today `ssa_b_alloc`, `native/ssa/build.tg:317-328`, calls `alloc`). `release` and `destroy` of an observable type are calls with unknown effects (they run user code); of any type they end the lifetime of the value. Until then a function that contains a new instruction falls back to the stack back end (the existing per-function fallback, `native/README_WIN.md:2049`) | after the merge of `sh/ssa2` |
 | Interpreter | a count per arena entry (parallel host lists for `strs`, `lists`, `objs`, `fns`), the same loop with a host list as the stack, `FINALIZED` / `REFS` / masks as host lists, free lists of arena indexes so that entries are reused, the exit walk, the counters. How tuples are stored there: not verified | `interp/mir_interp.tg` |
-| `tigrc run --native` | nothing of its own: it runs the stack back end's image. Its counters are in the image's `.bss`, so the compiler's own allocations do not appear in them | `native/win_memrun.tg` (not verified that no change is needed) |
+| `tigrc run --native` | nothing of its own: it runs the stack back end's image. Its counters are in the image's `.bss`, so the compiler's own allocations do not appear in them | `native/win/memrun.tg` (not verified that no change is needed) |
 
-Front end: `pipeline/pipeline.tg` (`MirLowerer`: the checklist A1-A14 of `OWNERSHIP.md:385-420` with
+Front end: `pipeline/core.tg` (`MirLowerer`: the checklist A1-A14 of `OWNERSHIP.md:385-420` with
 the instructions of 5.1 instead of the proposed ones; `exc_finish`, `:14889`, for the pads),
-`pipeline/ownership.tg` (exports), `tigrc.tg` (`--mem-stats`, `--mem-debug`; `tigrc run` must run the
+`ownership/core.tg` (exports), `tigrc.tg` (`--mem-stats`, `--mem-debug`; `tigrc run` must run the
 analysis, which it skips today).
 
 ### 5.5 The allocator
@@ -497,13 +497,13 @@ immortal.
 
 - **What the compiler checks, and where:** at every boundary of ADR-0020 section 2 (target, arguments
   and captures of a thread; `submit` / `map` / `for_each`; `join` / `result`; `Queue.put` / `get`;
-  `Locked(...)`; `frozen(...)`; an exception leaving a thread), in `pipeline/ownership.tg` together with
+  `Locked(...)`; `frozen(...)`; an exception leaving a thread), in `ownership/core.tg` together with
   work package C5: the value's type is sendable; a movable value is a `CL_UNIQUE` binding whose type is
   not shared, and it is moved. Otherwise a compile error (ADR-0023: the one place where "shared" stays an
   error) with the text of `--explain-shared` as the reason.
 - **"Immutable" is not enough** (a correction to ADR-0023 decision 4 and ADR-0020 3.6). A `str` or tuple
   that two threads hold has one count word that both write. A unique object can hold such a string in a
-  field. So the transfer routine (`rt/thread.tg`, run time) walks the moved value by its headers: an
+  field. So the transfer routine (`runtime/thread.tg`, run time) walks the moved value by its headers: an
   immortal object is passed; an object with count word 0 is passed; a `str`, `bytes` or tuple with other
   owners is replaced by a private copy; any other object with other owners is a `ThreadError` (it cannot
   happen for a value the compiler accepted, and is the check for unanalysed code). A `list[u8]` has no
@@ -559,21 +559,21 @@ runtime binary.
 
 | Step | Goal | Files | Gate added; measurement | After |
 |---|---|---|---|---|
-| M0 | `--mem-stats`, allocation side only: counts and bytes per kind and per size; report "what the 360 MiB are" | `native/win_runtime.tg`, `native/win_pe.tg`, `tigrc.tg` | output of every program unchanged; the report | - |
-| M1 | Layout: count word, immortal statics, `REFS`, masks, descriptors, `rt.alloc_obj`, `class_refs`; nothing is freed | `native/win_runtime.tg`, `win_codegen.tg`, `win_pe.tg`, `win_sized.tg`, one function of `ssa_build.tg`, `pipeline.tg` (masks), `MIR.md` | corpus `regressions=0`; peak and image size before / after | M0 |
-| M2 | Run time: `retain` / `release` / `destroy`, the destruction loop, cache invalidation, `--mem-debug`; the instructions of 5.1 in the stack back end; `check_mem.ps1` | `native/win_runtime.tg`, `win_codegen.tg`, `tests/` | hand-written `.mir` programs: every kind freed, `live=0`, the 10,000,000-node list | M1 |
+| M0 | `--mem-stats`, allocation side only: counts and bytes per kind and per size; report "what the 360 MiB are" | `native/win/rtlib/core.tg`, `native/win/pe.tg`, `tigrc.tg` | output of every program unchanged; the report | - |
+| M1 | Layout: count word, immortal statics, `REFS`, masks, descriptors, `rt.alloc_obj`, `class_refs`; nothing is freed | `native/win/rtlib/core.tg`, `win_codegen.tg`, `win_pe.tg`, `win_sized.tg`, one function of `ssa_build.tg`, `pipeline.tg` (masks), `MIR.md` | corpus `regressions=0`; peak and image size before / after | M0 |
+| M2 | Run time: `retain` / `release` / `destroy`, the destruction loop, cache invalidation, `--mem-debug`; the instructions of 5.1 in the stack back end; `check_mem.ps1` | `native/win/rtlib/core.tg`, `win_codegen.tg`, `tests/` | hand-written `.mir` programs: every kind freed, `live=0`, the 10,000,000-node list | M1 |
 | M3 | Interpreter: the same instructions and counters | `interp/mir_interp.tg` | the `.mir` programs of M2 give the same output and counters | M1 (parallel with M2) |
-| M4 | `rt/*.tg` strict-clean and analysed (the five findings; ADR-0023 decision 8) | `rt/collections.tg`, `pipeline/ownership.tg`, `tests/check_strict.ps1` | `--strict` over rt has no finding; the compiler's build still has 0 shared | - (parallel with M0-M3) |
-| M5 | **Unique, non-observable lists and objects are freed** at the classifier's rows; `tigrc run` runs the analysis. Shared values and uncounted kinds leak as today | `pipeline/pipeline.tg` (lowerer), `pipeline/ownership.tg` | whole suite and self-compile under `--mem-debug` with no trap; self-compile seconds and peak: the first report | M2, M4 |
-| M6 | **`__del__`** for unique objects: Python points for observable drops, `finalize`, `swap_attr` / `list_swap`, drops at exception pads | lowerer, `native/win_runtime.tg` | `mem_del_*` for unique values against CPython; `native_loop_globals__004` and `process_io__015` become SAME | M5 |
-| M7 | The end of the program: exit walk, `global_refs`, `sys.exit`, uncaught exceptions; the leak line after the walk | lowerer, `native/win_runtime.tg`, `interp/mir_interp.tg` | `lists_native__012` gives CPython's output (the oracle's differs: a hand-reviewed expected file); exit programs against CPython | M6 |
-| M8 | **Counts for shared lists and objects**: binding protocol, `retain` at stores, protected borrows, list routines of rt honour `REFS` | lowerer, `rt/collections.tg`, `native/win_runtime.tg` (`list_slice` ..) | `win_test_shared_*` and the 30 programs with shared values: `live=0`, no trap under `--mem-debug`; count operations per object | M5 (parallel with M6, M7: other functions of the lowerer) |
-| M9 | **`str` and `bytes` counted** (naive protocol: every binding counts) | lowerer, `rt/str.tg`, run time | self-compile seconds and peak before / after: this number decides M12 | M8 |
-| M10 | Tuples, closures, dicts and sets counted; dict routines of rt; dict / set as owned types | lowerer, `rt/collections.tg`, `pipeline/ownership.tg` | `aggregates_native__018` becomes SAME (needs M7 and M8); `live=0` for every cycle-free program: the leak gate is complete | M9 |
+| M4 | `rt/*.tg` strict-clean and analysed (the five findings; ADR-0023 decision 8) | `runtime/collections.tg`, `ownership/core.tg`, `tests/check_strict.ps1` | `--strict` over rt has no finding; the compiler's build still has 0 shared | - (parallel with M0-M3) |
+| M5 | **Unique, non-observable lists and objects are freed** at the classifier's rows; `tigrc run` runs the analysis. Shared values and uncounted kinds leak as today | `pipeline/core.tg` (lowerer), `ownership/core.tg` | whole suite and self-compile under `--mem-debug` with no trap; self-compile seconds and peak: the first report | M2, M4 |
+| M6 | **`__del__`** for unique objects: Python points for observable drops, `finalize`, `swap_attr` / `list_swap`, drops at exception pads | lowerer, `native/win/rtlib/core.tg` | `mem_del_*` for unique values against CPython; `native_loop_globals__004` and `process_io__015` become SAME | M5 |
+| M7 | The end of the program: exit walk, `global_refs`, `sys.exit`, uncaught exceptions; the leak line after the walk | lowerer, `native/win/rtlib/core.tg`, `interp/mir_interp.tg` | `lists_native__012` gives CPython's output (the oracle's differs: a hand-reviewed expected file); exit programs against CPython | M6 |
+| M8 | **Counts for shared lists and objects**: binding protocol, `retain` at stores, protected borrows, list routines of rt honour `REFS` | lowerer, `runtime/collections.tg`, `native/win/rtlib/core.tg` (`list_slice` ..) | `win_test_shared_*` and the 30 programs with shared values: `live=0`, no trap under `--mem-debug`; count operations per object | M5 (parallel with M6, M7: other functions of the lowerer) |
+| M9 | **`str` and `bytes` counted** (naive protocol: every binding counts) | lowerer, `runtime/str.tg`, run time | self-compile seconds and peak before / after: this number decides M12 | M8 |
+| M10 | Tuples, closures, dicts and sets counted; dict routines of rt; dict / set as owned types | lowerer, `runtime/collections.tg`, `ownership/core.tg` | `aggregates_native__018` becomes SAME (needs M7 and M8); `live=0` for every cycle-free program: the leak gate is complete | M9 |
 | M11 | SSA back end lowers the new instructions | the SSA files | `check_ssa.ps1`: no function falls back because of them; kernels before / after | **the merge of `sh/ssa2`**, M2 |
-| M12 | Fewer count operations: moves and borrow bindings for immutable kinds, rule (c) for borrowed reads | `pipeline/ownership.tg`, lowerer | same output and `live=0`; count operations and seconds before / after | M9 (parallel with M10) |
+| M12 | Fewer count operations: moves and borrow bindings for immutable kinds, rule (c) for borrowed reads | `ownership/core.tg`, lowerer | same output and `live=0`; count operations and seconds before / after | M9 (parallel with M10) |
 | M13 | Stress suite, cost report over all steps, the allocator measurement of 5.5 | `tests/`, `benchmarks/results/self-hosted/` | the report | M10 |
-| M14 | The thread rule of section 6 | `pipeline/ownership.tg`, `rt/thread.tg` | with ADR-0020 work packages C5 / C6 | M10, ADR-0020 |
+| M14 | The thread rule of section 6 | `ownership/core.tg`, `runtime/thread.tg` | with ADR-0020 work packages C5 / C6 | M10, ADR-0020 |
 
 - Value early: M5 lowers the compiler's own memory only as far as lists and objects carry it; if M0
   shows that strings dominate, M9 moves before M8 (it needs M2 and the `str` part of 5.3 only).

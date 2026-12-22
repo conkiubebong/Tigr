@@ -82,10 +82,10 @@ printf 'def value() -> int:\n    return "invalid"\n' > input.tg
 build invalid-input --debug
 
 if [[ $host == windows ]]; then
-    mkdir project runtime-a runtime-b runtime-a/rt runtime-b/rt
+    mkdir project runtime-a runtime-b runtime-a/runtime runtime-b/runtime
     for bundle in runtime-a runtime-b; do
         cp -p -- "$compiler" "$bundle/daomai.exe"
-        printf 'def rt_str_m_upper(text: str) -> str:\n    return "%s"\n' "$bundle" > "$bundle/rt/str_case.tg"
+        printf 'def rt_str_m_upper(text: str) -> str:\n    return "%s"\n' "$bundle" > "$bundle/runtime/str_case.tg"
     done
     cd project
     printf 'print("abc".upper())\n' > upper.tg

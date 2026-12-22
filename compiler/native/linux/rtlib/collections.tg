@@ -1,0 +1,238 @@
+"""POSIX x64 list and dictionary runtime emitters."""
+
+from native.linux.rtlib.abi import linux_rt_fail_trap
+from native.linux.rtlib.memory import linux_rt_grow
+from native.win.rtlib.abi import win_rt_clamp, win_rt_enter, win_rt_index_check, win_rt_leave
+from native.win.rtlib.list import win_rt_emit_append_in_capacity, win_rt_emit_list_pop_string
+from native.win.rtlib.memory import win_rt_collection_new
+from native.win.rtlib.model import TargetEnv
+from native.win.x64 import X64Asm, X64_ADD_RM, X64_CC_AE, X64_CC_E, X64_CC_GE, X64_CC_NE, X64_CMP, X64_I_ADD, X64_I_SUB
+from native.win.x64 import X64_R10, X64_R12, X64_R13, X64_R14, X64_R8, X64_R9, X64_RAX, X64_RBX, X64_RCX, X64_RDI
+from native.win.x64 import X64_RDX, X64_RSI, X64_S_SHL, X64_SUB, X64_TEST
+
+
+def linux_rt_emit_list(a: X64Asm, e: TargetEnv) -> None:
+    """list_new/append/get/set/pop/slice/contains/contains_str: ported
+    from win_runtime_list.tg's win_rt_emit_list (none touch the OS),
+    reusing win_rt_collection_new/win_rt_clamp/win_rt_index_check verbatim
+    (they only call e.l_alloc/e.l_alloc_obj, already Linux-syscall-backed,
+    never e.l_free) and linux_rt_grow in place of win_rt_grow (see its own
+    docstring for why -- the l_free ABI difference)."""
+    # list_new(rcx = count) -> list whose `count` slots the caller fills.
+    a.bind(e.l_list_new)
+    win_rt_collection_new(a, e, 2, 3)
+
+    # list_append(rcx = list, rdx = value). Returns None.
+    a.bind(e.l_list_append)
+    win_rt_emit_append_in_capacity(a)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    linux_rt_grow(a, e, 3)
+    a.load(X64_RAX, X64_RBX, 8)
+    a.load(X64_RCX, X64_RBX, 24)
+    a.storex(X64_RCX, X64_RAX, 3, 0, X64_R12)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store(X64_RBX, 8, X64_RAX)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # list_get(rcx = list, rdx = index) -> element. Leaf.
+    bad: int = a.new_label()
+    a.bind(e.l_list_get)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.loadx(X64_RAX, X64_RAX, X64_RDX, 3, 0)
+    a.ret()
+
+    # list_set(rcx = list, rdx = index, r8 = value). Leaf.
+    a.bind(e.l_list_set)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    a.storex(X64_RAX, X64_RDX, 3, 0, X64_R8)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # list_pop(rcx = list) -> the removed last element. Leaf.
+    win_rt_emit_list_pop_string(a, e)
+    a.bind(e.l_list_pop)
+    a.load(X64_RAX, X64_RCX, 8)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, bad)
+    a.alu_ri(X64_I_SUB, X64_RAX, 1)
+    a.store(X64_RCX, 8, X64_RAX)
+    a.load(X64_RDX, X64_RCX, 24)
+    a.loadx(X64_RAX, X64_RDX, X64_RAX, 3, 0)
+    a.ret()
+
+    a.bind(bad)
+    linux_rt_fail_trap(a, e)
+
+    # list_slice(rcx = list, rdx = low, r8 = high) -> new list (Python clamping).
+    l_ordered: int = a.new_label()
+    a.bind(e.l_list_slice)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.load(X64_R14, X64_RBX, 8)
+    win_rt_clamp(a, X64_R12)
+    win_rt_clamp(a, X64_R13)
+    a.alu_rr(X64_CMP, X64_R13, X64_R12)
+    a.jcc(X64_CC_GE, l_ordered)
+    a.mov_rr(X64_R13, X64_R12)
+    a.bind(l_ordered)
+    a.alu_rr(X64_SUB, X64_R13, X64_R12)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.call(e.l_list_new)
+    a.load(X64_RDI, X64_RAX, 24)
+    a.load(X64_RSI, X64_RBX, 24)
+    a.leax(X64_RSI, X64_RSI, X64_R12, 3, 0)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.shift_ri(X64_S_SHL, X64_RCX, 3)
+    a.rep_movsb()
+    win_rt_leave(a)
+
+    # list_contains(rcx = value, rdx = list) -> 1 when an element is the
+    # same word (ints, bools). Leaf.
+    k_loop: int = a.new_label()
+    k_yes: int = a.new_label()
+    k_no: int = a.new_label()
+    a.bind(e.l_list_contains)
+    a.load(X64_R8, X64_RDX, 8)
+    a.load(X64_R9, X64_RDX, 24)
+    a.mov_ri(X64_R10, 0)
+    a.bind(k_loop)
+    a.alu_rr(X64_CMP, X64_R10, X64_R8)
+    a.jcc(X64_CC_AE, k_no)
+    a.loadx(X64_RAX, X64_R9, X64_R10, 3, 0)
+    a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
+    a.jcc(X64_CC_E, k_yes)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.jmp(k_loop)
+    a.bind(k_yes)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+    a.bind(k_no)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    # list_contains_str(rcx = str, rdx = list of str) -> 1 when an element
+    # has the same bytes.
+    t_scan: int = a.new_label()
+    t_found: int = a.new_label()
+    t_none: int = a.new_label()
+    t_out: int = a.new_label()
+    a.bind(e.l_list_contains_str)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.load(X64_R13, X64_RDX, 8)
+    a.load(X64_R14, X64_RDX, 24)
+    a.bind(t_scan)
+    a.alu_rr(X64_TEST, X64_R13, X64_R13)
+    a.jcc(X64_CC_E, t_none)
+    a.load(X64_RCX, X64_R14, 0)
+    a.mov_rr(X64_RDX, X64_RBX)
+    a.call(e.l_str_eq)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, t_found)
+    a.alu_ri(X64_I_ADD, X64_R14, 8)
+    a.alu_ri(X64_I_SUB, X64_R13, 1)
+    a.jmp(t_scan)
+    a.bind(t_found)
+    a.mov_ri(X64_RAX, 1)
+    a.jmp(t_out)
+    a.bind(t_none)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(t_out)
+    win_rt_leave(a)
+
+
+def linux_rt_emit_dict(a: X64Asm, e: TargetEnv) -> None:
+    """dict_new/find/get/set/contains: ported directly from
+    win_runtime.tg's win_rt_emit_dict (none touch the OS). dict_set uses
+    linux_rt_grow in place of win_rt_grow for the same l_free-ABI reason as
+    list_append."""
+    # dict_new(rcx = pair count) -> dict whose entries the caller fills.
+    a.bind(e.l_dict_new)
+    win_rt_collection_new(a, e, 3, 4)
+
+    # dict_find(rcx = dict, rdx = key str) -> address of the entry, or 0.
+    scan: int = a.new_label()
+    found: int = a.new_label()
+    none: int = a.new_label()
+    out: int = a.new_label()
+    a.bind(e.l_dict_find)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.load(X64_R13, X64_RBX, 8)
+    a.load(X64_R14, X64_RBX, 24)
+    a.bind(scan)
+    a.alu_rr(X64_TEST, X64_R13, X64_R13)
+    a.jcc(X64_CC_E, none)
+    a.load(X64_RCX, X64_R14, 0)
+    a.mov_rr(X64_RDX, X64_R12)
+    a.call(e.l_str_eq)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_NE, found)
+    a.alu_ri(X64_I_ADD, X64_R14, 16)
+    a.alu_ri(X64_I_SUB, X64_R13, 1)
+    a.jmp(scan)
+    a.bind(found)
+    a.mov_rr(X64_RAX, X64_R14)
+    a.jmp(out)
+    a.bind(none)
+    a.mov_ri(X64_RAX, 0)
+    a.bind(out)
+    win_rt_leave(a)
+
+    # dict_get(rcx = dict, rdx = key) -> value; a missing key traps.
+    missing: int = a.new_label()
+    a.bind(e.l_dict_get)
+    win_rt_enter(a)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, missing)
+    a.load(X64_RAX, X64_RAX, 8)
+    win_rt_leave(a)
+    a.bind(missing)
+    linux_rt_fail_trap(a, e)
+
+    # dict_set(rcx = dict, rdx = key, r8 = value). Returns None.
+    insert: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(e.l_dict_set)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, insert)
+    a.store(X64_RAX, 8, X64_R13)
+    a.jmp(done)
+    a.bind(insert)
+    linux_rt_grow(a, e, 4)
+    a.load(X64_RAX, X64_RBX, 8)
+    a.mov_rr(X64_RCX, X64_RAX)
+    a.shift_ri(X64_S_SHL, X64_RCX, 4)
+    a.op_rm(X64_ADD_RM, X64_RCX, X64_RBX, 24)
+    a.store(X64_RCX, 0, X64_R12)
+    a.store(X64_RCX, 8, X64_R13)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store(X64_RBX, 8, X64_RAX)
+    a.bind(done)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+    # dict_contains(rcx = key str, rdx = dict) -> 1 when the key is present.
+    a.bind(e.l_dict_contains)
+    win_rt_enter(a)
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.mov_rr(X64_RCX, X64_RDX)
+    a.mov_rr(X64_RDX, X64_RAX)
+    a.call(e.l_dict_find)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.setcc(X64_CC_NE, X64_RAX)
+    win_rt_leave(a)

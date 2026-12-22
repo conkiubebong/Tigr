@@ -1,7 +1,7 @@
 # DaomaiUI MCP transport prototype
 
 This directory contains a small host-side transport prototype for the DaomaiUI
-debug adapter. It is deliberately separate from `compiler/daomaiui` and does
+debug adapter. It is deliberately separate from `compiler/modules/daomaiui` and does
 not modify `dui_ui.tg`.
 
 ## Current scope

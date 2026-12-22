@@ -1,6 +1,6 @@
 # compiler/tests/check_ssa_verify.ps1  (SSA-01)
 #
-# Checks the SSA verifier and analyses (native/ssa_verify.tg, native/ssa_analysis.tg).
+# Checks the SSA verifier and analyses (native/ssa/verify.tg, native/ssa/analysis.tg).
 #
 # Part 1, unit tests: ssa_verify_test.tg (hand-built functions: the acceptance scenarios of
 #   01_SSA_ANALYSIS.md section A, 300 random block graphs against brute force, rejected

@@ -71,7 +71,7 @@ function Get-ModulePaths([hashtable]$paths) {
                (Join-Path $paths.SelfHosting "interp"), (Join-Path $paths.SelfHosting "wasm"),
                (Join-Path $paths.Repo "cli"))
     foreach ($name in @("tigr-pe", "tigr-bytesutil", "tigr-sha256", "tigr-checksums")) {
-        $dependency = Join-Path $paths.Repo ("vendor/" + $name.Replace('-', '_'))
+        $dependency = Join-Path $paths.Repo ("compiler/modules/" + $name.Replace('-', '_'))
         if (-not (Test-Path -LiteralPath $dependency -PathType Container)) {
             $dependency = Join-Path $paths.NewRepos $name
         }

@@ -2,9 +2,8 @@
 
 | Directory | Contents |
 | --- | --- |
-| `compiler/` | Compiler written in Tigr, native code generation, runtime sources, tests and packaging |
+| `compiler/` | Compiler written in Tigr as Python-style packages (`main.tg` plus `lexer/`, `parser/`, `typeck/`, `mir/`, `native/`, ...), `runtime/` standard library, `modules/` shared modules, tests and packaging |
 | `cli/` | DaoMai command driver, project builds and module management |
-| `vendor/` | Source modules needed to rebuild the self-hosted compiler |
 | `docs/` | Language reference, build instructions and developer notes |
 | `specs/` | Specifications for the current release |
 | `module/` | Module authoring workflow and skill |

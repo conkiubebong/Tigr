@@ -18,11 +18,11 @@ $files = @(Get-ChildItem -LiteralPath $runtime.FullName -Force)
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archivePath = [IO.Path]::GetTempFileName()
 try {
-    git -c core.autocrlf=false -C $SourceRepo archive --format=zip "--output=$archivePath" $SourceCommit compiler/rt
+    git -c core.autocrlf=false -C $SourceRepo archive --format=zip "--output=$archivePath" $SourceCommit compiler/runtime
     if ($LASTEXITCODE -ne 0) { throw "Could not export the runtime from $SourceCommit" }
     $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
     try {
-        $expected = @($archive.Entries | Where-Object FullName -CMatch '^compiler/rt/[^/]+\.tg$')
+        $expected = @($archive.Entries | Where-Object FullName -CMatch '^compiler/runtime/[^/]+\.tg$')
         if ($expected.Count -eq 0 -or $files.Count -ne $expected.Count) {
             throw "Packaged runtime file count differs from source in $($runtime.FullName)"
         }

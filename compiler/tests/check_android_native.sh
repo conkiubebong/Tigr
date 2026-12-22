@@ -76,7 +76,7 @@ made=$("${adb[@]}" shell -n "mkdir '$remote' && echo TIGR_SCRATCH_READY" | tr -d
 [[ $made == TIGR_SCRATCH_READY ]]
 created=true
 inputs=(compiler cli)
-for folder in vendor/tigr_pe vendor/tigr_bytesutil vendor/tigr_sha256 vendor/tigr_checksums; do
+for folder in compiler/modules/tigr_pe compiler/modules/tigr_bytesutil compiler/modules/tigr_sha256 compiler/modules/tigr_checksums; do
   if [[ -d "$project_root/$folder" ]]; then
     inputs+=("$folder")
   fi
@@ -125,8 +125,8 @@ for dir in pipeline native interp wasm lexer parser rt; do
   fi
 done
 for dir in tigr_pe tigr_bytesutil tigr_sha256 tigr_checksums; do
-  if [ -d "$PWD/vendor/$dir" ]; then
-    set -- "$@" "--path=$PWD/vendor/$dir"
+  if [ -d "$PWD/compiler/modules/$dir" ]; then
+    set -- "$@" "--path=$PWD/compiler/modules/$dir"
   fi
 done
 for module in tigr-pe tigr-bytesutil tigr-sha256 tigr-checksums Tigr-Graph; do

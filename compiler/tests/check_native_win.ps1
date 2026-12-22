@@ -64,9 +64,9 @@ $outDir = Join-Path $scratch "out"
 New-Item -ItemType Directory -Force $outDir | Out-Null
 if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }
 # Where the modules of the compiler live: for the interpreter (TIGR_PATH) and for tigrc (--path).
-# --- TDB-2: $selfHosting itself (NOT compiler/rt) added so a win_test_*.tg program (tests/)
-# can `from rt.tigr_db_btree import ...` -- a dotted import, resolved as rt/tigr_db_btree.tg below
-# a search folder (pipeline.tg mod_locate/mod_rel_file). compiler/rt is deliberately not a
+# --- TDB-2: $selfHosting itself (NOT compiler/runtime) added so a win_test_*.tg program (tests/)
+# can `from rt.tigr_db_btree import ...` -- a dotted import, resolved as runtime/tigr_db_btree.tg below
+# a search folder (pipeline.tg mod_locate/mod_rel_file). compiler/runtime is deliberately not a
 # search folder directly: its generically named files (random.tg, json.tg, time.tg, crypto.tg,
 # re.tg, str.tg, fs.tg, collections.tg, ...) would otherwise resolve as the matching *built-in*
 # stdlib module for every program (pipeline.tg mod_resolve: a file found by mod_locate always
@@ -77,10 +77,10 @@ $peRepo = Join-Path $newRepos "tigr-pe"
 $bytesRepo = Join-Path $newRepos "tigr-bytesutil"
 $shaRepo = Join-Path $newRepos "tigr-sha256"
 $checksumsRepo = Join-Path $newRepos "tigr-checksums"
-if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "vendor\tigr_pe" }
-if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "vendor\tigr_bytesutil" }
-if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "vendor\tigr_sha256" }
-if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "vendor\tigr_checksums" }
+if (-not (Test-Path $peRepo)) { $peRepo = Join-Path $repo "compiler\modules\tigr_pe" }
+if (-not (Test-Path $bytesRepo)) { $bytesRepo = Join-Path $repo "compiler\modules\tigr_bytesutil" }
+if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "compiler\modules\tigr_sha256" }
+if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "compiler\modules\tigr_checksums" }
 $modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), $selfHosting, $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
 $driverPrefix = @("run")
@@ -97,7 +97,7 @@ $searchPaths = $libraryPaths + @((Join-Path $selfHosting "pipeline"), (Join-Path
 # with any change of them).
 # TDB-2: the reference compiler's ir_bridge/self_host.rs bootstrapping path does not support
 # classes/exceptions/overflow-chain logic yet (crates/tigr_cli self_host.rs; see
-# compiler/rt/tigr_db_btree.tg's own header comment), so `tigr dev self-host-compile`
+# compiler/runtime/tigr_db_btree.tg's own header comment), so `tigr dev self-host-compile`
 # never builds this program and `tigr run` (the Rust-hosted strict-ownership front end) rejects
 # it too (a different, always-strict ownership model than the self-hosted, ADR-0023-permissive
 # one this program is actually checked against). A hand-written golden file is the tie-breaker,

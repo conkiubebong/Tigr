@@ -10,8 +10,8 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('tigr-pe-rdata-test-' + [guid]:
 New-Item -ItemType Directory -Path $scratch | Out-Null
 $probe = Join-Path $scratch 'probe.exe'
 $paths = @(
-    'compiler', 'compiler/native', 'compiler/pipeline', 'compiler/rt',
-    'vendor/tigr_pe', 'vendor/tigr_bytesutil'
+    'compiler', 'compiler/native', 'compiler/runtime',
+    'compiler/modules/tigr_pe', 'compiler/modules/tigr_bytesutil'
 )
 $buildArgs = @(
     'build', (Join-Path $PSScriptRoot 'win_pe_rdata_probe.tg'),

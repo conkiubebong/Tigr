@@ -1,0 +1,181 @@
+"""Rematerialize cheap spilled x64 values at their plain-operand uses."""
+
+from native.x64.mir import XmFn, XM_MOVI, XM_LEASTR, XM_LEAFN, xm_new_vreg
+from native.x64.regalloc.state import XraState
+from native.x64.regalloc.liveness import xra_operands
+from native.x64.regalloc.split import xra_ins_copy
+
+# --- ONO-OPT-REMAT ---
+def xra_remat(m: XmFn, st: XraState) -> int:
+    """After a scan: a value the scan left in memory may be defined by one
+    cheap, operand-free, side-effect-free instruction (a constant load, or
+    the address of a string literal or of a function). Such a value is
+    recomputed at each of its uses instead of given a frame slot and a
+    reload: the defining instruction is cloned there, into a fresh virtual
+    register, and the original definition is dropped (nothing else in the
+    function can still read it, since every use is rewritten together, or
+    none is: see below). Coalescing may give the same virtual register
+    definitions on multiple edges. Those, and destinations defined through
+    the parallel-move pool, must keep their reaching definitions.
+
+    Only a value every one of whose uses is a plain instruction operand (`a`
+    / `b` / `c`) is rematerialized: one used as a call argument or as the
+    source of a parallel move would need its pool entry patched, which this
+    pass does not attempt, so such a value is left to the ordinary spill
+    path instead. Returns the number of values rematerialized (0 = the
+    machine IR was not touched, so the caller need not scan again)."""
+    nv: int = len(m.registers.must)
+    ni: int = len(m.instructions.op)
+    def_at: list[int] = []
+    v: int = 0
+    while v < nv:
+        def_at.append(-1)
+        v += 1
+    i: int = 0
+    while i < ni:
+        xra_operands(m, st, i)
+        for dst in st.ds:
+            if def_at[dst] == -1 and dst == m.instructions.d[i]:
+                def_at[dst] = i
+            else:
+                def_at[dst] = -2
+        i += 1
+    is_cand: list[int] = []
+    v = 0
+    while v < nv:
+        cand: int = 0
+        if m.allocation.reg[v] < 0 and m.registers.must[v] == 0 and m.registers.kind[v] == 0:
+            di: int = def_at[v]
+            if di >= 0:
+                op: int = m.instructions.op[di]
+                if (op == XM_MOVI or op == XM_LEASTR or op == XM_LEAFN) and m.instructions.a[di] < 0 and m.instructions.b[di] < 0 and m.instructions.c[di] < 0:
+                    cand = 1
+        is_cand.append(cand)
+        v += 1
+    any_cand: bool = False
+    v = 0
+    while v < nv and not any_cand:
+        if is_cand[v] == 1:
+            any_cand = True
+        v += 1
+    if not any_cand:
+        return 0
+    # A candidate used anywhere but a plain operand (a call argument, or the
+    # source of a parallel move) is disqualified: that one use is not rewritten.
+    ok: list[int] = []
+    v = 0
+    while v < nv:
+        ok.append(1)
+        v += 1
+    i = 0
+    while i < ni:
+        xra_operands(m, st, i)
+        j: int = 0
+        while j < len(st.us):
+            u: int = st.us[j]
+            if u >= 0 and u < nv and is_cand[u] == 1:
+                if m.instructions.a[i] != u and m.instructions.b[i] != u and m.instructions.c[i] != u:
+                    ok[u] = 0
+            j += 1
+        i += 1
+    # The final set: a candidate, not disqualified, with at least one
+    # plain-operand use left to rewrite.
+    final: list[int] = []
+    v = 0
+    while v < nv:
+        final.append(0)
+        v += 1
+    any_final: bool = False
+    i = 0
+    while i < ni:
+        oa: int = m.instructions.a[i]
+        ob: int = m.instructions.b[i]
+        oc: int = m.instructions.c[i]
+        if oa >= 0 and oa < nv and is_cand[oa] == 1 and ok[oa] == 1:
+            final[oa] = 1
+            any_final = True
+        if ob >= 0 and ob < nv and is_cand[ob] == 1 and ok[ob] == 1:
+            final[ob] = 1
+            any_final = True
+        if oc >= 0 and oc < nv and is_cand[oc] == 1 and ok[oc] == 1:
+            final[oc] = 1
+            any_final = True
+        i += 1
+    if not any_final:
+        return 0
+    # Rebuild the instructions block by block: a plain-operand use of a
+    # value in `final` gets its own clone of the definition in front of it;
+    # the original definition (and only it) is dropped.
+    nb: int = len(m.blocks.first)
+    op2: list[int] = []
+    d2: list[int] = []
+    a2: list[int] = []
+    b2: list[int] = []
+    c2: list[int] = []
+    t2: list[int] = []
+    imm2: list[int] = []
+    aux2: list[int] = []
+    arg_at2: list[int] = []
+    arg_n2: list[int] = []
+    bi: int = 0
+    while bi < nb:
+        first: int = m.blocks.first[bi]
+        last: int = m.blocks.last[bi]
+        nf: int = len(op2)
+        i = first
+        while i <= last:
+            dropped: bool = m.instructions.d[i] >= 0 and final[m.instructions.d[i]] == 1
+            if not dropped:
+                oa2: int = m.instructions.a[i]
+                ob2: int = m.instructions.b[i]
+                oc2: int = m.instructions.c[i]
+                na: int = oa2
+                nbv: int = ob2
+                nc: int = oc2
+                if oa2 >= 0 and oa2 < nv and final[oa2] == 1:
+                    r: int = xm_new_vreg(m)
+                    xra_ins_copy(m, def_at[oa2], op2, d2, a2, b2, c2, t2, imm2, aux2, arg_at2, arg_n2)
+                    d2[len(d2) - 1] = r
+                    na = r
+                    if ob2 == oa2:
+                        nbv = r
+                    if oc2 == oa2:
+                        nc = r
+                if nbv == ob2 and ob2 >= 0 and ob2 < nv and final[ob2] == 1:
+                    r2: int = xm_new_vreg(m)
+                    xra_ins_copy(m, def_at[ob2], op2, d2, a2, b2, c2, t2, imm2, aux2, arg_at2, arg_n2)
+                    d2[len(d2) - 1] = r2
+                    nbv = r2
+                    if nc == ob2:
+                        nc = r2
+                if nc == oc2 and oc2 >= 0 and oc2 < nv and final[oc2] == 1:
+                    r3: int = xm_new_vreg(m)
+                    xra_ins_copy(m, def_at[oc2], op2, d2, a2, b2, c2, t2, imm2, aux2, arg_at2, arg_n2)
+                    d2[len(d2) - 1] = r3
+                    nc = r3
+                xra_ins_copy(m, i, op2, d2, a2, b2, c2, t2, imm2, aux2, arg_at2, arg_n2)
+                a2[len(a2) - 1] = na
+                b2[len(b2) - 1] = nbv
+                c2[len(c2) - 1] = nc
+            i += 1
+        m.blocks.first[bi] = nf
+        m.blocks.last[bi] = len(op2) - 1
+        bi += 1
+    m.instructions.op = op2
+    m.instructions.d = d2
+    m.instructions.a = a2
+    m.instructions.b = b2
+    m.instructions.c = c2
+    m.instructions.target = t2
+    m.instructions.imm = imm2
+    m.instructions.aux = aux2
+    m.operands.arg_at = arg_at2
+    m.operands.arg_n = arg_n2
+    nfin: int = 0
+    v = 0
+    while v < nv:
+        if final[v] == 1:
+            nfin += 1
+        v += 1
+    return nfin
+# --- end ONO-OPT-REMAT ---

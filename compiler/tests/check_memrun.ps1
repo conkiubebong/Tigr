@@ -1,6 +1,6 @@
 # compiler/tests/check_memrun.ps1  (ONO-0433)
 #
-# Acceptance check of `tigrc run --native` (native/win_memrun.tg: the program is compiled to the
+# Acceptance check of `tigrc run --native` (native/win/memrun.tg: the program is compiled to the
 # image `tigrc -o` writes, loaded into the compiler's own process and run there; no file written).
 #
 # For every program of check_native_win.ps1 (same list, same win_args_<name>.txt command lines),
@@ -45,9 +45,9 @@ $scratch = Join-Path $repo ".scratch\memrun-check"
 $outDir = Join-Path $scratch "out"
 New-Item -ItemType Directory -Force $outDir | Out-Null
 if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP = "F:\tigr-target\tmp" }
-# TDB-2: self_hosting itself (NOT compiler/rt) added so a win_test_*.tg program (tests/) can
-# `from rt.tigr_db_btree import ...` (a dotted import, resolved as rt/tigr_db_btree.tg below a
-# search folder) across directories. compiler/rt is deliberately not added directly: its
+# TDB-2: self_hosting itself (NOT compiler/runtime) added so a win_test_*.tg program (tests/) can
+# `from rt.tigr_db_btree import ...` (a dotted import, resolved as runtime/tigr_db_btree.tg below a
+# search folder) across directories. compiler/runtime is deliberately not added directly: its
 # generically named files (random.tg, json.tg, time.tg, crypto.tg, re.tg, str.tg, fs.tg,
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
 # program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins

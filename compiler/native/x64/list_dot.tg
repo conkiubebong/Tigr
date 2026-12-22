@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Lower a checked, wrapping integer dot product with two contiguous spans."""
+
+from native.ssa.ir import SsaFn, ssa_arg, SSA_ARG, SSA_CONST, SSA_LOAD, SSA_IDXFIX
+from native.ssa.ir import SSA_BOUNDCHK, SSA_LOADX, SSA_WMUL64, SSA_WADD64, SSA_ADD, SSA_LT, SSA_BR, SSA_RET
+from native.x64.list_add import xla_block, xla_has_params, xla_branch_edge, xla_binary, xla_checked_access
+from native.win.x64 import X64Asm, X64_RAX, X64_RBP, X64_RCX, X64_RDX, X64_R8, X64_R9, X64_R10
+from native.win.x64 import X64_ADD, X64_SUB, X64_CMP, X64_TEST, X64_XOR, X64_I_ADD, X64_I_CMP, X64_I_SUB
+from native.win.x64 import X64_CC_A, X64_CC_L, X64_CC_E, X64_CC_GE, X64_CC_NE
+
+
+def x64_matches_list_dot(f: SsaFn) -> bool:
+    """Match both spans, their bounds checks, the loop carries and its return."""
+    if f.arity != 5 or len(f.blocks.order) != 7:
+        return False
+    entry: int = f.blocks.order[0]
+    if xla_has_params(f, entry):
+        return False
+    head: list[int] = xla_block(f, entry, [
+        SSA_ARG, SSA_ARG, SSA_ARG, SSA_ARG, SSA_ARG, SSA_CONST, SSA_LT, SSA_BR,
+    ])
+    if len(head) == 0:
+        return False
+    for slot in range(5):
+        if f.instr.imm[head[slot]] != slot:
+            return False
+    count: int = head[4]
+    zero: int = head[5]
+    branch: int = head[7]
+    if f.instr.imm[zero] != 0 or not xla_binary(f, head[6], zero, count) or ssa_arg(f, branch, 0) != head[6]:
+        return False
+    start: int = xla_branch_edge(f, f.instr.imm[branch])
+    empty: int = xla_branch_edge(f, f.instr.aux[branch])
+    if start < 0 or empty < 0:
+        return False
+    loop: int = f.instr.imm[start]
+    done: int = f.instr.imm[empty]
+    tail: list[int] = xla_block(f, done, [SSA_RET])
+    body: list[int] = xla_block(f, loop, [
+        SSA_ADD, SSA_LOAD, SSA_IDXFIX, SSA_BOUNDCHK, SSA_LOAD, SSA_LOADX,
+        SSA_ADD, SSA_LOAD, SSA_IDXFIX, SSA_BOUNDCHK, SSA_LOAD, SSA_LOADX,
+        SSA_WMUL64, SSA_WADD64, SSA_CONST, SSA_ADD, SSA_LT, SSA_BR,
+    ])
+    if len(tail) == 0 or len(body) == 0:
+        return False
+    product: int = body[12]
+    sum: int = body[13]
+    step: int = body[15]
+    test: int = body[16]
+    left_index: int = ssa_arg(f, step, 0)
+    accumulator: int = ssa_arg(f, sum, 0)
+    if left_index == accumulator or f.instr.imm[body[14]] != 1 or ssa_arg(f, step, 1) != body[14]:
+        return False
+    if ssa_arg(f, sum, 1) != product or not xla_binary(f, test, step, count) or ssa_arg(f, body[17], 0) != test:
+        return False
+    repeat: int = xla_branch_edge(f, f.instr.imm[body[17]])
+    finish: int = xla_branch_edge(f, f.instr.aux[body[17]])
+    if repeat < 0 or finish < 0 or f.instr.imm[repeat] != loop or f.instr.imm[finish] != done:
+        return False
+    index_slot: int = -1
+    accumulator_slot: int = -1
+    for i in range(f.blocks.param_count[loop]):
+        param: int = f.bparams[f.blocks.param_at[loop] + i]
+        if param < 0:
+            continue
+        if ssa_arg(f, start, i) != zero:
+            return False
+        if param == left_index and ssa_arg(f, repeat, i) == step:
+            index_slot = i
+        elif param == accumulator and ssa_arg(f, repeat, i) == sum:
+            accumulator_slot = i
+        else:
+            return False
+    if index_slot < 0 or accumulator_slot < 0:
+        return False
+    ret: int = ssa_arg(f, tail[0], 0)
+    result_slot: int = -1
+    for j in range(f.blocks.param_count[done]):
+        param: int = f.bparams[f.blocks.param_at[done] + j]
+        if param < 0:
+            continue
+        if param != ret or ssa_arg(f, empty, j) != zero or ssa_arg(f, finish, j) != sum:
+            return False
+        result_slot = j
+    if result_slot < 0:
+        return False
+    left: int = xla_checked_access(f, body, 0, head[0], left_index, head[2])
+    right: int = xla_checked_access(f, body, 6, head[1], left_index, head[3])
+    return left >= 0 and right >= 0 and xla_binary(f, product, left, right)
+
+
+def xld_guard_span(a: X64Asm, list_reg: int, start: int, fallback: int) -> None:
+    a.alu_rr(X64_TEST, list_reg, list_reg)
+    a.jcc(X64_CC_E, fallback)
+    a.load(X64_RAX, list_reg, 8)
+    a.alu_rr(X64_CMP, X64_RAX, X64_R10)
+    a.jcc(X64_CC_L, fallback)
+    # An unsigned comparison also rejects negative starts, which have
+    # per-element indexing semantics and therefore keep the checked loop.
+    a.alu_rr(X64_SUB, X64_RAX, X64_R10)
+    a.alu_rr(X64_CMP, start, X64_RAX)
+    a.jcc(X64_CC_A, fallback)
+    a.load(X64_RAX, list_reg, 24)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, fallback)
+
+
+def xld_accumulate(a: X64Asm, offset: int, acc: int) -> None:
+    a.load(X64_RAX, X64_RCX, offset)
+    a.imul_rm(X64_RAX, X64_RDX, offset)
+    a.alu_rr(X64_ADD, acc, X64_RAX)
+
+
+def x64_emit_list_dot(a: X64Asm, fallback: int) -> None:
+    """Return the wrapping sum in RAX, or keep all arguments on fallback."""
+    a.load(X64_R10, X64_RBP, 48)  # the fifth argument
+    a.alu_ri(X64_I_CMP, X64_R10, 8)
+    a.jcc(X64_CC_L, fallback)
+    xld_guard_span(a, X64_RCX, X64_R8, fallback)
+    xld_guard_span(a, X64_RDX, X64_R9, fallback)
+    a.load(X64_RCX, X64_RCX, 24)
+    a.load(X64_RDX, X64_RDX, 24)
+    a.leax(X64_RCX, X64_RCX, X64_R8, 3, 0)
+    a.leax(X64_RDX, X64_RDX, X64_R9, 3, 0)
+    a.alu_rr(X64_XOR, X64_R8, X64_R8)
+    a.alu_rr(X64_XOR, X64_R9, X64_R9)
+
+    bulk: int = a.new_label()
+    tail: int = a.new_label()
+    done: int = a.new_label()
+    a.bind(bulk)
+    for term in range(0, 64, 16):
+        xld_accumulate(a, term, X64_R8)
+        xld_accumulate(a, term + 8, X64_R9)
+    a.alu_ri(X64_I_ADD, X64_RCX, 64)
+    a.alu_ri(X64_I_ADD, X64_RDX, 64)
+    a.alu_ri(X64_I_SUB, X64_R10, 8)
+    a.alu_ri(X64_I_CMP, X64_R10, 8)
+    a.jcc(X64_CC_GE, bulk)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_E, done)
+    a.bind(tail)
+    xld_accumulate(a, 0, X64_R8)
+    a.alu_ri(X64_I_ADD, X64_RCX, 8)
+    a.alu_ri(X64_I_ADD, X64_RDX, 8)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.jcc(X64_CC_NE, tail)
+    a.bind(done)
+    a.mov_rr(X64_RAX, X64_R8)
+    a.alu_rr(X64_ADD, X64_RAX, X64_R9)

@@ -1,0 +1,186 @@
+# compiler/native/x64/regalloc.tg
+#
+# Linear-scan register allocation for the machine IR (ONO-0431), with copy
+# coalescing, live-range splitting at loops and shared frame slots (ONO-0441).
+#
+# Positions. Instruction i reads its operands at position 2i and writes its
+# result at 2i + 1. A temporary of an instruction lives from 2i to 2i + 1,
+# so it shares a register neither with an operand nor with the result.
+#
+# Liveness is computed on the control-flow graph with bit sets (60 bits per
+# word, so that no word ever uses the sign bit). Block arguments were
+# lowered to a parallel move at the end of the predecessor, so "an argument
+# is a use on the edge" and "a parameter is a definition at block entry"
+# are both expressed by that one instruction: its sources are uses there,
+# its destinations definitions there, and the parameter is live into the
+# successor.
+#
+# An interval is one range [start, end] that covers every position at
+# which the register is live (no holes). A virtual register lives either in
+# one machine register for its whole interval or in one stack slot for its
+# whole interval. A VALUE may still live in different places at different
+# times: see "Splitting" below, which gives the parts of a value their own
+# virtual registers before the final scan.
+#
+# Fixed intervals. The registers an instruction destroys (a call: rax, rcx,
+# rdx, r8, r9, r10; a division: rax, rdx; a variable shift: rcx, and
+# rax / rdx for the checked left shift) are recorded at its position 2i + 1
+# as running counts, so "is register r destroyed inside (start, end]" is two
+# array reads. A value that ends at 2i (an operand that dies in the
+# instruction) or starts at 2i + 1 (its result) may sit in a destroyed
+# register; a value that lives across may not. x64_emit.tg reads all
+# operands before it destroys anything.
+#
+# The scan takes the intervals by start position. Free registers are tried
+# in this order: the hint of the instruction selection (the argument
+# register for a value passed to a call, rax for a result, the register of
+# the first operand or of the block parameter it is copied to), then the
+# volatile registers, then the callee-saved ones. When none is free, the
+# value with the smallest weight among the current one and those holding a
+# usable register goes to the stack; the weight is the number of uses and
+# definitions, each multiplied by 10 for every loop around it.
+#
+# Allocatable: rax rcx rdx r8 r9 r10 (volatile), rbx rsi rdi r12 r13 r14
+# (saved in the prologue when used). r11 is the emitter's scratch register.
+# r15 is reserved for the per-thread run-time context (ADR-0020) and rbp is
+# the frame pointer: neither is ever allocated or written.
+#
+# ONO-0441: two register classes. A virtual register of class 1 (XmFn.v_cls)
+# holds an f64. It gets one of xmm0 .. xmm4 or, on SysV, xmm6 .. xmm15 (machine
+# numbers 16 + k). The emitter reserves xmm5. The allocator treats all of the
+# available XMM registers as clobbered by calls, so floats live across a call
+# use frame slots. st.order lists the 12 general registers first, then the
+# allocatable XMM registers. Each class only looks at its own part.
+#
+# ONO-0441 (alloc): four steps around the scan, each with a switch (a bit of
+# XmFn.alloc_off, set by ssa_driver.tg from `--ssa-no-coalesce`,
+# `--ssa-no-refill`, `--ssa-no-split`, `--ssa-no-slots`). With all four off
+# the allocation is the one of the scan alone, as before. The order is:
+# coalesce, scan, refill, [split, scan, refill], frame.
+#
+# Coalescing (xra_coalesce, before the scan). A pair `p <- s` of a parallel
+# move costs a move whenever p and s end up in different places, and with
+# intervals that have no holes they always do when p is a loop variable and s
+# its next value (`i2 = i + 1 ... jump head(i2)`): p's interval runs to the
+# back edge, s starts inside it. The two are made ONE virtual register when
+# they do not interfere, in the exact sense: neither is live after a
+# definition of the other, except where that definition is the copy itself.
+# "Live after instruction k" is answered from the block's live-out set and a
+# walk back to k. `a, b = b, a + b` is refused twice by this test (old b is
+# still needed when a + b is defined; b is redefined while a holds old b).
+# Pairs are tried from the hottest block down, in instruction order. A merge
+# is also refused when exactly one of the two lives across a call and the
+# other is the more used one (the merged register would have to be a
+# callee-saved one, or memory, for both). The walks have a budget
+# proportional to the size of the function; when it is used up the remaining
+# pairs stay moves.
+#
+# Refill (xra_refill, after every scan). The scan gives a register to the
+# first comer and may take it away later for a heavier value; the first comer
+# is then in memory for its whole life, and whatever it kept out of that
+# register in the meantime never looked at it again. So afterwards every
+# value in memory is tried once more, the heaviest first: it gets a register
+# that no value holds anywhere in its interval and that nothing destroys
+# there. (Bounded: 200 steps per virtual register of the function.)
+#
+# Splitting (xra_split, after a first scan, followed by a second scan). A
+# value that lives across a call anywhere can only have one of the six
+# callee-saved registers (an f64: none), so with single intervals it is in
+# memory everywhere, also inside a hot loop that calls nothing. For every
+# value the first scan left in memory, the innermost loop of its most
+# weighted uses is looked at; when that loop contains no call, the value gets
+# a NEW virtual register inside the loop (every occurrence in the loop's
+# blocks is renamed). The copies that connect the two: on every edge into the
+# loop head `new <- old` (or, when the value is a parameter of the head, the
+# parallel move of the entering jump simply defines the new one), and, only
+# when the value is defined inside the loop, `old <- new` on every edge that
+# leaves the loop to a block where the value is live. Edge copies go into the
+# parallel move in front of a `jmp`; behind a conditional branch they go into
+# a parallel move at the start of the successor, which has that one
+# predecessor (a loop where this does not hold is left alone). The second
+# scan then treats the part inside the loop as a value of its own: live only
+# in the loop, weighted by its uses there, free to take a volatile register.
+# A "loop" is a jump to a block that is not later in the layout, with the
+# blocks that reach the jump without passing the target; such a region has
+# all its entries at the target block whatever the control flow is, which is
+# all the renaming needs. At most 8 values per loop and 48 per function are
+# split (the most weighted first). The second scan does not coalesce a part
+# with the value it was split from.
+# A value is split only where the part can count on a register: one that,
+# over the positions the loop spans, no value holds after the first scan and
+# refill, or only values that weigh less than one occurrence of the value in
+# the loop (the second scan takes it from them); each such register is
+# counted on once among loops whose spans meet. A value that neither enters
+# the loop nor leaves it is not split (the part would be the same value under
+# another name). When no loop has room the machine IR is not touched and
+# there is no second scan. A part that still ends in memory, like its value,
+# stays in the value's frame slot (xra_stays), so the copies between the two
+# move nothing and are not emitted.
+#
+# Frame slots (xra_frame). Values in memory whose intervals do not overlap
+# share a slot (first fit over the first 48 slots, by start position).
+#
+# What all of this does not do: an interval still has no holes, so a value
+# used at the top and at the bottom of a function holds its register (or
+# keeps others out of it) in between, and a value is never split anywhere
+# but at a loop.
+#
+# Nothing runs at import time. Top-level names start with `xra_` / `Xra`.
+
+from native.x64.mir import XmFn, XM_MOVI, XM_LEASTR, XM_LEAFN, xm_new_vreg
+from native.x64.regalloc.state import *
+from native.x64.regalloc.liveness import *
+from native.x64.regalloc.assign import *
+from native.x64.regalloc.frame import xra_frame
+from native.x64.regalloc.coalesce import xra_coalesce
+from native.x64.regalloc.split import xra_ins_copy, xra_split
+from native.x64.regalloc.remat import xra_remat
+
+
+def xra_allocate(m: XmFn) -> None:
+    """Fills v_reg / v_disp of every virtual register of `m`, and the
+    frame facts `saved` and `slots`. Sets `m.error` when it cannot."""
+    st: XraState = XraState()
+    xra_liveness(m, st)
+    xra_weights(m, st)
+    xra_intervals(m, st)
+    if (m.alloc_off // XRA_OFF_COALESCE) % 2 == 0:
+        xra_coalesce(m, st)
+    xra_scan(m, st)
+    if m.error != "":
+        return
+    refill: bool = (m.alloc_off // XRA_OFF_REFILL) % 2 == 0
+    if refill:
+        xra_refill(m, st)
+    if (m.alloc_off // XRA_OFF_REMAT) % 2 == 0:  # ONO-OPT-REMAT
+        n_remat: int = xra_remat(m, st)
+        if n_remat > 0:
+            m.n_remat = m.n_remat + n_remat
+            st = XraState()
+            xra_liveness(m, st)
+            xra_weights(m, st)
+            xra_intervals(m, st)
+            xra_scan(m, st)
+            if m.error != "":
+                return
+            if refill:
+                m.n_refill = 0
+                xra_refill(m, st)
+    if (m.alloc_off // XRA_OFF_SPLIT) % 2 == 0:
+        n_ins: int = len(m.instructions.op)
+        made: int = xra_split(m, st)
+        if made > 0 or len(m.instructions.op) != n_ins:
+            # The machine IR has new registers and new moves (or at least the
+            # empty moves of xra_prepare_edges, which renumber the
+            # instructions): everything again.
+            st = XraState()
+            xra_liveness(m, st)
+            xra_weights(m, st)
+            xra_intervals(m, st)
+            xra_scan(m, st)
+            if m.error != "":
+                return
+            if refill:
+                m.n_refill = 0
+                xra_refill(m, st)
+    xra_frame(m, st)

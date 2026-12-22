@@ -11,15 +11,15 @@ Protocol reference: [MCP transports](https://modelcontextprotocol.io/specificati
 
 | Area | Current evidence | Decision |
 | --- | --- | --- |
-| JSON-RPC payloads | `compiler/rt/json.tg` serializes scalars/strings; no dynamic object parser | Keep payload JSON opaque; provide envelope constructors only |
+| JSON-RPC payloads | `compiler/runtime/json.tg` serializes scalars/strings; no dynamic object parser | Keep payload JSON opaque; provide envelope constructors only |
 | stdio | compiler tools can read all stdin, but application runtime has no portable incremental stdio API | Do not claim a stdio server; host process owns stdio |
-| TCP/IPC | `compiler/rt/net.tg` exposes native Windows Winsock TCP connect/listen/accept/send/recv | Reusable for a later localhost debug bridge, but not portable IPC/named pipes |
+| TCP/IPC | `compiler/runtime/net.tg` exposes native Windows Winsock TCP connect/listen/accept/send/recv | Reusable for a later localhost debug bridge, but not portable IPC/named pipes |
 | native FFI | `@extern` is available in native builds and powers Win32/Winsock | Suitable for a platform adapter, not a portable transport contract |
 | UI dispatch | `dui_debug_adapter.tg` is schema-only and `dui_inspect.tg` is a recorder | Transport must call a future provider; no fake end-to-end server |
 
 ## Implemented boundary
 
-`compiler/daomaiui/mcp/mcp_transport.tg` provides:
+`compiler/modules/daomaiui/mcp/mcp_transport.tg` provides:
 
 - incremental newline-delimited JSON framing;
 - UTF-8 byte-count handling, including non-ASCII payloads;

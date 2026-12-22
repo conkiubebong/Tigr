@@ -1,0 +1,2397 @@
+"""Source loading, import resolution and module-level AST normalization."""
+
+import fs
+import sys
+from ast.kind import *
+from ast.model import *
+from lexer.core import *
+from loader.names import *
+from loader.state import LoadedModules, ModuleImports, ModuleInputs
+from loader.paths import *
+from parser.core import Parser, call_has_kwargs, str_list_contains
+from pipeline.runtime_contract import RT_CONTRACT, rt_folder_matches
+from source.features import pipeline_conditional_source
+from source.mapping import SourceMap
+from loader.stdmod_registry import mod_is_builtin, mod_is_reserved, mod_from_ok, mod_builtin_provides
+from lexer.text_utils import *
+from lexer.token_kind import *
+from typeck.model import dict_put_int
+
+def top_level_name(ast: Ast, stmt: int) -> str:
+    """The name a top-level statement defines (a function, a class, or the variable an
+    assignment stores into); "" for any other statement."""
+    kind: int = ast.nodes[stmt].kind
+    if kind == N_FUNCDEF or kind == N_CLASSDEF:
+        return ast.nodes[stmt].text
+    if kind == N_ASSIGN or kind == N_ANNASSIGN or kind == N_AUGASSIGN:
+        target: int = ast.nodes[stmt].a
+        if ast.nodes[target].kind == N_NAME:
+            return ast.nodes[target].text
+    return ""
+
+# --- ONO-0420: classes ---
+def decorator_of(ast: Ast, node: int) -> str:
+    """The decorators of a `def` or `class` node joined by `,`; "" when it has none."""
+    kind: int = ast.nodes[node].kind
+    if kind != N_FUNCDEF and kind != N_CLASSDEF:
+        return ""
+    # ONO-0427: read from the N_DECOLIST of ONO-0422 (field `c`).
+    group: int = ast.nodes[node].c
+    if group < 0:
+        return ""
+    names: str = ""
+    k: int = 0
+    while k < ast.nodes[group].n1:
+        deco: int = ast.kid1(group, k)
+        if k > 0:
+            names = names + ","
+        names = names + ast.nodes[deco].text
+        if ast.nodes[deco].a == -2:
+            names = names + "(...)"
+        k += 1
+    return names
+
+def decorator_is_ffi(ast: Ast, node: int) -> bool:
+    """True when one of the decorators of the `def` node is `@extern` or `@callback`
+    (ffi_check_decorators reports those on a method)."""
+    group: int = ast.nodes[node].c
+    if group < 0:
+        return False
+    k: int = 0
+    while k < ast.nodes[group].n1:
+        deco: int = ast.kid1(group, k)
+        dname: str = ast.nodes[deco].text
+        if dname == "extern" or dname == "callback":
+            return True
+        k += 1
+    return False
+
+def method_fn_name(ast: Ast, cls_name: str, member: int) -> str:
+    """The function name of method `member` of class `cls_name`: `C.m`, and `C.m.setter`
+    for the setter of property `m` (the getter is `C.m`)."""
+    mname: str = ast.nodes[member].text
+    if decorator_of(ast, member) == mname + ".setter":
+        return cls_name + "." + mname + ".setter"
+    return cls_name + "." + mname
+
+def compare_dunder(op: str, reflected: bool) -> str:
+    """The special method of order operator `op`; `reflected`: the one that answers
+    `a op b` when called on b with a (`a < b` is `b.__gt__(a)`)."""
+    if op == "<":
+        if reflected:
+            return "__gt__"
+        return "__lt__"
+    if op == "<=":
+        if reflected:
+            return "__ge__"
+        return "__le__"
+    if op == ">":
+        if reflected:
+            return "__lt__"
+        return "__gt__"
+    if reflected:
+        return "__le__"
+    return "__ge__"
+# --- end ONO-0420 ---
+
+def module_defines(ast: Ast, root: int, name: str) -> bool:
+    """True when the module at `root` defines or imports `name` at its top level."""
+    k: int = 0
+    while k < ast.nodes[root].n2:
+        stmt: int = ast.kid2(root, k)
+        if top_level_name(ast, stmt) == name:
+            return True
+        if ast.nodes[stmt].kind == N_FROM_IMPORT:
+            j: int = 0
+            while j < ast.nodes[stmt].n1:
+                imported: int = ast.kid1(stmt, j)
+                if ast.nodes[imported].text == name:
+                    return True
+                j += 1
+        k += 1
+    return False
+
+def mark_used(ast: Ast, node: int, first_of: dict[str, int], next_same: list[int], cand_stmts: list[int], cand_used: list[int], work: list[int]) -> None:
+    """Walks the tree below `node`; every candidate (a function or class of an imported
+    module) whose name occurs there becomes used and is queued in `work`.
+    `first_of[name]` is the last candidate with that name, `next_same` chains the others."""
+    kind: int = ast.nodes[node].kind
+    if kind == N_NAME or kind == N_TYPE or kind == N_PARAM or kind == N_PAT_CLASS:
+        name: str = ast.nodes[node].text
+        if name in first_of:
+            at: int = first_of[name]
+            while at >= 0:
+                if cand_used[at] == 0:
+                    cand_used[at] = 1
+                    work.append(cand_stmts[at])
+                at = next_same[at]
+    a: int = ast.nodes[node].a
+    if a >= 0:
+        mark_used(ast, a, first_of, next_same, cand_stmts, cand_used, work)
+    b: int = ast.nodes[node].b
+    if b >= 0:
+        mark_used(ast, b, first_of, next_same, cand_stmts, cand_used, work)
+    c: int = ast.nodes[node].c
+    if c >= 0:
+        mark_used(ast, c, first_of, next_same, cand_stmts, cand_used, work)
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        mark_used(ast, ast.kid1(node, k), first_of, next_same, cand_stmts, cand_used, work)
+        k += 1
+    k = 0
+    while k < ast.nodes[node].n2:
+        mark_used(ast, ast.kid2(node, k), first_of, next_same, cand_stmts, cand_used, work)
+        k += 1
+
+# --- ONO-0438: modules: namespaces ---
+#
+# Every module has its own top-level names. Inside the compiler a top-level name `x` of a
+# module that is not the program's own file is spelled `<module>::x` (`pkg::inner::x` for
+# the module `pkg.inner`): `::` cannot occur in a source identifier and is not the `.` of
+# `Class.method`, `Owner.field` and `outer.inner`. The names of the program's own file
+# and of the rt files are spelled as written. `mod_resolve_names` (below ModuleLoader)
+# binds what the imports of every file name and rewrites the trees in place, so that the
+# type checker, the lowerer and the back ends see one flat program with unique names.
+# Messages show the source spelling (`mod_display`), run-time texts the bare name
+# (`mod_bare_name`).
+
+def dict_put_str(d: dict[str, str], k: str, v: str) -> None:
+    d[k] = v
+
+def mod_display(text: str) -> str:
+    """`text` with the `::` of internal names shown as the `.` of the source."""
+    if not ("::" in text):
+        return text
+    out: str = ""
+    n: int = len(text)
+    start: int = 0
+    i: int = 0
+    while i + 1 < n:
+        if text[i] == ":" and text[i + 1] == ":":
+            out = out + text[start:i] + "."
+            i += 2
+            start = i
+        else:
+            i += 1
+    return out + text[start:n]
+
+def mod_relative_count(name: str) -> int:
+    """Count leading dots in a relative import."""
+    dots: int = 0
+    while dots < len(name) and name[dots] == ".":
+        dots += 1
+    return dots
+
+def mod_typing_annotation(name: str) -> str:
+    """Return the Tigr annotation spelling for a supported `typing` import."""
+    if name == "Any":
+        return "<typing.Any>"
+    if name == "Optional":
+        return "|None"
+    if name == "Callable":
+        return name
+    if name == "List" or name == "Dict" or name == "Tuple" or name == "Set":
+        return name.lower()
+    return ""
+
+def mod_is_block_kind(kind: int) -> bool:
+    """A statement that holds statements (where a nested `import` can be)."""
+    if kind == N_FUNCDEF or kind == N_CLASSDEF or kind == N_IF or kind == N_ELIF or kind == N_ELSE or kind == N_WHILE or kind == N_FOR:
+        return True
+    return kind == N_TRY or kind == N_EXCEPT or kind == N_FINALLY or kind == N_WITH or kind == N_MATCH or kind == N_CASE or kind == N_SUSPEND
+
+def mod_package_declares(ast: Ast, root: int, name: str) -> bool:
+    """Prefer explicit package exports, including names a wildcard may supply."""
+    for i in range(ast.nodes[root].n2):
+        stmt: int = ast.kid2(root, i)
+        kind: int = ast.nodes[stmt].kind
+        if top_level_name(ast, stmt) == name:
+            return True
+        if kind == N_FROM_IMPORT or kind == N_IMPORT:
+            for j in range(ast.nodes[stmt].n1):
+                member: int = ast.kid1(stmt, j)
+                declared: str = ast.nodes[member].text
+                alias: int = ast.nodes[member].a
+                if alias >= 0:
+                    declared = ast.nodes[alias].text
+                if declared == name or declared == "*":
+                    return True
+    return False
+
+def mod_is_extern(ast: Ast, node: int) -> bool:
+    """True for a `def` decorated with `@extern`: its name is the name of a C function
+    and stays as written in every module."""
+    group: int = ast.nodes[node].c
+    if group < 0:
+        return False
+    k: int = 0
+    while k < ast.nodes[group].n1:
+        deco: int = ast.kid1(group, k)
+        if ast.nodes[deco].text == "extern":
+            return True
+        k += 1
+    return False
+# --- end ONO-0438 ---
+
+# Native drivers set this before front-end loading so target-specific runtime
+# implementations can share one source-level module API.
+class PipelineRuntimeConfig:
+    target: str
+    base: str
+
+    def __init__(self) -> None:
+        self.target = "windows"
+        self.base = ""
+
+PIPELINE_RUNTIME_CONFIG: PipelineRuntimeConfig = PipelineRuntimeConfig()
+
+def pipeline_set_runtime_target(target: str) -> None:
+    """Select the host runtime family used by subsequent compilations."""
+    PIPELINE_RUNTIME_CONFIG.target = target
+
+def pipeline_set_runtime_image(image: str) -> None:
+    """Set packaged runtime discovery from the loader's actual image path."""
+    PIPELINE_RUNTIME_CONFIG.base = path_dir(image)
+
+def pipeline_runtime_base() -> str:
+    """Return the packaged directory or the source compiler's legacy argv base."""
+    if PIPELINE_RUNTIME_CONFIG.base != "":
+        return PIPELINE_RUNTIME_CONFIG.base
+    args: list[str] = sys.argv
+    return path_dir(args[0]) if len(args) > 0 else ""
+
+def ffi_windows_list_storage() -> bool:
+    return PIPELINE_RUNTIME_CONFIG.target == "windows"
+
+class ModuleLoader:
+    """Load source and imports. The caller supplies the search paths.
+
+    The merged tree is in parser.ast and the node locations are in sources.
+    A failed load returns -1 with source diagnostics in errors.
+    """
+
+    parser: Parser
+    sources: SourceMap
+    paths: list[str]
+    errors: list[str]
+    modules: LoadedModules
+    imports: ModuleImports
+    inputs: ModuleInputs
+
+    def __init__(self) -> None:
+        self.parser = Parser()
+        self.sources = SourceMap()
+        self.paths = []
+        self.errors = []
+        self.modules = LoadedModules()
+        self.imports = ModuleImports()
+        self.inputs = ModuleInputs()
+
+    def fail(self, file: str, line: int, message: str) -> None:
+        self.errors.append(file + ":" + int_to_str(line) + ": " + mod_display(message))  # ONO-0438
+
+    def find_module(self, name: str) -> int:
+        i: int = 0
+        while i < len(self.modules.names):
+            if self.modules.names[i] == name:
+                return i
+            i += 1
+        return -1
+
+    def locate(self, folder: str, name: str) -> str:
+        """Path of `<name>.tg`: in `folder` (the directory of the importing file), else
+        in the first search folder that has it; "" when there is none."""
+        file_name: str = name + ".tg"
+        candidate: str = path_join(folder, file_name)
+        if fs.exists(candidate):
+            return candidate
+        self.inputs.absent.append(candidate)
+        k: int = 0
+        while k < len(self.paths):
+            search: str = self.paths[k]
+            candidate = path_join(search, file_name)
+            if fs.exists(candidate):
+                return candidate
+            self.inputs.absent.append(candidate)
+            k += 1
+        return ""
+
+    def load_module(self, path: str, name: str) -> int:
+        """Reads and parses the file of module `name`, then the modules it imports.
+        Returns the index of the module."""
+        mi: int = len(self.modules.names)
+        self.modules.names.append(name)
+        self.modules.files.append(path)
+        self.modules.roots.append(-1)
+        self.modules.state.append(1)
+        self.modules.qualifiers.append(self.mod_new_qual(mi, name))  # ONO-0438
+        self.imports.stack.append(mi)
+        first_node: int = len(self.parser.ast.nodes)
+        self.sources.add(path, first_node)
+        text: str = fs.read_text(path)
+        if utf8_check_needed():  # ONO-0454: invalid UTF-8 is an error at its line
+            raw: list[int] = fs.read_bytes(path)
+            bad_line: int = utf8_bad_line(raw)
+            if bad_line > 0:
+                self.fail(path, bad_line, "source is not valid UTF-8")
+                text = ""
+        self.inputs.texts.append(text)
+        root: int = self.mod_parse_file(path, pipeline_conditional_source(text))  # ONO-0438: with the lexer's and the parser's errors
+        if not self.modules.loading_runtime:
+            nc_prepare_module(self.parser.ast, root, path, self.errors)  # ONO-0485: nested classes, map / filter
+        self.modules.roots[mi] = root
+        folder: str = path_dir(path)
+        k: int = 0
+        while k < self.parser.ast.nodes[root].n2:
+            stmt: int = self.parser.ast.kid2(root, k)
+            if not self.modules.loading_runtime:
+                self.mod_scan(path, folder, stmt, mi, 0)  # ONO-0438: every import form, nested ones too
+            elif self.parser.ast.nodes[stmt].kind == N_FROM_IMPORT:
+                self.load_import(path, folder, stmt)
+            k += 1
+        self.imports.stack.pop()  # ONO-0438
+        if len(self.imports.stack) == 0:
+            # Parsing already cleared the elements. Release the last backing store.
+            self.parser.tokens = []
+        self.modules.state[mi] = 2
+        self.modules.order.append(mi)
+        return mi
+
+    def load_import(self, file: str, folder: str, stmt: int) -> None:
+        """Handles one `from <module> import <names>` statement of `file`."""
+        name: str = self.parser.ast.nodes[stmt].text
+        line: int = self.parser.ast.nodes[stmt].line
+        if name == "typing":
+            self.load_typing(file, stmt)
+            return
+        di: int = self.find_module(name)
+        if di < 0 and self.modules.loading_runtime:
+            # ONO-0429: an rt file names another rt file by its feature.
+            di = self.find_module("__rt_" + name)
+        if di < 0:
+            found: str = self.locate(folder, name)
+            if found == "":
+                self.fail(file, line, "module `" + name + "` not found: no " + name + ".tg next to this file or in a search folder")
+                return
+            di = self.load_module(found, name)
+        elif self.modules.state[di] == 1:
+            self.fail(file, line, "circular import of module `" + name + "`")
+            return
+        k: int = 0
+        while k < self.parser.ast.nodes[stmt].n1:
+            wanted: int = self.parser.ast.kid1(stmt, k)
+            wanted_name: str = self.parser.ast.nodes[wanted].text
+            if not module_defines(self.parser.ast, self.modules.roots[di], wanted_name):
+                self.fail(file, self.parser.ast.nodes[wanted].line, "module `" + name + "` has no top-level name `" + wanted_name + "`")
+            k += 1
+
+    # --- ONO-0421: `from typing import Callable` names a built-in, no file ---
+    def load_typing(self, file: str, stmt: int) -> None:
+        k: int = 0
+        while k < self.parser.ast.nodes[stmt].n1:
+            wanted: int = self.parser.ast.kid1(stmt, k)
+            name: str = self.parser.ast.nodes[wanted].text
+            if mod_typing_annotation(name) == "":
+                self.fail(file, self.parser.ast.nodes[wanted].line, "`" + name + "` cannot be imported from `typing`; use a supported annotation (Any, Dict, List, Optional, Tuple, Set, Callable)")
+            k += 1
+    # --- end ONO-0421 ---
+
+    # --- ONO-0438: modules: finding and loading what the import statements name ---
+
+    def mod_parse_file(self, path: str, text: str) -> int:
+        """Lexes and parses the text of the file `path`; the problems of both go to
+        `errors`. Returns the N_MODULE node (of an empty file after a lexical error)."""
+        lexer: Lexer = Lexer()
+        self.parser.tokens = lexer.tokenize(text)
+        problems: list[str] = lex_errors(self.parser.tokens, path)
+        if len(problems) > 0:
+            copy_errors(problems, self.errors)
+            self.parser.tokens = lexer.tokenize("")
+        self.parser.file = path
+        self.parser.err_line = -1
+        before: int = len(self.parser.errors)
+        root: int = self.parser.parse()
+        while before < len(self.parser.errors):
+            self.errors.append(self.parser.errors[before])
+            before += 1
+        # AST nodes and diagnostics own the text they keep from the tokens.
+        self.parser.tokens.clear()
+        return root
+
+    def mod_new_qual(self, mi: int, name: str) -> str:
+        """The prefix of the top-level names of module `mi`, loaded as `name`."""
+        if mi == 0 or self.modules.loading_runtime:
+            return ""
+        q: str = mod_replace_dots(name, "::")
+        k: int = 0
+        while k < len(self.modules.qualifiers):
+            if self.modules.qualifiers[k] == q + "::":
+                # Another file with the same module name (found from another folder).
+                return q + "~" + int_to_str(mi) + "::"
+            k += 1
+        return q + "::"
+
+    def mod_find_file(self, path: str) -> int:
+        """Index of the module loaded from the file `path`, or -1."""
+        k: int = 0
+        while k < len(self.modules.files):
+            if mod_same_file(self.modules.files[k], path):
+                return k
+            k += 1
+        return -1
+
+    def mod_locate(self, folder: str, name: str) -> str:
+        """The source or package initializer for `name`: below `folder` (the directory
+        of the importing file), else below the folder of the program's own file, else
+        below the first search folder that has it; "" when there is none."""
+        candidate: str = mod_file_in(folder, name, self.inputs.absent)
+        if candidate != "":
+            return candidate
+        if self.inputs.entry_dir != folder:
+            candidate = mod_file_in(self.inputs.entry_dir, name, self.inputs.absent)
+            if candidate != "":
+                return candidate
+        k: int = 0
+        while k < len(self.paths):
+            search: str = self.paths[k]
+            candidate = mod_file_in(search, name, self.inputs.absent)
+            if candidate != "":
+                return candidate
+            k += 1
+        return ""
+
+    def mod_chain(self, di: int) -> str:
+        """`a` -> `b` -> `a`: the modules being loaded from module `di` on, and `di`."""
+        text: str = ""
+        started: bool = False
+        k: int = 0
+        while k < len(self.imports.stack):
+            if self.imports.stack[k] == di:
+                started = True
+            if started:
+                text = text + "`" + self.modules.names[self.imports.stack[k]] + "` -> "
+            k += 1
+        return text + "`" + self.modules.names[di] + "`"
+
+    def mod_resolve(self, file: str, folder: str, name: str, line: int, plain: bool) -> int:
+        """The module `name` that `file` imports (`plain`: with `import name`, else with
+        `from name import ...`), loaded when it is not yet. Returns its index, -1 for a
+        built-in module, -2 after an error (reported)."""
+        if name == "":
+            return -2
+        dots: int = mod_relative_count(name)
+        rest: str = name[dots:len(name)]
+        found: str = ""
+        if dots > 0:
+            base: str = folder
+            up: int = 1
+            while up < dots:
+                base = mod_parent_dir(base)
+                up += 1
+            found = mod_file_in(base, rest, self.inputs.absent)
+        else:
+            # --- ONO-0459: `from <built-in module> import name [as alias]` is accepted (ModNames.bind_from) ---
+            if mod_is_builtin(name):
+                return -1
+            found = self.mod_locate(folder, name)
+            if found == "" and not ("." in name) and mod_is_reserved(name):
+                if mod_from_ok(name):
+                    return -1
+                self.fail(file, line, "importing names from the module `" + name + "` is not supported yet")
+                return -2
+            # --- end ONO-0459 ---
+        if found == "":
+            self.fail(file, line, "module `" + name + "` not found: no " + mod_rel_file(rest) + " or package initializer in the search paths")
+            return -2
+        return self.mod_load_resolved(file, found, rest, line)
+
+    def mod_load_resolved(self, file: str, found: str, name: str, line: int) -> int:
+        """Load a located source through the normal module identity and cycle checks."""
+        di: int = self.mod_find_file(found)
+        if di < 0:
+            return self.load_module(found, name)
+        if self.modules.state[di] == 1:
+            self.fail(file, line, "circular import of module `" + name + "`: " + self.mod_chain(di))
+            return -2
+        return di
+
+    def mod_note(self, node: int, owner: int, di: int) -> None:
+        self.imports.nodes.append(node)
+        self.imports.owner.append(owner)
+        self.imports.targets.append(di)
+
+    def mod_scan_package_members(self, file: str, stmt: int, owner: int, package: int) -> None:
+        """When an initializer leaves a requested name unbound, locate its child module."""
+        package_file: str = self.modules.files[package]
+        if path_module_name(package_file) != "__init__":
+            return
+        ast: Ast = self.parser.ast
+        for index in range(ast.nodes[stmt].n1):
+            member: int = ast.kid1(stmt, index)
+            name: str = ast.nodes[member].text
+            if name != "*" and not mod_package_declares(ast, self.modules.roots[package], name):
+                found: str = mod_file_in(path_dir(package_file), name, self.inputs.absent)
+                if found != "":
+                    child: int = self.mod_load_resolved(file, found, self.modules.names[package] + "." + name, ast.nodes[member].line)
+                    if child >= 0:
+                        ast.set_c(member, IMPORT_SUBMODULE)
+                        self.mod_note(member, owner, child)
+
+    def mod_scan(self, file: str, folder: str, node: int, mi: int, depth: int) -> None:
+        """Loads what the import statements in the statement `node` of module `mi`
+        name: `node` itself, or the statements in the blocks below it."""
+        kind: int = self.parser.ast.nodes[node].kind
+        line: int = self.parser.ast.nodes[node].line
+        if kind == N_FROM_IMPORT:
+            if depth > 0:
+                self.imports.special += 1
+            mname: str = self.parser.ast.nodes[node].text
+            if mname == "typing":
+                self.load_typing(file, node)
+                self.imports.special += 1
+                self.mod_note(node, mi, -3)
+                return
+            if mname != "" and mod_relative_count(mname) == len(mname):
+                self.imports.special += 1
+                for index in range(self.parser.ast.nodes[node].n1):
+                    member: int = self.parser.ast.kid1(node, index)
+                    submodule: str = self.parser.ast.nodes[member].text
+                    if submodule == "*":
+                        self.fail(file, line, "relative wildcard import needs a module name; use `from .module import *`")
+                    else:
+                        child: int = self.mod_resolve(file, folder, mname + submodule, line, True)
+                        if child >= 0:
+                            self.mod_note(member, mi, child)
+                return
+            di: int = self.mod_resolve(file, folder, mname, line, False)
+            if di == -1:
+                self.imports.special += 1  # ONO-0459: a built-in module's names are bound by ModNames
+            if di >= 0:
+                self.mod_scan_package_members(file, node, mi, di)
+            if di >= 0 or di == -1:
+                self.mod_note(node, mi, di)
+            return
+        if kind == N_IMPORT:
+            if depth > 0:
+                self.imports.special += 1
+            p: int = 0
+            while p < self.parser.ast.nodes[node].n1:
+                pnode: int = self.parser.ast.kid1(node, p)
+                if self.parser.ast.nodes[pnode].a >= 0:
+                    self.imports.special += 1
+                pname: str = self.parser.ast.nodes[pnode].text
+                pi: int = self.mod_resolve(file, folder, pname, line, True)
+                if pi >= -1:
+                    self.mod_note(pnode, mi, pi)
+                p += 1
+            return
+        if not mod_is_block_kind(kind):
+            return
+        b: int = self.parser.ast.nodes[node].b
+        if b >= 0:
+            self.mod_scan(file, folder, b, mi, depth + 1)
+        c: int = self.parser.ast.nodes[node].c
+        if c >= 0:
+            self.mod_scan(file, folder, c, mi, depth + 1)
+        k: int = 0
+        while k < self.parser.ast.nodes[node].n1:
+            self.mod_scan(file, folder, self.parser.ast.kid1(node, k), mi, depth + 1)
+            k += 1
+        k = 0
+        while k < self.parser.ast.nodes[node].n2:
+            self.mod_scan(file, folder, self.parser.ast.kid2(node, k), mi, depth + 1)
+            k += 1
+
+    def mod_set_builtins(self, names: list[str]) -> None:
+        """The built-in modules of the program: `merge` puts one `import` of each first."""
+        k: int = 0
+        while k < len(names):
+            if not str_list_contains(self.imports.builtins, names[k]):
+                self.imports.builtins.append(names[k])
+                self.imports.builtin_nodes.append(self.parser.ast.add(N_IMPORT, names[k], -1, -1, -1, 1))
+            k += 1
+
+    def mod_is_foreign(self, name: str, mi: int) -> bool:
+        """True when `name` is a top-level name of another module than `mi` (an
+        assignment `m.x = v` stores into it: that is not a definition)."""
+        if not ("::" in name):
+            return False
+        q: str = self.modules.qualifiers[mi]
+        n: int = len(q)
+        if n == 0 or len(name) < n:
+            return True
+        return name[0:n] != q
+
+    # --- end ONO-0438 ---
+
+    def merge(self) -> int:
+        """Builds the N_MODULE node of the whole program from the loaded modules and
+        returns its index."""
+        # Candidates for leaving out: the functions and classes of imported modules.
+        first_of: dict[str, int] = {}
+        next_same: list[int] = []
+        cand_stmts: list[int] = []
+        cand_used: list[int] = []
+        work: list[int] = []
+        o: int = 0
+        while o < len(self.modules.order):
+            mi: int = self.modules.order[o]
+            root: int = self.modules.roots[mi]
+            k: int = 0
+            while k < self.parser.ast.nodes[root].n2:
+                stmt: int = self.parser.ast.kid2(root, k)
+                kind: int = self.parser.ast.nodes[stmt].kind
+                if mi != 0 and not self.is_rt(mi) and (kind == N_FUNCDEF or kind == N_CLASSDEF):
+                    cname: str = self.parser.ast.nodes[stmt].text
+                    if cname in first_of:
+                        next_same.append(first_of[cname])
+                    else:
+                        next_same.append(-1)
+                    first_of[cname] = len(cand_stmts)
+                    cand_stmts.append(stmt)
+                    cand_used.append(0)
+                elif kind != N_FROM_IMPORT:
+                    work.append(stmt)
+                k += 1
+            o += 1
+        while len(work) > 0:
+            node: int = work.pop()
+            mark_used(self.parser.ast, node, first_of, next_same, cand_stmts, cand_used, work)
+
+        # The statements of the program, and a check that no name has two owners.
+        # ONO-0429: the classes of the rt files come first (phase 0): a class of the
+        # program may derive from one (runtime/exc.tg), and a base class is defined before
+        # the classes that derive from it.
+        stmts: list[int] = []
+        owner: dict[str, int] = {}
+        phase: int = 0
+        # ONO-0438: the built-in modules, once each (the `import` statements of the
+        # files are left out below: they may have several names, an `as`, or be nested).
+        bi: int = 0
+        while bi < len(self.imports.builtin_nodes):
+            stmts.append(self.imports.builtin_nodes[bi])
+            bi += 1
+        while phase < 2:
+            ci: int = 0
+            o = 0
+            while o < len(self.modules.order):
+                mi = self.modules.order[o]
+                root = self.modules.roots[mi]
+                k = 0
+                while k < self.parser.ast.nodes[root].n2:
+                    stmt = self.parser.ast.kid2(root, k)
+                    kind = self.parser.ast.nodes[stmt].kind
+                    keep: bool = kind != N_FROM_IMPORT
+                    if mi != 0 and not self.is_rt(mi) and (kind == N_FUNCDEF or kind == N_CLASSDEF):
+                        keep = cand_used[ci] == 1
+                        ci += 1
+                    # --- ONO-0438 ---
+                    if kind == N_IMPORT and not self.is_rt(mi):
+                        keep = False
+                    # Check every loaded extern, including declarations pruned from codegen.
+                    if not keep and kind == N_FUNCDEF and mod_is_extern(self.parser.ast, stmt):
+                        self.parser.ast.ffi_unreferenced.append(stmt)
+                        keep = True
+                    # --- end ONO-0438 ---
+                    # (ONO-0416: and their module-level statements, which set up tables.)
+                    early: bool = kind != N_FUNCDEF and self.is_rt(mi)
+                    if phase == 0:
+                        keep = keep and early
+                    else:
+                        keep = keep and not early
+                    if keep:
+                        stmts.append(stmt)
+                        defined: str = top_level_name(self.parser.ast, stmt)
+                        if defined != "" and not self.mod_is_foreign(defined, mi):  # ONO-0438
+                            if defined in owner:
+                                first: int = owner[defined]
+                                other: int = self.sources.index_of(first)
+                                # Runtime support files share the global namespace.
+                                # Check their extern redeclarations with the other signatures.
+                                if other != mi and not (mod_is_extern(self.parser.ast, first) and mod_is_extern(self.parser.ast, stmt)):
+                                    self.fail(self.modules.files[mi], self.parser.ast.nodes[stmt].line, "`" + defined + "` is also defined in module `" + self.modules.names[other] + "` (" + self.modules.files[other] + "); names are global to the program")
+                            else:
+                                owner[defined] = stmt
+                    k += 1
+                o += 1
+            phase += 1
+        none: list[int] = []
+        return self.parser.ast.add_lists(N_MODULE, "", -1, -1, -1, none, stmts, 0)
+
+    def load(self, path: str) -> int:
+        """Loads the program whose own file is `path`. Returns the root of the merged
+        tree, or -1 with the reasons in `errors`."""
+        if not fs.exists(path):
+            self.errors.append(path + ": file not found")
+            return -1
+        self.inputs.entry_dir = path_dir(path)  # ONO-0438
+        self.load_module(path, path_module_name(path))
+        if len(self.errors) > 0:
+            return -1
+        mod_resolve_names(self)  # ONO-0438: every module gets its own names
+        if len(self.errors) > 0:
+            return -1
+        root: int = self.merge()
+        if len(self.errors) > 0:
+            return -1
+        return root
+
+    # --- ONO-0418: rt files ---
+
+    def is_rt(self, mi: int) -> bool:
+        """True for a run-time support module (`rt/<feature>.tg`, named `__rt_<feature>`):
+        it is merged in full; the reachability pass of the MIR drops what is unused."""
+        name: str = self.modules.names[mi]
+        if len(name) > 5 and name[0:5] == "__rt_":
+            return True
+        # ONO-0429: a module an rt file imports (runtime/float_big.tg) is one too.
+        k: int = 0
+        while k < len(self.modules.runtime_modules):
+            if self.modules.runtime_modules[k] == mi:
+                return True
+            k += 1
+        return False
+
+    def rt_support_path(self, feature: str, bases: list[str]) -> str:
+        """Return the first support file in the compiler's runtime search order.
+        A run-time folder written for another lowerer (RT_CONTRACT) is passed over:
+        mixing the two releases strings twice (use after free)."""
+        selected: str = feature
+        if (feature == "net" or feature == "lock" or feature == "fs" or feature == "time" or feature == "random") and PIPELINE_RUNTIME_CONFIG.target == "linux":
+            # The public net API is shared at the source level, while the
+            # runtime implementation is selected by the native target.  The
+            # first alternate implementation only uses Linux socket
+            # intrinsics; macOS and Android remain explicit future targets
+            # instead of accidentally receiving Linux machine code.
+            selected = feature + "_posix"
+        names: list[str] = ["runtime" + "/" + selected + ".tg", "compiler" + "/" + "runtime" + "/" + selected + ".tg"]
+        k: int = 0
+        while k < len(bases):
+            folder: str = bases[k]
+            going: bool = True
+            while going:
+                j: int = 0
+                while j < 2:
+                    candidate: str = path_join(folder, names[j])
+                    if not fs.exists(candidate):
+                        self.inputs.absent.append(candidate)
+                    elif rt_folder_matches(path_dir(candidate)):
+                        return candidate
+                    else:
+                        self.inputs.stale_runtime = path_dir(candidate)
+                    j += 1
+                going = folder != ""
+                folder = path_dir(folder)
+            k += 1
+        return ""
+
+    def load_rt(self, feature: str, bases: list[str], file: str) -> str:
+        """Load a compiler support feature, or record a diagnostic if absent."""
+        had: int = self.find_module(feature)
+        if had >= 0 and self.is_rt(had):
+            return self.modules.files[had]
+        candidate: str = self.rt_support_path(feature, bases)
+        if candidate == "":
+            why: str = ""
+            if self.inputs.stale_runtime != "":
+                why = " (skipped " + self.inputs.stale_runtime + ": it belongs to another compiler version)"
+            self.errors.append(file + ":1: the run-time support file rt/" + feature + ".tg was not found in a folder above the compiler or a search folder" + why)
+            return ""
+        first: int = len(self.modules.names)
+        self.modules.loading_runtime = True
+        self.load_module(candidate, "__rt_" + feature)
+        self.modules.loading_runtime = False
+        while first < len(self.modules.names):
+            self.modules.runtime_modules.append(first)
+            first += 1
+        if len(self.errors) > 0:
+            return ""
+        return candidate
+
+# --- ONO-0438: modules: namespaces (see the comment above ModuleLoader) ---
+
+class ModNameModules:
+    """Own module metadata, exported names and built-in module imports."""
+
+    # Per-module name, file and qualifier (ModuleLoader.modules.qualifiers).
+    names: list[str]
+    files: list[str]
+    quals: list[str]
+    # The names of each module in binding order (for `from m import *`).
+    exp_mod: list[int]
+    exp_name: list[str]
+    builtins: list[str]
+
+    def __init__(self) -> None:
+        self.names = []
+        self.files = []
+        self.quals = []
+        self.exp_mod = []
+        self.exp_name = []
+        self.builtins = []
+
+
+class ModNameBindings:
+    """Own module bindings, aliases, annotation names and class identities."""
+
+    # "<module index>:<name>" -> the internal name denoted in that module.
+    syms: dict[str, str]
+    # Same keys: 1 = defined by the module, 2 = imported.
+    own: dict[str, int]
+    # "<module index>:<dotted name or alias>" -> imported module index.
+    aliases: dict[str, int]
+    annotation_names: dict[str, str]
+    # Internal names of top-level classes (nested ones are `C::Inner`).
+    nc_classes: dict[str, int]
+
+    def __init__(self) -> None:
+        self.syms = {}
+        self.own = {}
+        self.aliases = {}
+        self.annotation_names = {}
+        self.nc_classes = {}
+
+
+class ModNameScopes:
+    """Own local name overrides, their restoration stack and cross-module stores."""
+
+    # 1 = local, 0 = declared global; sc_names/sc_vals undo scope overrides.
+    scope: dict[str, int]
+    sc_names: list[str]
+    sc_vals: list[int]
+    # Assignments to other modules' variables require a generated global statement.
+    ng_names: list[str]
+
+    def __init__(self) -> None:
+        self.scope = {}
+        self.sc_names = []
+        self.sc_vals = []
+        self.ng_names = []
+
+
+class ModNames:
+    """What every name of every module denotes, and the rewriting of the trees.
+
+    Three steps over the loaded modules (mod_resolve_names): 1. the top-level names each
+    module binds itself; 2. what its imports bind, the imported modules first; 3. every
+    reference in its tree gets the internal name it denotes."""
+
+    modules: ModNameModules
+    bindings: ModNameBindings
+    scopes: ModNameScopes
+    errors: list[str]
+    # The module being worked on, its key prefix "<index>:" and its name prefix.
+    cur: int
+    key: str
+    prefix: str
+    fn_depth: int
+
+    def __init__(self) -> None:
+        self.modules = ModNameModules()
+        self.bindings = ModNameBindings()
+        self.scopes = ModNameScopes()
+        self.errors = []
+        self.cur = 0
+        self.key = "0:"
+        self.prefix = ""
+        self.fn_depth = 0
+
+    def add_module(self, name: str, file: str, qual: str) -> None:
+        self.modules.names.append(name)
+        self.modules.files.append(file)
+        self.modules.quals.append(qual)
+
+    def fail(self, ast: Ast, node: int, message: str) -> None:
+        self.errors.append(self.modules.files[self.cur] + ":" + int_to_str(ast.nodes[node].line) + ": " + message)
+
+    def enter_module(self, mi: int) -> None:
+        self.cur = mi
+        self.key = int_to_str(mi) + ":"
+        self.prefix = self.modules.quals[mi]
+
+    # ── Step 1: the names a module binds itself ──────────────────────────
+
+    def define(self, name: str, target: str) -> None:
+        k: str = self.key + name
+        if not (k in self.bindings.syms):
+            dict_put_str(self.bindings.syms, k, target)
+            dict_put_int(self.bindings.own, k, 1)
+            self.modules.exp_mod.append(self.cur)
+            self.modules.exp_name.append(name)
+
+    def collect_top(self, ast: Ast, stmt: int) -> None:
+        """The names the module-level statement `stmt` binds."""
+        kind: int = ast.nodes[stmt].kind
+        if kind == N_IMPORT or kind == N_FROM_IMPORT:
+            return
+        if kind == N_FUNCDEF or kind == N_CLASSDEF:
+            dname: str = ast.nodes[stmt].text
+            self.define(dname, self.prefix + dname)
+            if kind == N_CLASSDEF:
+                dict_put_int(self.bindings.nc_classes, self.prefix + dname, 1)  # ONO-0485
+            return
+        found: list[str] = []
+        globs: list[str] = []
+        ModNames.collect_bound(ast, stmt, found, globs, True)
+        k: int = 0
+        while k < len(found):
+            self.define(found[k], self.prefix + found[k])
+            k += 1
+
+    # Scope collection only reads the tree. NcScopes also uses these walks
+    # before import resolution, without constructing module binding tables.
+    @staticmethod
+    def collect_target(ast: Ast, node: int, found: list[str]) -> None:
+        """The names an assignment to the target `node` binds."""
+        if node < 0:
+            return
+        kind: int = ast.nodes[node].kind
+        if kind == N_NAME:
+            found.append(ast.nodes[node].text)
+        elif kind == N_TUPLE or kind == N_LIST:
+            k: int = 0
+            while k < ast.nodes[node].n1:
+                ModNames.collect_target(ast, ast.kid1(node, k), found)
+                k += 1
+        elif kind == N_STARRED:
+            ModNames.collect_target(ast, ast.nodes[node].a, found)  # ONO-0484
+
+    @staticmethod
+    def collect_pattern(ast: Ast, node: int, found: list[str]) -> None:
+        """The names a `case` pattern captures."""
+        if node < 0:
+            return
+        kind: int = ast.nodes[node].kind
+        if kind == N_NAME:
+            if ast.nodes[node].text != "_":
+                found.append(ast.nodes[node].text)
+        elif kind == N_PAT_KW:
+            ModNames.collect_pattern(ast, ast.nodes[node].a, found)
+        elif kind == N_PAT_OR or kind == N_PAT_CLASS or kind == N_TUPLE or kind == N_LIST or kind == N_PAT_SEQ:  # ONO-0484: N_PAT_SEQ
+            k: int = 0
+            while k < ast.nodes[node].n1:
+                ModNames.collect_pattern(ast, ast.kid1(node, k), found)
+                k += 1
+
+    @staticmethod
+    def collect_bound(ast: Ast, node: int, found: list[str], globs: list[str], top: bool) -> None:
+        """Appends to `found` the names that the statement or expression `node` binds
+        in the scope it is in (not those of nested functions, classes and lambdas), and
+        to `globs` the names it declares `global`. `top`: at module level, where the
+        name of an `except ... as name` is the handler's own and `global` means nothing."""
+        if node < 0:
+            return
+        kind: int = ast.nodes[node].kind
+        if kind == N_NAME or kind == N_INT or kind == N_STR:
+            return
+        if kind == N_FUNCDEF or kind == N_CLASSDEF:
+            found.append(ast.nodes[node].text)
+            return
+        if kind == N_LAMBDA or kind == N_IMPORT or kind == N_FROM_IMPORT:
+            return
+        if kind == N_GLOBAL:
+            g: int = 0
+            while g < ast.nodes[node].n1 and not top:
+                gnode: int = ast.kid1(node, g)
+                globs.append(ast.nodes[gnode].text)
+                g += 1
+            return
+        if kind == N_ASSIGN or kind == N_ANNASSIGN or kind == N_AUGASSIGN:
+            ModNames.collect_target(ast, ast.nodes[node].a, found)
+            if kind == N_ASSIGN:
+                t: int = 0
+                while t < ast.nodes[node].n1:
+                    ModNames.collect_target(ast, ast.kid1(node, t), found)
+                    t += 1
+            ModNames.collect_bound(ast, ast.nodes[node].b, found, globs, top)
+            return
+        if kind == N_FOR:
+            if ast.nodes[node].text != "":
+                found.append(ast.nodes[node].text)
+            ModNames.collect_target(ast, ast.nodes[node].b, found)
+        elif kind == N_COMPFOR:
+            if ast.nodes[node].text != "":
+                targets: list[str] = comp_targets(ast.nodes[node].text)
+                ti: int = 0
+                while ti < len(targets):
+                    found.append(targets[ti])
+                    ti += 1
+        elif kind == N_EXCEPT:
+            if not top and ast.nodes[node].text != "":
+                found.append(ast.nodes[node].text)
+        elif kind == N_CASE:
+            ModNames.collect_pattern(ast, ast.nodes[node].a, found)
+        ModNames.collect_bound(ast, ast.nodes[node].a, found, globs, top)
+        ModNames.collect_bound(ast, ast.nodes[node].b, found, globs, top)
+        ModNames.collect_bound(ast, ast.nodes[node].c, found, globs, top)
+        k: int = 0
+        while k < ast.nodes[node].n1:
+            ModNames.collect_bound(ast, ast.kid1(node, k), found, globs, top)
+            k += 1
+        k = 0
+        while k < ast.nodes[node].n2:
+            ModNames.collect_bound(ast, ast.kid2(node, k), found, globs, top)
+            k += 1
+
+    # ── Step 2: what the imports bind ────────────────────────────────────
+
+    def bind(self, ast: Ast, at: int, bound: str, target: str, explicit: bool) -> None:
+        k: str = self.key + bound
+        if k in self.bindings.own:
+            if self.bindings.own[k] == 1:
+                if explicit:
+                    self.fail(ast, at, "`" + bound + "` is imported and also defined in this module")
+                return
+        else:
+            self.modules.exp_mod.append(self.cur)
+            self.modules.exp_name.append(bound)
+        dict_put_str(self.bindings.syms, k, target)
+        dict_put_int(self.bindings.own, k, 2)
+
+    def bind_from(self, ast: Ast, stmt: int, di: int) -> None:
+        """`from <module di> import ...` in the current module."""
+        if di == -3:
+            for index in range(ast.nodes[stmt].n1):
+                member: int = ast.kid1(stmt, index)
+                name: str = ast.nodes[member].text
+                bound: str = name
+                if ast.nodes[member].a >= 0:
+                    bound = ast.nodes[ast.nodes[member].a].text
+                dict_put_str(self.bindings.annotation_names, self.key + bound, mod_typing_annotation(name))
+            return
+        if di < 0:
+            self.bind_from_builtin(ast, stmt)  # ONO-0459
+            return
+        dkey: str = int_to_str(di) + ":"
+        p: int = 0
+        while p < ast.nodes[stmt].n1:
+            pnode: int = ast.kid1(stmt, p)
+            if ast.nodes[pnode].c == IMPORT_SUBMODULE:
+                p += 1
+                continue
+            name: str = ast.nodes[pnode].text
+            if name == "*":
+                # Every name of the module that does not start with `_`.
+                count: int = len(self.modules.exp_mod)
+                e: int = 0
+                while e < count:
+                    if self.modules.exp_mod[e] == di:
+                        ename: str = self.modules.exp_name[e]
+                        if len(ename) > 0 and ename[0] != "_":
+                            self.bind(ast, pnode, ename, self.bindings.syms[dkey + ename], False)
+                    e += 1
+            elif (dkey + name) in self.bindings.syms or (dkey + name) in self.bindings.aliases:
+                bound: str = name
+                alias: int = ast.nodes[pnode].a
+                if alias >= 0:
+                    bound = ast.nodes[alias].text
+                if (dkey + name) in self.bindings.syms:
+                    self.bind(ast, pnode, bound, self.bindings.syms[dkey + name], True)
+                else:
+                    dict_put_int(self.bindings.aliases, self.key + bound, self.bindings.aliases[dkey + name])
+            else:
+                self.fail(ast, pnode, "module `" + self.modules.names[di] + "` has no top-level name `" + name + "`")
+            p += 1
+
+    # --- ONO-0459: `from <built-in module> import name [as alias]` ---
+    def bind_from_builtin(self, ast: Ast, stmt: int) -> None:
+        """`from sys import argv as a`: the name binds the symbol `sys.argv`; rewrite_name
+        turns each use of it into the attribute `sys.argv` of the module variable."""
+        mod: str = ast.nodes[stmt].text
+        if not str_list_contains(self.modules.builtins, mod):
+            self.modules.builtins.append(mod)
+        p: int = 0
+        while p < ast.nodes[stmt].n1:
+            pnode: int = ast.kid1(stmt, p)
+            name: str = ast.nodes[pnode].text
+            if name == "*":
+                self.fail(ast, pnode, "`from " + mod + " import *` is not supported for a built-in module; name what you need")
+            elif not mod_builtin_provides(mod, name):
+                self.fail(ast, pnode, "module `" + mod + "` has no function or constant `" + name + "`")
+            else:
+                bound: str = name
+                alias: int = ast.nodes[pnode].a
+                if alias >= 0:
+                    bound = ast.nodes[alias].text
+                self.bind(ast, pnode, bound, mod + "." + name, True)
+            p += 1
+    # --- end ONO-0459 ---
+
+    def bind_plain(self, ast: Ast, pnode: int, di: int) -> None:
+        """`import <module di> [as alias]` in the current module (`pnode`: its N_PARAM)."""
+        name: str = ast.nodes[pnode].text
+        bound: str = name
+        alias: int = ast.nodes[pnode].a
+        if alias >= 0:
+            bound = ast.nodes[alias].text
+        if di < 0:
+            # A built-in module: one variable of the whole program, named as the module.
+            if not str_list_contains(self.modules.builtins, name):
+                self.modules.builtins.append(name)
+            k: str = self.key + bound
+            if not (k in self.bindings.own):
+                self.modules.exp_mod.append(self.cur)
+                self.modules.exp_name.append(bound)
+                dict_put_str(self.bindings.syms, k, name)
+                dict_put_int(self.bindings.own, k, 2)
+            return
+        dict_put_int(self.bindings.aliases, self.key + bound, di)
+
+    # ── Step 3: rewriting ────────────────────────────────────────────────
+
+    def is_local(self, name: str) -> bool:
+        if name in self.scopes.scope:
+            return self.scopes.scope[name] > 0
+        return False
+
+    def shadow(self, name: str, value: int) -> None:
+        old: int = 0
+        if name in self.scopes.scope:
+            old = self.scopes.scope[name]
+        self.scopes.sc_names.append(name)
+        self.scopes.sc_vals.append(old)
+        dict_put_int(self.scopes.scope, name, value)
+
+    def unshadow(self, mark: int) -> None:
+        while len(self.scopes.sc_names) > mark:
+            name: str = self.scopes.sc_names.pop()
+            old: int = self.scopes.sc_vals.pop()
+            dict_put_int(self.scopes.scope, name, old)
+
+    def target_of(self, name: str) -> str:
+        """The internal name that `name` denotes here: itself for a local name and for
+        a name the module neither binds nor imports."""
+        if self.is_local(name):
+            return name
+        k: str = self.key + name
+        if k in self.bindings.syms:
+            return self.bindings.syms[k]
+        return name
+
+    def enter_scope(self, ast: Ast, owner: int) -> int:
+        """Makes the parameters of the `def` / `lambda` node `owner` and the names
+        bound in its body local names; returns the mark for `unshadow`."""
+        mark: int = len(self.scopes.sc_names)
+        found: list[str] = []
+        globs: list[str] = []
+        p: int = 0
+        while p < ast.nodes[owner].n1:
+            pnode: int = ast.kid1(owner, p)
+            found.append(ast.nodes[pnode].text)
+            p += 1
+        if ast.nodes[owner].kind == N_LAMBDA:
+            ModNames.collect_bound(ast, ast.nodes[owner].b, found, globs, False)
+        k: int = 0
+        while k < ast.nodes[owner].n2:
+            ModNames.collect_bound(ast, ast.kid2(owner, k), found, globs, False)
+            k += 1
+        k = 0
+        while k < len(globs):
+            self.shadow(globs[k], 0)
+            k += 1
+        k = 0
+        while k < len(found):
+            if not str_list_contains(globs, found[k]):
+                self.shadow(found[k], 1)
+            k += 1
+        self.fn_depth += 1
+        return mark
+
+    def rewrite_top(self, ast: Ast, stmt: int) -> None:
+        kind: int = ast.nodes[stmt].kind
+        if kind == N_FROM_IMPORT or kind == N_IMPORT:
+            return
+        if kind == N_FUNCDEF or kind == N_CLASSDEF:
+            target: str = self.target_of(ast.nodes[stmt].text)
+            if target != ast.nodes[stmt].text:
+                ast.retext(stmt, target)
+        self.rewrite_node(ast, stmt)
+
+    def rewrite_function(self, ast: Ast, fn: int) -> None:
+        # The annotations, the defaults and the decorators belong to the scope around.
+        p: int = 0
+        while p < ast.nodes[fn].n1:
+            pnode: int = ast.kid1(fn, p)
+            self.rewrite_node(ast, ast.nodes[pnode].a)
+            self.rewrite_node(ast, ast.nodes[pnode].b)
+            p += 1
+        self.rewrite_node(ast, ast.nodes[fn].a)
+        self.rewrite_node(ast, ast.nodes[fn].c)
+        mark: int = self.enter_scope(ast, fn)
+        ng_mark: int = len(self.scopes.ng_names)
+        k: int = 0
+        while k < ast.nodes[fn].n2:
+            self.rewrite_node(ast, ast.kid2(fn, k))
+            k += 1
+        self.fn_depth -= 1
+        self.unshadow(mark)
+        if len(self.scopes.ng_names) > ng_mark:
+            # The function assigns to variables of other modules (`m.x = v`).
+            line: int = ast.nodes[fn].line
+            declared: list[str] = []
+            params: list[int] = []
+            while len(self.scopes.ng_names) > ng_mark:
+                g: str = self.scopes.ng_names.pop()
+                if not str_list_contains(declared, g):
+                    declared.append(g)
+                    params.append(ast.add(N_PARAM, g, -1, -1, -1, line))
+            none: list[int] = []
+            body: list[int] = [ast.add_lists(N_GLOBAL, "", -1, -1, -1, params, none, line)]
+            k = 0
+            while k < ast.nodes[fn].n2:
+                body.append(ast.kid2(fn, k))
+                k += 1
+            ast.mod_set_body(fn, body)
+
+    def rewrite_lambda(self, ast: Ast, node: int) -> None:
+        p: int = 0
+        while p < ast.nodes[node].n1:
+            pnode: int = ast.kid1(node, p)
+            self.rewrite_node(ast, ast.nodes[pnode].b)
+            p += 1
+        mark: int = self.enter_scope(ast, node)
+        self.rewrite_node(ast, ast.nodes[node].b)
+        self.fn_depth -= 1
+        self.unshadow(mark)
+
+    def rewrite_class(self, ast: Ast, cls: int) -> None:
+        b: int = 0
+        while b < ast.nodes[cls].n1:
+            self.rewrite_type_name(ast, ast.kid1(cls, b))
+            b += 1
+        self.rewrite_node(ast, ast.nodes[cls].c)
+        m: int = 0
+        while m < ast.nodes[cls].n2:
+            member: int = ast.kid2(cls, m)
+            mkind: int = ast.nodes[member].kind
+            if mkind == N_ANNASSIGN or mkind == N_ASSIGN or mkind == N_AUGASSIGN:
+                # A field or a class constant: its own name stays.
+                target: int = ast.nodes[member].a
+                if ast.nodes[target].kind != N_NAME:
+                    self.rewrite_node(ast, target)
+                self.rewrite_node(ast, ast.nodes[member].b)
+                self.rewrite_node(ast, ast.nodes[member].c)
+            else:
+                self.rewrite_node(ast, member)
+            m += 1
+
+    def rewrite_kids(self, ast: Ast, node: int) -> None:
+        self.rewrite_node(ast, ast.nodes[node].a)
+        self.rewrite_node(ast, ast.nodes[node].b)
+        self.rewrite_node(ast, ast.nodes[node].c)
+        k: int = 0
+        while k < ast.nodes[node].n1:
+            self.rewrite_node(ast, ast.kid1(node, k))
+            k += 1
+        k = 0
+        while k < ast.nodes[node].n2:
+            self.rewrite_node(ast, ast.kid2(node, k))
+            k += 1
+
+    def rewrite_node(self, ast: Ast, node: int) -> None:
+        if node < 0:
+            return
+        kind: int = ast.nodes[node].kind
+        if kind == N_NAME:
+            self.rewrite_name(ast, node)
+            return
+        if kind == N_INT or kind == N_STR:
+            return
+        if kind == N_ATTR:
+            self.rewrite_attr(ast, node)
+            return
+        if kind == N_TYPE:
+            self.rewrite_type_name(ast, node)
+            t: int = 0
+            while t < ast.nodes[node].n1:
+                self.rewrite_node(ast, ast.kid1(node, t))
+                t += 1
+            return
+        if kind == N_FUNCDEF:
+            self.rewrite_function(ast, node)
+            return
+        if kind == N_CLASSDEF:
+            self.rewrite_class(ast, node)
+            return
+        if kind == N_LAMBDA:
+            self.rewrite_lambda(ast, node)
+            return
+        if kind == N_IMPORT or kind == N_FROM_IMPORT:
+            # A nested import: what it binds is known to the whole module (step 2).
+            ast.mod_replace(node, N_PASS, "")
+            return
+        if kind == N_GLOBAL:
+            g: int = 0
+            while g < ast.nodes[node].n1:
+                gnode: int = ast.kid1(node, g)
+                gk: str = self.key + ast.nodes[gnode].text
+                if gk in self.bindings.syms:
+                    if self.bindings.syms[gk] != ast.nodes[gnode].text:
+                        ast.retext(gnode, self.bindings.syms[gk])
+                g += 1
+            return
+        if kind == N_EXCEPT and ast.nodes[node].text != "":
+            mark: int = len(self.scopes.sc_names)
+            self.shadow(ast.nodes[node].text, 1)
+            self.rewrite_kids(ast, node)
+            self.unshadow(mark)
+            return
+        if kind == N_PAT_CLASS:
+            self.rewrite_type_name(ast, node)
+        elif kind == N_FOR:
+            if ast.nodes[node].text != "":
+                loop_target: str = self.target_of(ast.nodes[node].text)
+                if loop_target != ast.nodes[node].text:
+                    ast.retext(node, loop_target)
+        elif kind == N_COMPFOR:
+            self.rewrite_comp_targets(ast, node)
+        elif self.fn_depth > 0 and (kind == N_ASSIGN or kind == N_ANNASSIGN or kind == N_AUGASSIGN):
+            self.note_module_store(ast, ast.nodes[node].a)
+            if kind == N_ASSIGN:
+                s: int = 0
+                while s < ast.nodes[node].n1:
+                    self.note_module_store(ast, ast.kid1(node, s))
+                    s += 1
+        self.rewrite_kids(ast, node)
+
+    def rewrite_comp_targets(self, ast: Ast, node: int) -> None:
+        text: str = ast.nodes[node].text
+        if text == "":
+            return
+        targets: list[str] = comp_targets(text)
+        joined: str = ""
+        k: int = 0
+        while k < len(targets):
+            if k > 0:
+                joined = joined + ","
+            joined = joined + self.target_of(targets[k])
+            k += 1
+        if joined != text:
+            ast.retext(node, joined)
+
+    def rewrite_name(self, ast: Ast, node: int) -> None:
+        name: str = ast.nodes[node].text
+        if self.is_local(name):
+            return
+        k: str = self.key + name
+        if k in self.bindings.syms:
+            if "." in self.bindings.syms[k]:
+                # ONO-0459: a name imported from a built-in module is `module.name`.
+                ast.mod_to_attr(node, self.bindings.syms[k])
+                return
+            if self.bindings.syms[k] != name:
+                ast.retext(node, self.bindings.syms[k])
+            return
+        if k in self.bindings.aliases:
+            self.fail(ast, node, "module `" + name + "` cannot be used as a value")
+
+    def dotted_path(self, ast: Ast, node: int) -> str:
+        """`a.b.c` for a chain of attributes on a name that is not a local; "" otherwise."""
+        kind: int = ast.nodes[node].kind
+        if kind == N_NAME:
+            if self.is_local(ast.nodes[node].text):
+                return ""
+            return ast.nodes[node].text
+        if kind == N_ATTR:
+            inner: str = self.dotted_path(ast, ast.nodes[node].a)
+            if inner == "":
+                return ""
+            return inner + "." + ast.nodes[node].text
+        return ""
+
+    def expr_module(self, ast: Ast, node: int) -> int:
+        """The module the expression `node` names (`m`, `a.b` after `import a.b`), or -1."""
+        if node < 0:
+            return -1
+        path: str = self.dotted_path(ast, node)
+        if path == "":
+            return -1
+        return self.module_path(path)
+
+    def module_path(self, path: str) -> int:
+        """Resolve a local dotted import and namespaces re-exported by a package."""
+        k: str = self.key + path
+        if k in self.bindings.aliases:
+            return self.bindings.aliases[k]
+        dot: int = len(path) - 1
+        while dot >= 0 and path[dot] != ".":
+            dot -= 1
+        if dot > 0:
+            parent: int = self.module_path(path[0:dot])
+            if parent >= 0:
+                member: str = int_to_str(parent) + ":" + path[dot + 1:len(path)]
+                if member in self.bindings.aliases:
+                    return self.bindings.aliases[member]
+        return -1
+
+    def note_module_store(self, ast: Ast, target: int) -> None:
+        """An assignment inside a function to the target `target`: when it is a variable
+        of another module (`m.x`), the function needs a `global` statement for it."""
+        if target < 0:
+            return
+        if ast.nodes[target].kind != N_ATTR:
+            return
+        dm: int = self.expr_module(ast, ast.nodes[target].a)
+        if dm < 0:
+            return
+        dkey: str = int_to_str(dm) + ":" + ast.nodes[target].text
+        if dkey in self.bindings.syms:
+            self.scopes.ng_names.append(self.bindings.syms[dkey])
+
+    def rewrite_attr(self, ast: Ast, node: int) -> None:
+        base: int = ast.nodes[node].a
+        dm: int = self.expr_module(ast, base)
+        if dm < 0:
+            self.rewrite_node(ast, base)
+            self.nc_member(ast, node)  # ONO-0485: `m.C.Inner`, `C.Inner` of an imported C
+            return
+        whole: int = self.expr_module(ast, node)
+        if whole >= 0:
+            self.fail(ast, node, "module `" + self.modules.names[whole] + "` cannot be used as a value")
+            return
+        member: str = ast.nodes[node].text
+        dkey: str = int_to_str(dm) + ":" + member
+        if not (dkey in self.bindings.syms):
+            self.fail(ast, node, "module `" + self.modules.names[dm] + "` has no top-level name `" + member + "`")
+            return
+        ast.mod_replace(node, N_NAME, self.bindings.syms[dkey])
+
+    def rewrite_type_name(self, ast: Ast, node: int) -> None:
+        """The class named by the text of `node` (an N_TYPE, a base class, a class
+        pattern): `C`, or `m.C` after `import m`."""
+        name: str = ast.nodes[node].text
+        if name == "" or name == "[]":
+            return
+        key: str = self.key + name
+        if ast.nodes[node].kind == N_TYPE and key in self.bindings.annotation_names and not (key in self.bindings.own):
+            ast.retext(node, self.bindings.annotation_names[key])
+            return
+        dot: int = len(name) - 1
+        while dot >= 0 and name[dot] != ".":
+            dot -= 1
+        if dot > 0:
+            dm: int = self.module_path(name[0:dot])
+            if dm >= 0:
+                member: str = name[dot + 1:len(name)]
+                dkey: str = int_to_str(dm) + ":" + member
+                if dkey in self.bindings.syms:
+                    ast.retext(node, self.bindings.syms[dkey])
+                else:
+                    self.fail(ast, node, "module `" + self.modules.names[dm] + "` has no top-level name `" + member + "`")
+                return
+            nested: str = self.nc_type_name(name)  # ONO-0485: `C.Inner`, `m.C.Inner`
+            if nested != "":
+                ast.retext(node, nested)
+            return
+        target: str = self.target_of(name)
+        if target != name:
+            ast.retext(node, target)
+
+    # --- ONO-0485: nested classes of classes of other modules ---
+    def nc_member(self, ast: Ast, node: int) -> None:
+        """`C.Inner` where `C` was resolved to the class `m::C` of another module and
+        `m::C::Inner` is its nested class: the node becomes that class's name."""
+        base: int = ast.nodes[node].a
+        if ast.nodes[base].kind != N_NAME:
+            return
+        owner: str = ast.nodes[base].text
+        if not ("::" in owner) or not (owner in self.bindings.nc_classes):
+            return
+        candidate: str = owner + "::" + ast.nodes[node].text
+        if candidate in self.bindings.nc_classes:
+            ast.mod_replace(node, N_NAME, candidate)
+
+    def nc_type_name(self, name: str) -> str:
+        """The internal name of the nested class that the dotted annotation `name`
+        (`C.Inner`, `m.C.Inner`) denotes, or ""."""
+        parts: list[str] = comp_targets(nc_dots_to_commas(name))
+        cur: str = ""
+        k: int = 0
+        path: str = ""
+        while k < len(parts) and cur == "":
+            if path == "":
+                path = parts[k]
+            else:
+                path = path + "." + parts[k]
+            ak: str = self.key + path
+            if ak in self.bindings.aliases and k + 1 < len(parts):
+                dkey: str = int_to_str(self.bindings.aliases[ak]) + ":" + parts[k + 1]
+                if not (dkey in self.bindings.syms):
+                    return ""
+                cur = self.bindings.syms[dkey]
+                k += 1
+            elif k == 0 and not (ak in self.bindings.aliases):
+                cur = self.target_of(parts[0])
+                if not (cur in self.bindings.nc_classes):
+                    return ""
+            k += 1
+        if cur == "" or not (cur in self.bindings.nc_classes):
+            return ""
+        while k < len(parts):
+            cur = cur + "::" + parts[k]
+            if not (cur in self.bindings.nc_classes):
+                return ""
+            k += 1
+        return cur
+    # --- end ONO-0485 ---
+
+def mod_resolve_names(loader: ModuleLoader) -> None:
+    """Gives every module of the loaded program its own top-level names: binds what the
+    imports name and rewrites the trees (see ModNames). Problems go to loader.errors."""
+    names: ModNames = ModNames()
+    k: int = 0
+    while k < len(loader.modules.names):
+        names.add_module(loader.modules.names[k], loader.modules.files[k], loader.modules.qualifiers[k])
+        k += 1
+    simple: bool = len(loader.modules.names) == 1 and loader.imports.special == 0
+    # 1. The names every module binds itself.
+    o: int = 0
+    while o < len(loader.modules.order) and not simple:
+        mi: int = loader.modules.order[o]
+        names.enter_module(mi)
+        root: int = loader.modules.roots[mi]
+        s: int = 0
+        while s < loader.parser.ast.nodes[root].n2:
+            names.collect_top(loader.parser.ast, loader.parser.ast.kid2(root, s))
+            s += 1
+        o += 1
+    # 2. What the imports bind: the rows are in loading order, an imported module's
+    # own imports before the import of it.
+    r: int = 0
+    while r < len(loader.imports.nodes):
+        names.enter_module(loader.imports.owner[r])
+        node: int = loader.imports.nodes[r]
+        if loader.parser.ast.nodes[node].kind == N_FROM_IMPORT:
+            names.bind_from(loader.parser.ast, node, loader.imports.targets[r])
+        else:
+            names.bind_plain(loader.parser.ast, node, loader.imports.targets[r])
+        r += 1
+    # 3. The trees. (A program of one file whose imports are plain top-level imports
+    # of built-in modules has nothing to rewrite.)
+    o = 0
+    while o < len(loader.modules.order) and not simple:
+        mi = loader.modules.order[o]
+        names.enter_module(mi)
+        root = loader.modules.roots[mi]
+        s = 0
+        while s < loader.parser.ast.nodes[root].n2:
+            names.rewrite_top(loader.parser.ast, loader.parser.ast.kid2(root, s))
+            s += 1
+        o += 1
+    copy_errors(names.errors, loader.errors)
+    loader.mod_set_builtins(names.modules.builtins)
+    # Rewrites and diagnostics now own the text they kept from these maps.
+    names.bindings.syms = {}
+    names.bindings.own = {}
+# --- end ONO-0438 ---
+
+# --- ONO-0485: nested classes, map / filter (rewrites of one file's tree, right after it is parsed) ---
+
+def nc_prepare_module(ast: Ast, root: int, file: str, errors: list[str]) -> None:
+    """Rewrites the tree of the file `file` (N_MODULE `root`): nested classes become
+    top-level classes with qualified names (NcPass), then map() / filter() calls become
+    loops or comprehensions (MfPass)."""
+    if len(errors) > 0:
+        return
+    nc: NcPass = NcPass()
+    nc.run(ast, root, file)
+    copy_errors(nc.errors, errors)
+    if len(errors) > 0:
+        return
+    mf: MfPass = MfPass()
+    mf.run(ast, root, file)
+    copy_errors(mf.errors, errors)
+
+# A class defined in a class body or in a function is moved to the top level of its file
+# under the internal name `Outer::Inner` (in a class) or `f::<locals>::Inner` (in a
+# function; a method `m` of `C` gives `C::m::<locals>::Inner`), so that two `Inner`
+# classes of different scopes never share a name. Messages show it as `Outer.Inner`
+# (mod_display) and `type(x).__name__` as `Inner` (mod_bare_name), as in Python. The
+# references are rewritten as Python resolves them:
+#   - `Outer.Inner` (any depth), `self.Inner` / `cls.Inner` in a method of the class or of
+#     a class derived from it (bases found by name in the same file);
+#   - a bare `Inner` in the class body itself (a base class of a sibling) and, in a
+#     function, in the function and the functions nested in it, unless a local of the same
+#     name hides it; not in the methods of the class (as in Python, a NameError there);
+#   - in annotations (N_TYPE, unevaluated in Python bodies) a bare or dotted name is
+#     looked up through every enclosing class and function.
+# A class defined in a function may not read or write the local variables of the function
+# (its methods are not closures here): that is a compile-time error. Every call of the
+# function shares one class (Python makes a new class object per call: only identity
+# comparisons of the class objects could tell).
+
+# Keep scope and move tables in separate counted owners so retiring NcPass
+# also releases their lists on the no-moves and diagnostic paths.
+class NcScopes:
+    """Own the scope stack and bound names used while visiting one file."""
+
+    # The scopes around the node being visited: kind (0 module, 1 class, 2 function), node,
+    # qualified name, and for a function the start of its bound names in `bound` (with
+    # `fr_bend`), True when it is a method (its first parameter is the receiver).
+    fr_kind: list[int]
+    fr_node: list[int]
+    fr_qual: list[str]
+    fr_bstart: list[int]
+    fr_bend: list[int]
+    fr_method: list[bool]
+    bound: list[str]
+
+    def __init__(self) -> None:
+        self.fr_kind = []
+        self.fr_node = []
+        self.fr_qual = []
+        self.fr_bstart = []
+        self.fr_bend = []
+        self.fr_method = []
+        self.bound = []
+
+    def push(self, kind: int, node: int, qual: str) -> None:
+        """Enter a scope with no local bindings yet."""
+        self.fr_kind.append(kind)
+        self.fr_node.append(node)
+        self.fr_qual.append(qual)
+        self.fr_bstart.append(len(self.bound))
+        self.fr_bend.append(len(self.bound))
+        self.fr_method.append(False)
+
+    def pop(self) -> None:
+        """Leave the current scope and discard its local bindings."""
+        self.fr_kind.pop()
+        self.fr_node.pop()
+        self.fr_qual.pop()
+        start: int = self.fr_bstart.pop()
+        self.fr_bend.pop()
+        self.fr_method.pop()
+        while len(self.bound) > start:
+            self.bound.pop()
+
+    def push_function(self, ast: Ast, fn: int, qual: str, method: bool) -> None:
+        """A function scope with the names its parameters and body bind (`global` ones
+        excepted)."""
+        self.push(2, fn, qual)
+        found: list[str] = []
+        globs: list[str] = []
+        p: int = 0
+        while p < ast.nodes[fn].n1:
+            param: int = ast.kid1(fn, p)
+            found.append(ast.nodes[param].text)
+            p += 1
+        if ast.nodes[fn].kind == N_LAMBDA:
+            ModNames.collect_bound(ast, ast.nodes[fn].b, found, globs, False)
+        k: int = 0
+        while k < ast.nodes[fn].n2:
+            ModNames.collect_bound(ast, ast.kid2(fn, k), found, globs, False)
+            k += 1
+        k = 0
+        while k < len(found):
+            if not str_list_contains(globs, found[k]):
+                self.bound.append(found[k])
+            k += 1
+        top: int = len(self.fr_kind) - 1
+        self.fr_bend[top] = len(self.bound)
+        self.fr_method[top] = method
+
+    def binds(self, j: int, name: str) -> bool:
+        """Return whether function frame j binds the given name."""
+        k: int = self.fr_bstart[j]
+        while k < self.fr_bend[j]:
+            if self.bound[k] == name:
+                return True
+            k += 1
+        return False
+
+    def child_qual(self, name: str) -> str:
+        """The internal name of a class or function `name` defined in the current scope."""
+        top: int = len(self.fr_kind) - 1
+        if self.fr_kind[top] == 0:
+            return name
+        if self.fr_kind[top] == 1:
+            return self.fr_qual[top] + "::" + name
+        return self.fr_qual[top] + "::<locals>::" + name
+
+class NcMoves:
+    """Keep nested classes in traversal order until their definitions are hoisted."""
+
+    nodes: list[int]
+    names: list[str]
+    slots: list[int]
+    tops: list[int]
+
+    def __init__(self) -> None:
+        self.nodes = []
+        self.names = []
+        self.slots = []
+        self.tops = []
+
+    def add(self, node: int, name: str, slot: int, top: int) -> None:
+        """Record the original body slot and enclosing top-level statement."""
+        self.nodes.append(node)
+        self.names.append(name)
+        self.slots.append(slot)
+        self.tops.append(top)
+
+    def hoist(self, ast: Ast, root: int) -> None:
+        """Move each class to the module body after its enclosing statement."""
+        k: int = 0
+        while k < len(self.nodes):
+            cls: int = self.nodes[k]
+            slot: int = self.slots[k]
+            ast.retext(cls, self.names[k])
+            if slot >= 0:
+                ast.kids[slot] = ast.add(N_PASS, "", -1, -1, -1, ast.nodes[cls].line)
+            k += 1
+        body: list[int] = []
+        s: int = 0
+        while s < ast.nodes[root].n2:
+            stmt: int = ast.kid2(root, s)
+            body.append(stmt)
+            k = 0
+            while k < len(self.nodes):
+                if self.tops[k] == stmt:
+                    body.append(self.nodes[k])
+                k += 1
+            s += 1
+        ast.mod_set_body(root, body)
+
+class NcPass:
+    """Resolve nested classes with per-file scope and hoisting tables."""
+
+    file: str
+    errors: list[str]
+    # Scope and name to qualified name, qualified name to class node, and
+    # the set of bare names of nested classes.
+    nest: dict[str, str]
+    cls_node: dict[str, int]
+    bare: dict[str, int]
+    scopes: NcScopes
+    moves: NcMoves
+    top_stmt: int
+
+    def __init__(self) -> None:
+        self.file = ""
+        self.errors = []
+        self.nest = {}
+        self.cls_node = {}
+        self.bare = {}
+        self.scopes = NcScopes()
+        self.moves = NcMoves()
+        self.top_stmt = -1
+
+    def fail(self, ast: Ast, node: int, message: str) -> None:
+        self.errors.append(self.file + ":" + int_to_str(ast.nodes[node].line) + ": " + message)
+
+    def run(self, ast: Ast, root: int, file: str) -> None:
+        self.file = file
+        self.scopes.push(0, root, "")
+        k: int = 0
+        while k < ast.nodes[root].n2:
+            self.top_stmt = ast.kid2(root, k)
+            self.collect(ast, root, ast.kid2(root, k), ast.nodes[root].l2 + k)
+            k += 1
+        self.scopes.pop()
+        if len(self.moves.nodes) == 0:
+            return
+        self.scopes.push(0, root, "")
+        k = 0
+        while k < ast.nodes[root].n2:
+            self.visit(ast, ast.kid2(root, k))
+            k += 1
+        self.scopes.pop()
+        if len(self.errors) == 0:
+            self.moves.hoist(ast, root)
+
+    # ── phase A: the nested classes and their names ──
+    def collect(self, ast: Ast, parent: int, node: int, slot: int) -> None:
+        """`node` is the statement in kids slot `slot` of `parent`'s body."""
+        kind: int = ast.nodes[node].kind
+        if kind == N_CLASSDEF:
+            name: str = ast.nodes[node].text
+            qual: str = self.scopes.child_qual(name)
+            top: int = len(self.scopes.fr_kind) - 1
+            if self.scopes.fr_kind[top] != 0:
+                key: str = int_to_str(self.scopes.fr_node[top]) + ":" + name
+                dict_put_str(self.nest, key, qual)
+                dict_put_int(self.bare, name, 1)
+                self.moves.add(node, qual, slot, self.top_stmt)
+            dict_put_int(self.cls_node, qual, node)
+            self.scopes.push(1, node, qual)
+            self.collect_body(ast, node)
+            self.scopes.pop()
+            return
+        if kind == N_FUNCDEF:
+            self.scopes.push(2, node, self.scopes.child_qual(ast.nodes[node].text))
+            self.collect_body(ast, node)
+            self.scopes.pop()
+            return
+        if nc_is_block(kind):
+            self.collect_body(ast, node)
+            b: int = ast.nodes[node].b
+            c: int = ast.nodes[node].c
+            if b >= 0 and nc_is_block(ast.nodes[b].kind):
+                self.collect_body(ast, b)
+            if c >= 0 and nc_is_block(ast.nodes[c].kind):
+                self.collect_body(ast, c)
+            k: int = 0
+            while k < ast.nodes[node].n1:
+                kid: int = ast.kid1(node, k)
+                if nc_is_block(ast.nodes[kid].kind):
+                    self.collect(ast, node, kid, -1)
+                k += 1
+
+    def collect_body(self, ast: Ast, node: int) -> None:
+        k: int = 0
+        while k < ast.nodes[node].n2:
+            self.collect(ast, node, ast.kid2(node, k), ast.nodes[node].l2 + k)
+            k += 1
+
+    # ── phase B: the references ──
+    def visit(self, ast: Ast, node: int) -> None:
+        if node < 0:
+            return
+        kind: int = ast.nodes[node].kind
+        if kind == N_NAME:
+            self.visit_name(ast, node)
+            return
+        if kind == N_ATTR:
+            self.visit_attr(ast, node)
+            return
+        if kind == N_TYPE or kind == N_PAT_CLASS:
+            self.visit_type(ast, node)
+            if kind == N_TYPE:
+                return
+        if kind == N_CLASSDEF:
+            self.visit_class(ast, node)
+            return
+        if kind == N_FUNCDEF or kind == N_LAMBDA:
+            self.visit_function(ast, node)
+            return
+        self.visit_kids(ast, node)
+
+    def visit_kids(self, ast: Ast, node: int) -> None:
+        self.visit(ast, ast.nodes[node].a)
+        self.visit(ast, ast.nodes[node].b)
+        self.visit(ast, ast.nodes[node].c)
+        k: int = 0
+        while k < ast.nodes[node].n1:
+            self.visit(ast, ast.kid1(node, k))
+            k += 1
+        k = 0
+        while k < ast.nodes[node].n2:
+            self.visit(ast, ast.kid2(node, k))
+            k += 1
+
+    def visit_class(self, ast: Ast, cls: int) -> None:
+        # The base classes are evaluated in the scope around the class.
+        b: int = 0
+        while b < ast.nodes[cls].n1:
+            base: int = ast.kid1(cls, b)
+            target: str = self.resolve_dotted(ast, ast.nodes[base].text, False)
+            if target != "":
+                ast.retext(base, target)
+            b += 1
+        name: str = ast.nodes[cls].text
+        self.scopes.push(1, cls, self.scopes.child_qual(name))
+        m: int = 0
+        while m < ast.nodes[cls].n2:
+            member: int = ast.kid2(cls, m)
+            mkind: int = ast.nodes[member].kind
+            if mkind == N_ANNASSIGN or mkind == N_ASSIGN or mkind == N_AUGASSIGN:
+                # A field: its own name is not a reference.
+                if ast.nodes[ast.nodes[member].a].kind != N_NAME:
+                    self.visit(ast, ast.nodes[member].a)
+                self.visit(ast, ast.nodes[member].b)
+                self.visit(ast, ast.nodes[member].c)
+            else:
+                self.visit(ast, member)
+            m += 1
+        self.scopes.pop()
+
+    def visit_function(self, ast: Ast, fn: int) -> None:
+        # Annotations and default values belong to the scope around.
+        p: int = 0
+        while p < ast.nodes[fn].n1:
+            pnode: int = ast.kid1(fn, p)
+            self.visit(ast, ast.nodes[pnode].a)
+            self.visit(ast, ast.nodes[pnode].b)
+            p += 1
+        is_lambda: bool = ast.nodes[fn].kind == N_LAMBDA
+        if not is_lambda:
+            self.visit(ast, ast.nodes[fn].a)
+        top: int = len(self.scopes.fr_kind) - 1
+        method: bool = False
+        qual: str = "<lambda>"
+        if not is_lambda:
+            qual = self.scopes.child_qual(ast.nodes[fn].text)
+            deco: str = decorator_of(ast, fn)
+            method = self.scopes.fr_kind[top] == 1 and ast.nodes[fn].n1 > 0 and deco != "staticmethod"
+        self.scopes.push_function(ast, fn, qual, method)
+        if is_lambda:
+            self.visit(ast, ast.nodes[fn].b)
+        k: int = 0
+        while k < ast.nodes[fn].n2:
+            self.visit(ast, ast.kid2(fn, k))
+            k += 1
+        self.scopes.pop()
+
+    def lookup(self, ast: Ast, name: str, node: int, annotation: bool) -> str:
+        """The internal name of the nested class `name` seen from the current scope ("" when
+        the name is something else). Reports a local of an enclosing function read from a
+        class defined in it."""
+        top: int = len(self.scopes.fr_kind) - 1
+        j: int = top
+        crossed: bool = False
+        while j >= 0:
+            kind: int = self.scopes.fr_kind[j]
+            if kind == 0:
+                return ""
+            key: str = int_to_str(self.scopes.fr_node[j]) + ":" + name
+            if kind == 1:
+                if (j == top or annotation) and key in self.nest:
+                    return self.nest[key]
+                crossed = True
+            else:
+                if key in self.nest:
+                    return self.nest[key]
+                if self.scopes.binds(j, name):
+                    if crossed and not annotation and node >= 0:
+                        self.fail(ast, node, "a class defined inside a function cannot use the function's local variable `" + name + "`; pass it to the class instead")
+                    return ""
+            j -= 1
+        return ""
+
+    def in_local_class(self) -> bool:
+        """True inside a class that is defined in a function."""
+        j: int = len(self.scopes.fr_kind) - 1
+        seen_class: bool = False
+        while j >= 0:
+            if self.scopes.fr_kind[j] == 1:
+                seen_class = True
+            elif self.scopes.fr_kind[j] == 2 and seen_class:
+                return True
+            j -= 1
+        return False
+
+    def visit_name(self, ast: Ast, node: int) -> None:
+        name: str = ast.nodes[node].text
+        if name in self.bare or self.in_local_class():
+            target: str = self.lookup(ast, name, node, False)
+            if target != "":
+                ast.retext(node, target)
+
+    def class_of_name(self, ast: Ast, name: str) -> str:
+        """The internal name of the class that the value `name` denotes here, or ""."""
+        if name in self.bare:
+            target: str = self.lookup(ast, name, -1, False)
+            if target != "":
+                return target
+        if name in self.cls_node:
+            # A top-level class, unless a local of an enclosing function hides it.
+            j: int = len(self.scopes.fr_kind) - 1
+            while j >= 0:
+                if self.scopes.fr_kind[j] == 2 and self.scopes.binds(j, name):
+                    return ""
+                j -= 1
+            return name
+        return ""
+
+    def receiver_class(self, ast: Ast, name: str) -> str:
+        """The class whose method has `name` as its receiver (`self` / `cls`), or ""."""
+        j: int = len(self.scopes.fr_kind) - 1
+        while j >= 1:
+            if self.scopes.fr_kind[j] == 2:
+                fn: int = self.scopes.fr_node[j]
+                if self.scopes.binds(j, name):
+                    if self.scopes.fr_method[j] and self.scopes.fr_kind[j - 1] == 1:
+                        recv: int = ast.kid1(fn, 0)
+                        if ast.nodes[recv].text == name:
+                            return self.scopes.fr_qual[j - 1]
+                    return ""
+            j -= 1
+        return ""
+
+    def member_class(self, ast: Ast, cls: str, attr: str) -> str:
+        """The nested class `attr` of the class `cls` or of one of its bases, or ""."""
+        steps: int = 0
+        cur: str = cls
+        while cur in self.cls_node and steps < 64:
+            node: int = self.cls_node[cur]
+            key: str = int_to_str(node) + ":" + attr
+            if key in self.nest:
+                return self.nest[key]
+            if ast.nodes[node].n1 != 1:
+                return ""
+            base: int = ast.kid1(node, 0)
+            cur = ast.nodes[base].text
+            steps += 1
+        return ""
+
+    def visit_attr(self, ast: Ast, node: int) -> None:
+        base: int = ast.nodes[node].a
+        attr: str = ast.nodes[node].text
+        bkind: int = ast.nodes[base].kind
+        if not (attr in self.bare):
+            self.visit(ast, base)
+            return
+        cls: str = ""
+        if bkind == N_ATTR:
+            self.visit_attr(ast, base)
+            bkind = ast.nodes[base].kind
+            if bkind == N_NAME and ast.nodes[base].text in self.cls_node:
+                cls = ast.nodes[base].text
+        elif bkind == N_NAME:
+            bname: str = ast.nodes[base].text
+            cls = self.receiver_class(ast, bname)
+            if cls == "":
+                cls = self.class_of_name(ast, bname)
+                if cls != "" and cls != bname:
+                    ast.retext(base, cls)
+            if cls == "" and self.in_local_class():
+                self.visit_name(ast, base)
+        else:
+            self.visit(ast, base)
+        if cls == "":
+            return
+        target: str = self.member_class(ast, cls, attr)
+        if target != "":
+            ast.mod_replace(node, N_NAME, target)
+
+    def resolve_dotted(self, ast: Ast, text: str, annotation: bool) -> str:
+        """The internal name of the nested class that the (dotted) name `text` denotes
+        here, or "" when it is not one."""
+        parts: list[str] = comp_targets(nc_dots_to_commas(text))
+        first: str = parts[0]
+        cls: str = ""
+        if first in self.bare:
+            cls = self.lookup(ast, first, -1, annotation)
+        if cls == "" and len(parts) > 1 and first in self.cls_node:
+            cls = first
+        if cls == "":
+            return ""
+        k: int = 1
+        while k < len(parts):
+            cls = self.member_class(ast, cls, parts[k])
+            if cls == "":
+                return ""
+            k += 1
+        if cls == text:
+            return ""
+        return cls
+
+    def visit_type(self, ast: Ast, node: int) -> None:
+        text: str = ast.nodes[node].text
+        if text != "" and text != "[]":
+            target: str = self.resolve_dotted(ast, text, True)
+            if target != "":
+                ast.retext(node, target)
+        if ast.nodes[node].kind == N_TYPE:
+            k: int = 0
+            while k < ast.nodes[node].n1:
+                self.visit(ast, ast.kid1(node, k))
+                k += 1
+
+# map / filter (Python's lazy iterators; this compiler has no iterator objects):
+#   for t in map(f, a): ...        ->  for v in a: t = f(v); ...
+#   for t in map(f, a, b): ...     ->  for v1, v2 in zip(a, b): t = f(v1, v2); ...
+#   for t in filter(f, a): ...     ->  for v in a: if f(v): t = v; ...
+#   map(f, a) anywhere else        ->  [f(v) for v in a]
+#   filter(f, a) anywhere else     ->  [v for v in a if f(v)]
+# (`filter(None, a)` tests `v` itself.) The loop forms behave exactly as in Python (f is
+# called once per step, between the steps of the loop body). Elsewhere the result is a
+# list built at once: f runs for every element before the consumer sees the first one
+# (observable when f or the consumer has side effects, e.g. `any(map(f, a))` calls f for
+# every element), the result can be iterated more than once, has a len() and prints as a
+# list, and an endless iterable never finishes. `map` with several iterables is
+# supported only as the iterable of a `for`. `f` must be a name, an attribute
+# (`obj.method`) or a lambda (it is evaluated once per element: unobservable for those).
+# A file that binds `map` / `filter` itself (a def, a variable, a parameter, an import)
+# keeps its own.
+
+class MfPass:
+    file: str
+    errors: list[str]
+    do_map: bool
+    do_filter: bool
+    zip_ok: bool
+    # The calls already reported (a bad `for` iterable is seen again as an expression).
+    bad: list[int]
+
+    def __init__(self) -> None:
+        self.bad = []
+        self.file = ""
+        self.errors = []
+        self.do_map = False
+        self.do_filter = False
+        self.zip_ok = False
+
+    def fail(self, ast: Ast, node: int, message: str) -> None:
+        self.errors.append(self.file + ":" + int_to_str(ast.nodes[node].line) + ": " + message)
+
+    def run(self, ast: Ast, root: int, file: str) -> None:
+        self.file = file
+        self.do_map = mf_builtin_use(ast, root, "map")
+        self.do_filter = mf_builtin_use(ast, root, "filter")
+        if not self.do_map and not self.do_filter:
+            return
+        self.zip_ok = not mf_shadowed(ast, root, "zip")
+        self.walk(ast, root)
+
+    def which(self, ast: Ast, node: int) -> int:
+        """1 for a call of the built-in map, 2 for filter, 0 otherwise."""
+        if node < 0 or ast.nodes[node].kind != N_CALL:
+            return 0
+        func: int = ast.nodes[node].a
+        if ast.nodes[func].kind != N_NAME:
+            return 0
+        if self.do_map and ast.nodes[func].text == "map":
+            return 1
+        if self.do_filter and ast.nodes[func].text == "filter":
+            return 2
+        return 0
+
+    def walk(self, ast: Ast, node: int) -> None:
+        if node < 0:
+            return
+        kind: int = ast.nodes[node].kind
+        if kind == N_FOR and self.which(ast, ast.nodes[node].a) > 0:
+            self.for_stmt(ast, node)
+        elif kind == N_CALL and self.which(ast, node) > 0:
+            self.call_expr(ast, node)
+        self.walk(ast, ast.nodes[node].a)
+        self.walk(ast, ast.nodes[node].b)
+        self.walk(ast, ast.nodes[node].c)
+        k: int = 0
+        while k < ast.nodes[node].n1:
+            self.walk(ast, ast.kid1(node, k))
+            k += 1
+        k = 0
+        while k < ast.nodes[node].n2:
+            self.walk(ast, ast.kid2(node, k))
+            k += 1
+
+    def check_call(self, ast: Ast, call: int, what: int, in_for: bool) -> bool:
+        """The arguments are usable: no keywords or `*`, enough of them, a usable function."""
+        k: int = 0
+        while k < len(self.bad):
+            if self.bad[k] == call:
+                return False
+            k += 1
+        self.bad.append(call)
+        name: str = "map"
+        if what == 2:
+            name = "filter"
+        argc: int = ast.nodes[call].n1
+        k = 0
+        while k < argc:
+            arg: int = ast.kid1(call, k)
+            if ast.nodes[arg].kind == N_KWARG:
+                self.fail(ast, call, name + "() takes no keyword arguments")
+                return False
+            k += 1
+        if what == 1 and argc < 2:
+            self.fail(ast, call, "map() must have at least two arguments")
+            return False
+        if what == 2 and argc != 2:
+            self.fail(ast, call, "filter expected 2 arguments, got " + int_to_str(argc))
+            return False
+        if what == 1 and argc > 2 and (not in_for or not self.zip_ok):
+            self.fail(ast, call, "map() with several iterables is only supported as the iterable of a `for` loop")
+            return False
+        f: int = ast.kid1(call, 0)
+        if what == 2 and ast.nodes[f].kind == N_NONE:
+            return True
+        if not mf_simple_callee(ast, f):
+            self.fail(ast, call, "the function given to " + name + "() must be a name, an attribute (`obj.method`) or a lambda; assign it to a variable first")
+            return False
+        return True
+
+    def var(self, call: int, k: int) -> str:
+        return "__mf" + int_to_str(call) + "_" + int_to_str(k)
+
+    def name(self, ast: Ast, text: str, line: int) -> int:
+        return ast.add(N_NAME, text, -1, -1, -1, line)
+
+    def apply(self, ast: Ast, call: int, args: list[str], line: int) -> int:
+        """`f(v1, ...)`, the function being the first argument of `call`; for a method
+        of a built-in type (`str.upper`) `v1.upper(...)`."""
+        f: int = ast.kid1(call, 0)
+        fbase: int = -1
+        if ast.nodes[f].kind == N_ATTR:
+            fbase = ast.nodes[f].a
+        items: list[int] = []
+        k: int = 0
+        none: list[int] = []
+        if fbase >= 0 and ast.nodes[fbase].kind == N_NAME and mf_builtin_type(ast.nodes[fbase].text):
+            k = 1
+            while k < len(args):
+                items.append(self.name(ast, args[k], line))
+                k += 1
+            method: int = ast.add(N_ATTR, ast.nodes[f].text, self.name(ast, args[0], line), -1, -1, line)
+            return ast.add_lists(N_CALL, "", method, -1, -1, items, none, line)
+        while k < len(args):
+            items.append(self.name(ast, args[k], line))
+            k += 1
+        return ast.add_lists(N_CALL, "", f, -1, -1, items, none, line)
+
+    def test(self, ast: Ast, call: int, v: str, line: int) -> int:
+        """The condition of filter: `f(v)`, or `v` for filter(None, ...)."""
+        func: int = ast.kid1(call, 0)
+        if ast.nodes[func].kind == N_NONE:
+            return self.name(ast, v, line)
+        one: list[str] = [v]
+        return self.apply(ast, call, one, line)
+
+    def for_stmt(self, ast: Ast, node: int) -> None:
+        call: int = ast.nodes[node].a
+        what: int = self.which(ast, call)
+        if not self.check_call(ast, call, what, True):
+            return
+        line: int = ast.nodes[call].line
+        none: list[int] = []
+        # The target of the original loop, as an assignment target.
+        target: int = ast.nodes[node].b
+        if target < 0:
+            target = self.name(ast, ast.nodes[node].text, line)
+        argc: int = ast.nodes[call].n1
+        loop_vars: list[str] = []
+        k: int = 1
+        while k < argc:
+            loop_vars.append(self.var(call, k))
+            k += 1
+        new_text: str = loop_vars[0]
+        new_b: int = -1
+        source: int = ast.kid1(call, 1)
+        if len(loop_vars) > 1:
+            new_text = ""
+            parts: list[int] = []
+            srcs: list[int] = []
+            k = 0
+            while k < len(loop_vars):
+                parts.append(self.name(ast, loop_vars[k], line))
+                srcs.append(ast.kid1(call, k + 1))
+                k += 1
+            new_b = ast.add_lists(N_TUPLE, "", -1, -1, -1, parts, none, line)
+            source = ast.add_lists(N_CALL, "", self.name(ast, "zip", line), -1, -1, srcs, none, line)
+        body: list[int] = []
+        if what == 1:
+            body.append(ast.add(N_ASSIGN, "", target, self.apply(ast, call, loop_vars, line), -1, line))
+            k = 0
+            while k < ast.nodes[node].n2:
+                body.append(ast.kid2(node, k))
+                k += 1
+        else:
+            inner: list[int] = [ast.add(N_ASSIGN, "", target, self.name(ast, loop_vars[0], line), -1, line)]
+            k = 0
+            while k < ast.nodes[node].n2:
+                inner.append(ast.kid2(node, k))
+                k += 1
+            body.append(ast.add_lists(N_IF, "", self.test(ast, call, loop_vars[0], line), -1, -1, none, inner, line))
+        # The call node is no longer part of the tree.
+        ast.mod_replace(call, N_PASS, "")
+        mf_set(ast, node, N_FOR, new_text, source, new_b, ast.nodes[node].c, none, body)
+
+    def call_expr(self, ast: Ast, call: int) -> None:
+        what: int = self.which(ast, call)
+        if not self.check_call(ast, call, what, False):
+            return
+        line: int = ast.nodes[call].line
+        v: str = self.var(call, 1)
+        clauses: list[int] = [ast.add(N_COMPFOR, v, ast.kid1(call, 1), -1, -1, line)]
+        none: list[int] = []
+        elt: int = -1
+        if what == 1:
+            one: list[str] = [v]
+            elt = self.apply(ast, call, one, line)
+        else:
+            elt = self.name(ast, v, line)
+            clauses.append(ast.add(N_COMPIF, "", self.test(ast, call, v, line), -1, -1, line))
+        mf_set(ast, call, N_LISTCOMP, "", elt, -1, -1, clauses, none)
+
+def mf_set(ast: Ast, idx: int, kind: int, text: str, a: int, b: int, c: int, items1: list[int], items2: list[int]) -> None:
+    """Node `idx` becomes the given node (its line is kept)."""
+    line: int = ast.nodes[idx].line
+    start1: int = len(ast.kids)
+    k: int = 0
+    while k < len(items1):
+        ast.kids.append(items1[k])
+        k += 1
+    start2: int = len(ast.kids)
+    k = 0
+    while k < len(items2):
+        ast.kids.append(items2[k])
+        k += 1
+    ast.nodes[idx] = Node(kind, text, a, b, c, start1, len(items1), start2, len(items2), line)
+
+def mf_builtin_type(name: str) -> bool:
+    """`str.upper` given to map() is called as a method of the element."""
+    return name == "str" or name == "list" or name == "dict" or name == "set" or name == "int" or name == "float" or name == "bytes"
+
+def mf_simple_callee(ast: Ast, node: int) -> bool:
+    kind: int = ast.nodes[node].kind
+    if kind == N_NAME or kind == N_LAMBDA:
+        return True
+    if kind == N_ATTR:
+        return mf_simple_callee(ast, ast.nodes[node].a) and ast.nodes[ast.nodes[node].a].kind != N_LAMBDA
+    return False
+
+def mf_builtin_use(ast: Ast, root: int, name: str) -> bool:
+    """True when the file calls the built-in `name` (it calls `name` and binds no `name`)."""
+    counts: list[int] = [0, 0, 0]
+    mf_count(ast, root, name, counts)
+    return counts[1] > 0 and counts[2] == 0 and counts[0] == counts[1]
+
+def mf_shadowed(ast: Ast, root: int, name: str) -> bool:
+    counts: list[int] = [0, 0, 0]
+    mf_count(ast, root, name, counts)
+    return counts[2] > 0 or counts[0] != counts[1]
+
+def mf_count(ast: Ast, node: int, name: str, counts: list[int]) -> None:
+    """counts[0]: the names `name`; [1]: the calls of `name`; [2]: what binds `name`."""
+    if node < 0:
+        return
+    kind: int = ast.nodes[node].kind
+    text: str = ast.nodes[node].text
+    if kind == N_NAME:
+        if text == name:
+            counts[0] = counts[0] + 1
+    elif kind == N_CALL:
+        func: int = ast.nodes[node].a
+        if ast.nodes[func].kind == N_NAME and ast.nodes[func].text == name:
+            counts[1] = counts[1] + 1
+    elif kind == N_FUNCDEF or kind == N_CLASSDEF or kind == N_PARAM or kind == N_FOR or kind == N_EXCEPT:
+        if text == name or (kind == N_PARAM and text == "*"):
+            counts[2] = counts[2] + 1
+    elif kind == N_COMPFOR:
+        if str_list_contains(comp_targets(text), name):
+            counts[2] = counts[2] + 1
+    mf_count(ast, ast.nodes[node].a, name, counts)
+    mf_count(ast, ast.nodes[node].b, name, counts)
+    mf_count(ast, ast.nodes[node].c, name, counts)
+    k: int = 0
+    while k < ast.nodes[node].n1:
+        mf_count(ast, ast.kid1(node, k), name, counts)
+        k += 1
+    k = 0
+    while k < ast.nodes[node].n2:
+        mf_count(ast, ast.kid2(node, k), name, counts)
+        k += 1
+
+def nc_is_block(kind: int) -> bool:
+    """Statements whose bodies may hold a class definition (functions and classes apart)."""
+    return kind == N_IF or kind == N_ELIF or kind == N_ELSE or kind == N_WHILE or kind == N_FOR or kind == N_TRY or kind == N_EXCEPT or kind == N_FINALLY or kind == N_MATCH or kind == N_CASE or kind == N_WITH
+
+def nc_dots_to_commas(text: str) -> str:
+    out: str = ""
+    start: int = 0
+    i: int = 0
+    while i < len(text):
+        if text[i] == ".":
+            out = out + text[start:i] + ","
+            start = i + 1
+        i += 1
+    return out + text[start:len(text)]
+
+def copy_errors(source: list[str], target: list[str]) -> None:
+    k: int = 0
+    while k < len(source):
+        target.append(source[k])
+        k += 1

@@ -1,7 +1,7 @@
 # compiler/tests/check_mem.ps1  (ONO-0495, step M2 of MEMORY.md)
 #
 # Acceptance check of `retain` / `release` / `destroy` and the destruction loop
-# (native/win_gc.tg, native/win_codegen.tg, native/win_runtime.tg): hand-written MIR
+# (native/win/gc.tg, native/win/codegen/core.tg, native/win/rtlib/core.tg): hand-written MIR
 # programs (tests/win_mem_test_*.mir, text, one instruction per line, MIR.md's format;
 # no front end involved, since nothing lowers to these instructions before M5) are built
 # straight from their MIR text by `win_mir_driver.tg` (`tigr run`, the interpreter),
@@ -66,9 +66,9 @@ function Driver-Args([string]$driverSource) {
 }
 
 function Quote-Arg([string]$s) { return '"' + $s + '"' }
-$modulePaths = @('compiler', 'compiler/pipeline', 'compiler/native', 'compiler/interp',
-    'compiler/rt', 'compiler/wasm', 'vendor/tigr_pe', 'vendor/tigr_bytesutil',
-    'vendor/tigr_sha256', 'vendor/tigr_checksums') | ForEach-Object {
+$modulePaths = @('compiler', 'compiler/native', 
+    'compiler/runtime', 'compiler/modules/tigr_pe', 'compiler/modules/tigr_bytesutil',
+    'compiler/modules/tigr_sha256', 'compiler/modules/tigr_checksums') | ForEach-Object {
         '--path'
         Quote-Arg (Join-Path $repo $_)
     }

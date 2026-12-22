@@ -6,7 +6,7 @@ research pack (`Tigr_Optimization_Research/05_LOOP_SIMD_PGO.md`, and `TASKS.csv`
 loop vectorization, full instrument-run-recompile PGO) without saying what any of that
 means for *this* compiler's actual code today. Every other optimizer area already has
 work in progress; this is the one with zero prior art and zero assigned agents. This
-document reads the real pipeline (`compiler/native/ssa_passes.tg`, `x64_mir.tg`,
+document reads the real pipeline (`compiler/native/ssa/passes.tg`, `x64_mir.tg`,
 `x64_emit.tg`, `x64_regalloc.tg`) and the existing kernel-benchmark evidence to give a
 concrete, ranked, phased breakdown instead of restating the generic pack.
 

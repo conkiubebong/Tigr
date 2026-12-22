@@ -73,8 +73,8 @@ daomai_sha256=$("${sha256[@]}" < "$home/daomai")
 remote=/data/local/tmp/tigr-release-${RANDOM}-${RANDOM}
 "${adb[@]}" shell mkdir -p "$remote"
 "${adb[@]}" push "$home/daomai" "$remote/daomai" >/dev/null
-"${adb[@]}" shell mkdir -p "$remote/rt"
-"${adb[@]}" push "$home/rt/." "$remote/rt/" >/dev/null
+"${adb[@]}" shell mkdir -p "$remote/runtime"
+"${adb[@]}" push "$home/runtime/." "$remote/runtime/" >/dev/null
 "${adb[@]}" shell chmod 700 "$remote/daomai"
 version_text=$("${adb[@]}" shell "$remote/daomai --version" | tr -d '\r')
 grep -Fxq "DaoMai $version" <<<"$version_text" || fail "$target archive reports wrong version: $version_text"

@@ -1,0 +1,548 @@
+# compiler/native/win/codegen/core.tg
+#
+# MIR -> x86-64 machine code for the Windows x64 ABI (ONO-0389, ONO-0391).
+#
+# Input: the flat instruction list the self-hosted front end produces
+# (`Mir.instrs` of pipeline_v2.tg: one text line per stack-machine
+# instruction, functions bracketed by `func_begin` / `func_end`). The
+# instruction set is the typed MIR of compiler/MIR.md: every
+# instruction names the types it works on, so nothing here looks at a
+# value to decide what an operation means.
+# Output: code appended to an `X64Asm`.
+#
+# Code shape. The MIR is a stack machine, and so is the generated code:
+# every value is one 64-bit word on the hardware stack (the idea, and the
+# static tracking of the operand-stack depth, are adapted from the Linux
+# back end, origin/work: native/linux/x64.tg). What differs is the ABI.
+# Each function is a normal Windows x64 function:
+#
+#     push rbp ; mov rbp, rsp ; sub rsp, 16 * k      locals at [rbp - 8 * (i + 1)]
+#     mov [rbp + 16 + 8 * i], <rcx|rdx|r8|r9>        parameters live in their home slots
+#
+# so parameter i (register or stack) is always [rbp + 16 + 8 * i]. A call
+# reserves max(argc, 4) slots plus padding below the operand stack, so
+# that rsp is 16-byte aligned at the `call` whatever the operand-stack
+# depth is, copies the arguments from the operand stack into rcx, rdx, r8,
+# r9 and the stack slots above the 32-byte shadow space, and afterwards
+# drops the area together with the consumed operands. Generated code uses
+# only rax, rcx, rdx, r8, r9 and rbp/rsp, so no callee-saved register
+# needs saving. Calls into the runtime (win_runtime.tg) use the very same
+# sequence.
+#
+# Nothing runs at import time. Top-level names start with `win_` / `Win`.
+
+from native.win.x64 import X64Asm
+from native.win.x64 import X64_RAX, X64_RCX, X64_RDX, X64_RSP, X64_RBP, X64_R8
+from native.win.codegen.calls import win_arg_reg
+from native.win.codegen.calls import win_emit_stack_closure_call
+from native.win.codegen.layout import win_is_sub
+from native.win.codegen.model import WinIndex, WinProgram, win_ix, win_ix_put, win_split
+from native.win.codegen.scan import win_arg, win_find, win_is_int, win_op, win_parse_int, win_scan
+from native.win.codegen.scan import win_cg_ffi_scan, win_cg_hex_value, win_has_comma, win_scan_class
+from native.win.codegen.stack import WinCg, win_cg_call, win_cg_call_regs, win_cg_error, win_cg_label, win_cg_label_at
+from native.win.codegen.stack import win_cg_load_name, win_cg_need, win_cg_store_name
+from native.win.x64 import X64_ADD, X64_OR, X64_AND, X64_SUB, X64_XOR, X64_CMP, X64_TEST
+from native.win.x64 import X64_I_ADD, X64_I_AND, X64_I_SUB, X64_I_XOR, X64_I_CMP, X64_I_OR
+from native.win.x64 import X64_U_NOT, X64_U_NEG, X64_U_IDIV
+from native.win.x64 import X64_S_SHL, X64_S_SHR, X64_S_SAR
+from native.win.x64 import X64_CC_E, X64_CC_NE, X64_CC_NS, X64_CC_L, X64_CC_GE, X64_CC_LE, X64_CC_G
+from native.win.x64 import X64_CC_B
+from native.win.x64 import X64_R10  # ONO-0439
+from native.win.rtlib.core import TargetEnv, win_rt_declare, win_rt_emit, win_rt_emit_entry, win_rt_fail_with
+from native.win.rtlib.core import win_rt_emit_library_entry
+from native.win.worker import win_worker_declare, win_worker_emit
+from native.host.environment import win_host_environment_emit
+from native.win.rtlib.core import win_rt_raise_with
+from native.win.rtlib.core import win_rt_emit_ascii_pattern_count
+from native.x64.dict_hash import x64_emit_ascii_dict_hash, x64_emit_dict_probe, x64_emit_dict_index_insert
+from native.x64.dict_hash import x64_emit_dict_find_word, x64_emit_dict_new_index
+from native.x64.str_builder import x64_str_builder_declare, x64_str_builder_emit
+from native.win.rtlib.core import win_str_test_ascii, win_rt_stack_sub  # ONO-0439
+from native.win.gc import win_gc_emit_class_table  # ONO-0495
+from native.win.sized import win_sx_arity, win_sx_emit, win_sx_trap_if, win_sx_divmod, win_sx_declare, win_sx_emit_runtime
+from native.win.sized import WIN_SX_CC_O, WIN_SX_M_ADD, WIN_SX_M_SUB, WIN_SX_M_MUL
+# --- ONO-0422: foreign function interface ---
+from native.win.ffi.core import win_ffi_declare, win_ffi_emit, win_ffi_find
+from native.win.ffi.core import win_ffi_bulk_arity
+from native.win.ffi.core import win_ffi_is_mem, win_ffi_width, win_ffi_msg_rva, win_ffi_msg_null, win_ffi_msg_code
+from native.win.ffi.core import win_ffi_emit_call, win_ffi_emit_read, win_ffi_emit_write, win_ffi_lea_label
+# --- end ONO-0422 ---
+# --- ONO-0431: SSA back end ---
+from native.ssa.ir import SsaBackend
+from native.ssa.driver import ssa_backend_functions, ssa_backend_data, ssa_backend_classes, ssa_backend_function
+from native.ssa.driver import ssa_backend_mro
+from native.ssa.driver import ssa_backend_cover, ssa_backend_toplevel  # ONO-0441
+from native.ssa.inline import ssa_inline_tables  # ONO-0441 (opt)
+# --- end ONO-0431 ---
+# ONO-0416: floats.
+from native.win.x64 import X64_SD_ADD, X64_SD_SUB, X64_SD_MUL, X64_SD_DIV
+# --- ONO-0467: --mem-stats (native/win/memstats.tg) ---
+from native.win.memstats import win_mem_kind, WIN_MK_COUNT, WIN_MK_TUPLE, WIN_MK_CLOSURE
+# --- end ONO-0467 ---
+
+# Stack-fallback emitter families; preserve the existing win_codegen import surface.
+from native.win.codegen.numeric import win_cg_shift, win_cg_width_check, win_cg_wrapping_shift, win_cg_binary, win_cg_compare
+from native.win.codegen.float import win_cg_float_cmp, win_cg_float
+from native.win.codegen.objects import win_resolve, win_field_offset, win_cg_virtual, win_emit_stubs, win_cg_instance_of, win_cg_null_check, win_mem_class_code
+from native.win.codegen.ffi import win_cg_ffi_mem, win_cg_ffi_call, win_cg_ffi, win_cg_ffi_emit
+from native.win.codegen.exceptions import win_cg_exc
+from native.win.codegen.collections import win_cg_collection, win_cg_coll_line, win_cg_tuple_line, win_cg_str_ono0418
+from native.win.codegen.collections import win_cg_value_ops as _win_cg_value_ops
+from native.win.codegen.invocation import win_cg_call_named, win_cg_function_value
+from native.win.codegen.stack import win_cg_runtime2
+
+
+# --- end ONO-0420 ---
+
+# ----------------------------------------------------------------- codegen
+
+# --- ONO-0422: foreign function interface ---
+# The glue between the operand stack and win_ffi.tg (compiler/MIR.md,
+# "Added by ONO-0422").
+
+# --- end ONO-0422 ---
+
+# --- ONO-0467: --mem-stats ---
+# --- end ONO-0467 ---
+
+# --- ONO-0419: exceptions ---
+# --- end ONO-0419 ---
+
+# --- ONO-0416: floats ---
+# A float is the 64 bits of a binary64 in an ordinary value slot. The instructions pop
+# their operands into rax / rcx, move them to xmm0 / xmm1, compute with SSE2 scalar
+# instructions and push the bits of the result. Nothing is kept in an xmm register
+# between two instructions.
+
+# --- end ONO-0416 ---
+
+def win_cg_line(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, line: str) -> None:
+    """Code for one MIR instruction."""
+    op: str = win_op(line)
+    arg: str = win_arg(line)
+    if op == "iconst":
+        if not win_is_int(arg):
+            win_cg_error(cg, "unsupported integer literal: " + arg)
+            return
+        value: int = win_parse_int(arg)
+        if value >= -2147483648 and value <= 2147483647:
+            a.push_i(value)
+        else:
+            a.mov_ri(X64_RAX, value)
+            a.push(X64_RAX)
+        cg.depth += 1
+    elif op == "bconst":
+        if arg == "true":
+            a.push_i(1)
+        else:
+            a.push_i(0)
+        cg.depth += 1
+    elif op == "none":
+        a.push_i(0)
+        cg.depth += 1
+    elif op == "sconst":
+        si: int = win_ix(p.data.strings, p.indexes.string_values, arg)
+        a.lea_rip(X64_RAX, p.data.string_rvas[si])
+        a.push(X64_RAX)
+        cg.depth += 1
+    elif op == "load":
+        win_cg_load_name(a, p, cg, arg)
+    elif op == "store":
+        win_cg_store_name(a, p, cg, arg)
+    elif op == "pop":
+        if win_cg_need(cg, 1, op):
+            a.alu_ri(X64_I_ADD, X64_RSP, 8)
+            cg.depth -= 1
+    elif op == "iadd" or op == "isub" or op == "imul" or op == "ifloordiv" or op == "imod":
+        win_cg_binary(a, e, cg, op)
+    elif op == "iand" or op == "ior" or op == "ixor" or op == "ishl" or op == "ishr":
+        win_cg_binary(a, e, cg, op)
+    elif op == "ineg":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.unary(X64_U_NEG, X64_RAX)
+            win_sx_trap_if(a, e, WIN_SX_CC_O, WIN_SX_M_SUB)
+            a.push(X64_RAX)
+    elif op == "u32_from_int" or op == "u64_from_int" or op == "u64_to_int":
+        win_cg_width_check(a, e, cg, op)
+    elif op == "u32_wshl" or op == "u32_wshr" or op == "u64_wshl" or op == "u64_wshr":
+        win_cg_wrapping_shift(a, e, cg, op)
+    elif op == "inot":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.unary(X64_U_NOT, X64_RAX)
+            a.push(X64_RAX)
+    elif _win_cg_value_ops(a, e, cg, op, arg, line):
+        pass
+    elif op == "cmp_eq" or op == "cmp_ne" or op == "cmp_lt" or op == "cmp_le" or op == "cmp_gt" or op == "cmp_ge":
+        win_cg_compare(a, cg, op)
+    elif op == "bool_not":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+            a.setcc(X64_CC_E, X64_RAX)
+            a.push(X64_RAX)
+    elif op == "label":
+        if cg.reachable:
+            a.bind(win_cg_label_at(a, cg, arg))
+        else:
+            # An unconditional jump makes the textual fall-through dead.  A
+            # cleanup pad may nevertheless leave a different temporary stack
+            # depth before its next label; that dead depth is not a real edge.
+            target: int = win_cg_label(a, cg, arg)
+            at: int = win_ix(cg.labels.names, cg.labels.index, arg)
+            if cg.labels.depths[at] < 0:
+                cg.labels.depths[at] = 0
+            cg.depth = cg.labels.depths[at]
+            a.bind(target)
+            cg.reachable = True
+    elif op == "jump":
+        a.jmp(win_cg_label_at(a, cg, arg))
+        cg.reachable = False
+    elif op == "branch_false" or op == "branch_true":
+        if not win_cg_need(cg, 1, op):
+            return
+        a.pop(X64_RAX)
+        cg.depth -= 1
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        if op == "branch_false":
+            a.jcc(X64_CC_E, win_cg_label_at(a, cg, arg))
+        else:
+            a.jcc(X64_CC_NE, win_cg_label_at(a, cg, arg))
+    elif op == "return":
+        if cg.depth >= 1:
+            a.pop(X64_RAX)
+        else:
+            a.mov_ri(X64_RAX, 0)
+        if not cg.is_top:
+            e.depth.call_leave(a)  # ONO-0439
+        a.leave()
+        a.ret()
+        cg.depth = 0
+        cg.reachable = False
+    elif op == "call":
+        callee: str = win_op(arg)
+        count_text: str = win_arg(arg)
+        if not win_is_int(count_text):
+            win_cg_error(cg, "malformed call: " + line)
+            return
+        win_cg_call_named(a, e, p, cg, callee, win_parse_int(count_text))
+    elif op == "get_attr":
+        # ONO-0420: per-class layout; None stops the program.
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            win_cg_null_check(a, p, X64_RAX)
+            a.push_m(X64_RAX, win_field_offset(p, cg, arg))
+    elif op == "set_attr":
+        if win_cg_need(cg, 2, op):
+            a.pop(X64_RAX)
+            win_cg_null_check(a, p, X64_RAX)
+            a.pop_m(X64_RAX, win_field_offset(p, cg, arg))
+            cg.depth -= 2
+    elif op == "call_virtual":
+        v_count: str = win_arg(arg)
+        if not win_is_int(v_count):
+            win_cg_error(cg, "malformed call_virtual: " + line)
+            return
+        win_cg_virtual(a, p, cg, win_op(arg), win_parse_int(v_count))
+    elif op == "instance_of":
+        win_cg_instance_of(a, p, cg, arg)
+    elif op == "print_str":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_print_str)
+    elif op == "print_bool":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.l_print_bool)
+    elif op == "sys_argv":
+        win_cg_call(a, cg, 0, 0, 0, e.l_argv)
+    elif op == "class_def" or op == "class_refs":
+        pass  # scan-time declarations (win_scan); class_refs: ONO-0495
+    # --- ONO-0495: retain / release / destroy, mark_refs, swap_attr, list_swap
+    # (MEMORY.md 5.1, step M2) ---
+    elif op == "retain":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 0, e.gc.l_retain)
+    elif op == "release":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 1, e.gc.l_release)
+    elif op == "destroy":
+        if win_cg_need(cg, 1, op):
+            win_cg_call(a, cg, 1, 0, 1, e.gc.l_destroy)
+    elif op == "mark_refs":
+        if win_cg_need(cg, 1, op):
+            a.pop(X64_RAX)
+            a.load(X64_RCX, X64_RAX, 0)
+            a.alu_ri(X64_I_OR, X64_RCX, 1024)  # WIN_FLAG_REFS
+            a.store(X64_RAX, 0, X64_RCX)
+            a.push(X64_RAX)
+    elif op == "swap_attr":
+        # `v obj -> old`: set_attr that returns the displaced value.
+        if win_cg_need(cg, 2, op):
+            a.pop(X64_RAX)
+            win_cg_null_check(a, p, X64_RAX)
+            sa_off: int = win_field_offset(p, cg, arg)
+            a.load(X64_RCX, X64_RAX, sa_off)
+            a.pop_m(X64_RAX, sa_off)
+            a.push(X64_RCX)
+            cg.depth -= 1
+    elif op == "list_swap":
+        # `v list int -> old`: list_set that returns the displaced element (same operand
+        # order as list_set, win_cg_line above: value, list, index -> old, shift 1).
+        if win_cg_need(cg, 3, op):
+            win_cg_call(a, cg, 3, 1, 0, e.gc.l_list_swap)
+    # --- end ONO-0495 ---
+    elif win_cg_ffi(a, e, p, cg, op, arg):  # ONO-0422
+        pass
+    elif op == "tuple_new" or op == "tuple_get" or op == "store_global":
+        win_cg_tuple_line(a, e, p, cg, op, arg, line)
+    # --- ONO-0418: strings ---
+    elif op == "str_byte" or op == "str_concat_list" or op == "str_trap" or op == "eprint_str" or op == "print_raw":
+        win_cg_str_ono0418(a, e, cg, op)
+    elif op == "fn_make" or op == "fn_env" or op == "fn_call":
+        win_cg_function_value(a, e, p, cg, op, arg)
+    # --- ONO-0419: exceptions ---
+    elif win_cg_exc(a, e, p, cg, op, arg):
+        pass
+    # --- end ONO-0419 ---
+    elif win_cg_float(a, e, cg, op, arg):  # ONO-0416
+        pass
+    elif win_cg_coll_line(a, e, cg, op):
+        pass
+    elif win_sx_arity(op) >= 0:
+        # --- ONO-0424: fixed-width integers, byte buffers, bytes (win_sized.tg) ---
+        sx_count: int = win_sx_arity(op)
+        if win_cg_need(cg, sx_count, op):
+            sx_problem: str = win_sx_emit(a, e, op, arg, cg.depth)
+            if sx_problem != "":
+                win_cg_error(cg, sx_problem)
+            cg.depth = cg.depth - sx_count + 1
+    else:
+        win_cg_error(cg, "unsupported MIR instruction: " + line)
+
+# --- ONO-0423: collections ---
+# --- end ONO-0423 ---
+
+# --- ONO-0417: tuples and `global` ---
+
+# --- end ONO-0417 ---
+# --- ONO-0418: strings ---
+# --- ONO-0421: function values ---
+#
+# A function value is a pointer to a closure object
+#     [6][code address][capture count][capture 0][capture 1]...
+# Its code takes the closure itself as hidden first argument (`__env`), then the
+# arguments of the call. Top-level functions and methods are reached through small
+# adapter functions that the front end generates (`__fnval.F`, `__bound.C.m`).
+
+# --- end ONO-0421 ---
+
+def win_cg_body(a: X64Asm, e: TargetEnv, p: WinProgram, cg: WinCg, lines: list[str], idx: list[int], params: str, is_top: bool, where: str) -> None:
+    """One function (or the module's top-level code) from prologue to the
+    implicit `return None`."""
+    cg.depth = 0
+    cg.reachable = True
+    cg.is_top = is_top
+    cg.where = where
+    # (A bare `cg.params = []` outside __init__ is rejected with E0651:
+    # tests/repro_win_empty_list_field.tg.)
+    no_params: list[str] = []
+    no_locals: list[str] = []
+    no_label_names: list[str] = []
+    no_label_ids: list[int] = []
+    no_label_depths: list[int] = []
+    cg.params = no_params
+    cg.locals = no_locals
+    cg.labels.names = no_label_names
+    cg.labels.ids = no_label_ids
+    cg.labels.depths = no_label_depths
+    cg.labels.index = WinIndex()  # ONO-0471
+    cg.ix_local = WinIndex()
+    if params != "":
+        win_split(params, " ", cg.params)
+    n: int = len(idx)
+    i: int = 0
+    if not is_top:
+        # Python scoping: a name stored anywhere in the body is a local.
+        while i < n:
+            line: str = lines[idx[i]]
+            if win_op(line) == "store":
+                stored: str = win_arg(line)
+                if win_find(cg.params, stored) < 0 and win_ix(cg.locals, cg.ix_local, stored) < 0:
+                    cg.locals.append(stored)
+            i += 1
+
+    frame: int = ((len(cg.locals) + 1) // 2) * 16
+    # --- ONO-0419 ---
+    cg.frame = frame
+    # --- end ONO-0419 ---
+    a.push(X64_RBP)
+    a.mov_rr(X64_RBP, X64_RSP)
+    # ONO-0439: count the nested call (WIN_MAX_DEPTH); a frame of a page or more probes
+    # each page (both keep rcx, rdx, r8, r9).
+    if not is_top:
+        e.depth.call_enter(a)
+    win_rt_stack_sub(a, frame, X64_RAX, X64_R10)
+    j: int = 0
+    while j < len(cg.params) and j < 4:
+        a.store(X64_RBP, 16 + 8 * j, win_arg_reg(j))
+        j += 1
+    # ONO-0420: a method called on None stops the program.
+    if not is_top and win_ix(p.dispatch.instance_methods, p.indexes.instance_methods, where[9:len(where)]) >= 0:
+        win_cg_null_check(a, p, X64_RCX)
+
+    i = 0
+    while i < n and cg.error == "":
+        line: str = lines[idx[i]]
+        if e.rf.l_str_ord_index_checked != 0 and line == "str_index" and i + 1 < n and lines[idx[i + 1]] == "str_ord":
+            e.rf.ord_index_used = True
+            win_cg_runtime2(a, cg, "ord index", e.rf.l_str_ord_index_checked)
+            i += 1
+        else:
+            win_cg_line(a, e, p, cg, line)
+        i += 1
+    if cg.error == "" and cg.depth != 0:
+        win_cg_error(cg, "operands left on the stack at the end of the body")
+    a.mov_ri(X64_RAX, 0)
+    if not is_top:
+        e.depth.call_leave(a)  # ONO-0439
+    a.leave()
+    a.ret()
+
+# --- ONO-0431: SSA back end ---
+def win_cg_ssa_begin(p: WinProgram, ssa: SsaBackend) -> None:
+    """Hands the SSA back end (`tigrc --backend=ssa`, native/ssa/driver.tg) the tables of
+    the scan. It then compiles the functions it can; win_cg_program keeps the rest."""
+    if ssa.enabled != 0:
+        ssa_backend_functions(ssa, p.functions.names, p.functions.arity, p.functions.labels, p.l_none)
+        ssa_backend_data(ssa, p.data.globals, p.globals_rva, p.data.strings, p.data.string_rvas)
+        ssa_backend_classes(ssa, p.classes.names, p.classes.parent_indices, p.classes.size, p.classes.ids, p.classes.subclass_end, p.dispatch.field_names, p.dispatch.field_slots, p.dispatch.instance_methods)
+        if p.has_mi:
+            ssa_backend_mro(ssa, p.mro.at, p.mro.count, p.mro.classes, p.mro.range_at, p.mro.range_count, p.mro.range_low, p.mro.range_length)  # ONO-0487
+        # --- ONO-0441 (opt): every function's MIR lines and parameter names, for inlining ---
+        ssa_inline_tables(ssa, p.functions.first, p.functions.last, p.functions.parameters)
+        # --- end ONO-0441 (opt) ---
+# --- end ONO-0431 ---
+
+# --- ONO-0441: SSA back end, coverage ---
+def win_cg_ssa_cover(a: X64Asm, p: WinProgram, ssa: SsaBackend, lines: list[str]) -> None:
+    """Before the first function is compiled with `--backend=ssa`: the dispatch stub of
+    every `call_virtual` gets its label (win_cg_virtual makes one on demand, the SSA
+    back end cannot), and the back end is handed those and the tables of the C boundary."""
+    if ssa.enabled == 0:
+        return
+    i: int = 0
+    n: int = len(lines)
+    while i < n:
+        line: str = lines[i]
+        if len(line) > 13 and line[0:13] == "call_virtual ":
+            arg: str = win_arg(line)
+            key: str = win_op(arg)
+            count_text: str = win_arg(arg)
+            if win_is_int(count_text) and win_ix(p.dispatch.virtuals, p.indexes.virtuals, key) < 0:  # ONO-0481: ONO-0471 index
+                p.dispatch.virtuals.append(key)
+                p.dispatch.virtual_arity.append(win_parse_int(count_text))
+                p.dispatch.virtual_labels.append(a.new_label())
+        i += 1
+    ssa_backend_cover(ssa, p.dispatch.virtuals, p.dispatch.virtual_arity, p.dispatch.virtual_labels, p.ffi.externs.names, p.ffi.externs.iat, p.ffi.callbacks.names, p.ffi.callbacks.labels, p.ffi.l_alloc, p.ffi.l_free, p.ffi.l_copy, p.ffi.l_fill, p.ffi.bulk_names, p.ffi.bulk_labels, p.ffi.l_map, p.ffi.l_protect, p.ffi.l_unmap, p.ffi.l_atomic_load, p.ffi.l_atomic_store, p.ffi.l_atomic_add, p.ffi.l_atomic_cas, p.ffi.l_fence, p.ffi.l_thread_create, p.ffi.l_thread_join)  # DAOMAIVM-PREREQ-1, DAOMAIVM-PREREQ-2, DAOMAIVM-PREREQ-3
+    ssa.foreign.l_difference = p.ffi.l_difference
+# --- end ONO-0441 ---
+
+def win_cg_program(a: X64Asm, e: TargetEnv, p: WinProgram, lines: list[str], ssa: SsaBackend) -> str:
+    """Emit the whole image's code: entry point (offset 0), top-level code,
+    functions, runtime. Returns "" or the first error."""
+    cg: WinCg = WinCg()
+    win_rt_declare(a, e)
+    x64_str_builder_declare(a, e, lines)
+    win_worker_declare(a, e)
+    if e.iat_host_cwd != 0:
+        e.l_host_cwd = a.new_label()
+    if e.iat_console_mode != 0:
+        e.l_host_stdout_ansi = a.new_label()
+    win_sx_declare(a, e)  # ONO-0424
+    win_ffi_declare(a, p.ffi)  # ONO-0422
+    p.l_none = a.new_label()
+    f: int = 0
+    while f < len(p.functions.names):
+        p.functions.labels.append(a.new_label())
+        f += 1
+    trace_fn: int = -1
+    if e.tr.site != "":
+        trace_fn = win_ix(p.functions.names, p.indexes.function_names, e.tr.site)
+        if trace_fn < 0:
+            return "unknown --trace-ownership-site function: " + e.tr.site
+        e.tr.site_start = p.functions.labels[trace_fn]
+        e.tr.site_end = a.new_label()
+    toplevel: int = a.new_label()
+    if e.library:
+        detach: int = -1
+        for i in range(len(p.functions.names)):
+            if p.functions.names[i] == "__library_detach":
+                detach = p.functions.labels[i]
+                break
+        if detach < 0:
+            return "DLL cleanup routine is missing"
+        win_rt_emit_library_entry(a, e, toplevel, detach)
+    else:
+        win_rt_emit_entry(a, e, toplevel)
+    win_cg_ssa_begin(p, ssa)  # ONO-0431
+    win_cg_ssa_cover(a, p, ssa, lines)  # ONO-0441
+
+    a.bind(toplevel)
+    win_gc_emit_class_table(a, e.gc, p.functions.labels)  # ONO-0495, ONO-0504 (M6): before any module-level statement runs
+    # --- ONO-0441: the module-level code through the SSA back end (False = not compiled there) ---
+    top_lines: list[str] = []
+    if ssa.enabled != 0:
+        t: int = 0
+        while t < len(p.functions.top):
+            top_lines.append(lines[p.functions.top[t]])
+            t += 1
+    if not ssa_backend_toplevel(ssa, a, e, top_lines):
+        win_cg_body(a, e, p, cg, lines, p.functions.top, "", True, "module level")
+    # --- end ONO-0441 ---
+    f = 0
+    while f < len(p.functions.names) and cg.error == "":
+        idx: list[int] = []
+        k: int = p.functions.first[f]
+        while k < p.functions.last[f]:
+            idx.append(k)
+            k += 1
+        a.bind(p.functions.labels[f])
+        if p.functions.first[f] < p.functions.last[f]:
+            marker: str = lines[p.functions.first[f]]
+            if marker == "label __native_str_count":
+                win_rt_emit_ascii_pattern_count(a)
+            elif marker == "label __native_dict_hash":
+                x64_emit_ascii_dict_hash(a)
+            elif marker == "label __native_dict_probe":
+                x64_emit_dict_probe(a)
+            elif marker == "label __native_dict_find_word":
+                x64_emit_dict_find_word(a)
+            elif marker == "label __native_dict_new_index":
+                x64_emit_dict_new_index(a, e)
+            elif marker == "label __native_dict_index_insert":
+                x64_emit_dict_index_insert(a)
+        # --- ONO-0431: SSA back end --- (False = not compiled there: the stack back end does it)
+        if not ssa_backend_function(ssa, a, e, lines, p.functions.first[f], p.functions.last[f], p.functions.names[f], p.functions.parameters[f]):
+            win_cg_body(a, e, p, cg, lines, idx, p.functions.parameters[f], False, "function " + p.functions.names[f])
+        if f == trace_fn:
+            a.bind(e.tr.site_end)
+        f += 1
+    # ONO-0420: dispatch stubs and the None trap.
+    if cg.error == "":
+        stub_error: str = win_emit_stubs(a, p)
+        if stub_error != "":
+            return stub_error
+    a.bind(p.l_none)
+    win_rt_fail_with(a, e, e.msg_none)
+    win_rt_emit(a, e)
+    x64_str_builder_emit(a, e)
+    win_sx_emit_runtime(a, e)  # ONO-0424
+    win_cg_ffi_emit(a, e, p, cg)  # ONO-0422
+    win_worker_emit(a, e)
+    win_host_environment_emit(a, e)
+    if cg.error != "":
+        return cg.error
+    if ssa.report.emit_error != "":  # ONO-0441
+        return ssa.report.emit_error
+    a.resolve()
+    return a.error

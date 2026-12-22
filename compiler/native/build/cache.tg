@@ -1,0 +1,117 @@
+"""Content-addressed native artifact reuse after lowering to MIR."""
+
+import fs
+import sys
+from __rt_host_lock import host_lock_remove, host_lock_replace, host_lock_stage
+from __rt_host_platform import host_platform_id
+from native.host.platform import HOST_WINDOWS_X64, HOST_MACOS_X64, HOST_MACOS_ARM64
+from native.win.pe import win_append_utf8
+
+
+def build_cache_file(path: str) -> bool:
+    """Check whether an existing candidate is a file instead of a directory."""
+    if path == "" or not fs.exists(path):
+        return False
+    dir_path: str = path + "/"
+    return not fs.exists(dir_path)
+
+
+def build_cache_word_hex(word: u64) -> str:
+    """Format one 64-bit word, including leading zero digits."""
+    digits: str = "0123456789abcdef"
+    result: str = ""
+    for place in range(16):
+        # wrapping shifts: the only u64 shifts the ARM64 back end implements.
+        digit: int = int(word.wrapping_shr(60 - 4 * place) & u64(15))
+        result += digits[digit]
+    return result
+
+
+def build_cache_fingerprint(data: list[int]) -> str:
+    """Compute FNV-1a-128 with two words for the local artifact cache."""
+    return build_cache_fingerprint_from(data, 0)
+
+
+def build_cache_fingerprint_from(data: list[int], start: int) -> str:
+    """Hash the suffix at a validated byte offset without copying it."""
+    high: u64 = u64(0x6c62272e07bb0142)
+    low: u64 = u64(0x62b821756295c58d)
+    mask: u64 = u64(0xffffffff)
+    prime_low: u64 = u64(315)
+    for i in range(start, len(data)):
+        low = low ^ u64(data[i])
+        # The FNV prime is 2**88 + 315. Multiplying 32-bit limbs gives
+        # the carry into the high word without a wider integer type.
+        # Neither product nor sum can overflow 64 bits.
+        first: u64 = (low & mask).wrapping_mul(prime_low)
+        second: u64 = low.wrapping_shr(32).wrapping_mul(prime_low).wrapping_add(first.wrapping_shr(32))
+        high = high.wrapping_mul(prime_low).wrapping_add(second.wrapping_shr(32)).wrapping_add(low.wrapping_shl(24))
+        low = (first & mask) | (second & mask).wrapping_shl(32)
+    return build_cache_word_hex(high) + build_cache_word_hex(low)
+
+
+def build_cache_compiler() -> str:
+    """Return the digest of the running image when its path is known."""
+    host: int = host_platform_id()
+    path: str = "/proc/self/exe"
+    if host == HOST_WINDOWS_X64 or host == HOST_MACOS_X64 or host == HOST_MACOS_ARM64:
+        args: list[str] = sys.argv
+        if len(args) == 0:
+            return ""
+        path = args[0]
+        # Bare names can refer to another executable resolved through PATH.
+        if host == HOST_WINDOWS_X64:
+            if len(path) < 3 or (path[1] != ":" and not path.startswith("\\")):
+                return ""
+        elif not path.startswith("/"):
+            return ""
+    if not build_cache_file(path):
+        return ""
+    image: list[int] = fs.read_bytes(path)
+    return build_cache_fingerprint(image)
+
+
+def build_cache_append(encoded: list[int], fields: list[str]) -> None:
+    """Frame each field independently so embedded separators cannot collide."""
+    for field in fields:
+        win_append_utf8(encoded, str(len(field)) + ":")
+        win_append_utf8(encoded, field)
+
+
+def build_cache_key(compiler: str, options: list[str], mir: list[str]) -> str:
+    """Hash the compiler identity, code-generation options and exact MIR."""
+    if compiler == "":
+        return ""
+    encoded: list[int] = []
+    build_cache_append(encoded, ["daomai-artifact-cache-v1", compiler, str(len(options))])
+    build_cache_append(encoded, options)
+    build_cache_append(encoded, mir)
+    return build_cache_fingerprint(encoded)
+
+
+def build_cache_matches(output: str, key: str) -> bool:
+    """Check that both the input key and current executable contents match."""
+    if key == "" or not build_cache_file(output):
+        return False
+    sidecar: str = output + ".daomai-cache"
+    if not build_cache_file(sidecar):
+        return False
+    stamp: str = fs.read_text(sidecar)
+    prefix: str = key + "\n"
+    if not stamp.startswith(prefix):
+        return False
+    return stamp[len(prefix):len(stamp)] == build_cache_fingerprint(fs.read_bytes(output)) + "\n"
+
+
+def build_cache_record(output: str, key: str, image: list[int]) -> None:
+    """Publish the digest of a successfully written image beside the artifact."""
+    if key == "":
+        return
+    sidecar: str = output + ".daomai-cache"
+    if fs.exists(sidecar + "/"):
+        return
+    stage: str = host_lock_stage(sidecar)
+    fs.write_text(stage, key + "\n" + build_cache_fingerprint(image) + "\n")
+    if not host_lock_replace(stage, sidecar, host_platform_id() != HOST_WINDOWS_X64):
+        if fs.exists(stage):
+            host_lock_remove(stage)

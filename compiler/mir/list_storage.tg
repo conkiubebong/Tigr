@@ -1,0 +1,244 @@
+"""Optimize storage for scalar lists whose references cannot escape.
+
+The passes borrow typed MIR and only append the rewritten instruction stream
+when their field-access or loop-control checks establish a safe lifetime.
+"""
+
+from mir.reachability import mir_arg_of, mir_op_of
+from typeck.model import T_INT, TK_LIST, TypeInfo
+
+
+def mir_close_scalar_list_fields(lines: list[str], info: TypeInfo, rewritten: list[str]) -> bool:
+    """Release displaced scalar lists whose ownership never leaves their field.
+
+    A qualifying field is only initialized or replaced with a fresh empty
+    list. Every read consumes the list immediately through a built-in
+    operation which neither runs user code nor exposes its reference.
+    Return false without publishing a new instruction list when skipped.
+    """
+    # Do not reason about fields shared by different class layouts.
+    if len(info.classes.class_mi) > 0:
+        return False
+    inherited: dict[str, int] = {}
+    for class_name in info.classes.cls_name:
+        if class_name in info.classes.class_parent:
+            inherited[class_name] = 1
+            inherited[info.classes.class_parent[class_name]] = 1
+    fields: dict[str, int] = {}
+    for fx in range(len(info.classes.fld_name)):
+        ty: int = info.classes.fld_type[fx]
+        owner: str = info.classes.cls_name[info.classes.fld_class[fx]]
+        if owner not in inherited and info.kind(ty) == TK_LIST and not info.is_array(ty) and info.elem(ty) == T_INT:
+            field: str = owner + "." + info.classes.fld_name[fx]
+            fields[field] = 1
+    if len(fields) == 0:
+        return False
+    for at in range(len(lines)):
+        instr: str = lines[at]
+        # A foreign callback may access Tigr state on another thread.
+        if instr[0:14] == "callback_addr ":
+            return False
+        if instr[0:9] == "get_attr ":
+            field = instr[9:]
+            if field in fields and fields[field] == 1:
+                if not mir_closed_list_use(lines, at):
+                    fields[field] = 0
+        elif instr[0:9] == "set_attr ":
+            field = instr[9:]
+            if field in fields and fields[field] == 1:
+                if not mir_empty_list_store(lines, at):
+                    fields[field] = 0
+        elif instr[0:10] == "swap_attr ":
+            field = instr[10:]
+            if field in fields:
+                fields[field] = 0
+    for line in lines:
+        if line[0:9] == "set_attr ":
+            field = line[9:]
+            if field in fields and fields[field] == 1:
+                rewritten.append("swap_attr " + field)
+                rewritten.append("release")
+                continue
+        rewritten.append(line)
+    return True
+
+
+def mir_closed_list_use(lines: list[str], at: int, scalar: bool = False) -> bool:
+    """Check the operand stack above this borrowed field until it is consumed."""
+    depth: int = 0
+    i: int = at + 1
+    while i < len(lines):
+        line: str = lines[i]
+        if line[0:5] == "load " or line[0:7] == "iconst ":
+            depth += 1
+        elif line == "list_len" or line == "list_clear":
+            return depth == 0
+        elif line == "list_index" or line == "list_append":
+            if depth == 1:
+                return True
+            if depth < 2 or line == "list_append":
+                return False
+            depth -= 1
+        elif scalar and (line == "ineg" or line == "inot"):
+            if depth < 1:
+                return False
+        elif (line == "iadd" or line == "isub" or line == "ishl" or line == "ishr"
+              or (scalar and (line == "ixor" or line == "iand" or line == "ior" or line == "imul" or line == "imod"))):
+            if depth < 2:
+                return False
+            depth -= 1
+        else:
+            return False
+        i += 1
+    return False
+
+def mir_empty_list_store(lines: list[str], at: int) -> bool:
+    """Recognize a fresh empty list followed by evaluation of its receiver."""
+    i: int = at - 1
+    while i >= 0 and lines[i][0:9] == "get_attr ":
+        i -= 1
+    return i >= 1 and lines[i][0:5] == "load " and lines[i - 1] == "list_new 0"
+
+
+def mir_reuse_loop_body(lines: list[str], labels: dict[str, int], first: int, last: int, head: int, allocation: int, tail: int, name: str) -> bool:
+    """Prove that one loop owns a scalar list and has one entry and exit.
+
+    `head` is the header label, `allocation` the fresh allocation in
+    the body, and `tail` the backedge following the unique drop.
+    """
+    load: str = "load " + name
+    store: str = "store " + name
+    for at in range(first, last):
+        line: str = lines[at]
+        within: bool = at >= head and at <= tail
+        if line == load and at != tail - 2:
+            if at <= allocation + 1 or at >= tail - 2 or not mir_closed_list_use(lines, at, True):
+                return False
+        elif line == store and at != allocation + 1:
+            return False
+        op: str = mir_op_of(line)
+        if op == "jump" or op == "branch_false" or op == "branch_true":
+            label: str = mir_arg_of(line)
+            if label not in labels:
+                return False
+            dest: int = labels[label]
+            if at == allocation - 1 or at == tail:
+                continue
+            if within:
+                if dest <= allocation + 1 or dest >= tail - 2:
+                    return False
+            elif dest >= head and dest <= tail + 1:
+                return False
+        elif within:
+            if at == allocation or at == tail - 1:
+                continue
+            if not (op == "label" or op == "load" or op == "store" or op == "iconst"
+                    or op == "pop" or op == "list_len" or op == "list_index" or op == "list_append"
+                    or op == "cmp_lt" or op == "cmp_le" or op == "cmp_ne" or op == "cmp_eq"
+                    or op == "cmp_gt" or op == "cmp_ge" or op == "iadd" or op == "isub"
+                    or op == "imul" or op == "imod" or op == "iand" or op == "ior" or op == "ixor"
+                    or op == "ineg" or op == "inot"):
+                return False
+    return True
+
+
+def mir_reuse_scalar_loops(lines: list[str], info: TypeInfo, rewritten: list[str]) -> bool:
+    """Retain a nonescaping list across iterations and release it at loop exit.
+
+    The conditional allocation remains inside the loop, including for
+    zero-trip loops. The pass requires a unique destruction point and no
+    alternate entry, exit, escape, or rebind. A scalar clear changes only
+    the length and makes the backing storage reusable.
+    """
+    labels: dict[str, int] = {}
+    for at in range(len(lines)):
+        if lines[at][0:6] == "label ":
+            labels[lines[at][6:]] = at
+    before: dict[str, str] = {}
+    init: dict[str, str] = {}
+    drop: dict[str, str] = {}
+    done: dict[str, str] = {}
+    first: int = 0
+    fi: int = -1
+    for at in range(len(lines) - 4):
+        line: str = lines[at]
+        if line[0:11] == "func_begin ":
+            fi = info.find_fn(mir_op_of(line[11:]))
+            first = at + 1
+            continue
+        if line[0:9] == "func_end ":
+            fi = -1
+            continue
+        if fi < 0 or line != "list_new 0" or lines[at + 1][0:6] != "store ":
+            continue
+        guard: str = lines[at - 1]
+        if guard[0:22] != "branch_false endwhile_":
+            continue
+        end_name: str = guard[13:]
+        if end_name not in labels:
+            continue
+        last: int = at + 2
+        while last < len(lines) and lines[last][0:9] != "func_end ":
+            last += 1
+        tail: int = labels[end_name] - 1
+        if tail <= at + 3 or tail >= last or lines[tail][0:11] != "jump while_":
+            continue
+        head_name: str = lines[tail][5:]
+        if head_name not in labels:
+            continue
+        head: int = labels[head_name]
+        if head < first or head >= at - 1:
+            continue
+        name: str = lines[at + 1][6:]
+        if lines[tail - 1] != "destroy" or lines[tail - 2] != "load " + name:
+            continue
+        slot: int = info.resolve_name(fi, name)
+        local_start: int = info.functions.fn_var_start[fi] + info.functions.fn_param_count[fi]
+        if slot < local_start or info.bindings.var_fn[slot] != fi or info.is_global_in(fi, name):
+            continue
+        ty: int = info.bindings.var_type[slot]
+        if info.kind(ty) != TK_LIST or info.is_array(ty) or info.elem(ty) != T_INT:
+            continue
+        if not mir_reuse_loop_body(lines, labels, first, last, head, at, tail, name):
+            continue
+        before[str(head)] = name
+        init[str(at)] = name
+        drop[str(tail - 2)] = name
+        done[str(tail + 2)] = name
+        # Only one transformation per function. This avoids overlapping
+        # candidate lifetimes and keeps the outer control proof local.
+        fi = -1
+    if len(init) == 0:
+        return False
+    index: int = 0
+    while index < len(lines):
+        key: str = str(index)
+        if key in before:
+            rewritten.append("none")
+            rewritten.append("store " + before[key])
+        if key in done:
+            rewritten.append("load " + done[key])
+            rewritten.append("destroy")
+        if key in init:
+            name = init[key]
+            reuse: str = "__loop_storage_reuse_" + str(index)
+            ready: str = "__loop_storage_ready_" + str(index)
+            rewritten.append("load " + name)
+            rewritten.append("none")
+            rewritten.append("cmp_eq")
+            rewritten.append("branch_false " + reuse)
+            rewritten.append(lines[index])
+            rewritten.append(lines[index + 1])
+            rewritten.append("jump " + ready)
+            rewritten.append("label " + reuse)
+            rewritten.append("load " + name)
+            rewritten.append("list_clear")
+            rewritten.append("pop")
+            rewritten.append("label " + ready)
+            index += 2
+        elif key in drop:
+            index += 2
+        else:
+            rewritten.append(lines[index])
+            index += 1
+    return True

@@ -29,7 +29,7 @@ Both diagnostic compilers produced these counts with `--strict --release
 The fixture SHA-256 is
 `83a4a222f6290cc0babfec21cfcb23e16b41c7a90200975e7e1c3f378584f3a2`.
 Build from the repository root using the explicit compiler roots returned by
-`compiler/tests/check_common.ps1`'s `Get-ModulePaths`, plus `compiler/rt`, then
+`compiler/tests/check_common.ps1`'s `Get-ModulePaths`, plus `compiler/runtime`, then
 run the resulting executable with arguments `1`, `10` and `100`.
 
 Commands, compiler/source identities and complete outcomes are retained under

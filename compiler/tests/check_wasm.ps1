@@ -1,6 +1,6 @@
 # compiler/tests/check_wasm.ps1
 #
-# Acceptance check of the WebAssembly back end (compiler/wasm/*.tg, compiler/rt/wasm_rt.tg).
+# Acceptance check of the WebAssembly back end (compiler/wasm/*.tg, compiler/runtime/wasm_rt.tg).
 #
 # For every test program: `daomai build --target wasm32` makes a module, Node.js runs it
 # with compiler/wasm/host/run_node.mjs, and its stdout bytes and exit status are compared

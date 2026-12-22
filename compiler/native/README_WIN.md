@@ -1,6 +1,6 @@
 # Windows x64 back end in Tigr (ONO-0389, ONO-0391, ONO-0409)
 
-**Pipeline naming:** `compiler/pipeline/pipeline.tg` is the canonical
+**Pipeline naming:** `compiler/pipeline/core.tg` is the canonical
 implementation. `pipeline_v2.tg` is retained only as a compatibility re-export
 for legacy importers. Older design notes below may use the historical filename.
 
@@ -9,7 +9,7 @@ runnable PE32+ `.exe` using only code written in Tigr.
 
 ```
 source.tg and the modules it imports (from M import a, b)
-  -> front end in Tigr      compiler/pipeline/pipeline.tg
+  -> front end in Tigr      compiler/pipeline/core.tg
                             ModuleLoader -> Lexer -> Parser -> TypeChecker -> MirLowerer
   -> typed MIR              one text line per stack-machine instruction (compiler/MIR.md)
   -> win_codegen.tg         x86-64 code, Windows x64 ABI          (this directory)
@@ -93,11 +93,11 @@ interpreted and native.
 |---|---|
 | `../MIR.md` | the instruction set, its types and the rules a consumer may rely on: the contract between the front end and the back ends |
 | `tigrc.tg` | the compiler's entry program: command line, `compile_program`, `win_build_image`, `fs.write_bytes` |
-| `pipeline/pipeline.tg` | the canonical front end. `compile_program(path, paths) -> Compilation` (MIR, errors, number of files) is the entry for programs in files; `ModuleLoader` loads and merges the modules. `pipeline_v2.tg` is only a compatibility re-export shim |
-| `native/win_x64.tg` | `X64Asm`: encoder methods for the ~40 instruction forms used, integer labels, rel32 fixups, RIP-relative operands |
-| `native/win_runtime.tg` | `TargetEnv` (RVAs + routine labels, renamed from `WinEnv` in LINUXSSA-02 so a Linux instance can share the same class/signatures) and the runtime: fail, write, print_int, print_str, print_bool, int_to_str, alloc, free; str concat/index/slice/eq/cmp/repeat/ord/chr/contains; list new/append/get/set/pop/slice/contains; dict new/find/get/set/contains; files (open, read_text, read_bytes, write_text, write_bytes, exists), `sys.exit`, the command line; the process entry point |
-| `native/win_codegen.tg` | `win_scan` (first pass over the MIR) and `win_cg_program` (code for the module level and every function) |
-| `native/win_pe.tg` | `win_build_image(lines, result) -> list[int]`: the bytes of the `.exe` |
+| `pipeline/core.tg` | the canonical front end. `compile_program(path, paths) -> Compilation` (MIR, errors, number of files) is the entry for programs in files; `ModuleLoader` loads and merges the modules. `pipeline_v2.tg` is only a compatibility re-export shim |
+| `native/win/x64.tg` | `X64Asm`: encoder methods for the ~40 instruction forms used, integer labels, rel32 fixups, RIP-relative operands |
+| `native/win/rtlib/core.tg` | `TargetEnv` (RVAs + routine labels, renamed from `WinEnv` in LINUXSSA-02 so a Linux instance can share the same class/signatures) and the runtime: fail, write, print_int, print_str, print_bool, int_to_str, alloc, free; str concat/index/slice/eq/cmp/repeat/ord/chr/contains; list new/append/get/set/pop/slice/contains; dict new/find/get/set/contains; files (open, read_text, read_bytes, write_text, write_bytes, exists), `sys.exit`, the command line; the process entry point |
+| `native/win/codegen/core.tg` | `win_scan` (first pass over the MIR) and `win_cg_program` (code for the module level and every function) |
+| `native/win/pe.tg` | `win_build_image(lines, result) -> list[int]`: the bytes of the `.exe` |
 | `tests/win_native_driver.tg` | the batch driver for the check: reads `win_native.job`, compiles each listed program to an `.exe` or to MIR text in one interpreter run (the same `compile_program` + `win_build_image` as `tigrc`) |
 | `tests/check_native_win.ps1` | the acceptance check (native vs. Rust-path reference vs. `tigr run`); with `-Compiler <tigrc.exe>` every program is also compiled by that native compiler and the two images must be the same file |
 | `tests/check_selfhost_fixedpoint.ps1` | the fixed point with real files, then `check_native_win.ps1 -Compiler tigrc2.exe` |
@@ -621,7 +621,7 @@ stderr and the exit status are those of the native executable of the same progra
 ## ONO-0422: the foreign function interface (`@extern`, `@callback`, `mem`)
 
 The language of `docs/ffi.md`, for the types this compiler has. Code:
-`native/win_ffi.tg` (new: imports, the call sequence, `mem`, callback entry
+`native/win/ffi/core.tg` (new: imports, the call sequence, `mem`, callback entry
 thunks), marked hooks in `win_codegen.tg` / `win_pe.tg`, and two marked blocks
 in `pipeline.tg` (decorator syntax; checks and lowering, the `ffi_*`
 functions). MIR: `MIR.md`, "Added by ONO-0422".
@@ -813,7 +813,7 @@ image (before, each byte was UTF-8 encoded a second time).
 
 ### How to add an rt file (run-time support written in Tigr)
 
-1. Create `compiler/rt/<feature>.tg` with functions only; name them
+1. Create `compiler/runtime/<feature>.tg` with functions only; name them
    `rt_<feature>_<name>`. They may use the whole language the compiler accepts plus
    three primitives allowed only there: `__rt_byte(s, i)`, `__rt_concat(parts)`,
    `__rt_trap(message)` (MIR.md, "Added by ONO-0418").
@@ -822,7 +822,7 @@ image (before, each byte was UTF-8 encoded a second time).
    `compile_program` then loads it (module `__rt_<feature>`) and checks the program
    again, so the second pass finds the functions with `self.info.find_fn(...)`.
 3. In the lowerer, emit `call rt_<feature>_<name> N` like any call.
-4. The file is found as `rt/<feature>.tg` or `compiler/rt/<feature>.tg` in the
+4. The file is found as `rt/<feature>.tg` or `compiler/runtime/<feature>.tg` in the
    folder of the compiler (`sys.argv[0]`: `tigrc.tg` or `tigrc.exe`), in a `--path`
    folder, or in any folder above them. It is merged in full, and the reachability
    pass of `compile_program` drops the functions the program does not reach.
@@ -1085,7 +1085,7 @@ program with the normal pipeline to the very image `tigrc <input.tg> -o x.exe`
 would write (`win_build_image`, byte for byte), loads that image into the
 compiler's own process and calls its entry point. No file is written. Plain
 `tigrc run` is still the interpreter, unchanged (ADR-0021 decision 2: the
-interpreter stays as the test oracle). Code: `native/win_memrun.tg` (new) and
+interpreter stays as the test oracle). Code: `native/win/memrun.tg` (new) and
 one marked hook plus one import in `tigrc.tg`.
 
 ### How the image is placed and fixed up
@@ -1472,7 +1472,7 @@ compiler. The scheme, the five new instructions (`exc_throw`, `exc_check`,
 `exc_label`, `exc_take`, `exc_match`) and the computation of which functions
 can raise are in `../MIR.md`, section "ONO-0419: exceptions". The native back
 end and the interpreter (`tigrc run`) implement all five. (ONO-0429: exception
-classes are ordinary classes, the built-in ones are `rt/exc.tg`; `exc_new` is
+classes are ordinary classes, the built-in ones are `runtime/exc.tg`; `exc_new` is
 gone, `eprint_str` is the instruction of ONO-0418.) The oracle is `tigr run`;
 where the Rust-hosted
 compiler rejects what `planning/specs/error-handling-g2.md` describes, the
@@ -1738,7 +1738,7 @@ and the key kind (str or int/bool) is fixed by the first typed operation.
   its address as the slot pointer at offset 24 of the list header), fixed-width dict keys
   (`dict[u32, V]` is rejected, as in `tigr run`: keys are `str`, `int`, `bool`), `sort` /
   `sorted` / `min` / `max` of `u64` / `usize` lists without `key=` (the routines of
-  `rt/collections.tg` compare signed words, which is the order of every other fixed-width
+  `runtime/collections.tg` compare signed words, which is the order of every other fixed-width
   type; ONO-0429 accepts those).
 - Differences from `tigr run`: byte-buffer trap messages are fixed texts
   without the offset / length numbers; a negative shift count of a fixed-width shift
@@ -1763,12 +1763,12 @@ and the key kind (str or int/bool) is fixed by the first typed operation.
 (Merged by ONO-0429; what changed in the merge is marked.)
 
 `float` is an IEEE-754 binary64; a value is its 64 bits in an ordinary value
-slot. Code: marked blocks `ONO-0416` in `pipeline/pipeline.tg` (lexer,
+slot. Code: marked blocks `ONO-0416` in `pipeline/core.tg` (lexer,
 parser, loader, checker `float_*`, lowerer `float_*`, `flit_*`), in
-`native/win_x64.tg` (SSE2 encodings), `win_codegen.tg` (`win_cg_float`),
+`native/win/x64.tg` (SSE2 encodings), `win_codegen.tg` (`win_cg_float`),
 `win_runtime.tg` / `win_pe.tg` (`WinFloat`: the message and the imports), in
 `interp/mir_interp.tg`, and the run-time support written in Tigr,
-`compiler/rt/float*.tg`. MIR: `MIR.md`, "Added by ONO-0416".
+`compiler/runtime/float*.tg`. MIR: `MIR.md`, "Added by ONO-0416".
 
 ### What is accepted
 
@@ -1827,11 +1827,11 @@ Everything else is Tigr code compiled with the program (`rt/float*.tg`, about
 bignums, `**` as a port of musl's `pow` (its tables as hex text, built on
 first use), exact `fmod`, `round`, `int / int`. The compiler itself uses no
 floats: literals are converted by `flit_*`, a generated copy of
-`rt/float_big.tg` + `rt/float_parse.tg` inside `pipeline.tg` (that file may
+`runtime/float_big.tg` + `runtime/float_parse.tg` inside `pipeline.tg` (that file may
 not import other source files: `tigr dev self-host-compile` evaluates it
 alone). Keep the copy in step when the two modules change.
 
-ONO-0429: the support files are rt files of ONO-0418 (`require_rt`, found like `rt/str.tg`; the check
+ONO-0429: the support files are rt files of ONO-0418 (`require_rt`, found like `runtime/str.tg`; the check
 scripts give no `--path` for them; the reachability pass prunes them; details in `../MIR.md`). The
 support modules are small files on purpose: the
 Rust-hosted interpreter lexes a file in time quadratic in its size, and
@@ -1896,7 +1896,7 @@ for `floor` and `parse` the output of the same file under Python 3 (they use
   both).
 - A user module named like a file a support file imports (`float_big.tg`, ...) clashes
   with it in a program that uses floats (module names are global to a program).
-- ONO-0429: a program without floats loads `rt/float.tg` only for `/`, `**` or `round`
+- ONO-0429: a program without floats loads `runtime/float.tg` only for `/`, `**` or `round`
   (the type checker asks for it where the operation is found), no longer for `abs`,
   `min`, `max` of ints.
 
@@ -1912,11 +1912,11 @@ and marked where the merge changed them.
 ### What each merge changed in the branch
 
 - **Exceptions.** Node kinds 45..50, opcodes 95..98. The exception classes are
-  ordinary classes in `rt/exc.tg` (the class machinery of ONO-0420: fields,
+  ordinary classes in `runtime/exc.tg` (the class machinery of ONO-0420: fields,
   methods, `isinstance`, hierarchies of the program's own exception classes);
   the classes of rt files are placed before the program's.
 - **Collections.** Node kinds 51..54 (`del` is the `N_DEL` of ONO-0417),
-  opcodes 99..106. The routines are `rt/collections.tg`, loaded with
+  opcodes 99..106. The routines are `runtime/collections.tg`, loaded with
   `require_rt`; the copy embedded in `pipeline.tg`, `coll_link_runtime`,
   `rt/embed_rt.ps1`, the instruction `trap` and `__rt_fail` are gone.
   `d.items()` is a list of tuples, comprehensions unpack (`for k, v in ...`),
@@ -1924,7 +1924,7 @@ and marked where the merge changed them.
   lambda, closure, bound method) and `reverse=` a bool.
 - **Fixed-width integers.** `N_BYTES` is 55, the type ids are 5..15 with
   `T_FIRST_COMPOUND` 16, opcodes 107..138. `int` overflow traps natively, so
-  `rt/str.tg` (`rt_str_digits`) no longer computes a product it does not use
+  `runtime/str.tg` (`rt_str_digits`) no longer computes a product it does not use
   for a negative number. The ten traps the interpreter reported with another
   text are written with `eprint` from the message table of `win_sized.tg`;
   `bytes_const` with bytes above 7F is interpreted. A zero divisor of `//` /
@@ -2000,7 +2000,7 @@ only placement:
   marked `# --- ONO-04xx: ... ---` / `# --- end ONO-04xx ---` inside the classes
   `TypeChecker` and `MirLowerer`, and the module-level helpers of a feature
   stand before the class that uses them. The float literal conversion
-  (`flit_*`) is a generated copy of `rt/float_big.tg` + `rt/float_parse.tg`.
+  (`flit_*`) is a generated copy of `runtime/float_big.tg` + `runtime/float_parse.tg`.
 - **A new back end** has to implement, besides the instructions of `../MIR.md`:
   checked `int` arithmetic (ONO-0424), the unwinding of ONO-0419 (`exc_throw` /
   `exc_check` after calls), and nothing else for floats than the 13
@@ -2270,7 +2270,7 @@ items without quotes).
 
 The first version made the compiler compiling itself 26 % slower (3.4 s -> 4.3 s, peak
 432 -> 628 MB). Not the tables: `rt_coll_range_check` in collections.tg has `raise
-ValueError` (ONO-0437), so every program with a dict loaded `rt/exc.tg` as well, was
+ValueError` (ONO-0437), so every program with a dict loaded `runtime/exc.tg` as well, was
 type-checked a third time and was lowered with the exception machinery (lowering of the
 compiler 0.33 s -> 1.1 s). `rt_coll_range_check` and `rt_coll_range_list` moved to
 `../rt/range.tg`, loaded for `range(...)` with a non-literal step in a loop and for
@@ -2418,7 +2418,7 @@ checker does not make.
 
 ## ONO-0442: the ownership check in tigrc (2026-12-03)
 
-Every build (`-o`, `--emit-mir`, `--emit-drops`) runs `pipeline/ownership.tg` between type
+Every build (`-o`, `--emit-mir`, `--emit-drops`) runs `ownership/core.tg` between type
 checking and lowering; its errors (`file:line: E04xx: ...`, the reference's codes) stop the
 build like type errors. `tigrc run` is the permissive mode (not checked); `tigrc run --strict`
 checks first. `--emit-drops <file>` writes the drop points it computed and `--own-notes`
@@ -2434,7 +2434,7 @@ exceptions, `del`, `match`, comprehensions, tuples, closures and built-ins:
   handler after a move in the `try` body). Rejected here but accepted by the reference: a
   slice of a list of owned values (the reference frees the elements twice).
 - (Removed by ONO-0457: the per-file opt-out marker; see the ONO-0457 section below.)
-- The run-time support modules (`compiler/rt/*.tg`) are not checked (one note per
+- The run-time support modules (`compiler/runtime/*.tg`) are not checked (one note per
   function).
 - Cost: +0.75 s (+19 %) and +43 MB peak when the compiler compiles itself
   (`record_cost.ps1`, OWNERSHIP.md 11.7).
@@ -2443,7 +2443,7 @@ exceptions, `del`, `match`, comprehensions, tuples, closures and built-ins:
 
 ### Strings count code points
 
-`len`, `s[i]`, `s[a:b]`, `for ch in s` and the str methods of `rt/str.tg` count code
+`len`, `s[i]`, `s[a:b]`, `for ch in s` and the str methods of `runtime/str.tg` count code
 points, as Python does; the bytes stay UTF-8. MIR `str_len`, `str_index`, `str_slice`,
 `str_slice_from` and `str_byte` (the `__rt_byte` of rt files) take and give code-point
 indexes (MIR.md). The layout of a str is unchanged (`[tag][byte length][bytes]`); the tag
@@ -2628,7 +2628,7 @@ the one place in the compiler's sources that uses the feature.
 ## ONO-0457: one permissive language; ownership as a classifier (2026-12-03)
 
 ADR-0023 step 1, front end only (no change to generated code). A build still runs
-`pipeline/ownership.tg` between type checking and lowering, but a finding no longer stops it:
+`ownership/core.tg` between type checking and lowering, but a finding no longer stops it:
 the values it concerns are classified *shared* (to be reference counted by the task that lowers
 drops), every other list or class value *unique*. Rule, limits and formats:
 `pipeline/OWNERSHIP.md` section 12.
@@ -2671,7 +2671,7 @@ Supported now:
   `__mul__` `__truediv__` `__floordiv__` `__mod__` (virtual where overridden); `a op= b` is
   `a = a.__op__(b)`; `obj(args)` of a variable holding an object calls its `__call__`.
 - `hash(x)` of int (itself), bool (1 / 0), None (0), str (`h = h * 31 + byte` over the UTF-8
-  bytes, wrapping 64-bit: `rt/hash.tg`), an object with `__hash__`, a dataclass (the same fold
+  bytes, wrapping 64-bit: `runtime/hash.tg`), an object with `__hash__`, a dataclass (the same fold
   over its fields; a float field stops the program, `trap: unhashable type`, status 70).
 - `type(x)`: the str `<class 'T'>` of the static type (`int` `str` `bool` `float` `NoneType`
   `list`, the class name, `object` for every other type); `type(a) == type(b)` compares texts.
@@ -2710,7 +2710,7 @@ Where `tigr run` differs from Python or the documents (followed here):
 - `x in xs` for a list of objects compares identity in `tigr run`; this compiler (ONO-0420)
   calls `__eq__` (a pre-existing difference, not changed here).
 
-The ownership check (`pipeline/ownership.tg`) treats `a + b` on objects like the call
+The ownership check (`ownership/core.tg`) treats `a + b` on objects like the call
 `a.__add__(b)` (a fresh owned value, operands borrowed); before, `c = a + b` was E0406.
 
 ## ONO-0459: built-in module members written in Tigr (2026-12-03)
@@ -2724,7 +2724,7 @@ member (`ModNames.bind_from_builtin`; every use becomes `module.name`), a name t
 does not provide (list `mod_builtin_provides`, the Rust-hosted loader's lists) and `import *`
 are errors with file and line.
 
-The members below are functions of `rt/json.tg`, `json_float.tg`, `random.tg`, `time.tg`,
+The members below are functions of `runtime/json.tg`, `json_float.tg`, `random.tg`, `time.tg`,
 `fs.tg`, `re.tg` (all top-level names `rt_<module>_...`). The checker picks the function
 from the argument types (`stdmod_pick` in `pipeline.tg`) and the lowerer emits a direct
 `call`; the rt file is loaded only when the program uses it. No new MIR instruction, no
@@ -2870,7 +2870,7 @@ expressions (`9223372036854775807 + 1` traps at run time in both).
 ### Representation and cost
 
 A `u128` / `i128` value is a reference to an immutable object `RtWide` of
-`rt/wide.tg`: the 128-bit two's-complement pattern in four limbs of 32 bits (one
+`runtime/wide.tg`: the 128-bit two's-complement pattern in four limbs of 32 bits (one
 object: header + 4 words). The type is static; the routines take `s` (0 / 1) where
 the signedness matters. Every operation is a call of an `rt_wide_*` routine written in
 Tigr (no machine code was added) and makes a new object; nothing is changed in place, so
@@ -2879,14 +2879,14 @@ makes 128-bit values grows the heap by about 48 bytes per result. The routines k
 every int below 2**63 (32-bit limbs, 16-bit halves for products), so they cannot overflow
 an int themselves. Fast paths: `* // %` of operands that fit an int use the int
 operation; a divisor below 2**31 divides limb by limb; the general division is shift and
-subtract, one bit per step (simple before fast). `rt/wide_exc.tg` holds the routines
+subtract, one bit per step (simple before fast). `runtime/wide_exc.tg` holds the routines
 that raise (`//` `%` with a zero divisor, a negative shift count), so a program without
 them is not lowered with the exception machinery.
 
 Measured (this machine, one run each): 10**6 iterations of `t = t + u128(i) * u128(i)`
 1.45 s and 244 MB peak (`tigr run`: 0.77 s); 10**5 iterations of a 74-bit `i128` divided
 by a small one 1.0 s, 112 MB (`tigr run`: 0.16 s). Image of `print(int(a + a))` with
-`a: u128`: 24,576 bytes (20,480 for the same with `int`); with `//`: 35,840 (rt/exc.tg
+`a: u128`: 24,576 bytes (20,480 for the same with `int`); with `//`: 35,840 (runtime/exc.tg
 comes in).
 
 ### What is supported (each checked against `tigr run`)
@@ -2979,18 +2979,18 @@ in `**` (a complex number in CPython), a negative exponent held in a variable of
 (a float in CPython), `round(x, n)` with n above 308 (CPython returns a number). `math.sqrt(-0.0)`
 is 0.0 (x ** 0.5, as there; CPython -0.0).
 
-Programs that use floats load rt/exc.tg now (float.tg raises). Image sizes (bytes, before ->
+Programs that use floats load runtime/exc.tg now (float.tg raises). Image sizes (bytes, before ->
 after): `print(x / y)` 30,720 -> 30,720; `print(int(x))` 24,064 -> 24,064; a `try` around a
 float division 36,352 -> 36,352; the n-body test 69,632 -> 69,632.
 
 ### str.upper() and str.lower()
 
-`rt/str_case.tg` (loaded for upper() / lower(); the hand-written partial table left
-`rt/str.tg`) maps as CPython 3.11 does: every one-to-one case mapping of Unicode 14.0, the
+`runtime/str_case.tg` (loaded for upper() / lower(); the hand-written partial table left
+`runtime/str.tg`) maps as CPython 3.11 does: every one-to-one case mapping of Unicode 14.0, the
 mappings to several characters (`ß` -> `SS`, `ﬁ ﬂ ﬀ ﬃ ﬄ ﬅ ﬆ`, `ŉ`, `ǰ`, `ΐ`, `ΰ`, `և`, the
 Armenian ligatures, the Greek letters with iota subscript, `ẖ ẗ ẘ ẙ ẚ`, `İ` -> `i̇`) and
 the Final_Sigma rule of lower() (CPython's `handle_capital_sigma`, case-ignorable characters
-skipped). The tables (`rt/str_case_data.tg`, 21 KB of hexadecimal text) are generated by
+skipped). The tables (`runtime/str_case_data.tg`, 21 KB of hexadecimal text) are generated by
 `tests/tools/gen_str_case.py` from str.upper() / str.lower() of CPython 3.11.0 itself (the
 version is in the file's header); they are read at the first string with a character outside
 ASCII, upper()'s and lower()'s separately. Checked against CPython for all 1,112,064 code
@@ -3013,7 +3013,7 @@ exit 1.
 ## ONO-0467: `--mem-stats` (step M0 of MEMORY.md, 2026-12-03)
 
 Allocation counters in the image, allocation side only: nothing is freed that was not freed
-before, no layout changes. Code: `native/win_memstats.tg` (counters, report), hooks of one line
+before, no layout changes. Code: `native/win/memstats.tg` (counters, report), hooks of one line
 each (`# ONO-0467`) in `win_runtime.tg`, `win_codegen.tg`, `win_sized.tg`, `win_ffi.tg`;
 `win_pe.tg` adds the import `HeapSize`, the counter block in `.bss` and the report's texts in
 `.rdata` only with the option; `tigrc.tg` and `win_memrun.tg` take the options.
@@ -3045,7 +3045,7 @@ each (`# ONO-0467`) in `win_runtime.tg`, `win_codegen.tg`, `win_sized.tg`, `win_
   methods), `buffer` (UTF-16 paths, the command line, the buffer of `fs.write_bytes`), `mem.alloc`
   (the C boundary; `mem.free` counted as its free), `unknown` (an `alloc` call that does not say
   what it allocates).
-- **Unknown**: every allocation of the SSA back end (`ssa_b_alloc`, `native/ssa_build.tg:317`), whose
+- **Unknown**: every allocation of the SSA back end (`ssa_b_alloc`, `native/ssa/build.tg:317`), whose
   files were not to be touched: objects and tuples of functions it compiles. Measured on the
   compiler compiling itself, built with `--backend=ssa --mem-stats-table`: `kind unknown
   alloc=584816`, exactly the objects (no per-class lines then). Step M11 (or M1, which changes
@@ -3235,7 +3235,7 @@ Supported now (stack back end, `tigrc run`, `--backend=ssa`; no new MIR instruct
 - Unpacking a list: `a, b = xs`, `a, *b, c = xs`, `for a, *rest in rows:`, nested targets.
   The length is checked at run time with CPython's ValueError (`not enough values to unpack
   (expected 2, got 1)`, `too many values to unpack (expected 2)`, `... (expected at least 2,
-  got 1)`), by `rt/unpack.tg` (loaded only by such a program; not for a list display of the
+  got 1)`), by `runtime/unpack.tg` (loaded only by such a program; not for a list display of the
   right length). Starred targets of a tuple or an array (length known: compile-time check).
 - `*` in displays: `[*xs, 1, *t]`, `{*xs, 3}` (lists, arrays and tuples; a starred list is a
   loop), `(*t, 1)` for tuples and arrays.
@@ -3769,7 +3769,7 @@ main (ONO-0438, 0439, 0440, 0442, 0443, 0456 to 0460):
   pointer and may trap or write holds the read back (`ssa_licm`). Test:
   `win_test_ssa_licm_none` (expected files).
 - **dict / set (ONO-0440).** `hd_rewrite` turns every dict instruction into a `call` of
-  `rt/collections.tg` before the back ends see it; the SSA builder's own dict cases are no
+  `runtime/collections.tg` before the back ends see it; the SSA builder's own dict cases are no
   longer reached. The list header (`[8]` length, `[24]` data) is unchanged.
 - **New MIR.** `print_raw` (ONO-0456) is lowered as a call of `rt.print_raw`; ONO-0438,
   0440, 0458 and 0459 added no instruction. Names with `::` are compared whole (`Class.method`
@@ -3797,7 +3797,7 @@ main (ONO-0438, 0439, 0440, 0442, 0443, 0456 to 0460):
   divisor first (`fconst 0 fcmp_ne branch_true`): ordinary MIR, and `SSA_FDIV` stays an
   instruction with an effect (`ssa_has_effect`), not moved by LICM (`ssa_licm_class` gives it
   no class), not folded by SCCP (no float folding) and a full write for GVN (`ssa_writes`).
-- **Wide integers (ONO-0463).** Every `u128` / `i128` operation is a `call` of `rt/wide.tg`:
+- **Wide integers (ONO-0463).** Every `u128` / `i128` operation is a `call` of `runtime/wide.tg`:
   calls write everything for LICM / GVN, and the range analysis gives a call's result the full
   range. The literal `2**63` (`iconst -9223372036854775807 iconst 1 isub`) is folded by SCCP to
   INT_MIN without overflow; the range analysis saturates its own arithmetic.
@@ -3811,7 +3811,7 @@ main (ONO-0438, 0439, 0440, 0442, 0443, 0456 to 0460):
   GVN does not reuse them across the call, and versioning (which needs a length read outside
   the loop, `ssa_ver_candidates`) finds no candidate in such a loop.
   Test: `win_test_ssa_r9_inplace` (expected from CPython 3.11; `tigr run` rejects `+=` on lists).
-- **Work-list inference (ONO-0464), `rt/str_case.tg`, `rt/exc.tg` for float programs:** front
+- **Work-list inference (ONO-0464), `runtime/str_case.tg`, `runtime/exc.tg` for float programs:** front
   end and rt only; no new MIR instruction (MIR.md sections of ONO-0463 / 0465 say the same).
 - Test `win_test_ssa_r9_mix`: wide integers, the `u64` literal, a guarded `fdiv` in an
   optimised loop with an inlined helper, and the unguarded `fdiv` by zero at the end (status 1),
@@ -3863,7 +3863,7 @@ first). Meeting points:
   GVN reuses it only until the next full write, so a default list that a callee appends to,
   or a nested def that stores the global again on every iteration, is read again. Test
   `win_test_ssa_r12_dflt` (CPython 3.11 expected output; the oracle rejects mutable defaults).
-- `rt/repr.tg`, `rt/str_split.tg`, keyword-only checks: front end and rt only.
+- `runtime/repr.tg`, `runtime/str_split.tg`, keyword-only checks: front end and rt only.
 **Where the SSA back end's memory goes** (`--mem-stats-table`, the compiler built by the SSA
 back end with the table, compiling `tigrc.tg`; same image with each back end): with
 `--backend=ssa` `alloc=9914202 live=8259465 peak=791152077 bytes=1278043395`, with the stack
@@ -3900,11 +3900,11 @@ Supported now:
   `list[i32]` (and `list[i64]` / `list[usize]` / `list[isize]`, 8-byte words like `list[int]`):
   C receives the elements packed at their own size; what C writes is in the list after the call;
   an empty list passes NULL; an `int` address is still accepted in the list's place. The packing
-  is `rt/ffipack.tg` (MIR.md, ONO-0491): every list keeps one packed block, so a pointer C keeps
+  is `runtime/ffipack.tg` (MIR.md, ONO-0491): every list keeps one packed block, so a pointer C keeps
   or returns (`lstrcpyW`'s result, a window class name) stays valid until the list grows, as in
   the Rust-hosted compiler. Same code with `--backend=ssa` (the calls are ordinary calls).
 - `s.encode_utf8z()`, `s.encode_utf16z()`, `buf.decode_utf8([limit])`, `buf.decode_utf16([limit])`
-  (`rt/utf.tg`; also under `tigrc run`): lossy decoding as Rust's `from_utf8_lossy` /
+  (`runtime/utf.tg`; also under `tigrc run`): lossy decoding as Rust's `from_utf8_lossy` /
   `from_utf16_lossy` (one U+FFFD per maximal invalid UTF-8 subpart / per unpaired surrogate).
 
 Still rejected / different:
@@ -3980,14 +3980,14 @@ unchanged at 64.6 MB (40 bytes still fit 48). Image of the compiler 2,156,544 ->
 
 Supported now (front end and rt only; no new MIR instruction, every back end unchanged):
 - `sorted()`, `list.sort()`, `min`, `max` of a `list[float]`, with `key=` / `reverse=` and a
-  float-valued key: kind code `KC_FLOAT` (7) in rt/collections.tg, compared in integer
+  float-valued key: kind code `KC_FLOAT` (7) in runtime/collections.tg, compared in integer
   arithmetic (a NaN is unordered and unequal, the two zeros equal, so a stable sort keeps
   them in order). Below 64 elements a float sort is CPython 3.11's own algorithm (one
   `count_run`, binary insertion; `reverse=` reverses before and after), so NaNs end where
   CPython leaves them; at 64 and more the merge sort is used (equal for NaN-free data).
-- `sum(xs)` / `sum(xs, start)` of a `list[float]` (`rt_float_list_sum`, rt/float.tg): plain
+- `sum(xs)` / `sum(xs, start)` of a `list[float]` (`rt_float_list_sum`, runtime/float.tg): plain
   additions from left to right, as CPython 3.11 (3.12 compensates; 3.11 does not).
-- `text % x` with a float x: rt/float_fmt.tg, CPython's conversions f F e E g G d i s r and
+- `text % x` with a float x: runtime/float_fmt.tg, CPython's conversions f F e E g G d i s r and
   `%%`, flags `- 0 + space`, width, precision; digits are those of the exact binary value
   rounded half to even (big integers of float_big.tg). A NaN prints without a sign.
 - A tuple display going where a tuple type is declared (variable, field, `return`): int
@@ -3996,7 +3996,7 @@ Supported now (front end and rt only; no new MIR instruction, every back end unc
 - `resize`, `fill`, `copy_from` of a `list[float]` (pads with 0.0; an int fill value is
   converted).
 - `mem.read_f64` / `mem.write_f64` (the 64 bits, `read_u64` / `write_u64`) and
-  `mem.read_f32` / `mem.write_f32` (`write_u32` / `read_u32` behind rt/float_f32.tg: round to
+  `mem.read_f32` / `mem.write_f32` (`write_u32` / `read_u32` behind runtime/float_f32.tg: round to
   nearest even to binary32 with overflow to infinity and binary32 subnormals, back exactly; a
   NaN keeps its upper payload bits and is quiet), DaomaiUI docs/gpu_ffi_gaps.md G5 items 1 to 4
   (the conversions are rt functions, not user-visible `f32_bits` yet). An int value is converted.
@@ -4006,7 +4006,7 @@ Not supported / differences:
 - `sum([])` of an empty `list[float]` gives `0.0` (CPython: the int `0`).
 - `nan in xs` is False (CPython: True when it is the same object, identity first).
 - `%x`, `%X`, `%o`, `%c` of a float trap (`%x format: an integer is required, not float`).
-- f-string format specs on floats (`{x:.2f}`) are still rejected; rt/float_fmt.tg has the
+- f-string format specs on floats (`{x:.2f}`) are still rejected; runtime/float_fmt.tg has the
   routines they would need.
 Tests: `win_test_floatgaps_*` (sort, sortnan, percent, percentpy, tuple, fill, mem, trap_pctx).
 

@@ -8,11 +8,11 @@ $ErrorActionPreference = 'Stop'
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
 $repo = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $root = New-Item -ItemType Directory -Force -Path $Output
-$source = Join-Path $repo 'compiler/daomaiui/test_dui_web_dom_tree.tg'
+$source = Join-Path $repo 'compiler/modules/daomaiui/test_dui_web_dom_tree.tg'
 $wasm = Join-Path $root.FullName 'app.wasm'
 $paths = @(
     '--path', (Join-Path $repo 'compiler'),
-    '--path', (Join-Path $repo 'compiler/daomaiui'),
+    '--path', (Join-Path $repo 'compiler/modules/daomaiui'),
     '--path', (Join-Path $repo 'compiler/wasm/lib')
 )
 & $Compiler build $source --web=wasm --features ui-debug @paths -o $wasm --no-cache

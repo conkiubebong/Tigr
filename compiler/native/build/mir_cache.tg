@@ -1,0 +1,221 @@
+"""On-disk cache of lowered MIR for `daomai run` and `daomai build` (docs/caching.md).
+
+An entry is found by a key over everything known before the front end runs: the
+compiler image and its invocation directory, the working directory, the
+source path, the `--path` folders in order and the mode flags. It records a
+digest of every file the module loader read and every path it looked for and
+did not find. A file appearing there could change which module is chosen.
+The entry is used only while all of those still hold.
+"""
+
+import fs
+import sys
+from pipeline.core import Compilation, compile_program, mir_text_line, path_dir, path_join, pipeline_features_key, pipeline_runtime_base
+from ownership.core import own_compile
+from ownership.model import OwnOptions
+from native.build.cache import build_cache_append, build_cache_compiler, build_cache_file, build_cache_fingerprint, build_cache_fingerprint_from
+from __rt_host_environment import host_current_directory
+from __rt_host_lock import host_install_path, host_lock_remove, host_lock_replace, host_lock_stage
+from __rt_host_platform import host_platform_id
+from native.host.platform import HOST_WINDOWS_X64
+from native.win.pe import win_append_utf8
+
+
+MIR_CACHE_MAGIC: str = "daomai-mir-cache/2"
+
+
+class MirCacheProbe:
+    """The entry of one compile; `key == ""` means the cache is not used."""
+
+    key: str
+    cache_dir: str
+    cache_path: str
+
+    def __init__(self) -> None:
+        self.key = ""
+        self.cache_dir = ""
+        self.cache_path = ""
+
+
+class MirCacheLookup:
+    hit: bool
+    instrs: list[str]
+
+    def __init__(self) -> None:
+        self.hit = False
+        self.instrs = []
+
+
+def mc_probe(source_path: str, paths: list[str], flags: str, no_cache: bool) -> MirCacheProbe:
+    out: MirCacheProbe = MirCacheProbe()
+    if no_cache or not build_cache_file(source_path):
+        return out
+    compiler: str = build_cache_compiler()
+    if compiler == "":
+        return out
+    # Match the first runtime search base used by compile_front.
+    compiler_dir: str = pipeline_runtime_base()
+    encoded: list[int] = []
+    build_cache_append(encoded, [MIR_CACHE_MAGIC, compiler, compiler_dir, host_current_directory(), source_path, flags])
+    build_cache_append(encoded, paths)
+    out.key = build_cache_fingerprint(encoded)
+    out.cache_dir = path_join(path_dir(source_path), "__tgcache__")
+    out.cache_path = path_join(out.cache_dir, out.key + ".mir")
+    return out
+
+
+def mc_unescape_line(line: str) -> str:
+    """Inverse of pipeline_v2.tg's `mir_text_line`."""
+    out: str = ""
+    start: int = 0
+    i: int = 0
+    n: int = len(line)
+    while i < n:
+        if line[i] == "\\" and i + 1 < n:
+            out = out + line[start:i]
+            nxt: str = line[i + 1]
+            if nxt == "n":
+                out = out + "\n"
+            elif nxt == "r":
+                out = out + "\r"
+            elif nxt == "t":
+                out = out + "\t"
+            else:
+                out = out + nxt
+            i += 2
+            start = i
+        else:
+            i += 1
+    return out + line[start:n]
+
+
+def mc_dependency_holds(line: str) -> bool:
+    """`- <path>`: still absent. `<digest> <path>`: the file still has that content."""
+    if line.startswith("- "):
+        absent_path: str = line[2:len(line)]
+        return not fs.exists(absent_path)
+    if len(line) < 34 or line[32] != " ":
+        return False
+    path: str = line[33:len(line)]
+    if not build_cache_file(path):
+        return False
+    dependency_bytes: list[int] = fs.read_bytes(path)
+    dependency_sum: str = build_cache_fingerprint(dependency_bytes)
+    return dependency_sum == line[0:32]
+
+
+def mc_lookup(probe: MirCacheProbe) -> MirCacheLookup:
+    """Read and verify an entry. Any mismatch is a miss. The checksum is checked
+    on the bytes before the text is decoded, so a damaged entry never traps."""
+    out: MirCacheLookup = MirCacheLookup()
+    if probe.key == "" or not build_cache_file(probe.cache_path):
+        return out
+    raw: list[int] = fs.read_bytes(probe.cache_path)
+    head: list[int] = []
+    win_append_utf8(head, MIR_CACHE_MAGIC + "\n" + probe.key + "\n")
+    start: int = len(head) + 33
+    raw_head: list[int] = raw[0:len(head)]
+    if len(raw) <= start or raw_head != head:
+        return out
+    sum: list[int] = []
+    win_append_utf8(sum, build_cache_fingerprint_from(raw, start) + "\n")
+    raw_sum: list[int] = raw[len(head):start]
+    if raw_sum != sum:
+        return out
+    lines: list[str] = fs.read_text(probe.cache_path).split("\n")
+    # magic, key, checksum, dependency count, dependencies, instructions, ""
+    deps: int = int(lines[3])
+    for i in range(4, 4 + deps):
+        if not mc_dependency_holds(lines[i]):
+            return out
+    for i in range(4 + deps, len(lines) - 1):
+        out.instrs.append(mc_unescape_line(lines[i]))
+    out.hit = True
+    return out
+
+
+def mc_store(probe: MirCacheProbe, comp: Compilation) -> None:
+    """Publish the entry with a temporary file and an atomic rename. Nothing is
+    written when a dependency changed during the compile or the folder is not
+    writable: a missing entry only costs a recompile."""
+    if probe.key == "":
+        return
+    deps: list[str] = []
+    seen: dict[str, int] = {}
+    for i in range(len(comp.loader.modules.files)):
+        path: str = comp.loader.modules.files[i]
+        if "\n" in path or not build_cache_file(path) or fs.read_text(path) != comp.loader.inputs.texts[i]:
+            return
+        dependency_bytes: list[int] = fs.read_bytes(path)
+        deps.append(build_cache_fingerprint(dependency_bytes) + " " + path)
+    for path in comp.loader.inputs.absent:
+        if path not in seen:
+            seen[path] = 1
+            if "\n" in path or fs.exists(path):
+                return
+            deps.append("- " + path)
+    content: list[int] = []
+    win_append_utf8(content, MIR_CACHE_MAGIC + "\n" + probe.key + "\n")
+    checksum_at: int = len(content)
+    # Leave room for the 32 hex digits, then hash only the body.
+    win_append_utf8(content, "00000000000000000000000000000000\n")
+    body_at: int = len(content)
+    win_append_utf8(content, str(len(deps)) + "\n")
+    for line in deps:
+        win_append_utf8(content, line + "\n")
+    for instr in comp.mir.instrs:
+        win_append_utf8(content, mir_text_line(instr) + "\n")
+    checksum: str = build_cache_fingerprint_from(content, body_at)
+    for i in range(len(checksum)):
+        content[checksum_at + i] = ord(checksum[i])
+    # A failed file write traps, so try the folder with a call that only reports
+    # failure before writing into it.
+    windows: bool = host_platform_id() == HOST_WINDOWS_X64
+    dir_path: str = probe.cache_dir + "/"
+    if not fs.exists(dir_path):
+        host_install_path(probe.cache_dir, "", 2)
+    stage: str = host_lock_stage(probe.cache_path)
+    made: int = host_install_path(stage + ".d", "", 2)
+    if (made == 0) if windows else (made != 0):
+        return
+    host_install_path(stage + ".d", "", 3)
+    fs.write_bytes(stage, content)
+    if not host_lock_replace(stage, probe.cache_path, not windows):
+        if fs.exists(stage):
+            host_lock_remove(stage)
+
+
+def mc_compile_program(source_path: str, paths: list[str], no_cache: bool) -> Compilation:
+    """Cached `compile_program`, used by `daomai run`."""
+    probe: MirCacheProbe = mc_probe(source_path, paths, "mode=interp;features=" + pipeline_features_key(), no_cache)
+    hit: MirCacheLookup = mc_lookup(probe)
+    if hit.hit:
+        out: Compilation = Compilation()
+        out.mir.instrs = hit.instrs.copy()
+        return out
+    comp: Compilation = compile_program(source_path, paths, True)
+    if len(comp.errors) == 0:
+        mc_store(probe, comp)
+    return comp
+
+
+def mc_own_compile(source_path: str, paths: list[str], opts: OwnOptions, target: str, no_cache: bool,
+                   rt_report_wanted: bool) -> Compilation:
+    """Cached `own_compile`, used by `daomai build`. A hit holds only `mir.instrs`
+    (`root` stays -1), so it is bypassed when the caller needs more: the ownership
+    reports, and UEFI, whose entry check reads the type information."""
+    if not opts.lower or opts.notes or opts.explain or opts.drops or opts.diff or rt_report_wanted or target == "uefi":
+        return own_compile(source_path, paths, opts)
+    flags: str = "mode=build;target=" + target + ";library=" + str(opts.library) + ";strict=" + str(opts.strict) + ";features=" + pipeline_features_key()
+    probe: MirCacheProbe = mc_probe(source_path, paths, flags, no_cache)
+    hit: MirCacheLookup = mc_lookup(probe)
+    if hit.hit:
+        out: Compilation = Compilation()
+        out.mir.instrs = hit.instrs.copy()
+        return out
+    comp: Compilation = own_compile(source_path, paths, opts)
+    if len(comp.errors) == 0:
+        mc_store(probe, comp)
+    # Only cache publication consumes these source snapshots.
+    comp.loader.inputs.texts.clear()
+    return comp

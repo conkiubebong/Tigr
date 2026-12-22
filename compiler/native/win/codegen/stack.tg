@@ -1,0 +1,155 @@
+"""Function-local operand stack, frame slots and branch labels for the Win64 emitter.
+
+WinCg owns the label and local indexes for one emitted function. Helpers append
+instructions to the caller's assembler and update the supplied stack state.
+"""
+
+from native.win.codegen.calls import win_emit_register_call, win_emit_stack_call
+from native.win.codegen.model import WinIndex, WinProgram, win_ix
+from native.win.codegen.scan import win_find
+from native.win.x64 import X64Asm, X64_RBP
+
+class WinCgScalars:
+    """Operand-stack depth, reachability and frame size without owned storage."""
+
+    depth: int
+    reachable: bool
+    is_top: bool
+    frame: int
+
+
+class WinCgLabels:
+    """Own branch names, assembler labels, incoming depths and their lookup index."""
+
+    names: list[str]
+    ids: list[int]
+    depths: list[int]
+    index: WinIndex
+
+    def __init__(self) -> None:
+        self.names = []
+        self.ids = []
+        self.depths = []
+        self.index = WinIndex()
+
+
+class WinCg(WinCgScalars):
+    """Code generation state: the operand-stack depth and the names and
+    labels of the function being compiled. `labels.depths[i]` is the
+    operand-stack depth at `labels.names[i]` (-1 until it is known)."""
+
+    params: list[str]
+    locals: list[str]
+    labels: WinCgLabels
+    where: str
+    error: str
+    # ONO-0471: the local-name index (win_ix), reset for each function.
+    ix_local: WinIndex
+
+    def __init__(self) -> None:
+        self.labels = WinCgLabels()
+        self.ix_local = WinIndex()
+        self.frame = 0  # ONO-0419
+        self.depth = 0
+        self.reachable = True
+        self.is_top = True
+        self.params = []
+        self.locals = []
+        self.where = ""
+        self.error = ""
+
+def win_cg_error(cg: WinCg, message: str) -> None:
+    if cg.error == "":
+        cg.error = message + " (in " + cg.where + ")"
+
+def win_cg_label(a: X64Asm, cg: WinCg, name: str) -> int:
+    """The assembler label of a MIR label of the current function."""
+    at: int = win_ix(cg.labels.names, cg.labels.index, name)
+    if at >= 0:
+        return cg.labels.ids[at]
+    fresh: int = a.new_label()
+    cg.labels.names.append(name)
+    cg.labels.ids.append(fresh)
+    cg.labels.depths.append(-1)
+    return fresh
+
+def win_cg_label_at(a: X64Asm, cg: WinCg, name: str) -> int:
+    """The assembler label of MIR label `name`, reached (by a jump, a branch
+    or by falling into it) with the current operand-stack depth. Every path
+    to a label must arrive with the same depth."""
+    target: int = win_cg_label(a, cg, name)
+    at: int = win_ix(cg.labels.names, cg.labels.index, name)
+    if cg.labels.depths[at] < 0:
+        cg.labels.depths[at] = cg.depth
+    elif cg.labels.depths[at] != cg.depth:
+        win_cg_error(cg, "operand stack depth differs between the paths to label " + name)
+    return target
+
+def win_cg_call(a: X64Asm, cg: WinCg, argc: int, shift: int, mode: int, target: int) -> None:
+    """Call `target` with the top `argc` operands as arguments.
+
+    Operand k (0 = pushed first) becomes argument j where
+    k = (j + shift) % argc. mode 0 pushes the result, mode 1 drops it,
+    mode 2 pushes the operand that was on top instead (constructors)."""
+    if cg.depth < argc:
+        win_cg_error(cg, "operand stack underflow at a call")
+        return
+    win_emit_stack_call(a, cg.depth, argc, shift, mode, target)
+    cg.depth -= argc
+    if mode != 1:
+        cg.depth += 1
+
+def win_cg_call_regs(a: X64Asm, cg: WinCg, target: int) -> None:
+    """Call `target` whose arguments the caller already put in registers;
+    the operand stack is left alone. The result is in rax."""
+    win_emit_register_call(a, cg.depth, target)
+
+def win_cg_need(cg: WinCg, count: int, what: str) -> bool:
+    if cg.depth < count:
+        win_cg_error(cg, "operand stack underflow at " + what)
+        return False
+    return True
+
+def win_cg_runtime2(a: X64Asm, cg: WinCg, op: str, target: int) -> None:
+    """An instruction that is a runtime call taking two operands and pushing one result."""
+    if win_cg_need(cg, 2, op):
+        win_cg_call(a, cg, 2, 0, 0, target)
+
+
+def win_cg_load_name(a: X64Asm, p: WinProgram, cg: WinCg, name: str) -> None:
+    if not cg.is_top:
+        pi: int = win_find(cg.params, name)
+        if pi >= 0:
+            a.push_m(X64_RBP, 16 + 8 * pi)
+            cg.depth += 1
+            return
+        li: int = win_ix(cg.locals, cg.ix_local, name)
+        if li >= 0:
+            a.push_m(X64_RBP, 0 - 8 * (li + 1))
+            cg.depth += 1
+            return
+    gi: int = win_ix(p.data.globals, p.indexes.global_names, name)
+    if gi < 0:
+        win_cg_error(cg, "undefined name: " + name)
+        return
+    a.push_rip(p.globals_rva + 8 * gi)
+    cg.depth += 1
+
+def win_cg_store_name(a: X64Asm, p: WinProgram, cg: WinCg, name: str) -> None:
+    if not win_cg_need(cg, 1, "store"):
+        return
+    cg.depth -= 1
+    if not cg.is_top:
+        pi: int = win_find(cg.params, name)
+        if pi >= 0:
+            a.pop_m(X64_RBP, 16 + 8 * pi)
+            return
+        li: int = win_ix(cg.locals, cg.ix_local, name)
+        if li >= 0:
+            a.pop_m(X64_RBP, 0 - 8 * (li + 1))
+            return
+    gi: int = win_ix(p.data.globals, p.indexes.global_names, name)
+    if gi < 0:
+        win_cg_error(cg, "store to an unknown name: " + name)
+        return
+    a.pop_rip(p.globals_rva + 8 * gi)

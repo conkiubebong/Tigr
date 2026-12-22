@@ -1,0 +1,184 @@
+"""Build MIR drop rows and always-counted ownership metadata."""
+
+from ownership.bridge import DropInfo
+from ownership.ffi import own_ffi_preserve_list_header
+from ownership.model import DK_DEL, DK_END, DK_JUMP, DK_OLD, DK_RET, DK_UNWIND, DK_VALUE
+from typeck.core import mir_managed_dict, mir_ref_value_dict
+from typeck.model import T_BYTES, T_FIRST_COMPOUND, T_INT, T_STR, TK_CLASS, TK_DICT, TK_LIST, TK_NULLABLE, TypeInfo
+
+
+def own_drop_observable(info: TypeInfo, t: int, seen: list[int], dicts: bool) -> bool:
+    """True when dropping a value of type `t` runs user code: a class with
+    `__del__`, directly or through its fields or list elements (and, with `dicts`,
+    dict values: the reference's `Pass::drop_observable` looks into them, its
+    module-level list rule does not)."""
+    if t < 0:
+        return False
+    k: int = info.kind(t)
+    if k == TK_LIST:
+        return own_drop_observable(info, info.elem(t), seen, dicts)
+    if k == TK_DICT and dicts:
+        return own_drop_observable(info, info.value(t), seen, dicts)
+    if k == TK_CLASS:
+        ci: int = info.elem(t)
+        if ci in seen:
+            return False
+        seen.append(ci)
+        if info.find_fn(info.classes.cls_name[ci] + ".__del__") >= 0:
+            return True
+        f: int = info.classes.cls_field_start[ci]
+        end: int = f + info.classes.cls_field_count[ci]
+        while f < end:
+            if own_drop_observable(info, info.classes.fld_type[f], seen, dicts):
+                return True
+            f += 1
+    return False
+
+def own_is_hoisted_temp(name: str) -> bool:
+    """True for a hoisted temporary's name (`OwnershipChecker.tmp_name`: "__own_t" + a
+    number). ONO-0504 (M5) skips these: lowering a hoisted expression to its own local
+    (OWNERSHIP.md's checklist A3/A4) is not wired into MirLowerer yet, so no local of
+    that name exists for `load` to read - only a real, lowerer-visible variable's drop
+    point is safe to act on this increment."""
+    prefix: str = "__own_t"
+    if len(name) <= len(prefix):
+        return False
+    return name[0:len(prefix)] == prefix
+
+def own_is_captured(info: TypeInfo, fn: int, name: str) -> bool:
+    """True when some closure captures the variable bound as (`fn`, `name`).
+    ONO-0504 (M5) safety net on top of `OwnershipChecker.check_captures`'
+    E0390/share-the-type handling: `check_captures` is meant to make a captured owned
+    value CL_SHARED (so own_build_drops already skips it), but a program exists where
+    that did not happen (win_test_closure_escape.tg: `count` stayed CL_UNIQUE even
+    though the nested `step` closure captures it, and the native build crashed - heap
+    corruption - once M5 actually destroyed `count` while `step`'s copy of it was still
+    live). Rather than chase that classifier gap now (closures are M8/M10, not M5),
+    `own_build_drops` also checks the raw capture list (`info.bindings.cap_fn`/`cap_name`, the
+    same data `check_captures` itself reads) directly and refuses to destroy anything a
+    closure captures, regardless of what class the checker settled on. A missed capture
+    then leaks safely (MEMORY.md section 4); a missed non-capture would double-free, so
+    this errs toward leaking."""
+    i: int = 0
+    n: int = len(info.bindings.cap_fn)
+    while i < n:
+        if info.bindings.cap_name[i] == name:
+            cf: int = info.bindings.cap_fn[i]
+            parent: int = info.callables.fn_parent[cf]
+            if parent >= 0:
+                vi: int = info.resolve_name(parent, name)
+                if vi >= 0 and info.bindings.var_fn[vi] == fn:
+                    return True
+        i += 1
+    return False
+
+def own_emit_unique_drop(info: TypeInfo, drops: DropInfo, kind: int, node: int,
+                        fn: int, name: str, type_id: int, uses_ffi_packing: bool) -> None:
+    """Apply the M5/M6 drop policy to a row already classified as unique.
+
+    Hoisted locals are absent from MIR, captured values can outlive this scope,
+    and the FFI packing cache on some targets needs stable list headers.
+    Observable drops use explicit deletion or module exit. Other observable
+    rows need the Python destruction points described in MEMORY.md section 3.1.
+    """
+    if own_is_hoisted_temp(name) or own_is_captured(info, fn, name):
+        return
+    if own_ffi_preserve_list_header(info, type_id, uses_ffi_packing):
+        return
+
+    seen: list[int] = []
+    observable: bool = own_drop_observable(info, type_id, seen, False)
+    # Imported module roots also use function 0 and share the process exit walk.
+    if observable and kind != DK_DEL and (fn != 0 or kind != DK_END):
+        return
+
+    if kind == DK_OLD:
+        drops.add_old(node, name)
+    elif kind == DK_RET:
+        drops.add_ret(node, name)
+    elif kind == DK_END:
+        drops.add_end(node, name)
+    elif kind == DK_JUMP:
+        drops.add_jump(node, name)
+    elif kind == DK_DEL:
+        drops.add_del(node, name)
+    elif kind == DK_VALUE:
+        drops.add_value(node)
+    elif kind == DK_UNWIND:
+        drops.add_unwind(node, name)
+    # DK_ELSE and DK_RAISE have no lowering action.
+
+
+def own_counted_list_dict(info: TypeInfo, drops: DropInfo, t: int) -> bool:
+    """A string-keyed table can own flat integer lists when M8 counts their type."""
+    if t < T_FIRST_COMPOUND or info.kind(t) != TK_DICT or info.elem(t) != T_STR:
+        return False
+    value: int = info.value(t)
+    # A counted binding alone is insufficient. Every store into the erased
+    # value column must transfer a count, including stores of borrowed lists.
+    return (value >= T_FIRST_COMPOUND and info.kind(value) == TK_LIST and not info.is_array(value)
+            and info.elem(value) == T_INT and drops.counted_type(value))
+
+
+def own_managed_dict(info: TypeInfo, drops: DropInfo, t: int) -> bool:
+    """Whether the table itself uses owner counts in this compilation."""
+    return mir_managed_dict(info, t) or own_counted_list_dict(info, drops, t)
+
+
+def own_ref_value_dict(info: TypeInfo, drops: DropInfo, t: int) -> bool:
+    """Whether table operations must preserve one count per live value."""
+    return mir_ref_value_dict(info, t) or own_counted_list_dict(info, drops, t)
+
+
+def own_always_counted_binding(info: TypeInfo, t: int) -> bool:
+    """Whether a binding of this type uses the counted protocol regardless of classification."""
+    base: int = info.nonnull(t)
+    return base == T_STR or t == T_BYTES or mir_managed_dict(info, t) or info.is_func(base)
+
+
+def own_register_declared_counts(info: TypeInfo, drops: DropInfo, rt_fn: list[int]) -> None:
+    """Record always-counted slots, including those without ownership binding rows."""
+    # A function whose only text local is assigned from a builtin may have
+    # no ownership binding rows. Read declared types so that local is counted.
+    fi: int = 0
+    while fi < len(info.functions.fn_name):
+        if fi >= len(rt_fn) or rt_fn[fi] == 0:
+            slot: int = 0
+            while slot < info.functions.fn_var_count[fi]:
+                vi: int = info.functions.fn_var_start[fi] + slot
+                declared: int = info.bindings.var_type[vi]
+                counted: bool = own_always_counted_binding(info, declared) or own_counted_list_dict(info, drops, declared)
+                if counted and not own_is_hoisted_temp(info.bindings.var_name[vi]):
+                    if not drops.is_counted(fi, info.bindings.var_name[vi]):
+                        drops.add_counted(fi, info.bindings.var_name[vi], slot < info.functions.fn_param_count[fi])
+                slot += 1
+        fi += 1
+
+
+def own_register_m9_counts(info: TypeInfo, drops: DropInfo, rt_fn: list[int],
+                           bind_fn: list[int], bind_first: list[int], bind_name: list[str]) -> None:
+    """Extend enabled M8 metadata with M9 types and declared ownership binding slots."""
+    if not drops.m8_on:
+        return
+    if not drops.counted_type(T_STR):
+        drops.counts.m8_types.append(T_STR)
+    if not drops.counted_type(T_BYTES):
+        drops.counts.m8_types.append(T_BYTES)
+    for t in range(len(info.types.t_kind)):
+        if own_managed_dict(info, drops, t) or info.is_func(info.nonnull(t)) or (info.kind(t) == TK_NULLABLE and info.nonnull(t) == T_STR):
+            drops.counts.m8_types.append(t)
+    row: int = 0
+    while row < len(bind_fn):
+        # The declared slot type also covers bindings with no move-only type.
+        fi: int = bind_fn[row]
+        slot: int = row - bind_first[fi]
+        bt: int = 0
+        if slot >= 0 and slot < info.functions.fn_var_count[fi]:
+            bt = info.bindings.var_type[info.functions.fn_var_start[fi] + slot]
+        counted: bool = own_always_counted_binding(info, bt) or own_counted_list_dict(info, drops, bt)
+        if counted and not own_is_hoisted_temp(bind_name[row]):
+            is_param: bool = fi > 0 and slot < info.functions.fn_param_count[fi]
+            if fi >= len(rt_fn) or rt_fn[fi] == 0:  # rt code counts by hand (5.3)
+                if not drops.is_counted(fi, bind_name[row]):
+                    drops.add_counted(fi, bind_name[row], is_param)
+        row += 1
