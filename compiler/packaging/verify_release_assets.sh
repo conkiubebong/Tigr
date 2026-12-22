@@ -90,6 +90,7 @@ check_tar() {
   done <"$listing"
   [[ ${members[${prefix}cli/tool_update.tg]:-} == - ]] || fail "$archive lacks cli/tool_update.tg under $prefix"
   [[ ${members[${prefix}compiler/packaging/build_release.tg]:-} == - ]] || fail "$archive lacks build_release.tg under $prefix"
+  [[ ${members[${prefix}compiler/modules/tigr_daomaiui/daomaiui/__init__.tg]:-} == - ]] || fail "$archive lacks the tigr_daomaiui submodule files under $prefix"
   version_text=$(tar -xOf "$raw" "${prefix}cli/tool_update.tg" | grep '^DAOMAI_VERSION[[:space:]]*=') ||
     fail "$archive lacks DAOMAI_VERSION"
   [[ $version_text == "DAOMAI_VERSION = \"$version\"" ]] || fail "$archive has the wrong DAOMAI_VERSION"
