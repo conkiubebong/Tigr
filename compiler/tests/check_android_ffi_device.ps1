@@ -14,9 +14,19 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$probes = @("str_nul")
+$probes = @("str_nul", "c_types")
 $failed = 0
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+
+# ARMv7 has a 32-bit C data model: an ambiguous `int` must not build.
+$reject = Join-Path $PSScriptRoot "android_armv7_int_extern_reject.tg"
+$previous = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+$message = (& $Daomai build $reject --target android-armv7 --no-cache -o (Join-Path $OutputDirectory "reject") 2>&1) -join "`n"
+$code = $LASTEXITCODE
+$ErrorActionPreference = $previous
+if ($code -ne 0 -and $message -match "C ``long long``") { Write-Output "PASS int_extern_reject android-armv7" }
+else { Write-Output "FAIL int_extern_reject android-armv7:`n$message"; $failed++ }
 $remote = "/data/local/tmp/tigr-ffi-" + [guid]::NewGuid().ToString("N").Substring(0, 12)
 if ($Serial -ne "") {
     & $Adb -s $Serial shell "mkdir $remote"

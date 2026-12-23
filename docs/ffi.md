@@ -87,6 +87,23 @@ defines the low 32 bits of the return register; an `int` return type reads all 6
 
 Do not use Tigr `bool` for Win32 `BOOL`: `bool` is one byte, `BOOL` is four. Use `i32`.
 
+### C types on Android
+
+On a 64-bit target (ARM64) a C pointer and `long` are 64 bits wide; on ARMv7 they are 32. Tigr
+`int` is always 64 bits, the C `long long`. A portable declaration therefore names the C width:
+
+| C type | Tigr type |
+| --- | --- |
+| pointer, `long`, `ssize_t`, `intptr_t` | `isize` |
+| `unsigned long`, `size_t`, `uintptr_t` | `usize` |
+| `int`, `int32_t` | `i32` |
+| `long long`, `int64_t`, `off64_t` | `i64` |
+
+An ARMv7 build **rejects** `int` as a parameter or result of a direct `@extern`: passed as two
+registers where C expects one, it moves every following argument and reads a result whose upper
+half is undefined. `list[T]` parameters and `str` are not affected. An address held in an `int`
+(from `mem.address_of`) is passed as `usize(address)`; a value that does not fit 32 bits traps.
+
 ## Buffers and out-parameters: `list[T]`
 
 A `list[T]` argument is passed as a C `T*` pointing at the list's elements, when `T` is `int`,
