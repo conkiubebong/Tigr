@@ -75,6 +75,7 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     for probe, symbols in (
         ("macos_x64_ffi_probe.tg", (b"_llabs\0",)),
         ("macos_arm64_double_ffi_probe.tg", (b"_difftime\0", b"_nextafter\0")),
+        ("macos_arm64_stack_ffi_probe.tg", (b"_openat\0", b"_mmap\0")),
     ):
         probe_path = source_root / "tests" / probe
         subprocess.run([driver, f"--path={source_root}", probe_path, macho, "macos"], check=True)
