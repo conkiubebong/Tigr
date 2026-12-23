@@ -57,7 +57,7 @@ On Windows use `-o hello.exe`, then run `.\hello.exe`.
 | `daomai run --strict app.tg` | Check ownership before running. |
 | `daomai build app.tg -o app` | Produce a native executable. Use an `.exe` output on Windows. |
 | `daomai build app.tg --release --target linux-x64 -o app-linux` | Build an optimized native executable for an explicit target. |
-| `daomai install tigr-base64` | Install the latest published module. Use `tigr-base64-0.1.3` to select a version. |
+| `daomai install tigr-base64` | Install the latest published module and its dependencies. Use `tigr-base64-0.1.3` to select a version. |
 | `daomai install modules.txt` | Read one module ID, versioned ID or release ZIP URL per line. |
 | `daomai --version` | Show the compiler version. |
 | `daomai update --check` | Compare the installed version with the latest stable release on Windows x64 or Linux x64. |

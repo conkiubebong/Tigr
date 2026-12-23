@@ -5,6 +5,7 @@ from __rt_host_lock import host_install_path, host_lock_remove, host_lock_stage
 from install_release import InstallRelease, install_fetch, install_find_release, install_release_asset, install_safe_ascii, install_json_field, install_json_text, install_json_end, install_json_space
 from install_zip import InstallZip, install_dir_operation, install_zip_component
 from install_list_files import install_text_files
+from install_dependencies import InstallDependency, install_dependency_list, install_dependency_key, install_highest_dependencies, install_version_older
 from project_lock import sync_project_lock
 from __rt_host_clock import host_monotonic_ms
 from sha256 import sha256, sha256_hex
@@ -26,6 +27,10 @@ class ModuleRequest:
     answer: str
     pin_digest: str
     pin_lock: str
+    follow: bool
+    owner: str
+    declared: str
+    declared_tag: str
 
     def __init__(self) -> None:
         self.name = ""
@@ -36,14 +41,19 @@ class ModuleRequest:
         self.answer = ""
         self.pin_digest = ""
         self.pin_lock = ""
+        self.follow = True
+        self.owner = ""
+        self.declared = ""
+        self.declared_tag = ""
 
 
 def install_module_usage() -> None:
     """Show the supported module selectors."""
-    print("usage: daomai install [-y | -n] <module[-0.0.1] | GitHub Release ZIP URL | modules.txt> ...")
+    print("usage: daomai install [-y | -n] [--no-deps] <module[-0.0.1] | GitHub Release ZIP URL | modules.txt> ...")
     print("       daomai install --locked <package-version>")
     print("  --locked requires an exact version and SHA-256 in tigr.modules.lock")
     print("  an installed module or import is only replaced with -y; -n keeps it without failing")
+    print("  dependencies are installed too; --no-deps installs only the modules named")
 
 
 def install_module_request(argument: str) -> ModuleRequest:
@@ -201,30 +211,136 @@ def install_module_main(args: list[str], windows: bool) -> int:
         eprint("daomai install: another installation is active, or modules/.install-lock remains")
         return 1
     failed: int = 0
-    for request in requests:
-        status: int = install_module_locked(request, windows)
-        while status == 3:
-            # Nothing usable under this name: try the next one. A renamed repository still
-            # answers to its new name while its releases carry the old one.
-            request.name = request.others[0]
-            request.repository = request.name
-            request.others = request.others[1:len(request.others)]
-            status = install_module_locked(request, windows)
-        if status != 0:
-            failed = status
+    handled: list[str] = []
+    level: list[ModuleRequest] = requests
+    while len(level) != 0:
+        found: list[InstallDependency] = []
+        for request in level:
+            status: int = install_module_locked(request, windows)
+            while status == 3:
+                # Nothing usable under this name: try the next one. A renamed repository still
+                # answers to its new name while its releases carry the old one.
+                request.name = request.others[0]
+                request.repository = request.name
+                request.others = request.others[1:len(request.others)]
+                status = install_module_locked(request, windows)
+            handled.append(install_dependency_key(request.name))
+            if status != 0:
+                failed = status
+                if request.owner != "":
+                    eprint("daomai install: " + request.name + " is a dependency of " + request.owner + ", which will not work without it")
+            elif request.follow and request.pin_digest == "":
+                wanted: list[InstallDependency] = install_request_dependencies(request, windows)
+                found.extend(wanted)
+        level = install_dependency_requests(found, handled, requests[0].answer)
     install_dir_operation(guard, 3, windows)
     return failed
+
+
+def install_current_version(name: str) -> str:
+    """The version tigr.modules.lock records for an installed module, or an empty string."""
+    lock: str = "tigr.modules.lock"
+    if not fs.exists("modules/" + name + "/") or not fs.exists(lock) or fs.exists(lock + "/"):
+        return ""
+    return install_locked_version(fs.read_text(lock), name)
+
+
+def install_request_dependencies(request: ModuleRequest, windows: bool) -> list[InstallDependency]:
+    """What the installed version of this module asks for."""
+    result: list[InstallDependency] = []
+    tag: str = install_current_version(request.name)
+    if tag == "":
+        return result
+    entry: str = request.declared
+    if request.declared_tag != tag:
+        entry = install_version_manifest_entry(request.repository, request.name, tag, windows)
+    if entry == "":
+        # An installed module still works offline; only report what could not be checked.
+        eprint("daomai install: warning: cannot read the dependencies of " + request.name + " " + tag)
+        return result
+    result = install_dependency_list(entry, request.name + " " + tag)
+    return result
+
+
+def install_version_manifest_entry(repository: str, name: str, tag: str, windows: bool) -> str:
+    """The update.json object of one version, from its tag or else from main."""
+    base: str = "https://raw.githubusercontent.com/conkiubebong/" + repository + "/"
+    refs: list[str] = [tag, "main"]
+    for ref in refs:
+        manifest: str = host_lock_stage("modules/.manifest")
+        got: bool = install_fetch(base + ref + "/update.json", "application/json", manifest, windows)
+        entry: str = ""
+        if got:
+            text: str = fs.read_text(manifest)
+            if install_json_text(text, "name") == name:
+                entry = install_json_field(install_json_field(text, "versions"), tag)
+        if fs.exists(manifest):
+            host_lock_remove(manifest)
+        if entry != "":
+            return entry
+    return ""
+
+
+def install_dependency_requests(found: list[InstallDependency], handled: list[str], answer: str) -> list[ModuleRequest]:
+    """Turn one level of declarations into requests. Direct declarations win over indirect ones."""
+    requests: list[ModuleRequest] = []
+    pending: list[InstallDependency] = install_highest_dependencies(found)
+    for item in pending:
+        if not install_module_name(item.name):
+            eprint("daomai install: warning: " + item.owner + " declares an invalid dependency name")
+            continue
+        existing: str = ""
+        candidates: list[str] = install_module_candidates(item.name)
+        candidates.append(item.name)
+        for candidate in candidates:
+            if existing == "" and install_module_name(candidate) and fs.exists("modules/" + candidate + "/"):
+                existing = candidate
+        current: str = ""
+        if existing != "":
+            current = install_current_version(existing)
+        older: bool = install_version_older(current, item.version)
+        upgrade: bool = older and answer == "-y"
+        key: str = install_dependency_key(item.name)
+        seen: bool = key in handled
+        if older and (seen or not upgrade):
+            eprint("daomai install: warning: " + item.owner + " needs " + item.name + " " + item.version + " but " + existing + " " + current + " is installed; to upgrade: daomai install -y " + existing + "-" + item.version[1:len(item.version)])
+        if seen:
+            continue
+        handled.append(key)
+        request: ModuleRequest = ModuleRequest()
+        if existing != "" and not upgrade:
+            # Keep it, but still follow what it needs: an earlier install may have stopped short.
+            request.name = existing
+            request.repository = existing
+            request.answer = "-n"
+        else:
+            selector: str = item.name
+            if len(item.version) > 1:
+                selector = item.name + "-" + item.version[1:len(item.version)]
+            request = install_module_request(selector)
+            if request.problem != "" or request.tag != item.version:
+                eprint("daomai install: warning: " + item.owner + " declares an unusable version of " + item.name + "; install it yourself")
+                continue
+            request.answer = "-n"
+            if answer == "-y":
+                request.answer = "-y"
+        request.owner = item.owner
+        requests.append(request)
+    return requests
 
 
 def install_unpinned_arguments(args: list[str], requests: list[ModuleRequest]) -> str:
     """Collect ordinary install selections and their replacement policy."""
     answer: str = ""
+    follow: bool = True
     selections: list[str] = []
     for i in range(2, len(args)):
         if args[i] == "-y" or args[i] == "-n":
             if answer != "" and answer != args[i]:
                 return "-y and -n cannot be used together"
             answer = args[i]
+        elif args[i] == "--no-deps":
+            follow = False
         else:
             selections.append(args[i])
     if len(selections) == 0:
@@ -233,6 +349,7 @@ def install_unpinned_arguments(args: list[str], requests: list[ModuleRequest]) -
     problem: str = install_module_arguments(selections, requests)
     for request in requests:
         request.answer = answer
+        request.follow = follow
     return problem
 
 
@@ -516,6 +633,8 @@ def install_module_locked(request: ModuleRequest, windows: bool) -> int:
             return 3
         eprint("daomai install: update.json does not match the selected release or has invalid import names")
         return 1
+    request.declared = install_json_field(install_json_field(manifest_text, "versions"), release.tag)
+    request.declared_tag = release.tag
     release_matches_lock: bool = release.tag == locked_tag and release.digest == locked_digest
     if matches_lock and release_matches_lock:
         print(name + " " + locked_tag + " is already installed")
