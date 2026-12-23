@@ -138,15 +138,17 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     _check_classes(driver, work, qemu, elf, macho)
     _check_text_and_shifts(driver, work, qemu, elf, macho)
     paths = f"--path={Path(__file__).resolve().parents[1]}"
+    runtime = f"--path={Path(__file__).resolve().parents[1] / 'rt'}"
     for name in ("arm64_list_text_probe.tg", "arm64_list_slice_probe.tg", "arm64_stack_args_probe.tg",
-                 "arm64_decimal_probe.tg", "arm64_rotate_probe.tg"):
+                 "arm64_decimal_probe.tg", "arm64_rotate_probe.tg", "arm64_sized_probe.tg"):
         source = Path(__file__).with_name(name)
-        subprocess.run([driver, paths, source, elf, "linux"], check=True)
-        subprocess.run([driver, paths, source, macho, "macos"], check=True)
+        subprocess.run([driver, paths, runtime, source, elf, "linux"], check=True)
+        subprocess.run([driver, paths, runtime, source, macho, "macos"], check=True)
         check_macho(macho)
         elf.chmod(0o700)
         assert subprocess.run([qemu, elf], check=False).returncode == 42, name
-    print("PASS ARM64 list membership and slicing, string join, stack arguments, decimal formatting and rotates")
+    print("PASS ARM64 list membership and slicing, string join, stack arguments, decimal formatting, rotates, fixed-width arithmetic and mem.fill")
+    _check_sized_traps(driver, work, qemu, elf)
     _check_large_frame(driver, work, qemu, elf)
     _check_windows_loader(driver, work, qemu)
     host_services = Path(__file__).with_name("arm64_host_services_probe.tg")
@@ -207,7 +209,7 @@ def check(driver: Path, work: Path, qemu: str) -> None:
     subprocess.run([driver, portable, elf, "linux"], check=True)
     elf.chmod(0o700)
     run = subprocess.run([qemu, elf], capture_output=True, check=False)
-    assert run.returncode == 70 and run.stderr == b"trap: integer overflow\n", run
+    assert run.returncode == 70 and run.stderr == b"trap: integer overflow in '*'\n", run
     for target, source_type, value, expected in (
         ("u8", "int", "-1", b"trap: integer out of range in u8()\n"),
         ("i16", "u64", "u64(18446744073709551615)", b"trap: integer out of range in i16()\n"),
@@ -442,6 +444,49 @@ def _check_text_and_shifts(driver: Path, work: Path, qemu: str, elf: Path, macho
         run = subprocess.run([qemu, elf], capture_output=True, check=False)
         assert run.returncode == status and run.stderr == expect, run
     print("PASS ARM64 Unicode indexing, slicing, chr/ord, substring search and checked shifts")
+
+
+def _check_sized_traps(driver: Path, work: Path, qemu: str, elf: Path) -> None:
+    """Statuses and texts match the x64 fixed-width and mem.fill traps."""
+    source = work / "sized_trap.tg"
+    paths = f"--path={Path(__file__).resolve().parents[1]}"
+    cases = [
+        ("u64", "a + b", 18446744073709551615, "u64(1)", 70, b"trap: integer overflow in '+'\n"),
+        ("u8", "a - b", 0, "u8(1)", 70, b"trap: integer overflow in '-'\n"),
+        ("i64", "a * b", 4294967296, "i64(4294967296)", 70, b"trap: integer overflow in '*'\n"),
+        ("i8", "a // b", -128, "i8(-1)", 70, b"trap: integer overflow in '//'\n"),
+        ("u64", "a // b", 1, "u64(0)", 1, b"ZeroDivisionError: integer division or modulo by zero\n"),
+        ("u64", "a % b", 1, "u64(0)", 1, b"ZeroDivisionError: integer modulo by zero\n"),
+        ("usize", "a << b", 1, "64", 70, b"trap: shift amount out of range\n"),
+        ("u64", "a.wrapping_shl(b)", 1, "-1", 1, b"ValueError: negative shift count\n"),
+        ("u32", "a.next_power_of_two()", 4294967295, "u32(0)", 70,
+         b"trap: integer overflow in next_power_of_two()\n"),
+    ]
+    for kind, expression, left, right, status, message in cases:
+        count = "int" if not right.startswith(kind) else kind
+        source.write_text(
+            f"def test(a: {kind}, b: {count}) -> {kind}:\n    return {expression}\n"
+            f"print(test({kind}({left}), {right}) == {kind}(0))\n",
+            encoding="utf-8",
+        )
+        subprocess.run([driver, paths, source, elf, "linux"], check=True)
+        elf.chmod(0o700)
+        run = subprocess.run([qemu, elf], capture_output=True, check=False)
+        assert run.returncode == status and run.stderr == message, (expression, run)
+    for arguments, message in (
+        ("1, -5", b"trap: mem.fill: negative length -5\n"),
+        ("0, 1", b"trap: mem.fill: null address\n"),
+    ):
+        source.write_text(
+            "import mem\ndef test(address: int, count: int) -> None:\n    mem.fill(address, 1, count)\n"
+            f"test({arguments})\n",
+            encoding="utf-8",
+        )
+        subprocess.run([driver, paths, source, elf, "linux"], check=True)
+        elf.chmod(0o700)
+        run = subprocess.run([qemu, elf], capture_output=True, check=False)
+        assert run.returncode == 70 and run.stderr == message, run
+    print("PASS ARM64 fixed-width and mem.fill traps")
 
 
 def _check_large_frame(driver: Path, work: Path, qemu: str, elf: Path) -> None:
