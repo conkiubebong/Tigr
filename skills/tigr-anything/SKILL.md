@@ -6,8 +6,8 @@ description: Port and validate an application in Tigr with an MCP-driven UI work
 # Tigr-anything UI port workflow
 
 Use this workflow when porting an application or a substantial UI to Tigr.
-`framework-to-daomaiui` translates the source framework, and
-`tigr-ui-porting` remains the authority for component status and visual
+[`framework-to-daomaiui`](https://github.com/conkiubebong/tigr-anything/blob/main/skills/framework-to-daomaiui/SKILL.md) translates the source framework, and
+[`tigr-ui-porting`](https://github.com/conkiubebong/tigr-anything/blob/main/skills/tigr-ui-porting/SKILL.md) remains the authority for component status and visual
 verification. This skill adds the runtime inspection and interaction loop for a
 debug build.
 

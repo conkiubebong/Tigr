@@ -1,8 +1,8 @@
 # Tigr skills
 
 - [Tigr-anything UI porting](tigr-anything/SKILL.md) adds an MCP UI Inspector workflow for tree dumps, picking, screenshots, layout/style comparison, event replay, stress tests, and production verification.
-- [Framework to DaoMaiUI](framework-to-daomaiui/SKILL.md) maps source UI frameworks to DaoMaiUI primitives and theme tokens.
-- [Tigr UI porting](tigr-ui-porting/SKILL.md) defines component status gates, native build requirements, screenshot parity, wiring checks, and MCP-assisted runtime verification.
+- [Framework to DaoMaiUI](https://github.com/conkiubebong/tigr-anything/blob/main/skills/framework-to-daomaiui/SKILL.md) maps source UI frameworks to DaoMaiUI primitives and theme tokens.
+- [Tigr UI porting](https://github.com/conkiubebong/tigr-anything/blob/main/skills/tigr-ui-porting/SKILL.md) defines component status gates, native build requirements, screenshot parity, wiring checks, and MCP-assisted runtime verification.
 - [Tigr development](tigr-development/SKILL.md) covers code style, Python ports, DaoMai builds and runtime verification.
 - [Tigr module authoring](../module/SKILL.md) covers project layout, stable imports and release ZIPs.
 - [Tigr repository layout](tigr-repository-layout/SKILL.md) gives the directory tree for libraries, platform modules, toolkits and applications.
