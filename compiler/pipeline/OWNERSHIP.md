@@ -1,8 +1,9 @@
 # Ownership in the self-hosted compiler (ONO-0415)
 
-**Pipeline naming:** the current implementation is `pipeline.tg`; `pipeline_v2.tg`
-is only the compatibility import/re-export shim. Historical commit notes below
-retain the filename used when those changes were recorded.
+**Pipeline naming:** the notes below name `pipeline_v2.tg`, the single file the
+front end lived in when they were recorded. That code is now in `typeck/`
+(`TypeInfo`, `TypeChecker`), `loader/core.tg` (`ModuleLoader`), `mir/lowering/`
+(`MirLowerer`), `pipeline/driver.tg` (`compile_program`) and `ownership/`.
 
 **Current table owners:** `OwnershipChecker.result` holds diagnostics, drops,
 hoists, binding classifications, shared nodes/types, notes and runtime summaries.
@@ -17,7 +18,7 @@ The self-hosted pipeline (`pipeline.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
 `MirLowerer`) allocates and never frees. This document describes the stage that makes
 freeing possible: `ownership/core.tg`, a port of the Rust-hosted ownership checker
 (`crates/tigr_sema/src/ownership.rs`, read at commit `b84c50f`) to the arena AST and the type
-tables of the self-hosted front end (written against `pipeline_v2.tg` at commit `aa6d0f6`).
+tables of the self-hosted front end (written against the then single-file front end at commit `aa6d0f6`).
 
 ONO-0432 ported the reference's later relaxations (ONO-0411, `064dd36`, merged with ONO-0412
 at `78ba435`): effect summaries, borrow bindings, element arguments and receivers, `for` over
@@ -437,10 +438,10 @@ while i < 3:                label while_1  ...  branch_false endwhile_2
 
 Names are those at `aa6d0f6`; the working tree has moved (for example `compile_program`,
 ONO-0409) but every function named here still exists. 33 edit points in 15 files:
-`pipeline_v2.tg` 14, new or own files 3, callers 5, Windows back end 5, WebAssembly back
+the single-file front end 14, new or own files 3, callers 5, Windows back end 5, WebAssembly back
 end 6.
 
-**A. `pipeline/v2.tg` (14)**
+**A. Front end (14; now `typeck/`, `loader/` and `mir/lowering/`)**
 
 - [ ] A1 Declare `class OwnershipInfo` next to `TypeInfo`: the result tables of section 2
       (`hoist_*`, `rec_*`, `tmp_*`, `drop_*`, `drops_at`, `tmp_name`). It must live here

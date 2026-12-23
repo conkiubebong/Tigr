@@ -3,7 +3,7 @@
 This is a methodology for finding and fixing *new, not-yet-discovered* variants of
 Tigr's ownership-classifier leak class — not a list of patterns to avoid (see
 `ownership-gotchas.md` for the catalog of shapes found so far). The classifier in
-`compiler/pipeline/v2.tg` recognizes specific AST shapes as "this value is
+`compiler/mir/lowering/` recognizes specific AST shapes as "this value is
 owned, needs a release" case by case; an unrecognized shape silently leaks instead of
 erroring. New shapes will keep surfacing until the architectural fix (a post-MIR
 dataflow pass, proposed on `feat/ownership-redesign-proposal`) lands. Until then, this
@@ -60,7 +60,7 @@ This is the step that actually locates a bug, every time it was done carefully.
    if that's the exact thing under suspicion.
 3. Build with the compiler under test and `--mem-stats`. A `live` that grows roughly
    linearly with the loop count (not a fixed small number) is a real leak of that shape.
-4. Once a shape is confirmed leaking, find the gate in `pipeline_v2.tg`/`ownership.tg`
+4. Once a shape is confirmed leaking, find the gate in `mir/lowering/`/`ownership/`
    by reading the lowering path for that AST node kind, not by guessing — grep for the
    classifier helper functions (`m8_*`, `temp_str`/`temp_list`/`temp_obj`, `*_safe`) and
    trace which one the suspect call site goes through.

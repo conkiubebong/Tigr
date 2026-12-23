@@ -1,5 +1,9 @@
 # Tigr Resource Inspector — full callstack extension
 
+> **File names:** this dated note cites the front end as one file, `pipeline_v2.tg` /
+> `compiler/pipeline/v2.tg`; its line numbers refer to that file, which no longer exists.
+> Today: the lowering objects are in `compiler/mir/lowering/`.
+
 Builds on `resource-inspector-2026-12-15.md` (`831cd6e`, this branch). That doc
 designs a single, hand-assigned `site_id: u32` stashed in a header word in
 front of every tracked allocation, so `free` (including the generic destroy

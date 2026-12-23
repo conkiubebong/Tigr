@@ -1,5 +1,9 @@
 # Owned-subexpression static check: progress and a scope correction (2026-12-14)
 
+> **File names:** this dated note cites the front end as one file, `pipeline_v2.tg` /
+> `compiler/pipeline/v2.tg`; its line numbers refer to that file, which no longer exists.
+> Today: the lowering code is in `compiler/mir/lowering/`.
+
 Follow-up to `owned-subexpr-release-gap-2026-12-14.md` (branch `feat/leak-gate-infra`).
 That design proposed: "a simple forward dataflow over the already-built MIR... reuse
 whatever under/can reachability machinery `MIR.md:726-737` describes for exception

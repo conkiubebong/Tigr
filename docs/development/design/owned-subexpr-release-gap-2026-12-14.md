@@ -1,5 +1,9 @@
 # The owned-subexpression-release gap, and a static check for it (2026-12-14)
 
+> **File names:** this dated note cites the front end as one file, `pipeline_v2.tg` /
+> `compiler/pipeline/v2.tg`; its line numbers refer to that file, which no longer exists.
+> Today: the AST shapes are recognized in `compiler/mir/lowering/` (`m8_owned_expr`).
+
 ## The bug class
 
 Found chasing a real RAM leak in a downstream application (DaoMaiViewPhone-Tigr,

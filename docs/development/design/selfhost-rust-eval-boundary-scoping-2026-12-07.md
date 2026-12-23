@@ -1,5 +1,10 @@
 # self_host.rs / Rust-evaluator boundary: scoping, not implementation
 
+> **File names:** this dated note cites the front end as one file, `pipeline_v2.tg` /
+> `compiler/pipeline/v2.tg`; its line numbers refer to that file, which no longer exists.
+> Today: the front end is split across `compiler/lexer/`, `parser/`, `loader/`, `typeck/`,
+> `ownership/`, `mir/` and `pipeline/` (entry `pipeline/core.tg`).
+
 Status: research/scoping only, no code changed. Written in response to a dispatch
 that treated `crates/tigr_cli/src/self_host.rs` calling `crate::eval_source_str_no_ownership`
 (the Rust tree-walking evaluator) as "the single most important remaining zero-Rust

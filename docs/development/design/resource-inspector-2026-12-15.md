@@ -1,5 +1,9 @@
 # Tigr Resource Inspector — design
 
+> **File names:** this dated note cites the front end as one file, `pipeline_v2.tg` /
+> `compiler/pipeline/v2.tg`; its line numbers refer to that file, which no longer exists.
+> Today: lowering is in `compiler/mir/lowering/`.
+
 ## Why the current `--mem-stats-table` cannot answer "which line leaked"
 
 `compiler/native/win/memstats.tg` already counts allocations by **kind**

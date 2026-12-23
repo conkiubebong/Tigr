@@ -1,5 +1,10 @@
 # Ownership as post-MIR dataflow, not lower-time pattern recognition (2026-12-14)
 
+> **File names:** this dated note cites the front end as one file, `pipeline_v2.tg` /
+> `compiler/pipeline/v2.tg`; its line numbers refer to that file, which no longer exists.
+> Today: `m8_owned_expr`, `temp_str`, `temp_list` and `use_safe` are methods of `MirLowerer`
+> (`compiler/mir/lowering/core.tg`).
+
 Prompted by the ecosystem owner after 14 reference-counting leaks were found in one afternoon
 hunting a real RAM leak in a downstream project (DaoMaiViewPhone-Tigr; the chain is logged in
 that project's `docs/porting/PERFORMANCE_REPORT.md`, ~39 rounds). Every one of the 14 was the

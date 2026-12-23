@@ -1,5 +1,10 @@
 # Exception-pad release fix (variant 16) — confirmed structure and proposed mechanism
 
+> **File names:** this dated note cites the front end as one file, `pipeline_v2.tg` /
+> `compiler/pipeline/v2.tg`; its line numbers refer to that file, which no longer exists.
+> Today: lowering is in `compiler/mir/lowering/`, `exc_rewrite` is `mir_exc_rewrite` in
+> `compiler/mir/exception_flow.tg`, and `DropInfo` is in `compiler/ownership/bridge.tg`.
+
 Status: the CL_SHARED/counted (MEM-M8) half is implemented, verified, and committed
 (below). The CL_UNIQUE half (`compiler/tests/probes/probe2.tg`/`compiler/tests/probes/probe3.tg`'s original case) is still open —
 see "What remains: CL_UNIQUE locals" at the end. Branch `fix/exception-pad-release`

@@ -1,5 +1,9 @@
 # Linux backend rewire: off its own ad-hoc path, onto the shared SSA pipeline
 
+> **File names:** this dated note cites the front end as one file, `pipeline_v2.tg` /
+> `compiler/pipeline/v2.tg`; its line numbers refer to that file, which no longer exists.
+> Today: the MIR comes from `compile_program` in `compiler/pipeline/driver.tg`.
+
 Status: design only, no implementation. Branch `sh/linux-ssa-design`, worktree-local.
 
 ## 0. Correction of the task's premise (read first)

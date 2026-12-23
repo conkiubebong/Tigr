@@ -1,5 +1,9 @@
 # MEM-01: closures are not ownership-tracked values (root cause + why not fixed this pass)
 
+> **File names:** this dated note cites the front end as one file, `pipeline_v2.tg` /
+> `compiler/pipeline/v2.tg`; its line numbers refer to that file, which no longer exists.
+> Today: `MirLowerer` and `lower_closure` are in `compiler/mir/lowering/` (`core.tg`).
+
 ## Root cause (confirmed by reading code, not guessed)
 
 Every closure, capturing or not, is heap-allocated via `fn_make`

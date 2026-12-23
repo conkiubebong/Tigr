@@ -104,7 +104,6 @@ flowchart LR
 | `pipeline/core.tg` | Cranelift IR JSON emission | `pipeline/codegen_ir.tg` | pipeline source evaluation | moved |
 | `pipeline/core.tg` | compilation session and orchestration | `pipeline/compilation.tg`, `pipeline/driver.tg` | CLI, build worker | moved |
 | `pipeline/core.tg` | canonical implementation | `pipeline/core.tg` | all compiler importers | verified |
-| `pipeline/v2.tg` | compatibility re-export | `pipeline/v2.tg` (shim) | legacy external importers | verified |
 
 ### Pipeline metadata registry
 
@@ -126,7 +125,7 @@ flowchart LR
 | `format_spec.tg` | `FormatSpec`, `parse_format_spec`, `format_spec_problem` | `type_checker_core.tg`, MIR expression lowering | strict Windows and Linux self-build, f-string golden output and malformed format parity | moved |
 | `ast_dump.tg`, `source_diagnostics.tg` | `dump_ast`, `dump_stmts`, `compile_locate`, `locate_in` | pipeline facade and native build driver | exact AST/diagnostic output parity, native/WASM retirement fixture and Windows/Linux strict self-build | moved |
 | `mir_list_storage.tg` | `mir_close_scalar_list_fields`, `mir_closed_list_use`, `mir_empty_list_store`, `mir_reuse_loop_body`, `mir_reuse_scalar_loops` | `pipeline_driver.tg` and facade exports | strict Windows and Linux self-build, loop lifetime and field storage parity | moved |
-| `pipeline_source_ir.tg` | `CompileResult`, `Pipeline`, `escape_str`, `format_result` | `pipeline_driver.tg`, `pipeline.tg` and `pipeline_v2.tg` | exact JSON parity, compatibility import and strict Windows/Linux self-build | moved |
+| `pipeline_source_ir.tg` | `CompileResult`, `Pipeline`, `escape_str`, `format_result` | `pipeline_driver.tg` and `pipeline.tg` | exact JSON parity and strict Windows/Linux self-build | moved |
 | `pipeline_frontend.tg` | `compile_front`, `compile_front_failure`, `front_too_large`, `check_program` | `pipeline_driver.tg` and pipeline facade | `compilation_session_probe.tg` through both facades, strict Windows/Linux stage2/stage3, native parity and front-end rejects | verified |
 | `type_model.tg` | `TypeInfo`, `ClassHierarchy`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `type_model.tg` | `ClassDeclarationTables` owns AST-backed class metadata | `TypeChecker`, `MirLowerer`, and front-end cleanup | MRO, reflection, inference, compilation session and Windows/Linux strict self-host | verified |
@@ -160,7 +159,6 @@ flowchart LR
 | `compilation.tg`, `pipeline_driver.tg` | `Compilation`, `compile_front`, `compile_lower`, `compile_program` | pipeline facade, CLI, ownership | strict Windows/Linux self-build and 104 Windows negative front-end cases | moved |
 | `codegen_ir.tg` | `Codegen.emit` | pipeline source evaluation | Cranelift IR JSON smoke | moved |
 | `ffi_checker.tg` | `ffi_convention_is_c`, `ffi_mem_width`, `ffi_plain_name` | `type_checker_core.tg` | Windows FFI fixture parity, strict self-build | moved |
-| `pipeline_v2.tg` | compatibility import/re-export shim | legacy external importers | focused import check | verified |
 
 ### Canonical gate/import map
 
@@ -168,7 +166,6 @@ flowchart LR
 | --- | --- | --- | --- | --- | --- |
 | `compiler/main.tg`, `cli/daomai_driver.tg` | compiler entry, native argument normalization and source-first commands | `tigrc_entry` | release bootstrap, canonical self-host gates | `check_cli_entry.sh`, `check_version_provenance.ps1`, fixed-point gate | verified |
 | `compiler/pipeline/core.tg` | front-end compilation pipeline | `compile_front`, `compile_program`, `compile_lower` | `main.tg`, ownership driver, native/SSA tests | ownership 197/197, Windows native 436/436 | verified |
-| `compiler/pipeline/v2.tg` | compatibility facade only | re-export of `pipeline` | legacy external callers | compatibility import check | verified/facade |
 | `compiler/ownership/core.tg` | public ownership facade | `own_compile`, `own_build_drops`, `own_build_counts` | DaoMai and native compilation | `check_ownership.ps1` | verified |
 | `compiler/ownership/checker.tg` | pass/summary scheduling, preserved traversal API, state/borrow primitives, effect summaries and findings | `OwnershipChecker`, `own_m8_countable` | ownership compile stage and runner | strict self-host and ownership fixtures | verified |
 | `compiler/ownership/traversal.tg` | complete function-run, hoist, block/statement/expression traversal family, including exceptions, captures, branches, loops and ordered scope drops | `own_traverse_*` (66 generic functions), `own_flag`; concrete generic receiver borrows the existing checker | `OwnershipChecker` forwards every original signature; existing compile, graph and CLI importers unchanged | exact body/API proof; Windows/Linux strict self-host, ownership1023/1023 and Linux197/197, 197-fixture exact parity, source-memory and retirement/profile/RSS observations |
@@ -201,8 +198,6 @@ flowchart LR
 The `Status` column describes the current implementation boundary, not a plan
 to delete a facade. A `pending split` row remains buildable through its current
 facade until its target files, importer list and focused tests are verified.
-The Resource Inspector checkout still uses the historical module name. Keep
-`pipeline_v2.tg` available until that caller uses the canonical facade.
 
 ## Ownership
 

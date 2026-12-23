@@ -4,7 +4,7 @@ callstack snapshots (docs/development/design/resource-inspector-callstack-2026-1
 section 6b).
 
 This is the low-risk, non-compiler-core piece of that design: it does not
-touch win_gc.tg/pipeline_v2.tg and can be built/tested entirely against
+touch win_gc.tg or the front end and can be built/tested entirely against
 fixture files before the runtime side (WIN_CALL_SHADOW/WIN_CALL_TABLE) exists.
 
 Input formats (see the design doc for the authoritative spec; this first cut

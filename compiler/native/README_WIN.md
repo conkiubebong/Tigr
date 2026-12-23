@@ -1,8 +1,9 @@
 # Windows x64 back end in Tigr (ONO-0389, ONO-0391, ONO-0409)
 
 **Pipeline naming:** `compiler/pipeline/core.tg` is the canonical
-implementation. `pipeline_v2.tg` is retained only as a compatibility re-export
-for legacy importers. Older design notes below may use the historical filename.
+entry. Older notes below use `pipeline_v2.tg`, the name of the front end when it
+was one file; it is now split across `lexer/`, `parser/`, `loader/`, `typeck/`,
+`ownership/`, `mir/` and `pipeline/`.
 
 The zero-Rust code path on Windows: a `.tg` source file becomes a
 runnable PE32+ `.exe` using only code written in Tigr.
@@ -93,7 +94,7 @@ interpreted and native.
 |---|---|
 | `../MIR.md` | the instruction set, its types and the rules a consumer may rely on: the contract between the front end and the back ends |
 | `tigrc.tg` | the compiler's entry program: command line, `compile_program`, `win_build_image`, `fs.write_bytes` |
-| `pipeline/core.tg` | the canonical front end. `compile_program(path, paths) -> Compilation` (MIR, errors, number of files) is the entry for programs in files; `ModuleLoader` loads and merges the modules. `pipeline_v2.tg` is only a compatibility re-export shim |
+| `pipeline/core.tg` | the canonical front end. `compile_program(path, paths) -> Compilation` (MIR, errors, number of files), in `pipeline/driver.tg`, is the entry for programs in files; `ModuleLoader` (`loader/core.tg`) loads and merges the modules |
 | `native/win/x64.tg` | `X64Asm`: encoder methods for the ~40 instruction forms used, integer labels, rel32 fixups, RIP-relative operands |
 | `native/win/rtlib/core.tg` | `TargetEnv` (RVAs + routine labels, renamed from `WinEnv` in LINUXSSA-02 so a Linux instance can share the same class/signatures) and the runtime: fail, write, print_int, print_str, print_bool, int_to_str, alloc, free; str concat/index/slice/eq/cmp/repeat/ord/chr/contains; list new/append/get/set/pop/slice/contains; dict new/find/get/set/contains; files (open, read_text, read_bytes, write_text, write_bytes, exists), `sys.exit`, the command line; the process entry point |
 | `native/win/codegen/core.tg` | `win_scan` (first pass over the MIR) and `win_cg_program` (code for the module level and every function) |
@@ -1967,7 +1968,7 @@ classes with a body, `key=`), so each has a `win_expected_*.txt`.
 
 Its change is a rewrite of the lexer's and the parser's statement level (the
 strict front end) and of `ModuleLoader` (`ModuleNames`, 479 lines) against a
-`pipeline_v2.tg` that was 3,500 lines (it is 14,500 now); 27 of its 50 hunks no longer apply (5
+single-file front end that was 3,500 lines (later 14,500, since split into packages); 27 of its 50 hunks no longer apply (5
 lexer, 14 parser, 6 loader, 2 checker), and what it does needs decisions, not
 only placement:
 
@@ -1995,12 +1996,10 @@ only placement:
   bind `ast.kid1(...)` to a local before indexing with it (E0390), no bare
   `x.field = []` outside `__init__` (E0651), no `self.dictfield[key] = v`
   (E0290).
-- **Splitting `pipeline_v2.tg`.** It is one file because `tigr dev
-  self-host-compile` evaluates it alone; each feature's code is in blocks
-  marked `# --- ONO-04xx: ... ---` / `# --- end ONO-04xx ---` inside the classes
-  `TypeChecker` and `MirLowerer`, and the module-level helpers of a feature
-  stand before the class that uses them. The float literal conversion
-  (`flit_*`) is a generated copy of `runtime/float_big.tg` + `runtime/float_parse.tg`.
+- **Where the front end is.** It is no longer one file: the checker is in
+  `typeck/`, the lowerer (`MirLowerer`) in `mir/lowering/`, and the float literal
+  conversion (`flit_*`, `lexer/float_literals.tg`) is a generated copy of
+  `runtime/float_big.tg` + `runtime/float_parse.tg`.
 - **A new back end** has to implement, besides the instructions of `../MIR.md`:
   checked `int` arithmetic (ONO-0424), the unwinding of ONO-0419 (`exc_throw` /
   `exc_check` after calls), and nothing else for floats than the 13
