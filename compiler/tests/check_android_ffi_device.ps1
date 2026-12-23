@@ -14,7 +14,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$probes = @("str_nul", "c_types")
+$probes = @("str_nul", "c_types", "math_time")
 $failed = 0
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
