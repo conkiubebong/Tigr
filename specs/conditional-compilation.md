@@ -17,6 +17,11 @@ daomai build --features ui-debug
 daomai build --no-default-features
 ```
 
+The compiler reserves the public feature name `mcp` for DaomaiUI inspector
+builds. Selecting `--features mcp` automatically activates `ui-debug`, so a
+standalone source build and a manifest build use the same capability contract.
+Use `daomai mcp --json` to inspect that contract from tooling.
+
 Supported directives are `#if feature("name")`, `#if not feature("name")`,
 `#else`, and `#endif`. Inactive lines are removed before lexing and replaced
 with blank lines, so source locations remain stable. The feature selection is

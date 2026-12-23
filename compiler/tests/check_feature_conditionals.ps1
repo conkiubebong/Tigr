@@ -13,6 +13,7 @@ tigr = "0.3"
 
 [features]
 ui-debug = []
+mcp = ["ui-debug"]
 
 [[bin]]
 name = "probe"
@@ -37,6 +38,7 @@ function Invoke-Daomai([string[]]$Arguments) {
 
 $production = Join-Path $root.FullName 'production.exe'
 $debug = Join-Path $root.FullName 'debug.exe'
+$mcp = Join-Path $root.FullName 'mcp.exe'
 
 # The guarded module deliberately does not exist for this build.  A successful
 # production build is therefore evidence that the inactive import was removed
@@ -55,4 +57,7 @@ def marker() -> str:
 Invoke-Daomai @('build', '--manifest-path', (Join-Path $root.FullName 'tigr.toml'), '--features', 'ui-debug', '-o', $debug, '--no-cache')
 $debugOutput = & $debug
 if ($debugOutput -ne 'debug-import') { throw "debug output was '$debugOutput'" }
-"conditional compilation: production skips absent guarded module; ui-debug build resolves and runs it"
+Invoke-Daomai @('build', '--manifest-path', (Join-Path $root.FullName 'tigr.toml'), '--features', 'mcp', '-o', $mcp, '--no-cache')
+$mcpOutput = & $mcp
+if ($mcpOutput -ne 'debug-import') { throw "mcp alias output was '$mcpOutput'" }
+"conditional compilation: production skips absent guarded module; ui-debug and mcp builds resolve and run it"
