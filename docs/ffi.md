@@ -212,6 +212,11 @@ The existing convention for a bare `str` parameter is unchanged: a `str` is pass
 arguments, the address of its UTF-8 bytes and then its byte length, with no terminator. That
 fits a `(buffer, length)` pair such as `WriteFile`'s and nothing else; it is not a C string.
 
+On the ARM64 and ARMv7 native back ends (Android, and ARM64 macOS) every `str` also has a zero
+byte after its last byte, however it was built. A `str` that is the **last** parameter therefore
+arrives as a usable `const char*` there: C reads the address and never looks at the extra length
+argument. This does not hold for a `str` followed by other parameters (the length takes the next
+argument register) nor on the other back ends; `encode_utf8z()` is the portable form.
 Why explicit methods instead of converting a `str` argument automatically: the callee's
 parameter type cannot tell the compiler which of UTF-16, UTF-8 or the ANSI code page is wanted,
 whether a terminator or a separate length is expected, or how long the copy must live (some
