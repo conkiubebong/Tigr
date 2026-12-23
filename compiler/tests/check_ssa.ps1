@@ -74,7 +74,7 @@ $Compiler = (Resolve-Path $Compiler).Path
 # search folder) across directories. compiler/runtime is deliberately not added directly: its
 # generically named files (random.tg, json.tg, time.tg, crypto.tg, re.tg, str.tg, fs.tg,
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
-# program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
+# program on this search path (loader/core.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
 $modulePaths = Get-ModulePaths (Get-RepoPaths $testsDir)
 

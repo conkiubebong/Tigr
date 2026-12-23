@@ -4,7 +4,7 @@
 #
 # For every test program:
 #   native  = .exe produced by `tigr run win_native_driver.tg`
-#             (front end in Tigr -> win_codegen.tg -> pe_writer.tg; no Cranelift, no Rust linker)
+#             (front end in Tigr -> native/win/codegen/core.tg -> pe_writer.tg; no Cranelift, no Rust linker)
 #   ref     = native reference produced by the existing Rust path, `tigr dev self-host-compile <file> -o ref.exe`
 #   interp  = `tigr run <file>` (the reference evaluator; shown as a tie-breaker)
 # ELF references run inside WSL. The verdict compares stdout bytes and the exit code:
@@ -66,10 +66,10 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 # Where the modules of the compiler live: for the interpreter (TIGR_PATH) and for tigrc (--path).
 # --- TDB-2: $selfHosting itself (NOT compiler/runtime) added so a win_test_*.tg program (tests/)
 # can `from rt.tigr_db_btree import ...` -- a dotted import, resolved as runtime/tigr_db_btree.tg below
-# a search folder (pipeline.tg mod_locate/mod_rel_file). compiler/runtime is deliberately not a
+# a search folder (loader/core.tg mod_locate/mod_rel_file). compiler/runtime is deliberately not a
 # search folder directly: its generically named files (random.tg, json.tg, time.tg, crypto.tg,
 # re.tg, str.tg, fs.tg, collections.tg, ...) would otherwise resolve as the matching *built-in*
-# stdlib module for every program (pipeline.tg mod_resolve: a file found by mod_locate always
+# stdlib module for every program (loader/core.tg mod_resolve: a file found by mod_locate always
 # wins over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted
 # here. Cross-rt-file imports between rt/*.tg files themselves already work via the generic "next
 # to the importing file" rule and need no entry here. ---
@@ -88,7 +88,7 @@ foreach ($modulePath in $modulePaths) { $driverPrefix += @("--path", $modulePath
 # Library folders the test programs may import from (`--path` for the compilers; the
 # interpreter finds them through TIGR_PATH above).
 $libraryPaths = @($bytesRepo)
-# --- ONO-0460: win_test_x64_encode imports the encoder (native\win_x64.tg) itself. The folder is a
+# --- ONO-0460: win_test_x64_encode imports the encoder (native/win/x64.tg) itself. The folder is a
 # search folder of the programs but not part of the reference-cache key (it would invalidate every
 # cached reference at each back-end change); that program is a golden program instead (see below).
 $searchPaths = $libraryPaths + @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), $selfHosting)

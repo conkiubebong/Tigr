@@ -12,7 +12,7 @@
 # to the image built without them.
 # Part 3, cross-check on real code. --ssa-live-check is run on every test program of the list of
 # check_ssa.ps1 (with -Programs) and on the compiler's own canonical source main.tg (always): for every function
-# the SSA back end compiles, the live-in / live-out sets must equal the allocator's (x64_regalloc.tg),
+# the SSA back end compiles, the live-in / live-out sets must equal the allocator's (native/x64/regalloc.tg),
 # every register's hull must equal the allocator's single interval, every range must start at a
 # definition (or a block it is live into) and end at a use (or a block it is live out of), and the
 # clobbered registers must agree per position. `liveness-check: ... fail=0` is required.

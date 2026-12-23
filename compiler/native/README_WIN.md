@@ -103,7 +103,6 @@ interpreted and native.
 | `tests/check_native_win.ps1` | the acceptance check (native vs. Rust-path reference vs. `tigr run`); with `-Compiler <tigrc.exe>` every program is also compiled by that native compiler and the two images must be the same file |
 | `tests/check_selfhost_fixedpoint.ps1` | the fixed point with real files, then `check_native_win.ps1 -Compiler tigrc2.exe` |
 | `tests/win_test_*.tg` | the test programs; `win_expected_<name>.txt` / `.exit` hold the expected stdout / exit code where `tigr run` cannot be the oracle, `win_args_<name>.txt` the command line a program is run with; `win_mod_*.tg` are modules imported by `win_test_modules.tg` |
-| `tests/win_prepare_frontend.tg`, `tests/win_selfhost_main.tg`, `tests/win_selfhost_compiler.tg` | the embedded-source stand-ins of ONO-0391, kept for the record and for other drivers that import the generated `win_frontend.tg`; the checks above no longer use them |
 | `tests/repro_win_*.tg` | minimal repros of the compiler gaps met |
 
 ## How to run
@@ -443,12 +442,12 @@ between.
 ### Earlier measurement with embedded sources (ONO-0391, superseded)
 
 Before native file I/O existed, the same question was answered with the
-input embedded as a string constant and the image printed as hex
-(`tests/win_selfhost_main.tg`, `tests/win_selfhost_compiler.tg`,
-`tests/win_prepare_frontend.tg`): the front end compiled by itself
+input embedded as a string constant and the image printed as hex: the
+front end compiled by itself
 reproduced its own MIR (14,741 instructions) byte for byte in 12.6 s, and
 a 241,664-byte compiler built from 6,532 lines reproduced itself in 5.2 s.
-Those files are kept; the check no longer runs them.
+The stand-in programs of that measurement assumed a one-file front end and
+have been removed.
 
 ## What is not supported, and what remains (in order)
 
@@ -531,8 +530,8 @@ integers.
 | A default value on a method parameter is rejected (E0390 "planned for G2"); functions and `__init__` accept defaults | `tests/repro_win_method_default.tg` | the self-hosted compiler accepts it; the compiler's own sources do not use it |
 | `print` / `str` of a fixed-width value is rejected (E0390 "planned for G2") | (message only) | `print(int(x))` |
 | The ownership checker only looks at functions that the program reaches, so `tigr dev eval file.tg` passing does not show that every function of the file is accepted: an E0390 in `module_defines` appeared only once `tigrc.tg` imported and called it | (pattern) | run the real entry program, not only `dev eval` of the module |
-| `__name__` is `"__main__"` in every module, also in an imported one | (observed) | `pipeline.tg`'s `main()` looks at `sys.argv[0]` to tell whether the file is the program |
-| Importing a module runs its module-level code, and `pipeline.tg` ends with `main()` | (by design; see `win_prepare_frontend.tg`) | import a generated copy without the last call |
+| `__name__` is `"__main__"` in every module, also in an imported one | (observed) | `pipeline/core.tg`'s `main()` looks at `sys.argv[0]` to tell whether the file is the program |
+| Importing a module runs its module-level code, and `pipeline/core.tg` ends with `main()` | (by design) | `main()` checks the path of the program and returns when the module is only imported |
 | No byte-exact file write in the interpreter this was developed with (`fs.write_bytes`: E0390 "not supported yet") | `.scratch/new-repos/tigr-pe/repro/gap_no_binary_write.tg` | was: hex text and `certutil -decodehex`. The stage-0 interpreter used now has `fs.write_bytes`, and the driver uses it |
 | Internal compiler error on a store through two field accesses whose middle object comes from a list element | `tests/repro_win_nested_field_store.tg` | bind the inner object to a local first (not possible for class-typed list elements, see next row) |
 | Ownership rules reject forms the native path handles: binding or moving a class-typed list element (E0650), `for` over a list of objects (E0390), a list slice used as a temporary (E0406), `str * int` (E0390) | `tests/win_test_beyond.tg` (the whole file; expected output in `win_expected_win_test_beyond.txt`) | index-based access (`xs[i].field`) in code that must also run under `tigr run`, e.g. `pipeline.tg` itself |

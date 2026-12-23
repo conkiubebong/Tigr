@@ -498,9 +498,8 @@ A1-A14 (the lowerer), B3, C2-C5, D and E are still open.
 
 - [ ] C1 `tigrc.tg` and C2 `tests/win_native_driver.tg`: import `Compilation`,
       `compile_program` from `compile` instead of the compatibility shim.
-- [ ] C3 `tests/win_selfhost_compiler.tg`, C4 `tests/win_selfhost_main.tg`,
-      C5 `tests/wasm_driver.tg`: each sequences `TypeChecker` -> `MirLowerer` itself; add
-      the checker between them.
+- [ ] C5 `tests/wasm_driver.tg`: sequences `TypeChecker` -> `MirLowerer` itself; add
+      the checker between them. (C3 and C4, the ONO-0391 self-host stand-ins, were removed.)
 
 **D. Windows back end (5)**
 

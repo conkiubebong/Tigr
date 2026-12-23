@@ -24,8 +24,9 @@
 #   compiler (stage 1 takes minutes: the interpreter indexes a string in time proportional to its
 #   length, so lexing a file is quadratic in its size).
 #
-# The compiler's sources: compiler\main.tg, pipeline\pipeline.tg, native\win_*.tg, native\ssa_*.tg, native\x64_*.tg, and
-# pe_writer.tg / byteints.tg / hexcodec.tg from .scratch\new-repos. Output:
+# The compiler's sources: every *.tg of compiler\ (without tests\ and modules\) and cli\, and
+# pe_writer.tg / byteints.tg / hexcodec.tg from .scratch\new-repos or compiler\modules. Without -Tigr,
+# and with no Rust-hosted tigr.exe there, daomai.exe on PATH runs stage 1. Output:
 # repos\tigr\.scratch\win-native\fixedpoint\ (git-ignored).
 
 param(
@@ -45,6 +46,7 @@ $selfHosting = Split-Path $testsDir -Parent
 $repo = Split-Path $selfHosting -Parent
 $control = Split-Path (Split-Path $repo -Parent) -Parent
 if ($Tigr -eq "") { $Tigr = Join-Path $control ".scratch\bin-pe\tigr.exe" }
+if (-not (Test-Path $Tigr)) { $found = Get-Command daomai.exe -ErrorAction SilentlyContinue; if ($found) { $Tigr = $found.Source } }
 if (-not (Test-Path $Tigr)) { Write-Host "FIXEDPOINT-FAIL tigr.exe not found: $Tigr"; exit 1 }
 $Tigr = (Resolve-Path -LiteralPath $Tigr).Path
 $newRepos = Join-Path $control ".scratch\new-repos"
@@ -64,15 +66,13 @@ if (Test-Path "F:\tigr-target\tmp") { $env:TMP = "F:\tigr-target\tmp"; $env:TEMP
 # ONO-0488: tigr-sha256 / tigr-checksums added alongside tigr-bytesutil (hexcodec/byteints/strbytes)
 # so the module search path agrees with the other self-hosted test tooling.
 $cliRepo = Join-Path $repo "cli"
-$modulePaths = @($selfHosting, $cliRepo, (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
+$modulePaths = @($cliRepo, $selfHosting, (Join-Path $selfHosting "native"), (Join-Path $selfHosting "wasm\lib"), (Join-Path $selfHosting "runtime"), $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
 $source = Join-Path $selfHosting "main.tg"
-$sourceFiles = @($source, (Join-Path $selfHosting "pipeline\pipeline.tg"), (Join-Path $selfHosting "pipeline\token.tg"))
-$sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "win_*.tg" | ForEach-Object { $_.FullName })
-# ONO-0431: the SSA back end (ssa_ir, ssa_build, ssa_opt, ssa_driver, x64_mir, x64_regalloc, x64_emit)
-$sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "ssa_*.tg" | ForEach-Object { $_.FullName })
-$sourceFiles += @(Get-ChildItem (Join-Path $selfHosting "native") -Filter "x64_*.tg" | ForEach-Object { $_.FullName })
-$sourceFiles += @((Join-Path $selfHosting "interp\mir_interp.tg"))  # ONO-0425: the interpreter is part of tigrc
+# Every compiler package and the CLI (the tests and the vendored modules/ folder excluded), and the
+# module files the compiler imports.
+$sourceFiles = @(Get-ChildItem $selfHosting -Recurse -Filter "*.tg" | Where-Object { $_.FullName.Substring($selfHosting.Length) -notmatch '^\\(tests|modules)\\' } | ForEach-Object { $_.FullName })
+$sourceFiles += @(Get-ChildItem $cliRepo -Recurse -Filter "*.tg" | ForEach-Object { $_.FullName })
 $sourceFiles += @((Join-Path $peRepo "pe_writer.tg"), (Join-Path $bytesRepo "byteints.tg"), (Join-Path $bytesRepo "hexcodec.tg"))
 $sourceBytes = 0; $sourceLines = 0
 foreach ($f in $sourceFiles) { $sourceBytes += (Get-Item $f).Length; $sourceLines += @(Get-Content $f).Count }

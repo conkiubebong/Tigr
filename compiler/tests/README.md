@@ -9,10 +9,10 @@ with `TMP`/`TEMP` on `F:\tigr-target\tmp` (the scripts set it when that folder e
 
 | Script | Layer | What it checks |
 |---|---|---|
-| `check_selfhost_fixedpoint.ps1` | L0 | The interpreter (Rust-hosted `tigr run`) builds `tigrc1`; `tigrc1` builds `tigrc2`; `tigrc2` builds `tigrc3`. `tigrc2 == tigrc3` byte for byte (and `tigrc1` too). Without `-NoPrograms` it also runs the stage-2 compiler over every test program. |
+| `check_selfhost_fixedpoint.ps1` | L0 | The interpreter (Rust-hosted `tigr run`, or `daomai run` when that build is absent) builds `tigrc1`; `tigrc1` builds `tigrc2`; `tigrc2` builds `tigrc3`. `tigrc2 == tigrc3` byte for byte (and `tigrc1` too). Without `-NoPrograms` it also runs the stage-2 compiler over every test program. |
 | `check_native_win.ps1` | L1 | Every test program compiled natively; stdout and exit status equal the Rust-hosted path, tie-broken by `tigr run`. With `-Compiler` the images must equal the interpreted compiler's. Verdicts PASS, DIFF-REF, FAIL. |
 | `check_interp.ps1` | L2 | `tigrc run <program>` equals the native executable (stdout, stderr, exit status). FFI programs are skipped, listed. |
-| `check_ownership.ps1` | L4 | Verdicts and drop points of `ownership.tg` against the Rust-hosted checker (`-Tigr` is the build with the reference checker, `.scratch\bin-own`). |
+| `check_ownership.ps1` | L4 | Verdicts and drop points of `ownership/` against the Rust-hosted checker (`-Tigr` is the build with the reference checker, `.scratch\bin-own`). |
 | `check_wasm.ps1` | L2/L11 | The wasm32 target: every test program built with `daomai build --target wasm32` and run under Node; stdout and exit status equal the Windows executable of the same compiler. Programs a page cannot run are refused with a message that names the construct. `-Daomai <compiler>`. |
 | `check_wasm_demo.ps1` | L11 | Real-time WebSocket echo (Node, and a headless Chrome or Edge over the DevTools protocol) and tigr-task driven by host timers. |
 | `check_wasm_modules.ps1` | L11 | Released modules (tigr-json, tigr-bytes, tigr-websocket, tigr-cbor, tigr-url) compiled to wasm32 and compared with the Windows build. |

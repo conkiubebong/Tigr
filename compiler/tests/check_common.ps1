@@ -39,7 +39,7 @@ function Find-Oracle([hashtable]$paths) {
 }
 
 function Find-OwnOracle([hashtable]$paths) {
-    # Since ONO-0432 (2026-12-02) ownership.tg follows the current reference, the same binary as -Tigr.
+    # Since ONO-0432 (2026-12-02) ownership/ follows the current reference, the same binary as -Tigr.
     $candidates = @((Join-Path $paths.Control ".scratch\bin-sh2\tigr.exe"))
     $parent = Split-Path $paths.Control -Parent
     if ((Split-Path $parent -Leaf) -eq ".scratch") {

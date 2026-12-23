@@ -1,6 +1,6 @@
 # compiler/tests/check_ownership.ps1  (ONO-0415)
 #
-# Acceptance check of the self-hosted ownership checker (compiler/ownership/core.tg).
+# Acceptance check of the self-hosted ownership checker (compiler/ownership/).
 #
 # 1. `tigr run own_runner.tg` runs the production pipeline and checker modules.
 #    Explicit front-end overrides retain the concatenated runner.
@@ -23,12 +23,13 @@
 #    (DROP-DIFF; ONO-0442).
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File check_ownership.ps1 [-Tigr <tigr.exe>]
-#       [-Only <name>[,<name>]] [-FrontEnd <pipeline.tg>] [-Git <git.exe>] [-NoRust] [-SelfCheck]
+#       [-Only <name>[,<name>]] [-FrontEnd <core.tg>] [-Git <git.exe>] [-NoRust] [-SelfCheck]
 #
 # -FrontEnd: an explicit front end to concatenate for a historical comparison.
-#   The default imports the working-tree pipeline. `-FrontEnd frozen` selects commit aa6d0f6.
+#   Concatenation suits a single-file front end with a single-file checker only; ownership\checker.tg
+#   now imports the other ownership modules. The default imports the working-tree pipeline. `-FrontEnd frozen` selects commit aa6d0f6.
 # -NoRust: steps 2 and 3 are skipped.
-# -SelfCheck: two more cases, the compiler's own sources - the front end, and the front end
+# -SelfCheck: two more cases, the compiler's own sources - the modules of the front end, and those
 #   with the checker and ownership compile stage - which must be accepted with the same drops as the Rust-hosted
 #   checker inserts. This takes minutes (the interpreter indexes a string in linear time).
 #
@@ -47,7 +48,7 @@
 #       follow-up: no longer requires 0 shared values - a class above the classifier's audited
 #       field-count bound now legitimately shares, see the comment above SELF-FAIL below.)
 #    e. RT (ONO-0468, step M4 of MEMORY.md): the programs of c also print `--rt-report`; together they
-#       load every rt/*.tg file, no finding is located in one, and the run-time functions with a manual
+#       load every runtime/*.tg file, no finding is located in one, and the run-time functions with a manual
 #       contract are exactly those of tests/rt_manual.txt. Line: `rt strict: findings=0, manual=N ...`.
 #    -UpdateShared rewrites the `# shared:` lines and the win_shared_<name>.txt files from the compiler's
 #    output (review the diff).
@@ -82,6 +83,8 @@ $selfHosting = Split-Path $testsDir -Parent
 $repo = Split-Path $selfHosting -Parent
 $control = Split-Path (Split-Path $repo -Parent) -Parent
 if ($Tigr -eq "") { $Tigr = Join-Path $control ".scratch\bin-own\tigr.exe" }
+# Without the Rust-hosted compiler, the installed daomai runs the checker (steps 1 and 4 only).
+if (-not (Test-Path $Tigr) -and $NoRust) { $found = Get-Command daomai.exe -ErrorAction SilentlyContinue; if ($found) { $Tigr = $found.Source } }
 if (-not (Test-Path $Tigr)) { Write-Host "check_ownership: tigr.exe not found: $Tigr"; exit 99 }
 $scratch = Join-Path $repo ".scratch\ownership\check"
 New-Item -ItemType Directory -Force $scratch | Out-Null
@@ -90,12 +93,11 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 $frozenCommit = "aa6d0f6"
 
 # Use the production imports unless an explicit front end or the historical self-check needs concatenation.
-$useImportedPipeline = $FrontEnd -eq "" -and -not $SelfCheck
+$useImportedPipeline = $FrontEnd -eq ""
 if ($FrontEnd -eq "") {
     # --- ONO-0442: the working-tree front end by default ---
-    # The ownership driver concatenates a front-end without its entrypoint call;
-    # use the canonical pipeline implementation, not compiler/main.tg.
-    $FrontEnd = Join-Path $selfHosting "pipeline\pipeline.tg"
+    # The canonical pipeline implementation, not compiler/main.tg.
+    $FrontEnd = Join-Path $selfHosting "pipeline\core.tg"
 } elseif ($FrontEnd -eq "frozen") {
     $FrontEnd = Join-Path $scratch "pipeline_v2_$frozenCommit.tg"
     if (-not (Test-Path $FrontEnd) -or (Get-Item $FrontEnd).Length -eq 0) {
@@ -121,25 +123,12 @@ $tests = @(Get-ChildItem $testsDir -Filter "own_test_*.tg" | Sort-Object Name)
 if ($Only.Count -gt 0) { $tests = @($tests | Where-Object { $Only -contains $_.BaseName -or $Only -contains ($_.BaseName -replace '^own_test_', '') }) }
 if ($tests.Count -eq 0) { Write-Host "check_ownership: no test files"; exit 99 }
 if ($SelfCheck) {
-    # The compiler's own sources as two more cases (written to the scratch directory).
-    $frontText = [IO.File]::ReadAllText($FrontEnd)
+    # The compiler's own sources as two more cases (written to the scratch directory). The front
+    # end checks every function of the modules a case imports.
     $selfFront = Join-Path $scratch "own_test_self_frontend.tg"
-    [IO.File]::WriteAllText($selfFront, "# expect: accept`n" + $frontText, $utf8)
-    $cut = $frontText.LastIndexOf("`nmain()")
-    if ($cut -lt 0) { $cut = $frontText.Length }
-    # Concatenate the observer and scans before the checker and compile stage so the
-    # self-check covers the implementations and keeps one definition of own_diff_lines.
-    $dataflowText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_dataflow.tg"))
-    # pipeline.tg now owns the shared str_list_contains helper.  Keep the
-    # standalone ownership_dataflow module self-contained, but remove its duplicate
-    # definition when constructing the concatenated self-checker program.
-    $dataflowText = $dataflowText -replace '(?ms)^def str_list_contains\(.*?\r?\n\r?\ndef candidate_locals', 'def candidate_locals'
-    # The concatenated front end already provides the AST symbols.
-    $scanText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_scan.tg")) -replace '(?m)^from (ast_kind|ast_model) import [^\r\n]*', ''
-    $checkerText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_checker.tg")) -replace '(?m)^from (pipeline|ownership_dataflow|ownership_scan) import [^\r\n]*', ''
-    $compileText = [IO.File]::ReadAllText((Join-Path $selfHosting "pipeline\ownership_compile.tg")) -replace '(?m)^from (pipeline|ownership_checker|ownership_dataflow) import [^\r\n]*', ''
+    [IO.File]::WriteAllText($selfFront, "# expect: accept`nfrom pipeline.core import compile_front`n", $utf8)
     $selfChecker = Join-Path $scratch "own_test_self_checker.tg"
-    [IO.File]::WriteAllText($selfChecker, "# expect: accept`n" + $frontText.Substring(0, $cut) + "`n" + $dataflowText + "`n" + $scanText + "`n" + $checkerText + "`n" + $compileText, $utf8)
+    [IO.File]::WriteAllText($selfChecker, "# expect: accept`nfrom pipeline.core import compile_front`nfrom ownership.checker import OwnershipChecker`nfrom ownership.compile import own_compile`n", $utf8)
     $tests += @((Get-Item $selfFront), (Get-Item $selfChecker))
 }
 
@@ -213,7 +202,7 @@ if (-not (Test-Path $newRepos) -and (Test-Path $parentScratchRepos)) { $newRepos
 # search folder) across directories. compiler/runtime is deliberately not added directly: its
 # generically named files (random.tg, json.tg, time.tg, crypto.tg, re.tg, str.tg, fs.tg,
 # collections.tg, ...) would otherwise resolve as the matching *built-in* stdlib module for every
-# program on this search path (pipeline.tg mod_resolve: a file found by mod_locate always wins
+# program on this search path (loader/core.tg mod_resolve: a file found by mod_locate always wins
 # over mod_is_reserved, even for a reserved name) -- a real regression caught and reverted here.
 $compilerRoots = @($selfHosting, (Join-Path $repo "cli"), (Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "wasm"), (Join-Path $repo "compiler\modules\tigr_pe"), (Join-Path $repo "compiler\modules\tigr_bytesutil"), (Join-Path $repo "compiler\modules\tigr_sha256"), (Join-Path $repo "compiler\modules\tigr_checksums"))
 $peRepo = Join-Path $newRepos "tigr-pe"
@@ -308,7 +297,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     foreach ($lp in (@((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "interp"), (Join-Path $selfHosting "cli"), (Join-Path $selfHosting "wasm")) + $libPaths)) {
         $pathArgs += @("--path", $lp)
     }
-    # ONO-0460: win_test_x64_encode imports the encoder itself (native\win_x64.tg), as in check_native_win.ps1.
+    # ONO-0460: win_test_x64_encode imports the encoder itself (native/win/x64.tg), as in check_native_win.ps1.
     $pathArgs += @("--path", (Join-Path $selfHosting "native"))
     $total = 0; $ok = 0; $bad = 0
     # a. STRICT and b. CLASSES on the ownership cases.
@@ -371,12 +360,12 @@ function Invoke-ClassifierChecks([object[]]$cases) {
         if ($good) { $progOk++; $ok++ } else { $bad++; Write-Host "PROGRAM-FAIL $($p.Name)  exit=$($r.Code): $(($r.Out -split "`n" | Select-Object -Last 3) -join ' | ')" }
     }
     Write-Host "CLASSIFIER strict=$strictOk/$($own.Count) classes=$classOk/$($own.Count) programs=$progOk/$($progs.Count); programs: shared=$sharedTotal unique=$uniqueTotal in $withShared program(s) with shared values"
-    # --- ONO-0468: e. RT: the run-time support files (rt/*.tg) are analysed by the programs of c; together
+    # --- ONO-0468: e. RT: the run-time support files (runtime/*.tg) are analysed by the programs of c; together
     # they must load every rt file, with no finding in any of them, and the functions with a manual contract
     # must be exactly those recorded in tests/rt_manual.txt (one name per line, `#` comments). ---
     if ($progs.Count -gt 0) {
         $total++
-        $rtAllFull = @(Get-ChildItem (Join-Path $selfHosting "rt") -Filter "*.tg" | ForEach-Object { $_.Name } | Sort-Object)
+        $rtAllFull = @(Get-ChildItem (Join-Path $selfHosting "runtime") -Filter "*.tg" | ForEach-Object { $_.Name } | Sort-Object)
         # TDB-0 (commit 4ed50151) landed tigr_db_os.tg/tigr_db_os_linux.tg (the OS file-layer
         # primitives) with no caller yet - no `tigr_db` public API exists for a win_test_*.tg
         # program to reach them through (the native-compile auto-load that gets fs.tg/time.tg/
@@ -397,7 +386,7 @@ function Invoke-ClassifierChecks([object[]]$cases) {
         # Every manual function carries its one-line contract (`# manual (ONO-0468): ...`) right above its `def`.
         $uncommented = @()
         $rtText = @{}
-        foreach ($f in (Get-ChildItem (Join-Path $selfHosting "rt") -Filter "*.tg")) { $rtText[$f.Name] = [IO.File]::ReadAllLines($f.FullName) }
+        foreach ($f in (Get-ChildItem (Join-Path $selfHosting "runtime") -Filter "*.tg")) { $rtText[$f.Name] = [IO.File]::ReadAllLines($f.FullName) }
         foreach ($m in $recorded) {
             $found = $false
             foreach ($lines in $rtText.Values) {
@@ -422,14 +411,14 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     # (self-compiling main.tg never produced a finding for its own TypeInfo/
     # OwnershipChecker-sized classes, so --strict reported 0 shared even though a real
     # aliasing path exists in one of them - the ONO-0504 M6 class_refs crash). The
-    # classifier now defaults such a class to CL_SHARED (compiler/pipeline/
-    # ownership.tg, `cls_unaudited`), so a strict-clean self-compile legitimately reports
+    # classifier now defaults such a class to CL_SHARED (compiler/ownership/
+    # classification.tg, `cls_unaudited`), so a strict-clean self-compile legitimately reports
     # shared > 0 (every binding of one of those classes) - that is the fix working, not a
     # regression. The real invariant check_ownership.ps1 kept is still exact: no error
     # (findings do not turn into hard errors anywhere outside --strict's own 0-error
     # promise) and exit 0.
     $selfArgs = @("--strict", "--explain-shared")
-    foreach ($d in $compilerRoots) { $selfArgs += @("--path", $d) }
+    foreach ($d in @($compilerRoots + (Join-Path $selfHosting "wasm\lib") + (Join-Path $selfHosting "runtime"))) { $selfArgs += @("--path", $d) }
     # The compiler self-check must not load external test dependencies from
     # $libPaths; those are inputs for ownership fixtures, not compiler sources.
     $selfArgs += @((Join-Path $selfHosting "main.tg"))
@@ -462,7 +451,7 @@ try {
     } else {
         $program = Join-Path $scratch "own_program.tg"
         if (Test-Path -LiteralPath $program) { Remove-Item -LiteralPath $program -Force }
-        $checker = Join-Path $selfHosting "pipeline\ownership_checker.tg"
+        $checker = Join-Path $selfHosting "ownership\checker.tg"
         $job = "frontend=$FrontEnd`nchecker=$checker`nrunner=$runner`nout=$program`n"
         [IO.File]::WriteAllText((Join-Path $scratch "own_driver.job"), $job, $utf8)
         $driver = Invoke-Tigr @("run", (Quote-Arg (Join-Path $testsDir "own_driver.tg")))
