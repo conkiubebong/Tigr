@@ -37,8 +37,9 @@ state=$("${adb[@]}" get-state 2>/dev/null | tr -d '\r\n')
 api=$("${adb[@]}" shell getprop ro.build.version.sdk | tr -d '\r\n')
 [[ -z $expected_api || $api == "$expected_api" ]] || fail "device API $api does not match requested API $expected_api"
 case "$target" in
-  android-arm64) abi=arm64-v8a; elf_class=2; machine=183 ;;
-  android-armv7) abi=armeabi-v7a; elf_class=1; machine=40 ;;
+  android-arm64) abi=arm64-v8a; elf_class=2; machine=183; ffi_probe=arm64_bionic_probe.tg ;;
+  # ARMv7 rejects `int` in an @extern signature, so its probe declares i64.
+  android-armv7) abi=armeabi-v7a; elf_class=1; machine=40; ffi_probe=armv7_android_ffi_probe.tg ;;
   *) fail "unsupported Android target: $target" ;;
 esac
 abis=$("${adb[@]}" shell getprop ro.product.cpu.abilist | tr -d '\r\n')
@@ -94,7 +95,7 @@ tr -d '\r' <"$work/nested.err" >"$work/nested.normalized"
 grep -E '^mem: alloc=[0-9]+ free=[0-9]+ live=[0-9]+ ' "$work/nested.normalized"
 grep -E '^interp timing phase=reset elapsed_ms=([0-9]+|unavailable)$' "$work/nested.normalized"
 
-"${adb[@]}" push "$tests/arm64_bionic_probe.tg" "$remote/bionic.tg" >/dev/null
+"${adb[@]}" push "$tests/$ffi_probe" "$remote/bionic.tg" >/dev/null
 status=0
 "${adb[@]}" shell "cd '$remote' && ./daomai run --no-cache --timings bionic.tg" >"$work/ffi.out" 2>"$work/ffi.err" || status=$?
 [[ $status == 1 && ! -s "$work/ffi.out" ]] || fail "$target must reject interpreted native FFI before running guest code"
