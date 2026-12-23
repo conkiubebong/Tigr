@@ -15,7 +15,7 @@ debug build.
 
 - Keep the original application available as the visual and interaction reference.
 - Build the Tigr port with the UI Inspector/MCP feature enabled. Do not rely on a runtime `DEBUG=true` switch for production capability.
-- For a standalone source file, use `daomai build app.tg --features ui-debug`; a `tigr.toml` is only needed for package/product selection.
+- For a standalone source file, use `daomai build app.tg --features ui-debug`. Project layout: see the `tigr-repository-layout` skill.
 - Record the source-to-target component mapping in `work/port-gaps.md` or the port's equivalent manifest.
 - Start the MCP server/adapter on localhost and use an explicit debug token or capability when the adapter requires one.
 - Keep source and target at the same window size, DPI, theme, locale, data state, and selected controls before comparing them.
