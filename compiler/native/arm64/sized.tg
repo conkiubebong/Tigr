@@ -1,0 +1,335 @@
+"""AArch64 lowering of the checked fixed-width integer operations.
+
+The semantics, check order and trap messages are those of win_sx_emit in
+win_sized.tg. Operands arrive in x9 and x10 in canonical form (sign- or
+zero-extended to 64 bits) and the result is left in x9. x11 to x14 are
+scratch registers.
+"""
+
+from native.arm64.asm import Arm64Asm, ARM64_XZR
+from native.arm64.asm import ARM64_EQ, ARM64_NE, ARM64_HS, ARM64_LO, ARM64_VS, ARM64_HI, ARM64_LS, ARM64_GE, ARM64_LT, ARM64_LE
+from native.arm64.asm import ARM64_AND, ARM64_XOR
+from native.arm64.asm import ARM64_SHIFT_LSL, ARM64_SHIFT_LSR, ARM64_SHIFT_ASR
+from native.win.sized import win_sx_bits, win_sx_signed
+from native.win.sized import WIN_SX_M_ADD, WIN_SX_M_SUB, WIN_SX_M_MUL, WIN_SX_M_DIV, WIN_SX_M_SHL
+from native.win.sized import WIN_SX_M_SHIFT_RANGE, WIN_SX_M_SHIFT_NEG, WIN_SX_M_DIV_ZERO, WIN_SX_M_MOD_ZERO, WIN_SX_M_NEXT_POW2
+
+
+def arm64_sized_trap_indices() -> list[int]:
+    """The win_sx_messages indices that arm64_emit_sized can branch to."""
+    indices: list[int] = [WIN_SX_M_ADD, WIN_SX_M_SUB, WIN_SX_M_MUL, WIN_SX_M_DIV, WIN_SX_M_SHL,
+                          WIN_SX_M_SHIFT_RANGE, WIN_SX_M_SHIFT_NEG, WIN_SX_M_DIV_ZERO, WIN_SX_M_MOD_ZERO,
+                          WIN_SX_M_NEXT_POW2]
+    return indices
+
+
+def arm64_emit_sized(a: Arm64Asm, operation: str, type_name: str, traps: list[int]) -> bool:
+    """Emit one fixed-width operation; False when `operation` is not handled here."""
+    bits: int = win_sx_bits(type_name)
+    signed: bool = win_sx_signed(type_name)
+    if operation == "fx_add" or operation == "fx_sub":
+        _add_sub(a, operation == "fx_sub", bits, signed, traps)
+    elif operation == "fx_mul":
+        _multiply(a, bits, signed, traps)
+    elif operation == "fx_floordiv" or operation == "fx_mod":
+        _divide(a, operation == "fx_floordiv", bits, signed, traps)
+    elif operation == "fx_shl" or operation == "fx_shr":
+        _checked_shift(a, operation == "fx_shl", bits, signed, traps)
+    elif operation == "fx_wshl" or operation == "fx_wshr":
+        _wrapping_shift(a, operation == "fx_wshl", bits, signed, traps)
+    elif operation == "fx_neg" or operation == "fx_wneg":
+        _negate(a, operation == "fx_neg", bits, signed, traps)
+    elif operation == "fx_sadd" or operation == "fx_ssub" or operation == "fx_smul":
+        _saturating(a, operation, bits, signed)
+    elif operation == "cmp_ult" or operation == "cmp_ule" or operation == "cmp_ugt" or operation == "cmp_uge":
+        condition: int = ARM64_LO
+        if operation == "cmp_ule":
+            condition = ARM64_LS
+        elif operation == "cmp_ugt":
+            condition = ARM64_HI
+        elif operation == "cmp_uge":
+            condition = ARM64_HS
+        a.alu_reg(ARM64_XZR, 9, 10, True, True)
+        a.cset(9, condition)
+    elif operation == "fx_popcnt":
+        _population(a, bits, signed)
+    elif operation == "fx_clz" or operation == "fx_ctz":
+        _count_zeros(a, operation == "fx_clz", bits, signed)
+    elif operation == "fx_bswap":
+        _swap_bytes(a, bits, signed)
+    elif operation == "fx_nextpow2":
+        _next_power_of_two(a, bits, traps)
+    else:
+        return False
+    return True
+
+
+def _canonical(a: Arm64Asm, register: int, bits: int, signed: bool) -> None:
+    if bits < 64:
+        a.extend(register, bits, signed)
+
+
+def _move(a: Arm64Asm, dst: int, source: int) -> None:
+    a.alu_imm(dst, source, 0, False, False)
+
+
+def _fits(a: Arm64Asm, register: int, bits: int, signed: bool, trap: int) -> None:
+    """Trap unless the exact 64-bit result is a value of the narrow type."""
+    if bits >= 64:
+        return
+    _move(a, 14, register)
+    a.extend(14, bits, signed)
+    a.alu_reg(ARM64_XZR, 14, register, True, True)
+    a.branch_if_far(trap, ARM64_NE)
+
+
+def _add_sub(a: Arm64Asm, subtract: bool, bits: int, signed: bool, traps: list[int]) -> None:
+    trap: int = traps[WIN_SX_M_SUB] if subtract else traps[WIN_SX_M_ADD]
+    a.alu_reg(9, 9, 10, subtract, True)
+    if bits < 64:
+        _fits(a, 9, bits, signed, trap)
+    elif signed:
+        a.branch_if_far(trap, ARM64_VS)
+    else:
+        # AArch64 clears the carry flag on an unsigned borrow.
+        a.branch_if_far(trap, ARM64_LO if subtract else ARM64_HS)
+
+
+def _multiply(a: Arm64Asm, bits: int, signed: bool, traps: list[int]) -> None:
+    trap: int = traps[WIN_SX_M_MUL]
+    if bits < 64:
+        a.mul(9, 9, 10)
+        _fits(a, 9, bits, signed, trap)
+        return
+    a.mul(11, 9, 10)
+    if signed:
+        a.mul(12, 9, 10, True)
+        a.asr_imm(13, 11, 63)
+        a.alu_reg(ARM64_XZR, 12, 13, True, True)
+    else:
+        a.umulh(12, 9, 10)
+        a.alu_imm(ARM64_XZR, 12, 0, True, True)
+    a.branch_if_far(trap, ARM64_NE)
+    _move(a, 9, 11)
+
+
+def _divide(a: Arm64Asm, quotient: bool, bits: int, signed: bool, traps: list[int]) -> None:
+    """Floor division and remainder; MIN % -1 is 0 and MIN // -1 traps."""
+    a.alu_imm(ARM64_XZR, 10, 0, True, True)
+    a.branch_if_far(traps[WIN_SX_M_DIV_ZERO] if quotient else traps[WIN_SX_M_MOD_ZERO], ARM64_EQ)
+    if not signed:
+        a.udiv(11, 9, 10)
+        if quotient:
+            _move(a, 9, 11)
+        else:
+            a.msub(9, 11, 10, 9)
+        return
+    normal: int = a.new_label()
+    adjusted: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_imm(ARM64_XZR, 10, 1, False, True)  # CMN x10, #1: is the divisor -1?
+    a.branch_if(normal, ARM64_NE)
+    if quotient:
+        a.alu_reg(9, ARM64_XZR, 9, True, True)
+        a.branch_if_far(traps[WIN_SX_M_DIV], ARM64_VS)
+    else:
+        a.mov_u64(9, u64(0))
+    a.branch(done)
+    a.bind(normal)
+    a.sdiv(11, 9, 10)
+    a.msub(12, 11, 10, 9)
+    # Adjust when the remainder is non-zero and its sign differs from the divisor's.
+    a.alu_imm(ARM64_XZR, 12, 0, True, True)
+    a.branch_if(adjusted, ARM64_EQ)
+    a.logic_reg(ARM64_XOR, 13, 12, 10)
+    a.alu_imm(ARM64_XZR, 13, 0, True, True)
+    a.branch_if(adjusted, ARM64_GE)
+    if quotient:
+        a.alu_imm(11, 11, 1, True, False)
+    else:
+        a.alu_reg(12, 12, 10, False, False)
+    a.bind(adjusted)
+    _move(a, 9, 11 if quotient else 12)
+    a.bind(done)
+    if quotient:
+        _fits(a, 9, bits, signed, traps[WIN_SX_M_DIV])
+
+
+def _checked_shift(a: Arm64Asm, left: bool, bits: int, signed: bool, traps: list[int]) -> None:
+    a.alu_imm(ARM64_XZR, 10, 0, True, True)
+    a.branch_if_far(traps[WIN_SX_M_SHIFT_NEG], ARM64_LT)
+    a.alu_imm(ARM64_XZR, 10, bits, True, True)
+    a.branch_if_far(traps[WIN_SX_M_SHIFT_RANGE], ARM64_GE)
+    right: int = ARM64_SHIFT_ASR if signed else ARM64_SHIFT_LSR
+    if not left:
+        a.shift_reg(9, 9, 10, right)
+        return
+    a.shift_reg(11, 9, 10, ARM64_SHIFT_LSL)
+    _fits(a, 11, bits, signed, traps[WIN_SX_M_SHL])
+    a.shift_reg(12, 11, 10, right)
+    a.alu_reg(ARM64_XZR, 12, 9, True, True)
+    a.branch_if_far(traps[WIN_SX_M_SHL], ARM64_NE)
+    _move(a, 9, 11)
+
+
+def _wrapping_shift(a: Arm64Asm, left: bool, bits: int, signed: bool, traps: list[int]) -> None:
+    """The count is taken modulo the width; a negative count is an error."""
+    a.alu_imm(ARM64_XZR, 10, 0, True, True)
+    a.branch_if_far(traps[WIN_SX_M_SHIFT_NEG], ARM64_LT)
+    a.mov_u64(11, u64(bits - 1))
+    a.logic_reg(ARM64_AND, 10, 10, 11)
+    if left:
+        a.shift_reg(9, 9, 10, ARM64_SHIFT_LSL)
+        _canonical(a, 9, bits, signed)
+    else:
+        a.shift_reg(9, 9, 10, ARM64_SHIFT_ASR if signed else ARM64_SHIFT_LSR)
+
+
+def _negate(a: Arm64Asm, checked: bool, bits: int, signed: bool, traps: list[int]) -> None:
+    a.alu_reg(9, ARM64_XZR, 9, True, True)
+    if not checked:
+        _canonical(a, 9, bits, signed)
+    elif bits >= 64:
+        a.branch_if_far(traps[WIN_SX_M_SUB], ARM64_VS)
+    else:
+        _fits(a, 9, bits, signed, traps[WIN_SX_M_SUB])
+
+
+def _saturating(a: Arm64Asm, operation: str, bits: int, signed: bool) -> None:
+    done: int = a.new_label()
+    if bits < 64:
+        if operation == "fx_smul":
+            a.mul(9, 9, 10)
+        else:
+            a.alu_reg(9, 9, 10, operation == "fx_ssub", False)
+        if signed:
+            low_ok: int = a.new_label()
+            a.mov_u64(11, u64(0).wrapping_sub(u64(1 << (bits - 1))))
+            a.alu_reg(ARM64_XZR, 9, 11, True, True)
+            a.branch_if(low_ok, ARM64_GE)
+            _move(a, 9, 11)
+            a.bind(low_ok)
+            a.mov_u64(11, u64((1 << (bits - 1)) - 1))
+            a.alu_reg(ARM64_XZR, 9, 11, True, True)
+            a.branch_if(done, ARM64_LE)
+        else:
+            if operation == "fx_ssub":
+                nonnegative: int = a.new_label()
+                a.alu_imm(ARM64_XZR, 9, 0, True, True)
+                a.branch_if(nonnegative, ARM64_GE)
+                a.mov_u64(9, u64(0))
+                a.bind(nonnegative)
+            # A u32 product may use all 64 bits: compare unsigned.
+            a.mov_u64(11, u64((1 << bits) - 1))
+            a.alu_reg(ARM64_XZR, 9, 11, True, True)
+            a.branch_if(done, ARM64_LS)
+        _move(a, 9, 11)
+        a.bind(done)
+        return
+    if operation == "fx_smul":
+        # x13 keeps a xor b, whose sign is that of the true product.
+        a.logic_reg(ARM64_XOR, 13, 9, 10)
+        a.mul(11, 9, 10)
+        if signed:
+            a.mul(12, 9, 10, True)
+            a.asr_imm(14, 11, 63)
+            a.alu_reg(ARM64_XZR, 12, 14, True, True)
+        else:
+            a.umulh(12, 9, 10)
+            a.alu_imm(ARM64_XZR, 12, 0, True, True)
+        _move(a, 9, 11)
+        a.branch_if(done, ARM64_EQ)
+        if signed:
+            a.asr_imm(9, 13, 63)
+            a.mov_u64(11, u64(9223372036854775807))
+            a.logic_reg(ARM64_XOR, 9, 9, 11)
+        else:
+            a.mov_u64(9, u64(0).wrapping_sub(u64(1)))
+        a.bind(done)
+        return
+    subtract: bool = operation == "fx_ssub"
+    a.alu_reg(9, 9, 10, subtract, True)
+    if signed:
+        # On overflow the true result has the sign opposite to the wrapped one.
+        a.branch_if(done, ARM64_VS ^ 1)
+        a.asr_imm(9, 9, 63)
+        a.mov_u64(11, u64(1).wrapping_shl(63))
+        a.logic_reg(ARM64_XOR, 9, 9, 11)
+    elif subtract:
+        a.branch_if(done, ARM64_HS)
+        a.mov_u64(9, u64(0))
+    else:
+        a.branch_if(done, ARM64_LO)
+        a.mov_u64(9, u64(0).wrapping_sub(u64(1)))
+    a.bind(done)
+
+
+def _population(a: Arm64Asm, bits: int, signed: bool) -> None:
+    if signed:
+        _canonical(a, 9, bits, False)
+    a.lsr_imm(10, 9, 1)
+    a.mov_u64(11, u64(0x5555555555555555))
+    a.logic_reg(ARM64_AND, 10, 10, 11)
+    a.alu_reg(9, 9, 10, True, False)
+    a.mov_u64(11, u64(0x3333333333333333))
+    a.logic_reg(ARM64_AND, 10, 9, 11)
+    a.lsr_imm(9, 9, 2)
+    a.logic_reg(ARM64_AND, 9, 9, 11)
+    a.alu_reg(9, 9, 10, False, False)
+    a.lsr_imm(10, 9, 4)
+    a.alu_reg(9, 9, 10, False, False)
+    a.mov_u64(11, u64(0x0F0F0F0F0F0F0F0F))
+    a.logic_reg(ARM64_AND, 9, 9, 11)
+    a.mov_u64(11, u64(0x0101010101010101))
+    a.mul(9, 9, 11)
+    a.lsr_imm(9, 9, 56)
+
+
+def _count_zeros(a: Arm64Asm, leading: bool, bits: int, signed: bool) -> None:
+    if leading:
+        # CLZ of the zero-extended pattern also gives `bits` for zero.
+        if signed:
+            _canonical(a, 9, bits, False)
+        a.clz(9, 9)
+        if bits < 64:
+            a.alu_imm(9, 9, 64 - bits, True, False)
+        return
+    nonzero: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(nonzero, ARM64_NE)
+    a.mov_u64(9, u64(bits))
+    a.branch(done)
+    a.bind(nonzero)
+    a.rbit(9, 9)
+    a.clz(9, 9)
+    a.bind(done)
+
+
+def _swap_bytes(a: Arm64Asm, bits: int, signed: bool) -> None:
+    if bits <= 8:
+        return
+    a.rev(9, 9)
+    if bits < 64:
+        a.lsr_imm(9, 9, 64 - bits)
+        _canonical(a, 9, bits, signed)
+
+
+def _next_power_of_two(a: Arm64Asm, bits: int, traps: list[int]) -> None:
+    """0 and 1 give 1; a result of 2 ** bits is an error."""
+    big: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_imm(ARM64_XZR, 9, 1, True, True)
+    a.branch_if(big, ARM64_HI)
+    a.mov_u64(9, u64(1))
+    a.branch(done)
+    a.bind(big)
+    a.alu_imm(9, 9, 1, True, False)
+    a.clz(9, 9)
+    a.mov_u64(10, u64(64))
+    a.alu_reg(10, 10, 9, True, False)  # the bit length of v - 1
+    a.alu_imm(ARM64_XZR, 10, bits, True, True)
+    a.branch_if_far(traps[WIN_SX_M_NEXT_POW2], ARM64_HS)
+    a.mov_u64(9, u64(1))
+    a.shift_reg(9, 9, 10, ARM64_SHIFT_LSL)
+    a.bind(done)
