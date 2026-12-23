@@ -17,7 +17,8 @@ from native.ssa.ir import SSA_FADD, SSA_FSUB, SSA_FMUL, SSA_FDIV, SSA_ITOF
 from native.win.ffi.core import win_ffi_split
 from native.ssa.ir import SSA_NULLCHK, SSA_INSTOF, SSA_CHKU32, SSA_CHKSIGN, SSA_FAIL
 from native.ssa.verify import SsaVerify, ssa_vf_run, ssa_vf_text
-from native.win.sized import win_sx_bits, win_sx_signed, win_sx_type_index, win_sx_type_names
+from native.win.sized import win_sx_arity, win_sx_bits, win_sx_signed, win_sx_type_index, win_sx_type_names, win_sx_messages
+from native.arm64.sized import arm64_emit_sized
 
 ARM64_ARG_REGS: int = 8
 ARM64_MAX_SCALAR_ARGS: int = 256
@@ -31,34 +32,47 @@ class Arm64Call:
     floating: list[bool]
     registers: list[int]
     stack_offsets: list[int]
+    stack_sizes: list[int]
     stack_bytes: int
 
-    def __init__(self, slot: int, signature: str) -> None:
-        """Assign integer and floating arguments to independent register banks."""
+    def __init__(self, slot: int, signature: str, darwin: bool) -> None:
+        """Assign integer and floating arguments to independent register banks.
+
+        Stack arguments take eight-byte slots under AAPCS64. Apple's arm64 ABI
+        packs each one at its natural size and alignment.
+        """
         self.slot = slot
         self.result = ""
         self.floating = []
         self.registers = []
         self.stack_offsets = []
+        self.stack_sizes = []
         self.stack_bytes = 0
         if signature == "":
             return  # Older integer-only MIR declarations have no signature.
         parts: list[str] = []
         win_ffi_split(signature, ",", parts)
         self.result = parts[0]
+        sizes: list[int] = []
         for index in range(1, len(parts)):
             abi: str = parts[index]
             self.floating.append(abi == "f64")
+            sizes.append(_arm64_c_size(abi) if darwin else 8)
             if abi == "str":
                 self.floating.append(False)
+                sizes.append(8)
         integers: int = 0
         doubles: int = 0
-        for floating in self.floating:
+        for k in range(len(self.floating)):
+            floating: bool = self.floating[k]
             register: int = doubles if floating else integers
+            size: int = sizes[k]
+            self.stack_sizes.append(size)
             if register >= ARM64_ARG_REGS:
+                offset: int = (self.stack_bytes + size - 1) // size * size
                 self.registers.append(-1)
-                self.stack_offsets.append(self.stack_bytes)
-                self.stack_bytes += 8
+                self.stack_offsets.append(offset)
+                self.stack_bytes = offset + size
             else:
                 self.registers.append(register)
                 self.stack_offsets.append(-1)
@@ -67,6 +81,17 @@ class Arm64Call:
                 else:
                     integers += 1
         self.stack_bytes = ((self.stack_bytes + 15) // 16) * 16
+
+
+def _arm64_c_size(abi: str) -> int:
+    """Bytes of a declared C argument; pointers and words take eight."""
+    if abi == "bool" or abi == "i8" or abi == "u8":
+        return 1
+    if abi == "i16" or abi == "u16":
+        return 2
+    if abi == "i32" or abi == "u32":
+        return 4
+    return 8
 
 
 class Arm64Traps:
@@ -84,6 +109,7 @@ class Arm64Traps:
     int_range: int
     fail: int
     conversion: list[int]
+    sized: list[int]
 
     def __init__(self, a: Arm64Asm) -> None:
         """Reserve labels that the executable driver binds to diagnostics."""
@@ -102,6 +128,10 @@ class Arm64Traps:
         sized_names: list[str] = win_sx_type_names()
         for type_name in sized_names:
             self.conversion.append(a.new_label())
+        self.sized = []
+        messages: list[str] = win_sx_messages()
+        for message in messages:
+            self.sized.append(a.new_label())
 
 
 class Arm64TrapSnapshot:
@@ -119,6 +149,7 @@ class Arm64TrapSnapshot:
     int_range: int
     fail: int
     conversion: list[int]
+    sized: list[int]
 
     def __init__(self, source: Arm64Traps) -> None:
         self.overflow = source.overflow
@@ -133,6 +164,7 @@ class Arm64TrapSnapshot:
         self.int_range = source.int_range
         self.fail = source.fail
         self.conversion = source.conversion.copy()
+        self.sized = source.sized.copy()
 
 
 class Arm64ForeignSnapshot:
@@ -387,6 +419,22 @@ def _jump(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int) -> None:
     a.branch(frame.labels[block])
 
 
+def _sized(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int, operation: str, type_name: str) -> bool:
+    """Checked, saturating and bit operations of arm64_sized.tg; False leaves
+    an operation that is not one of them to the caller's diagnostic."""
+    argc: int = win_sx_arity(operation)
+    unsigned_compare: bool = operation.startswith("cmp_u")
+    if f.instr.arg_n[i] != argc or argc < 1 or argc > 2 or (not unsigned_compare and win_sx_type_index(type_name) < 0):
+        return False
+    _value(a, f, frame, ssa_arg(f, i, 0), 9)
+    if argc == 2:
+        _value(a, f, frame, ssa_arg(f, i, 1), 10)
+    if not arm64_emit_sized(a, operation, type_name, frame.traps.sized):
+        return False
+    a.stack64(9, _slot(frame, i), True)
+    return True
+
+
 def _sized_wrapping(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int, operation: str, type_name: str) -> None:
     if f.instr.arg_n[i] != 2 or win_sx_type_index(type_name) < 0:
         frame.error = "ARM64 invalid fixed-width operation " + operation
@@ -497,7 +545,9 @@ def _call_foreign(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int) -> None:
         scratch: int = 9 if floating or register < 0 else register
         _value(a, f, frame, ssa_arg(f, i, k), scratch)
         if register < 0:
-            a.stack64(scratch, call.stack_offsets[k], True)
+            # stack_offsets stays below the imm12 limit: at most 256 arguments.
+            a.alu_imm(16, ARM64_SP, call.stack_offsets[k], False, False)
+            a.mem_scalar(scratch, 16, call.stack_sizes[k] * 8, True)
         elif floating:
             a.move_double_bits(register, scratch, True)
     a.address(16, frame.base, call.slot)
@@ -709,14 +759,8 @@ def _emit(a: Arm64Asm, f: SsaFn, frame: Arm64Frame, i: int) -> None:
             _sized_wrapping(a, f, frame, i, operation, table.so_arg[site])
         elif table.so_kind[site] == SSA_SO_SIZED and (operation == "fx_from" or operation == "fx_wrap"):
             _sized_conversion(a, f, frame, i, operation, table.so_arg[site])
-        elif table.so_kind[site] == SSA_SO_SIZED and operation == "fx_mul" and table.so_arg[site] == "u64":
-            _value(a, f, frame, ssa_arg(f, i, 0), 9)
-            _value(a, f, frame, ssa_arg(f, i, 1), 10)
-            a.umulh(11, 9, 10)
-            a.alu_imm(ARM64_XZR, 11, 0, True, True)
-            a.branch_if_far(frame.traps.overflow, ARM64_NE)
-            a.mul(11, 9, 10)
-            a.stack64(11, _slot(frame, i), True)
+        elif table.so_kind[site] == SSA_SO_SIZED and _sized(a, f, frame, i, operation, table.so_arg[site]):
+            return
         else:
             _call_foreign(a, f, frame, i)
     elif op == SSA_RET:
