@@ -14,7 +14,43 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$probes = @("str_nul", "c_types", "math_time")
+
+# The DT_NEEDED names of a little-endian ELF32 or ELF64 image.
+function Get-Needed([string]$path) {
+    $b = [IO.File]::ReadAllBytes($path)
+    $wide = $b[4] -eq 2
+    function Read-Word([int]$at) { if ($wide) { [BitConverter]::ToInt64($b, $at) } else { [BitConverter]::ToUInt32($b, $at) } }
+    if ($wide) { $phoff = [BitConverter]::ToInt64($b, 32); $size = 56; $count = [BitConverter]::ToUInt16($b, 56) }
+    else { $phoff = [BitConverter]::ToUInt32($b, 28); $size = 32; $count = [BitConverter]::ToUInt16($b, 44) }
+    $loads = @(); $dynamic = $null
+    for ($i = 0; $i -lt $count; $i++) {
+        $p = [int]($phoff + $i * $size)
+        $type = [BitConverter]::ToUInt32($b, $p)
+        if ($wide) { $offset = Read-Word ($p + 8); $address = Read-Word ($p + 16); $length = Read-Word ($p + 32) }
+        else { $offset = Read-Word ($p + 4); $address = Read-Word ($p + 8); $length = Read-Word ($p + 16) }
+        if ($type -eq 1) { $loads += , @($offset, $address, $length) }
+        if ($type -eq 2) { $dynamic = @($offset, $address, $length) }
+    }
+    function Get-Offset($address) {
+        foreach ($l in $loads) { if ($address -ge $l[1] -and $address -lt $l[1] + $l[2]) { return $address - $l[1] + $l[0] } }
+        throw "unmapped address $address"
+    }
+    # A shared library keeps its dynamic table in a segment the file maps.
+    $at = [int](Get-Offset $dynamic[1]); $step = if ($wide) { 8 } else { 4 }
+    $names = @(); $strings = 0
+    while ($true) {
+        $tag = Read-Word $at; $value = Read-Word ($at + $step); $at += 2 * $step
+        if ($tag -eq 0) { break }
+        if ($tag -eq 1) { $names += $value }
+        if ($tag -eq 5) { $strings = [int](Get-Offset $value) }
+    }
+    foreach ($n in $names) {
+        $start = [int]($strings + $n); $end = $start
+        while ($b[$end] -ne 0) { $end++ }
+        [Text.Encoding]::ASCII.GetString($b, $start, $end - $start)
+    }
+}
+$probes = @("str_nul", "c_types", "math_time", "system_libs")
 $failed = 0
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
@@ -27,6 +63,18 @@ $code = $LASTEXITCODE
 $ErrorActionPreference = $previous
 if ($code -ne 0 -and $message -match "C ``long long``") { Write-Output "PASS int_extern_reject android-armv7" }
 else { Write-Output "FAIL int_extern_reject android-armv7:`n$message"; $failed++ }
+
+# A library Android does not ship must not build for either ABI.
+$unknown = Join-Path $PSScriptRoot "android_unknown_library_reject.tg"
+foreach ($target in "android-arm64", "android-armv7") {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $message = (& $Daomai build $unknown --target $target --no-cache -o (Join-Path $OutputDirectory "reject") 2>&1) -join "`n"
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $previous
+    if ($code -ne 0 -and $message -match "system library") { Write-Output "PASS unknown_library_reject $target" }
+    else { Write-Output "FAIL unknown_library_reject ${target}:`n$message"; $failed++ }
+}
 $remote = "/data/local/tmp/tigr-ffi-" + [guid]::NewGuid().ToString("N").Substring(0, 12)
 if ($Serial -ne "") {
     & $Adb -s $Serial shell "mkdir $remote"
@@ -40,6 +88,12 @@ try {
             $image = Join-Path $OutputDirectory "$probe-$target"
             & $Daomai build $source --target $target --release --no-cache -o $image --quiet
             if ($LASTEXITCODE -ne 0) { Write-Output "FAIL $probe $target build"; $failed++; continue }
+            if ($probe -eq "system_libs") {
+                $names = [string[]]@(Get-Needed $image); [Array]::Sort($names, [StringComparer]::Ordinal); $needed = $names -join ","
+                if ($needed -cne "libEGL.so,libandroid.so,libc.so,liblog.so,libm.so,libmediandk.so") {
+                    Write-Output "FAIL DT_NEEDED ${target}: $needed"; $failed++
+                }
+            }
             if ($Serial -eq "") { Write-Output "BUILT $probe $target (not run: no -Serial)"; continue }
             & $Adb -s $Serial push $image "$remote/$probe-$target" | Out-Null
             $actual = (& $Adb -s $Serial shell "cd $remote && chmod 755 $probe-$target && ./$probe-$target") -join "`n"
