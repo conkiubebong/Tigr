@@ -1,0 +1,219 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""SSE2 bodies of `rt_ffipack_copy_to_c` and `rt_ffipack_copy_from_c` (runtime/ffipack.tg).
+
+The x86-64 back ends emit these at the entry of the two run-time functions, so
+the Tigr bodies (still the definition used by every other target) are not
+reached. Both are leaf routines of the internal Win64-style convention: RCX is
+the list header, RDX the packed block, R8 the element count and R9 the element
+width (1, 2 or 4); copying back also takes the signed flag at [RSP+40]. A list
+holds one 8-byte slot per element, its length at [header+8] and the address of
+the slots at [header+24]. Only volatile registers are used, and no access goes
+outside the first R8 slots or the first R8 * R9 bytes of the block.
+"""
+
+from native.win.x64 import X64Asm
+from native.win.x64 import X64_RAX, X64_RCX, X64_RDX, X64_RSP, X64_R8, X64_R9, X64_R10, X64_R11
+from native.win.x64 import X64_CMP, X64_SUB, X64_XOR, X64_TEST, X64_I_ADD, X64_I_CMP, X64_I_SUB
+from native.win.x64 import X64_CC_B, X64_CC_E, X64_CC_GE, X64_CC_LE, X64_CC_NE
+from native.win.x64 import X64_PACKSSDW, X64_PACKUSWB, X64_PAND, X64_PUNPCKLQDQ
+from native.win.ffi.core import win_ffi_load, win_ffi_store
+
+_PUNPCKLBW: int = 0x60
+_PUNPCKLWD: int = 0x61
+_PUNPCKLDQ: int = 0x62
+_PUNPCKHBW: int = 0x68
+_PUNPCKHWD: int = 0x69
+_PUNPCKHDQ: int = 0x6a
+_MOVDQA: int = 0x6f
+_SHIFT_DWORDS: int = 0x72
+_PXOR: int = 0xef
+_PSUBQ: int = 0xfb
+
+
+def _broadcast_qword(a: X64Asm, vector: int, value: int) -> None:
+    a.mov_ri(X64_RAX, value)
+    a.movq_xr(vector, X64_RAX)
+    a.packed_rr(X64_PUNPCKLQDQ, vector, vector)
+
+
+def _low_dwords(a: X64Asm, vector: int, disp: int) -> None:
+    """The low dwords of the four slots at [R10+disp] into `vector` (XMM4 scratch)."""
+    a.movdqu_load_at(vector, X64_R10, disp)
+    a.movdqu_load_at(4, X64_R10, disp + 16)
+    a.pshufd(vector, vector, 0x88)
+    a.pshufd(4, 4, 0x88)
+    a.packed_rr(X64_PUNPCKLQDQ, vector, 4)
+
+
+def _pack_vector(a: X64Asm, width: int) -> None:
+    """Store 16 packed bytes at [RDX] from the slots at [R10]."""
+    if width == 1:
+        for group in range(4):
+            _low_dwords(a, group, 32 * group)
+            # Mask first so the saturating packs are identical to truncation.
+            a.packed_rr(X64_PAND, group, 5)
+        a.packed_rr(X64_PACKSSDW, 0, 1)
+        a.packed_rr(X64_PACKSSDW, 2, 3)
+        a.packed_rr(X64_PACKUSWB, 0, 2)
+    elif width == 2:
+        for group in range(2):
+            _low_dwords(a, group, 32 * group)
+            # Sign-extend the low word: the saturating pack then keeps it unchanged.
+            a.packed_rr(_SHIFT_DWORDS, 6, group)  # pslld
+            a.imm8(16)
+            a.packed_rr(_SHIFT_DWORDS, 4, group)  # psrad
+            a.imm8(16)
+        a.packed_rr(X64_PACKSSDW, 0, 1)
+    else:
+        _low_dwords(a, 0, 0)
+    a.movdqu_store_at(X64_RDX, 0, 0)
+
+
+def x64_emit_ffipack_copy_to(a: X64Asm) -> None:
+    """rt_ffipack_copy_to_c: the low `width` bytes of each slot into the block."""
+    done: int = a.new_label()
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_LE, done)
+    a.load(X64_R10, X64_RCX, 24)
+    widths: list[int] = [1, 2, 4]
+    for width in widths:
+        lanes: int = 16 // width
+        other: int = a.new_label()
+        vector: int = a.new_label()
+        tail: int = a.new_label()
+        scalar: int = a.new_label()
+        if width != 4:
+            a.alu_ri(X64_I_CMP, X64_R9, width)
+            a.jcc(X64_CC_NE, other)
+        if width == 1:
+            _broadcast_qword(a, 5, 0x000000ff000000ff)
+        a.bind(vector)
+        a.alu_ri(X64_I_CMP, X64_R8, lanes)
+        a.jcc(X64_CC_B, tail)
+        _pack_vector(a, width)
+        a.alu_ri(X64_I_ADD, X64_R10, 8 * lanes)
+        a.alu_ri(X64_I_ADD, X64_RDX, 16)
+        a.alu_ri(X64_I_SUB, X64_R8, lanes)
+        a.jmp(vector)
+        a.bind(tail)
+        a.alu_rr(X64_TEST, X64_R8, X64_R8)
+        a.jcc(X64_CC_E, done)
+        a.bind(scalar)
+        a.load(X64_RAX, X64_R10, 0)
+        win_ffi_store(a, X64_RDX, X64_RAX, "u" + str(8 * width))
+        a.alu_ri(X64_I_ADD, X64_R10, 8)
+        a.alu_ri(X64_I_ADD, X64_RDX, width)
+        a.alu_ri(X64_I_SUB, X64_R8, 1)
+        a.jcc(X64_CC_NE, scalar)
+        a.jmp(done)
+        a.bind(other)
+    a.bind(done)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.ret()
+
+
+def _store_qwords(a: X64Asm, dwords: int, disp: int) -> None:
+    """The four dwords of `dwords`, extended to slots at [R10+disp]. XMM5 is zero
+    and XMM4 holds the sign bit of the element in each qword, or zero when the
+    element is unsigned: (v ^ s) - s extends v without a branch."""
+    for half in range(2):
+        a.packed_rr(_MOVDQA, 3, dwords)
+        a.packed_rr(_PUNPCKLDQ if half == 0 else _PUNPCKHDQ, 3, 5)
+        a.packed_rr(_PXOR, 3, 4)
+        a.packed_rr(_PSUBQ, 3, 4)
+        a.movdqu_store_at(X64_R10, disp + 16 * half, 3)
+
+
+def _store_words(a: X64Asm, words: int, disp: int) -> None:
+    """The eight words of `words`, extended to slots at [R10+disp] (XMM2 scratch)."""
+    for half in range(2):
+        a.packed_rr(_MOVDQA, 2, words)
+        a.packed_rr(_PUNPCKLWD if half == 0 else _PUNPCKHWD, 2, 5)
+        _store_qwords(a, 2, disp + 32 * half)
+
+
+def _unpack_vector(a: X64Asm, width: int) -> None:
+    """Extend the 16 packed bytes at [RDX] into the slots at [R10]."""
+    a.movdqu_load_at(0, X64_RDX, 0)
+    if width == 1:
+        a.packed_rr(_MOVDQA, 1, 0)
+        a.packed_rr(_PUNPCKLBW, 1, 5)
+        a.packed_rr(_PUNPCKHBW, 0, 5)
+        _store_words(a, 1, 0)
+        _store_words(a, 0, 64)
+    elif width == 2:
+        _store_words(a, 0, 0)
+    else:
+        _store_qwords(a, 0, 0)
+
+
+def x64_emit_ffipack_copy_from(a: X64Asm) -> None:
+    """rt_ffipack_copy_from_c: extend the block back into the slots, at most as
+    many as the list holds now."""
+    done: int = a.new_label()
+    counted: int = a.new_label()
+    a.load(X64_RAX, X64_RCX, 8)
+    a.alu_rr(X64_CMP, X64_R8, X64_RAX)
+    a.jcc(X64_CC_LE, counted)
+    a.mov_rr(X64_R8, X64_RAX)
+    a.bind(counted)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_LE, done)
+    a.load(X64_R10, X64_RCX, 24)
+    widths: list[int] = [1, 2, 4]
+    for width in widths:
+        lanes: int = 16 // width
+        sign: int = 1 << (8 * width - 1)
+        other: int = a.new_label()
+        unsigned: int = a.new_label()
+        vector: int = a.new_label()
+        tail: int = a.new_label()
+        scalar: int = a.new_label()
+        if width != 4:
+            a.alu_ri(X64_I_CMP, X64_R9, width)
+            a.jcc(X64_CC_NE, other)
+        # R11: the sign bit of the element when it is signed, else zero.
+        a.mov_ri(X64_R11, 0)
+        a.load(X64_RAX, X64_RSP, 40)
+        a.alu_ri(X64_I_CMP, X64_RAX, 1)
+        a.jcc(X64_CC_NE, unsigned)
+        a.mov_ri(X64_R11, sign)
+        a.bind(unsigned)
+        a.movq_xr(4, X64_R11)
+        a.packed_rr(X64_PUNPCKLQDQ, 4, 4)
+        a.packed_rr(_PXOR, 5, 5)
+        a.bind(vector)
+        a.alu_ri(X64_I_CMP, X64_R8, lanes)
+        a.jcc(X64_CC_B, tail)
+        _unpack_vector(a, width)
+        a.alu_ri(X64_I_ADD, X64_R10, 8 * lanes)
+        a.alu_ri(X64_I_ADD, X64_RDX, 16)
+        a.alu_ri(X64_I_SUB, X64_R8, lanes)
+        a.jmp(vector)
+        a.bind(tail)
+        a.alu_rr(X64_TEST, X64_R8, X64_R8)
+        a.jcc(X64_CC_E, done)
+        a.bind(scalar)
+        win_ffi_load(a, X64_RAX, X64_RDX, "u" + str(8 * width))
+        a.alu_rr(X64_XOR, X64_RAX, X64_R11)
+        a.alu_rr(X64_SUB, X64_RAX, X64_R11)
+        a.store(X64_R10, 0, X64_RAX)
+        a.alu_ri(X64_I_ADD, X64_R10, 8)
+        a.alu_ri(X64_I_ADD, X64_RDX, width)
+        a.alu_ri(X64_I_SUB, X64_R8, 1)
+        a.jcc(X64_CC_NE, scalar)
+        a.jmp(done)
+        a.bind(other)
+    a.bind(done)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.ret()
+
+
+def x64_emit_ffipack_body(a: X64Asm, function: str) -> None:
+    """At the entry of the function called `function`, emit its SSE2 body when it
+    is one of the two copy routines. The compiled Tigr body that follows is then
+    not reached."""
+    if function == "rt_ffipack_copy_to_c":
+        x64_emit_ffipack_copy_to(a)
+    elif function == "rt_ffipack_copy_from_c":
+        x64_emit_ffipack_copy_from(a)
