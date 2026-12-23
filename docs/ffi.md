@@ -375,6 +375,9 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.sum_f64_span(src, n)` | `float` | sums `n` binary64 values in a fixed four-lane order |
 | `mem.threshold_u8_span(dst, src, n, cutoff, mode, maximum)` | `int` | applies a threshold to `n` unsigned bytes and returns a status |
 | `mem.histogram_u8_span(counters, src, n)` | `int` | adds byte frequencies to 256 existing unsigned 64-bit counters |
+| `mem.muladd_i16_span(acc, src, n, factor)` | `int` | adds `src[i] * factor` to `n` 32-bit accumulators; `src` and `factor` are signed 16-bit |
+| `mem.narrow_i32_i16_span(dst, src, n, shift)` | `int` | shifts `n` signed 32-bit values right with rounding and saturates them to 16 bits |
+| `mem.relu_i32_i16_span(dst, src, n, shift)` | `int` | as `narrow_i32_i16_span`, with negative results set to 0 |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
 | `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
@@ -447,6 +450,16 @@ Equal starting addresses are supported for in-place updates. The caller owns
 readable and writable regions of at least `n` bytes and synchronizes access.
 x64 uses SSE2 and ARM64 uses Advanced SIMD. ARMv7 and the MIR interpreter use
 scalar byte operations. The ARM64 routine preserves pointer tags.
+
+`mem.muladd_i16_span`, `mem.narrow_i32_i16_span` and `mem.relu_i32_i16_span` are
+the integer kernels for quantised dot products, convolutions and filters. Spans
+may be unaligned and no memory is allocated. Each returns `0`, or `-1` without
+writing anything for a negative count, a null address, a factor outside signed
+16 bits, a shift outside 0 to 31, or overlapping spans; the two narrowing calls
+also accept `dst == src`, which narrows in place. Accumulators add modulo 2^32.
+The shift rounds half up: `(x >> s) + ((x >> (s - 1)) & 1)`. x64 uses SSE2, ARM64
+uses Advanced SIMD and preserves pointer tags, and ARMv7 and the MIR interpreter
+use scalar integer code.
 
 `mem.histogram_u8_span` increments `counters[src[i]]` for each of the `n`
 bytes. The caller initializes 256 consecutive, 8-byte-aligned `u64` counters.
