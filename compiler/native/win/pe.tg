@@ -12,13 +12,14 @@
 #      zero-filled globals;
 #   3. pe_layout with an upper bound of the code size -> all RVAs are fixed;
 #   4. generate the code against those RVAs;
-#   5. pe_emit.
+#   5. win_pe_fit_text: move the later sections down to the real code size;
+#   6. pe_emit.
 #
 # Nothing runs at import time. Top-level names start with `win_` / `Win`.
 
 from pe_writer import pe_new, pe_add_import, pe_add_rdata, pe_add_bss, pe_layout
 from pe_writer import pe_text_rva, pe_iat_rva, pe_rdata_rva, pe_bss_rva, pe_emit
-from pe_writer import PeImage, PE_SUBSYSTEM_CONSOLE
+from pe_writer import PeImage, PE_SUBSYSTEM_CONSOLE, PE_SECTION_ALIGNMENT
 from native.win.x64 import X64Asm
 from native.x64.str_builder import x64_str_builder_rewrite
 from native.win.rtlib.core import TargetEnv
@@ -329,6 +330,36 @@ def win_rewrite_lines(input_lines: list[str]) -> list[str]:
     return x64_str_builder_rewrite(input_lines)
 
 
+def win_pe_fit_text(pe: PeImage, a: X64Asm) -> int:
+    """Shrink the .text reservation to the pages the finished code uses. Every
+    later section moves down by the returned number of bytes, and so does every
+    RIP-relative operand of the code that points into them. Without this the
+    loader maps the whole estimate as zero pages of executable memory, which
+    was many times the size of the code."""
+    used: int = (len(a.code) + PE_SECTION_ALIGNMENT - 1) // PE_SECTION_ALIGNMENT * PE_SECTION_ALIGNMENT
+    delta: int = pe.text_reserved - used
+    if delta <= 0:
+        return 0
+    for at in a.far_at:
+        word: int = a.code[at] + a.code[at + 1] * 256 + a.code[at + 2] * 65536 + a.code[at + 3] * 16777216
+        word = (word - delta + 4294967296) % 4294967296
+        for k in range(4):
+            a.code[at + k] = word % 256
+            word //= 256
+    pe.text_reserved = used
+    pe.rdata_rva -= delta
+    if pe.import_size != 0:
+        pe.import_rva -= delta
+        pe.iat_rva -= delta
+    pe.data_rva -= delta
+    pe.reloc_rva -= delta
+    for i in range(len(pe.fn_slot_rva)):
+        pe.fn_slot_rva[i] -= delta
+    for i in range(len(pe.reloc_rvas)):
+        pe.reloc_rvas[i] -= delta
+    return delta
+
+
 def win_build_image(input_lines: list[str], result: WinBuild) -> list[int]:
     """Compile the MIR to an EXE, or return an empty image and set result.error."""
     lines: list[str] = win_rewrite_lines(input_lines)
@@ -545,6 +576,8 @@ def win_build_pe_image(lines: list[str], result: WinBuild, p: WinProgram, pe: Pe
     if ms.on:  # ONO-0467
         capacity += 16384 + 16 * len(lines) + 160 * len(ms.class_names)
     capacity += 4096 + 48 * len(gc.slot_counts)  # ONO-0495, ONO-0504 (M6): the class table's stores (+ g_class_del)
+    # Whole pages, so that the end of the reservation is exactly where .rdata starts.
+    capacity = (capacity + PE_SECTION_ALIGNMENT - 1) // PE_SECTION_ALIGNMENT * PE_SECTION_ALIGNMENT
     pe_layout(pe, capacity)
     if pe.error != "":
         result.error = pe.error
@@ -628,7 +661,6 @@ def win_build_pe_image(lines: list[str], result: WinBuild, p: WinProgram, pe: Pe
     # --- ONO-0467 ---
     if ms.on:
         ms.base = pe_bss_rva(pe, mem_bss)
-        print("mem.base=" + str(ms.base))  # DMV_MEM_PROBE: counters RVA for external ReadProcessMemory sampling
         ms.g_heap = e.g_heap
         ms.iat_getstd = e.iat_getstd
         ms.iat_write = e.iat_write
@@ -641,7 +673,6 @@ def win_build_pe_image(lines: list[str], result: WinBuild, p: WinProgram, pe: Pe
     # --- ONO-TRACE-1 ---
     if tr.on:
         tr.base = pe_bss_rva(pe, tr_bss)
-        print("trace.base=" + str(tr.base))
         mo2: int = 0
         while mo2 < len(tr_offs):
             ms.text_rvas.append(pe_rdata_rva(pe, tr_offs[mo2]))
@@ -663,6 +694,7 @@ def win_build_pe_image(lines: list[str], result: WinBuild, p: WinProgram, pe: Pe
         s += 1
 
     a: X64Asm = X64Asm(pe_text_rva(pe))
+    a.far_from = pe_text_rva(pe) + capacity
     if i_replace >= 0:
         e.iat_replace = pe_iat_rva(pe, i_replace)
         e.iat_lock_delete = pe_iat_rva(pe, i_lock_delete)
@@ -699,6 +731,12 @@ def win_build_pe_image(lines: list[str], result: WinBuild, p: WinProgram, pe: Pe
     if len(a.code) > capacity:
         result.error = "generated code exceeds the reserved .text size"
         return image
+    delta: int = win_pe_fit_text(pe, a)
+    # Printed after the fit: these are the addresses in the image being written.
+    if e.ms.on:
+        print("mem.base=" + str(e.ms.base - delta))  # DMV_MEM_PROBE: counters RVA for external ReadProcessMemory sampling
+    if e.tr.on:
+        print("trace.base=" + str(e.tr.base - delta))
     result.code_size = len(a.code)
     result.function_count = len(p.functions.names)
     result.string_count = len(p.data.strings)
