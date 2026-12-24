@@ -107,7 +107,7 @@ $goldenNames = @(
     "win_test_tigr_db_batch_txn", "win_test_tigr_db_freelist",
     "win_test_ffi_u8u16", "win_test_ffi_bulk", "win_test_ffi_bulk_trap_null",
     "win_test_ffi_bulk_trap_range", "win_test_floaterr_math", "win_test_floaterr_uncaught_exp",
-    "win_test_floaterr_uncaught_log", "win_test_mem_atomic_add", "win_test_mem_atomic_cas",
+    "win_test_floaterr_uncaught_log", "win_test_mem_atomic_add", "win_test_mem_atomic_cas", "win_test_mem_atomic_queue",
     "win_test_mem_map_protect", "win_test_mem_protect_fault", "win_test_mem_rgba8_luma",
     "win_test_mem_thread_create", "win_test_mem_thread_many", "win_test_mem_thread_depth", "win_test_mem_i8_span", "win_test_tigr_db_write",
     "win_test_strbuild_shadowed_str", "win_test_ffi_memlayout_str"
