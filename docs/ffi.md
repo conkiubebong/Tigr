@@ -387,6 +387,7 @@ before the program starts with `unsupported instruction`.
 | `mem.muladd_f32_span(dst, src, n, factor)` | `int` | `dst[i] += src[i] * factor` over `n` binary32 values |
 | `mem.dot_f32_span(a, b, n)` | `float` | binary32 dot product in a fixed eight-lane order |
 | `mem.dot_i8_i16_span(a, b, n)` | `int` | exact dot product of `n` signed bytes at `a` and `n` signed 16-bit words at `b` (quantised weights and activations); the lowest `int` for a negative count or a null address |
+| `mem.quantize_f32_i16_span(src, dst, n)` | `float` | writes `n` binary32 values at `src` as signed 16-bit words at `dst` with one scale (`src[i]` is about `dst[i] * scale`; nearest, ties to even) and returns the scale; `-1.0`, with nothing written, for a negative count, a null address or an infinity or NaN. The spans must not overlap |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
 | `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |

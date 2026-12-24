@@ -1,0 +1,117 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+from native.armv7.asm import Armv7Asm, ARM32_EQ, ARM32_NE, ARM32_HS, ARM32_LO
+from native.armv7.asm import ARM32_SUB, ARM32_ADD
+
+# binary32 values to signed 16-bit words with one scale (VFP scalar loops). The largest
+# magnitude is found on the bit patterns, so every target picks the same scale;
+# rounding is to the nearest, ties to even (the default FPSCR mode).
+
+_VMUL: int = 0xee200a00
+_VDIV: int = 0xee800a00
+_INFINITY: int = 0x7f800000
+_TINY: int = 0x0d800000  # 2**-100: smaller spans are written as zeros
+_LIMIT: int = 0x46fffe00  # 32767.0
+
+
+def _zero(a: Armv7Asm, reg: int, target: int) -> None:
+    a.alu_byte(ARM32_SUB, 12, reg, 0, True)
+    a.branch(target, ARM32_NE)
+
+
+def _vfp(a: Armv7Asm, op: int, dst: int, left: int, right: int) -> None:
+    """op s(2*dst), s(2*left), s(2*right)"""
+    a.words.append(op + left * 65536 + dst * 4096 + right)
+
+
+def _to_s(a: Armv7Asm, s: int, reg: int) -> None:
+    """vmov s(2*s), reg"""
+    a.words.append(0xee000a10 + s * 65536 + reg * 4096)
+
+
+def armv7_emit_quantize_f32_i16_span(a: Armv7Asm, label: int) -> None:
+    """f32 source, i16 destination, count. Returns the f64 bits of the scale, or -1.0
+    for a count outside [0, 2**29), a null address, or a span that holds an infinity or
+    a NaN (nothing is written then)."""
+    invalid: int = a.new_label()
+    empty: int = a.new_label()
+    scan: int = a.new_label()
+    zeros: int = a.new_label()
+    loop: int = a.new_label()
+    leave: int = a.new_label()
+    a.bind(label)
+    a.stack_words(240, False)  # r4-r7
+    a.mem32(6, 13, 16, False)  # the count, then its high word
+    a.mem32(12, 13, 20, False)
+    _zero(a, 12, invalid)
+    a.alu_byte(ARM32_SUB, 12, 6, 0, True)
+    a.branch(empty, ARM32_EQ)
+    a.lsr(12, 6, 29)
+    _zero(a, 12, invalid)
+    _zero(a, 1, invalid)
+    _zero(a, 3, invalid)
+    a.alu_byte(ARM32_SUB, 12, 0, 0, True)
+    a.branch(invalid, ARM32_EQ)
+    a.alu_byte(ARM32_SUB, 12, 2, 0, True)
+    a.branch(invalid, ARM32_EQ)
+
+    # Pass 1: r7 = the largest magnitude.
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)
+    a.mov_byte(7, 0)
+    a.bind(scan)
+    a.mem32(12, 4, 0, False)
+    a.words.append(0xe3ccc102)  # bic r12, r12, #0x80000000
+    a.words.append(0xe15c0007)  # cmp r12, r7
+    a.words.append(0x81a0700c)  # movhi r7, r12
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_SUB, 6, 6, 1, True)
+    a.branch(scan, ARM32_NE)
+    a.mov_bits(12, u32(_INFINITY))
+    a.cmp(7, 12)
+    a.branch(invalid, ARM32_HS)
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)
+    a.alu_byte(ARM32_ADD, 5, 2, 0, True)
+    a.mem32(6, 13, 16, False)
+    a.mov_bits(12, u32(_TINY))
+    a.cmp(7, 12)
+    a.branch(zeros, ARM32_LO)
+
+    # s2 = 32767 / top, s0 = top / 32767 (registers s0, s2, s4, s6).
+    _to_s(a, 3, 7)
+    a.mov_bits(12, u32(_LIMIT))
+    _to_s(a, 2, 12)
+    _vfp(a, _VDIV, 1, 2, 3)
+    _vfp(a, _VDIV, 0, 3, 2)
+
+    # Pass 2.
+    a.bind(loop)
+    a.mem32(12, 4, 0, False)
+    _to_s(a, 2, 12)
+    _vfp(a, _VMUL, 2, 2, 1)
+    a.words.append(0xeebd2a42)  # vcvtr.s32.f32 s4, s4
+    a.words.append(0xee100a10 + 2 * 65536 + 12 * 4096)  # vmov r12, s4
+    a.words.append(0xe6afc01c)  # ssat r12, #16, r12
+    a.mem16(12, 5, True)
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_ADD, 5, 5, 2)
+    a.alu_byte(ARM32_SUB, 6, 6, 1, True)
+    a.branch(loop, ARM32_NE)
+    a.words.append(0xeeb70ac0)  # vcvt.f64.f32 d0, s0
+    a.move_double_bits(0, 0, 1, False)
+    a.branch(leave)
+
+    a.bind(zeros)
+    a.mov_byte(12, 0)
+    a.mem16(12, 5, True)
+    a.alu_byte(ARM32_ADD, 5, 5, 2)
+    a.alu_byte(ARM32_SUB, 6, 6, 1, True)
+    a.branch(zeros, ARM32_NE)
+    a.bind(empty)
+    a.mov_byte(0, 0)
+    a.mov_bits(1, u32(0x3ff00000))  # 1.0
+    a.branch(leave)
+    a.bind(invalid)
+    a.mov_byte(0, 0)
+    a.mov_bits(1, u32(0xbff00000))  # -1.0
+    a.bind(leave)
+    a.stack_words(240, True)
+    a.ret()
