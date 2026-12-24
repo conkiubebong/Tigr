@@ -750,6 +750,9 @@ Rules:
   requires. Narrow integers (`i32`, `u32`, `u16`, ...) are passed and returned at their declared
   width: a `u32` result is zero-extended, an `i32` result sign-extended when you convert it with
   `int(x)`.
+* On Android ARM64 an indirect call takes at most 8 C arguments. A library that may not be
+  linked directly (a vendor driver) is loaded with `dlopen` / `dlsym` from `libdl.so` and
+  called this way.
 * `indirect=True` cannot be combined with `dll=` (the decorator is rejected).
 * Like every `@extern` rule, the declaration is checked where it is called.
 * The address of a Tigr `@callback("C")` function (`callback_address(f)`) can be called this way
