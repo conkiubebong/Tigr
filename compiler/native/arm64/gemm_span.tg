@@ -1,0 +1,433 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+from native.arm64.asm import Arm64Asm, ARM64_XZR
+from native.arm64.asm import ARM64_EQ, ARM64_NE, ARM64_HS, ARM64_LO
+
+# An int8 matrix times `count` vectors held as two byte planes each, in one pass over the
+# weights: the matrix form of mem.matvec_i8_i8x2_sdot, with the same bits for every
+# vector. Rows are taken a few at a time and every vector is multiplied against them while
+# they are in the first-level cache.
+#
+# Descriptor of 64-bit fields:
+#   0 weights (rows * cols bytes), 8 the first vector block, 16 rows, 24 cols,
+#   32 row sums (i64), 40 row scales (f32), 48 bias (f32, or 0), 56 out (f32),
+#   64 count, 72 bytes from one vector block to the next, 80 bytes from one output row to
+#   the next, 88 scratch of 2 * count * cols bytes (SMMLA only).
+# A vector block is its f32 scale, 4 bytes, then the high and the low plane (cols bytes
+# each). out[k][r] = f32(f64(total + 128 * sums[r]) * scales[r] * scale_k [+ bias[r]])
+#
+# The SMMLA form needs FEAT_I8MM; it packs the vectors into the scratch in pairs and takes
+# two rows and two vectors per instruction. The weights keep their layout.
+#
+# x1 weights, x2 first vector block, x3 rows left, x4 cols, x5 sums, x6 scales, x7 bias,
+# x8 out, x9 count, x10 vector stride, x11 out stride, x12 scratch; x13 the current vector
+# block, x14 its output, x15 vectors left; x19..x28 are saved.
+
+_COLS_LIMIT: int = 262144  # keeps every SDOT lane exact
+_PAIR_LIMIT: int = 65536  # keeps every SMMLA lane exact
+
+
+def _op(a: Arm64Asm, base: int, d: int, n: int, m: int) -> None:
+    a.words.append(base + m * 65536 + n * 32 + d)
+
+
+def _sdot(a: Arm64Asm, d: int, n: int, m: int) -> None:
+    _op(a, 0x4e809400, d, n, m)
+
+
+def _smmla(a: Arm64Asm, d: int, n: int, m: int) -> None:
+    _op(a, 0x4e80a400, d, n, m)
+
+
+def _zip(a: Arm64Asm, d: int, n: int, m: int, upper: bool) -> None:
+    """zip1 / zip2 v(d).2d, v(n).2d, v(m).2d"""
+    _op(a, 0x4ec07800 if upper else 0x4ec03800, d, n, m)
+
+
+def _next16(a: Arm64Asm, t: int, n: int) -> None:
+    """ldr q(t), [x(n)], #16"""
+    a.words.append(0x3cc10400 + n * 32 + t)
+
+
+def _next1(a: Arm64Asm, t: int, n: int) -> None:
+    """ldr b(t), [x(n)], #1"""
+    a.words.append(0x3c401400 + n * 32 + t)
+
+
+def _put16(a: Arm64Asm, t: int, n: int) -> None:
+    """str q(t), [x(n)], #16"""
+    a.words.append(0x3c810400 + n * 32 + t)
+
+
+def _add(a: Arm64Asm, d: int, n: int, m: int) -> None:
+    a.alu_reg(d, n, m, False, False)
+
+
+def _copy(a: Arm64Asm, d: int, n: int) -> None:
+    a.alu_imm(d, n, 0, False, False)
+
+
+def _ldr_x(a: Arm64Asm, t: int, n: int, offset: int) -> None:
+    a.words.append(0xf9400000 + offset // 8 * 1024 + n * 32 + t)
+
+
+def _double_at(a: Arm64Asm, d: int, base: int, index: int) -> None:
+    """d(d) = f64(f32 at x(base) + 4 * index)"""
+    a.words.append(0xbd400000 + index * 1024 + base * 32 + d)  # ldr s
+    a.words.append(0x1e22c000 + d * 32 + d)  # fcvt d, s
+
+
+def _result(a: Arm64Asm, row: int, target: int) -> None:
+    """With x17 the plane total of the high bytes, x16 of the low bytes and d2 the
+    vector's scale: store the f32 of group row `row` at x(target) + 4 * row."""
+    plain: int = a.new_label()
+    a.words.append(0x8b000000 + 17 * 65536 + 8 * 1024 + 16 * 32 + 17)  # x17 = x16 + (x17 << 8)
+    _ldr_x(a, 16, 5, row * 8)
+    a.words.append(0x8b000000 + 16 * 65536 + 7 * 1024 + 17 * 32 + 17)  # x17 += sums << 7
+    a.words.append(0x9e620000 + 17 * 32)  # scvtf d0, x17
+    _double_at(a, 1, 6, row)
+    a.words.append(0x1e600800 + 1 * 65536)  # fmul d0, d0, d1
+    a.words.append(0x1e600800 + 2 * 65536)  # fmul d0, d0, d2
+    a.alu_imm(ARM64_XZR, 7, 0, True, True)
+    a.branch_if(plain, ARM64_EQ)
+    _double_at(a, 1, 7, row)
+    a.words.append(0x1e602800 + 1 * 65536)  # fadd d0, d0, d1
+    a.bind(plain)
+    a.words.append(0x1e624000)  # fcvt s0, d0
+    a.words.append(0xbd000000 + row * 1024 + target * 32)  # str s0
+
+
+def _sdot_group(a: Arm64Asm, rows: int, vectors: int) -> None:
+    """`rows` rows (from x1) times `vectors` vectors (1 or 2, from x13) into x14."""
+    block: int = a.new_label()
+    tail: int = a.new_label()
+    finish: int = a.new_label()
+    for r in range(rows):
+        if r == 0:
+            _copy(a, 19, 1)
+        else:
+            _add(a, 19 + r, 18 + r, 4)
+    for v in range(vectors):
+        high: int = 23 + 2 * v
+        if v == 0:
+            a.alu_imm(high, 13, 8, False, False)
+        else:
+            _add(a, high, 23, 10)
+        _add(a, high + 1, high, 4)  # the low plane
+    for i in range(2 * rows * vectors):
+        a.words.append(0x4f00e400 + 16 + i)  # movi v.16b, #0
+    _copy(a, 27, 4)
+
+    a.bind(block)
+    a.alu_imm(ARM64_XZR, 27, 16, True, True)
+    a.branch_if(tail, ARM64_LO)
+    for r in range(rows):
+        _next16(a, r, 19 + r)
+    for p in range(2 * vectors):
+        _next16(a, 4 + p, 23 + p)
+    for r in range(rows):
+        for p in range(2 * vectors):
+            _sdot(a, 16 + r * 2 * vectors + p, r, 4 + p)
+    a.alu_imm(27, 27, 16, True, False)
+    a.branch(block)
+
+    # The last cols % 16 elements: a byte load fills lane 0 only, so SDOT adds one product.
+    a.bind(tail)
+    a.alu_imm(ARM64_XZR, 27, 0, True, True)
+    a.branch_if(finish, ARM64_EQ)
+    for r in range(rows):
+        _next1(a, r, 19 + r)
+    for p in range(2 * vectors):
+        _next1(a, 4 + p, 23 + p)
+    for r in range(rows):
+        for p in range(2 * vectors):
+            _sdot(a, 16 + r * 2 * vectors + p, r, 4 + p)
+    a.alu_imm(27, 27, 1, True, False)
+    a.branch(tail)
+
+    a.bind(finish)
+    for v in range(vectors):
+        if v == 0:
+            _double_at(a, 2, 13, 0)
+            _copy(a, 0, 14)
+        else:
+            _add(a, 17, 13, 10)
+            _double_at(a, 2, 17, 0)
+            _add(a, 0, 14, 11)
+        for r in range(rows):
+            total: int = 16 + (r * vectors + v) * 2
+            a.words.append(0x4eb03800 + total * 32 + 3)  # saddlv d3, v.4s
+            a.move_double_bits(3, 17, False)
+            a.words.append(0x4eb03800 + (total + 1) * 32 + 3)
+            a.move_double_bits(3, 16, False)
+            _result(a, r, 0)
+
+
+def _next_rows(a: Arm64Asm, rows: int) -> None:
+    biased: int = a.new_label()
+    for r in range(rows):
+        _add(a, 1, 1, 4)
+    a.alu_imm(5, 5, 8 * rows, False, False)
+    a.alu_imm(6, 6, 4 * rows, False, False)
+    a.alu_imm(8, 8, 4 * rows, False, False)
+    a.alu_imm(ARM64_XZR, 7, 0, True, True)
+    a.branch_if(biased, ARM64_EQ)
+    a.alu_imm(7, 7, 4 * rows, False, False)
+    a.bind(biased)
+    a.alu_imm(3, 3, rows, True, False)
+
+
+def _first_vector(a: Arm64Asm) -> None:
+    _copy(a, 13, 2)
+    _copy(a, 14, 8)
+    _copy(a, 15, 9)
+
+
+def _sdot_rows(a: Arm64Asm, rows: int) -> None:
+    """One group of `rows` rows against every vector, then on to the next rows."""
+    pairs: int = a.new_label()
+    single: int = a.new_label()
+    done: int = a.new_label()
+    _first_vector(a)
+    a.bind(pairs)
+    a.alu_imm(ARM64_XZR, 15, 2, True, True)
+    a.branch_if(single, ARM64_LO)
+    _sdot_group(a, rows, 2)
+    _add(a, 13, 13, 10)
+    _add(a, 13, 13, 10)
+    _add(a, 14, 14, 11)
+    _add(a, 14, 14, 11)
+    a.alu_imm(15, 15, 2, True, False)
+    a.branch(pairs)
+    a.bind(single)
+    a.alu_imm(ARM64_XZR, 15, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _sdot_group(a, rows, 1)
+    a.bind(done)
+    _next_rows(a, rows)
+
+
+def _pack(a: Arm64Asm) -> None:
+    """Scratch: per pair of vectors, per 16 columns, q registers holding columns 0..7 and
+    8..15 of both high planes, then of both low planes."""
+    pair: int = a.new_label()
+    block: int = a.new_label()
+    column: int = a.new_label()
+    done: int = a.new_label()
+    _copy(a, 13, 2)
+    _copy(a, 15, 9)
+    _copy(a, 23, 12)
+    a.bind(pair)
+    a.alu_imm(ARM64_XZR, 15, 2, True, True)
+    a.branch_if(done, ARM64_LO)
+    a.alu_imm(19, 13, 8, False, False)
+    _add(a, 20, 19, 10)
+    _add(a, 21, 19, 4)
+    _add(a, 22, 20, 4)
+    _copy(a, 27, 4)
+    a.bind(block)
+    a.alu_imm(ARM64_XZR, 27, 0, True, True)
+    a.branch_if(column, ARM64_EQ)
+    for i in range(4):
+        _next16(a, i, 19 + i)
+    _zip(a, 4, 0, 1, False)
+    _zip(a, 5, 0, 1, True)
+    _zip(a, 6, 2, 3, False)
+    _zip(a, 7, 2, 3, True)
+    for i in range(4):
+        _put16(a, 4 + i, 23)
+    a.alu_imm(27, 27, 16, True, False)
+    a.branch(block)
+    a.bind(column)
+    _add(a, 13, 13, 10)
+    _add(a, 13, 13, 10)
+    a.alu_imm(15, 15, 2, True, False)
+    a.branch(pair)
+    a.bind(done)
+
+
+def _smmla_group(a: Arm64Asm, row_pairs: int, vector_pairs: int) -> None:
+    """2 * row_pairs rows (from x1) times 2 * vector_pairs vectors packed at x28, cols a
+    multiple of 16. x25 is the size of one packed pair."""
+    block: int = a.new_label()
+    finish: int = a.new_label()
+    for r in range(2 * row_pairs):
+        if r == 0:
+            _copy(a, 19, 1)
+        else:
+            _add(a, 19 + r, 18 + r, 4)
+    _copy(a, 23, 28)
+    _add(a, 24, 28, 25)
+    for i in range(2 * row_pairs * vector_pairs):
+        a.words.append(0x4f00e400 + 24 + i)
+    _copy(a, 27, 4)
+
+    a.bind(block)
+    a.alu_imm(ARM64_XZR, 27, 0, True, True)
+    a.branch_if(finish, ARM64_EQ)
+    for r in range(2 * row_pairs):
+        _next16(a, r, 19 + r)
+    for q in range(row_pairs):
+        _zip(a, 4 + 2 * q, 2 * q, 2 * q + 1, False)  # both rows, columns 0..7
+        _zip(a, 5 + 2 * q, 2 * q, 2 * q + 1, True)  # columns 8..15
+    for p in range(vector_pairs):
+        for i in range(4):
+            _next16(a, 16 + 4 * p + i, 23 + p)
+    for q in range(row_pairs):
+        for p in range(vector_pairs):
+            total: int = 24 + (q * vector_pairs + p) * 2
+            _smmla(a, total, 4 + 2 * q, 16 + 4 * p)
+            _smmla(a, total + 1, 4 + 2 * q, 18 + 4 * p)
+            _smmla(a, total, 5 + 2 * q, 17 + 4 * p)
+            _smmla(a, total + 1, 5 + 2 * q, 19 + 4 * p)
+    a.alu_imm(27, 27, 16, True, False)
+    a.branch(block)
+
+    a.bind(finish)
+    for p in range(vector_pairs):
+        for j in range(2):
+            vector: int = 2 * p + j
+            _copy(a, 17, 13)
+            _copy(a, 0, 14)
+            for step in range(vector):
+                _add(a, 17, 17, 10)
+                _add(a, 0, 0, 11)
+            _double_at(a, 2, 17, 0)
+            for q in range(row_pairs):
+                for i in range(2):
+                    total: int = 24 + (q * vector_pairs + p) * 2
+                    lane: int = 2 * i + j
+                    pick: int = 0x4e002c00 + (lane * 8 + 4) * 65536
+                    a.words.append(pick + total * 32 + 17)  # smov x17, v.s[lane]
+                    a.words.append(pick + (total + 1) * 32 + 16)
+                    _result(a, 2 * q + i, 0)
+
+
+def _smmla_rows(a: Arm64Asm, row_pairs: int) -> None:
+    fours: int = a.new_label()
+    two: int = a.new_label()
+    single: int = a.new_label()
+    done: int = a.new_label()
+    _first_vector(a)
+    _copy(a, 28, 12)
+    _add(a, 25, 4, 4)
+    _add(a, 25, 25, 25)  # one packed pair: 4 * cols bytes
+    a.bind(fours)
+    a.alu_imm(ARM64_XZR, 15, 4, True, True)
+    a.branch_if(two, ARM64_LO)
+    _smmla_group(a, row_pairs, 2)
+    for i in range(4):
+        _add(a, 13, 13, 10)
+        _add(a, 14, 14, 11)
+    _add(a, 28, 28, 25)
+    _add(a, 28, 28, 25)
+    a.alu_imm(15, 15, 4, True, False)
+    a.branch(fours)
+    a.bind(two)
+    a.alu_imm(ARM64_XZR, 15, 2, True, True)
+    a.branch_if(single, ARM64_LO)
+    _smmla_group(a, row_pairs, 1)
+    for i in range(2):
+        _add(a, 13, 13, 10)
+        _add(a, 14, 14, 11)
+    a.alu_imm(15, 15, 2, True, False)
+    a.bind(single)
+    a.alu_imm(ARM64_XZR, 15, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _sdot_group(a, 2 * row_pairs, 1)  # the odd vector
+    a.bind(done)
+    _next_rows(a, 2 * row_pairs)
+
+
+def _saved(a: Arm64Asm, restore: bool) -> None:
+    """Push or pop x19..x28 (80 bytes)."""
+    if restore:
+        for i in range(1, 5):
+            a.words.append(0xa9400000 + (2 * i) * 32768 + (20 + 2 * i) * 1024 + 31 * 32 + 19 + 2 * i)  # ldp
+        a.words.append(0xa8c00000 + 10 * 32768 + 20 * 1024 + 31 * 32 + 19)  # ldp x19, x20, [sp], #80
+    else:
+        a.words.append(0xa9800000 + 118 * 32768 + 20 * 1024 + 31 * 32 + 19)  # stp x19, x20, [sp, #-80]!
+        for i in range(1, 5):
+            a.words.append(0xa9000000 + (2 * i) * 32768 + (20 + 2 * i) * 1024 + 31 * 32 + 19 + 2 * i)
+
+
+def arm64_emit_matmul_i8_i8x2(a: Arm64Asm, label: int, pairs: bool) -> None:
+    """x0: descriptor. x0 returns 0 or -1. `pairs` selects the SMMLA form."""
+    invalid: int = a.new_label()
+    empty: int = a.new_label()
+    four: int = a.new_label()
+    one: int = a.new_label()
+    finished: int = a.new_label()
+    a.bind(label)
+    a.alu_imm(ARM64_XZR, 0, 0, True, True)
+    a.branch_if(invalid, ARM64_EQ)
+    fields: list[int] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    for i in range(len(fields)):
+        _ldr_x(a, fields[i], 0, 8 * i)
+    a.alu_imm(ARM64_XZR, 3, 0, True, True)
+    a.branch_if(empty, ARM64_EQ)
+    a.alu_imm(ARM64_XZR, 9, 0, True, True)
+    a.branch_if(empty, ARM64_EQ)
+    a.lsr_imm(16, 3, 40)
+    a.alu_imm(ARM64_XZR, 16, 0, True, True)
+    a.branch_if(invalid, ARM64_NE)
+    a.lsr_imm(16, 9, 20)
+    a.alu_imm(ARM64_XZR, 16, 0, True, True)
+    a.branch_if(invalid, ARM64_NE)
+    a.alu_imm(ARM64_XZR, 4, 0, True, True)
+    a.branch_if(invalid, ARM64_EQ)
+    a.mov_u64(16, u64(_COLS_LIMIT + 1))
+    a.alu_reg(ARM64_XZR, 4, 16, True, True)
+    a.branch_if(invalid, ARM64_HS)
+    pointers: list[int] = [1, 2, 5, 6, 8]
+    if pairs:
+        pointers.append(12)
+    for p in pointers:
+        a.alu_imm(ARM64_XZR, p, 0, True, True)
+        a.branch_if(invalid, ARM64_EQ)
+    _saved(a, False)
+
+    if pairs:
+        quads: int = a.new_label()
+        twos: int = a.new_label()
+        # Only whole blocks of 16 columns and sums that fit; otherwise SDOT does it all.
+        a.lsr_imm(16, 4, 4)
+        a.mov_u64(17, u64(16))
+        a.mul(16, 16, 17)
+        a.alu_reg(ARM64_XZR, 16, 4, True, True)
+        a.branch_if(four, ARM64_NE)
+        a.mov_u64(16, u64(_PAIR_LIMIT + 1))
+        a.alu_reg(ARM64_XZR, 4, 16, True, True)
+        a.branch_if(four, ARM64_HS)
+        a.alu_imm(ARM64_XZR, 9, 2, True, True)
+        a.branch_if(four, ARM64_LO)
+        _pack(a)
+        a.bind(quads)
+        a.alu_imm(ARM64_XZR, 3, 4, True, True)
+        a.branch_if(twos, ARM64_LO)
+        _smmla_rows(a, 2)
+        a.branch(quads)
+        a.bind(twos)
+        a.alu_imm(ARM64_XZR, 3, 2, True, True)
+        a.branch_if(one, ARM64_LO)
+        _smmla_rows(a, 1)
+        a.branch(one)
+
+    a.bind(four)
+    a.alu_imm(ARM64_XZR, 3, 4, True, True)
+    a.branch_if(one, ARM64_LO)
+    _sdot_rows(a, 4)
+    a.branch(four)
+    a.bind(one)
+    a.alu_imm(ARM64_XZR, 3, 0, True, True)
+    a.branch_if(finished, ARM64_EQ)
+    _sdot_rows(a, 1)
+    a.branch(one)
+
+    a.bind(finished)
+    _saved(a, True)
+    a.bind(empty)
+    a.mov_u64(0, u64(0))
+    a.ret()
+    a.bind(invalid)
+    a.mov_u64(0, u64(0xffffffffffffffff))
+    a.ret()

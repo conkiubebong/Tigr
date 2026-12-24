@@ -1,0 +1,176 @@
+# win_test_mem_gemm_span: mem.matmul_i8_i8x2_sdot and mem.matmul_i8_i8x2_smmla against one
+# mem.matvec_i8_i8x2_sdot call per vector, bit for bit, and against the same sums in Tigr,
+# for row, column and vector counts around the groups and blocks, with and without bias,
+# any vector scale (NaN, infinity, subnormal) and refused descriptors. ARM64 needs the
+# dot-product and int8-matrix extensions.
+import mem
+
+GUARD: int = 305419896
+
+
+def next_seed(seed: int) -> int:
+    return (seed * 1103515245 + 12345) % 2147483648
+
+
+def multiply(desc: int, pairs: bool) -> int:
+    if pairs:
+        return mem.matmul_i8_i8x2_smmla(desc)
+    return mem.matmul_i8_i8x2_sdot(desc)
+
+
+def same_bits(got: int, want: int) -> bool:
+    if got == want:
+        return True
+    return (got & 0x7fffffff) > 0x7f800000 and (want & 0x7fffffff) > 0x7f800000
+
+
+def check(rows: int, cols: int, count: int, biased: bool, seed: int, odd_scales: bool, extreme: bool, reference: bool) -> int:
+    weights: int = mem.alloc(rows * cols + 16)
+    words: int = mem.alloc(cols * 2)
+    stride: int = 8 + 2 * cols + 4 * (seed % 3)
+    vectors: int = mem.alloc(count * stride)
+    sums: int = mem.alloc(rows * 8 + 8)
+    scales: int = mem.alloc(rows * 4 + 4)
+    bias: int = mem.alloc(rows * 4 + 4)
+    out_stride: int = rows * 4 + 4
+    out: int = mem.alloc(count * out_stride)
+    single: int = mem.alloc(rows * 4 + 4)
+    scratch: int = mem.alloc(2 * count * cols + 16)
+    desc: int = mem.alloc(96)
+    for r in range(rows):
+        total: int = 0
+        for i in range(cols):
+            seed = next_seed(seed)
+            value: int = -128 if extreme else seed // 65536 % 256 - 128
+            mem.write_i8(weights + r * cols + i, value)
+            total += value
+        mem.write_i64(sums + r * 8, total)
+        mem.write_f32(scales + r * 4, float(r % 7 + 1) / 999.0)
+        mem.write_f32(bias + r * 4, float(r % 11) - 5.25)
+    specials: list[int] = [0x7fc00000, 0x7f800000, 0x80000000, 1, 0x3f800000, 0xff7fffff]
+    for k in range(count):
+        for i in range(cols):
+            seed = next_seed(seed)
+            mem.write_i16(words + i * 2, -32768 if extreme else seed % 65536 - 32768)
+        block: int = vectors + k * stride
+        mem.write_f32(block, float(k + 1) * 0.0001234567)
+        if odd_scales:
+            mem.write_u32(block, specials[k % len(specials)])
+        mem.write_u32(block + 4, 1)
+        mem.split_i16_i8_span(words, block + 8, cols)
+        mem.write_u32(out + k * out_stride + rows * 4, GUARD)
+    mem.write_u32(scratch + 2 * count * cols, GUARD)
+    mem.write_i64(desc, weights)
+    mem.write_i64(desc + 8, vectors)
+    mem.write_i64(desc + 16, rows)
+    mem.write_i64(desc + 24, cols)
+    mem.write_i64(desc + 32, sums)
+    mem.write_i64(desc + 40, scales)
+    mem.write_i64(desc + 48, bias if biased else 0)
+    mem.write_i64(desc + 56, out)
+    mem.write_i64(desc + 64, count)
+    mem.write_i64(desc + 72, stride)
+    mem.write_i64(desc + 80, out_stride)
+    mem.write_i64(desc + 88, scratch)
+
+    check_sum: int = 0
+    for form in range(2):
+        for k in range(count):
+            for r in range(rows):
+                mem.write_u32(out + k * out_stride + r * 4, 0)
+        if multiply(desc, form == 1) != 0:
+            raise RuntimeError("refused rows=" + str(rows) + " cols=" + str(cols) + " count=" + str(count))
+        if mem.read_u32(scratch + 2 * count * cols) != GUARD:
+            raise RuntimeError("wrote past the scratch cols=" + str(cols) + " count=" + str(count))
+        for k in range(count):
+            block = vectors + k * stride
+            one: int = mem.alloc(72)
+            mem.copy(one, desc, 64)
+            mem.write_i64(one + 8, block + 8)
+            mem.write_i64(one + 56, single)
+            mem.write_f64(one + 64, mem.read_f32(block))
+            if mem.matvec_i8_i8x2_sdot(one) != 0:
+                raise RuntimeError("matvec refused")
+            mem.free(one)
+            for r in range(rows):
+                got: int = mem.read_u32(out + k * out_stride + r * 4)
+                if not same_bits(got, mem.read_u32(single + r * 4)):
+                    raise RuntimeError("form " + str(form) + " rows=" + str(rows) + " cols=" + str(cols) + " count=" + str(count) + " k=" + str(k) + " r=" + str(r) + " got " + str(got) + " want " + str(mem.read_u32(single + r * 4)))
+                bits: int = 0x7fc00000 if (got & 0x7fffffff) > 0x7f800000 else got
+                check_sum = (check_sum * 31 + bits) % 1000000007
+            if mem.read_u32(out + k * out_stride + rows * 4) != GUARD:
+                raise RuntimeError("wrote past an output rows=" + str(rows) + " k=" + str(k))
+    if reference:  # the kernels could share a mistake: redo the last vector in Tigr
+        cell: int = mem.alloc(4)
+        planes: int = vectors + (count - 1) * stride + 8
+        for r in range(rows):
+            dot: int = 0
+            for i in range(cols):
+                dot += mem.read_i8(weights + r * cols + i) * (256 * mem.read_i8(planes + i) + mem.read_i8(planes + cols + i) + 128)
+            value2: float = float(dot) * mem.read_f32(scales + r * 4) * mem.read_f32(planes - 8)
+            if biased:
+                value2 = value2 + mem.read_f32(bias + r * 4)
+            mem.write_f32(cell, value2)
+            if not same_bits(mem.read_u32(cell), mem.read_u32(out + (count - 1) * out_stride + r * 4)):
+                raise RuntimeError("differs from Tigr rows=" + str(rows) + " cols=" + str(cols) + " r=" + str(r))
+        mem.free(cell)
+    blocks: list[int] = [weights, words, vectors, sums, scales, bias, out, single, scratch, desc]
+    for pointer in blocks:
+        mem.free(pointer)
+    return check_sum
+
+
+def refusals() -> None:
+    desc: int = mem.alloc(96)
+    for form in range(2):
+        pairs: bool = form == 1
+        for field in range(12):
+            mem.write_i64(desc + field * 8, 0)
+        if multiply(0, pairs) != -1:
+            raise RuntimeError("null descriptor not refused")
+        if multiply(desc, pairs) != 0:
+            raise RuntimeError("no rows refused")
+        mem.write_i64(desc + 16, 1)
+        if multiply(desc, pairs) != 0:
+            raise RuntimeError("no vectors refused")
+        mem.write_i64(desc + 64, 1)
+        if multiply(desc, pairs) != -1:
+            raise RuntimeError("no columns not refused")
+        mem.write_i64(desc + 24, 262145)
+        if multiply(desc, pairs) != -1:
+            raise RuntimeError("too many columns not refused")
+        mem.write_i64(desc + 24, 16)
+        if multiply(desc, pairs) != -1:
+            raise RuntimeError("null pointers not refused")
+        mem.write_i64(desc + 64, -1)
+        if multiply(desc, pairs) != -1:
+            raise RuntimeError("negative count not refused")
+    mem.free(desc)
+
+
+def main() -> None:
+    total: int = 0
+    widths: list[int] = [1, 15, 16, 17, 32, 48, 64, 95, 896]
+    counts: list[int] = [1, 2, 3, 4, 5, 6, 7, 9, 16]
+    seed: int = 7
+    for rows in range(1, 11):
+        for cols in widths:
+            seed = next_seed(seed)
+            count: int = counts[(rows + cols) % len(counts)]
+            total = (total + check(rows, cols, count, rows % 2 == 0, seed, False, False, cols < 100)) % 1000000007
+    print(total)
+    total = 0
+    for count in counts:
+        total = (total + check(7, 64, count, count % 2 == 0, count, False, False, True)) % 1000000007
+        total = (total + check(12, 896, count, True, count + 100, False, False, False)) % 1000000007
+    total = (total + check(6, 4864, 5, True, 5, False, False, False)) % 1000000007
+    total = (total + check(13, 64, 8, True, 11, True, False, True)) % 1000000007
+    total = (total + check(9, 4864, 4, False, 1, False, True, False)) % 1000000007
+    total = (total + check(2, 65536, 3, False, 2, False, True, False)) % 1000000007
+    total = (total + check(2, 65552, 2, False, 2, False, True, False)) % 1000000007
+    print(total)
+    refusals()
+    print("PASS int8 matrix times byte-plane vectors")
+
+
+main()
