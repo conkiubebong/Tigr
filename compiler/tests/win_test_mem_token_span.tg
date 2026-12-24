@@ -1,0 +1,201 @@
+# win_test_mem_token_span: mem.argmax_f32_span, mem.mul_scale_f32_span and
+# mem.rotate_f32_span against the same loops in Tigr, bit for bit, for counts around the
+# vector widths, unaligned blocks, ordinary and arbitrary bit patterns (NaN, infinities,
+# subnormals, signed zeros), ties, in-place use and refused arguments.
+import mem
+
+GUARD: int = 0x5a5a5a5a
+
+
+def next_seed(seed: int) -> int:
+    return (seed * 1103515245 + 12345) % 2147483648
+
+
+def draw(seed: int, kind: int) -> int:
+    """32 bits of one test value."""
+    high: int = seed // 32768 % 65536
+    low: int = next_seed(seed) // 32768 % 65536
+    bits: int = high * 65536 + low
+    if kind == 0:  # ordinary magnitudes
+        return (bits & 0x807fffff) | ((100 + high % 56) << 23)
+    if kind == 1:  # any pattern, signalling NaNs made finite
+        if (bits & 0x7f800000) == 0x7f800000:
+            return bits & 0xbfffffff
+        return bits
+    special: list[int] = [0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f7fffff, 0x3f800000]
+    return special[high % len(special)]
+
+
+def fill(at: int, count: int, seed: int, kind: int) -> None:
+    for i in range(count):
+        seed = next_seed(next_seed(seed))
+        mem.write_u32(at + i * 4, draw(seed, kind))
+    mem.write_u32(at + count * 4, GUARD)
+
+
+def fold(total: int, at: int, count: int) -> int:
+    """NaNs count alike: x86 and ARM make different default NaNs."""
+    for i in range(count):
+        bits: int = mem.read_u32(at + i * 4)
+        if (bits & 0x7fffffff) > 0x7f800000:
+            bits = 0x7fc00000
+        total = (total * 31 + bits) % 1000000007
+    return total
+
+
+def same(what: str, got: int, want: int, count: int) -> None:
+    for i in range(count + 1):
+        g: int = mem.read_u32(got + i * 4)
+        w: int = mem.read_u32(want + i * 4)
+        if g != w and not ((g & 0x7fffffff) > 0x7f800000 and (w & 0x7fffffff) > 0x7f800000):
+            raise RuntimeError(what + " count=" + str(count) + " i=" + str(i) + " got " + str(g) + " want " + str(w))
+
+
+def first_greatest(values: int, count: int) -> int:
+    best: int = 0
+    top: float = mem.read_f32(values)
+    for t in range(1, count):
+        v: float = mem.read_f32(values + t * 4)
+        if v > top:
+            top = v
+            best = t
+    return best
+
+
+def check_argmax(values: int, count: int, what: str) -> int:
+    got: int = mem.argmax_f32_span(values, count)
+    want: int = first_greatest(values, count)
+    if got != want:
+        raise RuntimeError("argmax " + what + " count=" + str(count) + " got " + str(got) + " want " + str(want))
+    return got
+
+
+def argmax_cases() -> int:
+    total: int = 0
+    block: int = mem.alloc(5100 * 4)
+    values: int = block + 4
+    counts: list[int] = [1, 2, 3, 4, 5, 15, 16, 17, 31, 32, 33, 47, 64, 100, 257, 5000]
+    for count in counts:
+        for kind in range(3):
+            fill(values, count, count * 11 + kind, kind)
+            total = (total * 31 + check_argmax(values, count, "random")) % 1000000007
+        # The greatest value everywhere it can stand, then a later tie.
+        for i in range(count):
+            mem.write_f32(values + i * 4, float(i % 7) - 100.0)
+        step: int = 1 if count < 100 else 97
+        at: int = 0
+        while at < count:
+            old: float = mem.read_f32(values + at * 4)
+            mem.write_f32(values + at * 4, 5.0)
+            mem.write_f32(values + (count - 1) * 4, 5.0)
+            total = (total * 31 + check_argmax(values, count, "peak")) % 1000000007
+            mem.write_f32(values + (count - 1) * 4, float((count - 1) % 7) - 100.0)
+            mem.write_f32(values + at * 4, old)
+            at += step
+        # A NaN first wins; a NaN later never does.
+        mem.write_u32(values, 0x7fc00001)
+        total = (total * 31 + check_argmax(values, count, "nan first")) % 1000000007
+        mem.write_f32(values, -1000.0)
+        for i in range(1, count, 3):
+            mem.write_u32(values + i * 4, 0xffc00000)
+        total = (total * 31 + check_argmax(values, count, "nan later")) % 1000000007
+        for i in range(count):
+            mem.write_u32(values + i * 4, 0x80000000 if i % 2 == 0 else 0)
+        total = (total * 31 + check_argmax(values, count, "zeros")) % 1000000007
+    if mem.argmax_f32_span(values, 0) != -1 or mem.argmax_f32_span(values, -1) != -1:
+        raise RuntimeError("argmax count not refused")
+    if mem.argmax_f32_span(0, 1) != -1 or mem.argmax_f32_span(values, 0x1000000000000000) != -1:
+        raise RuntimeError("argmax argument not refused")
+    mem.free(block)
+    return total
+
+
+def product_cases() -> int:
+    total: int = 0
+    a: int = mem.alloc(1200 * 4)
+    b: int = mem.alloc(1200 * 4)
+    got: int = mem.alloc(1200 * 4)
+    want: int = mem.alloc(1200 * 4)
+    counts: list[int] = [1, 2, 3, 4, 5, 7, 8, 9, 63, 896]
+    scales: list[float] = [1.0, 0.0, -0.3333333333333333, 17.000000123456789, 1.0e-40, 3.0e38]
+    for count in counts:
+        for kind in range(3):
+            for k in range(len(scales)):
+                s: float = scales[k]
+                fill(a + 4, count, count + kind * 1000 + k, kind)
+                fill(b + 4, count, count * 3 + kind + k * 77, 0 if kind == 2 else kind)
+                for i in range(count):
+                    mem.write_f32(want + 4 + i * 4, mem.read_f32(a + 4 + i * 4) * s * mem.read_f32(b + 4 + i * 4))
+                mem.write_u32(want + 4 + count * 4, GUARD)
+                mem.write_u32(got + 4 + count * 4, GUARD)
+                if mem.mul_scale_f32_span(got + 4, a + 4, b + 4, count, s) != 0:
+                    raise RuntimeError("mul_scale refused")
+                same("mul_scale", got + 4, want + 4, count)
+                total = fold(total, got + 4, count)
+                if mem.mul_scale_f32_span(a + 4, a + 4, b + 4, count, s) != 0:  # in place
+                    raise RuntimeError("mul_scale in place refused")
+                same("mul_scale in place", a + 4, want + 4, count)
+    if mem.mul_scale_f32_span(0, 0, 0, 0, 1.0) != 0:
+        raise RuntimeError("empty product refused")
+    if mem.mul_scale_f32_span(got, a, b, -1, 1.0) != -1 or mem.mul_scale_f32_span(got, a, 0, 4, 1.0) != -1:
+        raise RuntimeError("mul_scale argument not refused")
+    if mem.mul_scale_f32_span(0, a, b, 4, 1.0) != -1 or mem.mul_scale_f32_span(got, 0, b, 4, 1.0) != -1:
+        raise RuntimeError("mul_scale null not refused")
+    blocks: list[int] = [a, b, got, want]
+    for block in blocks:
+        mem.free(block)
+    return total
+
+
+def rotate_cases() -> int:
+    total: int = 0
+    a: int = mem.alloc(200 * 4)
+    b: int = mem.alloc(200 * 4)
+    c: int = mem.alloc(200 * 4)
+    s: int = mem.alloc(200 * 4)
+    want_a: int = mem.alloc(200 * 4)
+    want_b: int = mem.alloc(200 * 4)
+    counts: list[int] = [1, 2, 3, 4, 5, 7, 8, 9, 32, 33, 130]
+    for count in counts:
+        for kind in range(3):
+            for round in range(4):
+                seed: int = count * 101 + kind * 13 + round * 7919
+                fill(a + 4, count, seed, kind)
+                fill(b + 4, count, seed + 1, kind)
+                fill(c + 4, count, seed + 2, 0 if kind == 2 else kind)
+                fill(s + 4, count, seed + 3, 0 if kind == 2 else kind)
+                for i in range(count):
+                    x: float = mem.read_f32(a + 4 + i * 4)
+                    y: float = mem.read_f32(b + 4 + i * 4)
+                    p: float = mem.read_f32(c + 4 + i * 4)
+                    q: float = mem.read_f32(s + 4 + i * 4)
+                    mem.write_f32(want_a + 4 + i * 4, x * p - y * q)
+                    mem.write_f32(want_b + 4 + i * 4, y * p + x * q)
+                mem.write_u32(want_a + 4 + count * 4, GUARD)
+                mem.write_u32(want_b + 4 + count * 4, GUARD)
+                if mem.rotate_f32_span(a + 4, b + 4, c + 4, s + 4, count) != 0:
+                    raise RuntimeError("rotate refused")
+                same("rotate a", a + 4, want_a + 4, count)
+                same("rotate b", b + 4, want_b + 4, count)
+                total = fold(total, a + 4, count)
+                total = fold(total, b + 4, count)
+    if mem.rotate_f32_span(0, 0, 0, 0, 0) != 0:
+        raise RuntimeError("empty rotation refused")
+    if mem.rotate_f32_span(a, b, c, s, -1) != -1 or mem.rotate_f32_span(a, b, c, 0, 4) != -1:
+        raise RuntimeError("rotate argument not refused")
+    if mem.rotate_f32_span(0, b, c, s, 4) != -1 or mem.rotate_f32_span(a, 0, c, s, 4) != -1 or mem.rotate_f32_span(a, b, 0, s, 4) != -1:
+        raise RuntimeError("rotate null not refused")
+    blocks: list[int] = [a, b, c, s, want_a, want_b]
+    for block in blocks:
+        mem.free(block)
+    return total
+
+
+def main() -> None:
+    print(argmax_cases())
+    print(product_cases())
+    print(rotate_cases())
+    print("PASS argmax, scaled product and rotation spans")
+
+
+main()

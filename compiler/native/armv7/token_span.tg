@@ -1,0 +1,199 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+from native.armv7.asm import Armv7Asm, ARM32_EQ, ARM32_NE, ARM32_LE
+from native.armv7.asm import ARM32_SUB, ARM32_ADD
+
+# argmax, scaled product and plane rotation over binary32 spans (VFP scalar loops; NEON
+# would flush subnormals). The arithmetic is done in binary64 (never vmla) and rounded
+# once when stored, as the same loop in Tigr does. Words move through r12, so unaligned
+# spans work. S registers are even: index i below means s(2*i), the low half of d(i).
+
+_DMUL: int = 0xee200b00
+_DADD: int = 0xee300b00
+_DSUB: int = 0xee300b40
+
+
+def _from_core(a: Armv7Asm, s: int, reg: int) -> None:
+    """vmov s(2*s), reg"""
+    a.words.append(0xee000a10 + s * 65536 + reg * 4096)
+
+
+def _load(a: Armv7Asm, s: int, base: int) -> None:
+    a.mem32(12, base, 0, False)
+    _from_core(a, s, 12)
+
+
+def _store(a: Armv7Asm, s: int, base: int) -> None:
+    a.words.append(0xee100a10 + s * 65536 + 12 * 4096)  # vmov r12, s(2*s)
+    a.mem32(12, base, 0, True)
+
+
+def _widen(a: Armv7Asm, d: int, base: int) -> None:
+    """d(d) = f64 of the f32 at `base` (through s0)."""
+    _load(a, 0, base)
+    a.words.append(0xeeb70ac0 + d * 4096)  # vcvt.f64.f32 d(d), s0
+
+
+def _narrow_store(a: Armv7Asm, d: int, base: int) -> None:
+    """Store f32(d(d)) at `base` (through s0)."""
+    a.words.append(0xeeb70bc0 + d)  # vcvt.f32.f64 s0, d(d)
+    _store(a, 0, base)
+
+
+def _double(a: Armv7Asm, op: int, dst: int, left: int, right: int) -> None:
+    a.words.append(op + left * 65536 + dst * 4096 + right)
+
+
+def _zero(a: Armv7Asm, reg: int, target: int) -> None:
+    a.alu_byte(ARM32_SUB, 12, reg, 0, True)
+    a.branch(target, ARM32_NE)
+
+
+def _nonnull(a: Armv7Asm, reg: int, invalid: int) -> None:
+    a.alu_byte(ARM32_SUB, 12, reg, 0, True)
+    a.branch(invalid, ARM32_EQ)
+
+
+def _count(a: Armv7Asm, low: int, high: int, empty: int, invalid: int) -> None:
+    """Refuse a count of 2**29 and more or a negative one; branch to `empty` for 0."""
+    _zero(a, high, invalid)
+    a.alu_byte(ARM32_SUB, 12, low, 0, True)
+    a.branch(empty, ARM32_EQ)
+    a.lsr(12, low, 29)
+    _zero(a, 12, invalid)
+
+
+def _leave(a: Armv7Asm, done: int, invalid: int, mask: int) -> None:
+    leave: int = a.new_label()
+    a.bind(done)
+    a.mov_byte(0, 0)
+    a.mov_byte(1, 0)
+    a.branch(leave)
+    a.bind(invalid)
+    a.mov_bits(0, u32(0xffffffff))
+    a.mov_bits(1, u32(0xffffffff))
+    a.bind(leave)
+    a.stack_words(mask, True)
+    a.ret()
+
+
+def armv7_emit_argmax_f32_span(a: Armv7Asm, label: int) -> None:
+    """values, count. Returns the index of the first strictly greatest value, starting from
+    element 0, or -1 for a count below 1 or a null address."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    loop: int = a.new_label()
+    leave: int = a.new_label()
+    a.bind(label)
+    a.stack_words(240, False)  # r4-r7
+    _count(a, 2, 3, invalid, invalid)
+    _zero(a, 1, invalid)
+    _nonnull(a, 0, invalid)
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)  # the cursor
+    a.alu_byte(ARM32_ADD, 5, 0, 0, True)  # the best address
+    a.alu_byte(ARM32_ADD, 6, 2, 0, True)  # what is left
+    a.alu_byte(ARM32_ADD, 7, 0, 0, True)  # the first address
+    _load(a, 0, 4)  # s0 = the best value
+    a.bind(loop)
+    _load(a, 1, 4)  # s2
+    a.words.append(0xeeb41a40)  # vcmp.f32 s2, s0
+    a.words.append(0xeef1fa10)  # vmrs APSR_nzcv, FPSCR
+    a.words.append(0xceb00a41)  # vmovgt.f32 s0, s2 (not taken when unordered)
+    a.words.append(0xc1a05004)  # movgt r5, r4
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_SUB, 6, 6, 1, True)
+    a.branch(loop, ARM32_NE)
+    a.alu(ARM32_SUB, 0, 5, 7, False)
+    a.lsr(0, 0, 2)
+    a.mov_byte(1, 0)
+    a.branch(leave)
+    a.bind(invalid)
+    a.mov_bits(0, u32(0xffffffff))
+    a.mov_bits(1, u32(0xffffffff))
+    a.bind(leave)
+    a.stack_words(240, True)
+    a.ret()
+
+
+def armv7_emit_mul_scale_f32_span(a: Armv7Asm, label: int) -> None:
+    """dst, a, b, count, scale (f64 bits). dst[i] = a[i] * scale * b[i]. Returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    loop: int = a.new_label()
+    a.bind(label)
+    a.stack_words(1008, False)  # r4-r9; the stacked arguments start at sp + 24
+    a.mem32(6, 13, 24, False)  # b
+    a.mem32(8, 13, 28, False)
+    a.mem32(7, 13, 32, False)  # the count
+    a.mem32(9, 13, 36, False)
+    _count(a, 7, 9, done, invalid)
+    _zero(a, 1, invalid)
+    _zero(a, 3, invalid)
+    _zero(a, 8, invalid)
+    _nonnull(a, 0, invalid)
+    _nonnull(a, 2, invalid)
+    _nonnull(a, 6, invalid)
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)
+    a.alu_byte(ARM32_ADD, 5, 2, 0, True)
+    a.mem32(12, 13, 40, False)
+    _from_core(a, 4, 12)  # s8 = the low word of d4
+    a.mem32(12, 13, 44, False)
+    a.words.append(0xee000a90 + 4 * 65536 + 12 * 4096)  # s9 = the high word
+    a.bind(loop)
+    _widen(a, 1, 5)
+    _widen(a, 2, 6)
+    _double(a, _DMUL, 1, 1, 4)
+    _double(a, _DMUL, 1, 1, 2)
+    _narrow_store(a, 1, 4)
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_ADD, 5, 5, 4)
+    a.alu_byte(ARM32_ADD, 6, 6, 4)
+    a.alu_byte(ARM32_SUB, 7, 7, 1, True)
+    a.branch(loop, ARM32_NE)
+    _leave(a, done, invalid, 1008)
+
+
+def armv7_emit_rotate_f32_span(a: Armv7Asm, label: int) -> None:
+    """a, b, cos, sin, count. In place:
+    a[i], b[i] = a[i]*c[i] - b[i]*s[i], b[i]*c[i] + a[i]*s[i]. Returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    loop: int = a.new_label()
+    a.bind(label)
+    a.stack_words(1008, False)  # r4-r9; the stacked arguments start at sp + 24
+    a.mem32(6, 13, 24, False)  # cos
+    a.mem32(12, 13, 28, False)
+    _zero(a, 12, invalid)
+    a.mem32(7, 13, 32, False)  # sin
+    a.mem32(12, 13, 36, False)
+    _zero(a, 12, invalid)
+    a.mem32(8, 13, 40, False)  # the count
+    a.mem32(9, 13, 44, False)
+    _count(a, 8, 9, done, invalid)
+    _zero(a, 1, invalid)
+    _zero(a, 3, invalid)
+    _nonnull(a, 0, invalid)
+    _nonnull(a, 2, invalid)
+    _nonnull(a, 6, invalid)
+    _nonnull(a, 7, invalid)
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)
+    a.alu_byte(ARM32_ADD, 5, 2, 0, True)
+    a.bind(loop)
+    _widen(a, 4, 4)
+    _widen(a, 5, 5)
+    _widen(a, 6, 6)
+    _widen(a, 7, 7)
+    _double(a, _DMUL, 1, 4, 6)
+    _double(a, _DMUL, 2, 5, 7)
+    _double(a, _DSUB, 1, 1, 2)
+    _narrow_store(a, 1, 4)
+    _double(a, _DMUL, 1, 5, 6)
+    _double(a, _DMUL, 2, 4, 7)
+    _double(a, _DADD, 1, 1, 2)
+    _narrow_store(a, 1, 5)
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_ADD, 5, 5, 4)
+    a.alu_byte(ARM32_ADD, 6, 6, 4)
+    a.alu_byte(ARM32_ADD, 7, 7, 4)
+    a.alu_byte(ARM32_SUB, 8, 8, 1, True)
+    a.branch(loop, ARM32_NE)
+    _leave(a, done, invalid, 1008)
