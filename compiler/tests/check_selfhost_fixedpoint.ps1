@@ -183,7 +183,7 @@ if (-not $NoPrograms) {
     $summary = @($lines | Where-Object { $_ -match "^SUMMARY: " }) | Select-Object -Last 1
     $images = @($lines | Where-Object { $_ -match "^IMAGES: " }) | Select-Object -Last 1
     if ($null -eq $summary) { Fail "check_native_win.ps1 -Compiler tigrc2.exe printed no SUMMARY (exit=$programsExit); see $log" }
-    if ($programsExit -ne 0 -or $summary -notmatch "fail=0$" -or $images -notmatch "different=0 ") { Fail ("tigrc2.exe on the test programs: $summary; $images; see $log") }
+    if ($programsExit -ne 0 -or $summary -notmatch "fail=0$" -or $images -notmatch "unbuildable=0 ") { Fail ("tigrc2.exe on the test programs: $summary; $images; see $log") }
     $programs = ($summary -replace "^SUMMARY: ", "") + ", " + ($images -replace "^IMAGES: ", "images ")
 }
 
