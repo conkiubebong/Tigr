@@ -1,0 +1,257 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+from native.win.x64 import X64Asm
+from native.win.x64 import X64_RAX, X64_RCX, X64_RDX, X64_R8, X64_R9, X64_R10
+from native.win.x64 import X64_TEST, X64_XOR
+from native.win.x64 import X64_I_ADD, X64_I_SUB, X64_I_CMP
+from native.win.x64 import X64_CC_E, X64_CC_NE, X64_CC_LE, X64_CC_B, X64_CC_AE
+from native.win.x64 import X64_S_SHR
+
+# SiLU and softmax over binary32 spans (SSE2). e**z is the same sequence of rounded
+# multiplies and adds on every target (no FMA), so finite inputs give the same bits:
+# clamp to [-86, 86], k = nearest(z * log2 e), r = z - k*C1 - k*C2, a degree-7
+# polynomial (Cephes expf), then 2**k from the exponent bits.
+
+_MOVE: int = 0x28  # movaps
+_ADD: int = 0x58
+_MUL: int = 0x59
+_SUB: int = 0x5c
+_MIN: int = 0x5d
+_DIV: int = 0x5e
+_MAX: int = 0x5f
+_CVTPS: int = 0x5b  # cvtdq2ps; with the 66 prefix cvtps2dq
+_PADDD: int = 0xfe
+
+_HIGH: int = 0x42ac0000  # 86.0
+_LOW: int = 0xc2ac0000  # -86.0
+_LOG2E: int = 0x3fb8aa3b
+_LN2_HI: int = 0x3f318000
+_LN2_LO: int = 0xb95e8083
+_ONE: int = 0x3f800000
+_HALF: int = 0x3f000000
+
+
+def _ps(a: X64Asm, op: int, dst: int, src: int) -> None:
+    """A packed single operation between XMM0..XMM7."""
+    a.code.append(0x0f)
+    a.code.append(op)
+    a.code.append(0xc0 + dst * 8 + src)
+
+
+def _ss(a: X64Asm, op: int, dst: int, src: int) -> None:
+    """The scalar single form of the same operation."""
+    a.code.append(0xf3)
+    _ps(a, op, dst, src)
+
+
+def _const(a: X64Asm, xmm: int, bits: int) -> None:
+    """All four lanes of `xmm` = the f32 with these bits (uses RAX)."""
+    a.mov_ri(X64_RAX, bits)
+    a.movq_xr(xmm, X64_RAX)
+    a.pshufd(xmm, xmm, 0)
+
+
+def _exp(a: X64Asm) -> None:
+    """XMM1 = e**XMM0 lane by lane. Clobbers XMM0, XMM2..XMM5 and RAX."""
+    _const(a, 5, _HIGH)
+    _ps(a, _MIN, 0, 5)
+    _const(a, 5, _LOW)
+    _ps(a, _MAX, 0, 5)
+    _ps(a, _MOVE, 2, 0)
+    _const(a, 5, _LOG2E)
+    _ps(a, _MUL, 2, 5)
+    a.packed_rr(_CVTPS, 2, 2)  # XMM2 = k
+    _ps(a, _CVTPS, 3, 2)  # XMM3 = float(k)
+    _ps(a, _MOVE, 4, 3)
+    _const(a, 5, _LN2_HI)
+    _ps(a, _MUL, 4, 5)
+    _ps(a, _SUB, 0, 4)
+    _const(a, 5, _LN2_LO)
+    _ps(a, _MUL, 3, 5)
+    _ps(a, _SUB, 0, 3)  # XMM0 = r
+    _const(a, 1, 0x39506967)
+    coefficients: list[int] = [0x3ab743ce, 0x3c088908, 0x3d2aa9c1, 0x3e2aaaaa, _HALF]
+    for coefficient in coefficients:
+        _ps(a, _MUL, 1, 0)
+        _const(a, 5, coefficient)
+        _ps(a, _ADD, 1, 5)
+    _ps(a, _MUL, 1, 0)
+    _ps(a, _MUL, 1, 0)
+    _ps(a, _ADD, 1, 0)
+    _const(a, 5, _ONE)
+    _ps(a, _ADD, 1, 5)
+    _const(a, 5, 127)
+    a.packed_rr(_PADDD, 2, 5)
+    a.packed_rr(0x72, 6, 2)  # pslld xmm2, 23
+    a.imm8(23)
+    _ps(a, _MUL, 1, 2)
+
+
+def _load_one(a: X64Asm, xmm: int, base: int) -> None:
+    """One f32 broadcast to all lanes (uses RAX)."""
+    a.load32(X64_RAX, base, 0)
+    a.movq_xr(xmm, X64_RAX)
+    a.pshufd(xmm, xmm, 0)
+
+
+def _checks(a: X64Asm, count: int, pointers: list[int], invalid: int) -> None:
+    a.mov_rr(X64_RAX, count)
+    a.shift_ri(X64_S_SHR, X64_RAX, 59)
+    a.jcc(X64_CC_NE, invalid)
+    for p in pointers:
+        a.alu_rr(X64_TEST, p, p)
+        a.jcc(X64_CC_LE, invalid)
+
+
+def _leave(a: X64Asm, done: int, invalid: int) -> None:
+    a.bind(done)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+
+def _silu_body(a: X64Asm) -> None:
+    """XMM1 = XMM0 / (1 + e**-XMM0), with x kept on the stack across the exponential."""
+    a.alu_ri(X64_I_SUB, 4, 16)  # RSP
+    a.movdqu_store_at(4, 0, 0)
+    _ps(a, _MOVE, 1, 0)
+    _const(a, 0, 0)
+    _ps(a, _SUB, 0, 1)
+    _exp(a)
+    _const(a, 5, _ONE)
+    _ps(a, _ADD, 1, 5)
+    a.movdqu_load_at(0, 4, 0)
+    _ps(a, _DIV, 0, 1)
+    _ps(a, _MOVE, 1, 0)
+    a.alu_ri(X64_I_ADD, 4, 16)
+
+
+def x64_emit_silu_mul_f32_span(a: X64Asm, label: int) -> None:
+    """RCX: dst, RDX: src, R8: count. dst[i] = silu(dst[i]) * src[i]. RAX returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    blocks: int = a.new_label()
+    tail: int = a.new_label()
+    a.bind(label)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_E, done)
+    _checks(a, X64_R8, [X64_RCX, X64_RDX], invalid)
+    a.alu_ri(X64_I_CMP, X64_R8, 4)
+    a.jcc(X64_CC_B, tail)
+    a.bind(blocks)
+    a.movdqu_load_at(0, X64_RCX, 0)
+    _silu_body(a)
+    a.movdqu_load_at(5, X64_RDX, 0)
+    _ps(a, _MUL, 1, 5)
+    a.movdqu_store_at(X64_RCX, 0, 1)
+    a.alu_ri(X64_I_ADD, X64_RCX, 16)
+    a.alu_ri(X64_I_ADD, X64_RDX, 16)
+    a.alu_ri(X64_I_SUB, X64_R8, 4)
+    a.alu_ri(X64_I_CMP, X64_R8, 4)
+    a.jcc(X64_CC_AE, blocks)
+    a.bind(tail)
+    a.alu_rr(X64_TEST, X64_R8, X64_R8)
+    a.jcc(X64_CC_E, done)
+    _load_one(a, 0, X64_RCX)
+    _silu_body(a)
+    _load_one(a, 5, X64_RDX)
+    _ps(a, _MUL, 1, 5)
+    a.movd_store(X64_RCX, 1)
+    a.alu_ri(X64_I_ADD, X64_RCX, 4)
+    a.alu_ri(X64_I_ADD, X64_RDX, 4)
+    a.alu_ri(X64_I_SUB, X64_R8, 1)
+    a.jmp(tail)
+    _leave(a, done, invalid)
+
+
+def x64_emit_softmax_f32_span(a: X64Asm, label: int) -> None:
+    """RCX: values, RDX: count. In place; the sum runs in index order. RAX returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    largest: int = a.new_label()
+    blocks: int = a.new_label()
+    tail: int = a.new_label()
+    add: int = a.new_label()
+    total: int = a.new_label()
+    divide: int = a.new_label()
+    last: int = a.new_label()
+    a.bind(label)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, done)
+    _checks(a, X64_RDX, [X64_RCX], invalid)
+
+    # XMM0 = the largest value, kept in every lane.
+    a.mov_rr(X64_R9, X64_RCX)
+    a.mov_rr(X64_R10, X64_RDX)
+    _load_one(a, 0, X64_R9)
+    a.bind(largest)
+    _load_one(a, 1, X64_R9)
+    _ps(a, _MAX, 0, 1)
+    a.alu_ri(X64_I_ADD, X64_R9, 4)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.jcc(X64_CC_NE, largest)
+    a.alu_ri(X64_I_SUB, 4, 16)  # RSP: the largest value
+    a.movdqu_store_at(4, 0, 0)
+
+    # p[i] = e**(p[i] - largest)
+    a.mov_rr(X64_R9, X64_RCX)
+    a.mov_rr(X64_R10, X64_RDX)
+    a.alu_ri(X64_I_CMP, X64_R10, 4)
+    a.jcc(X64_CC_B, tail)
+    a.bind(blocks)
+    a.movdqu_load_at(0, X64_R9, 0)
+    a.movdqu_load_at(1, 4, 0)
+    _ps(a, _SUB, 0, 1)
+    _exp(a)
+    a.movdqu_store_at(X64_R9, 0, 1)
+    a.alu_ri(X64_I_ADD, X64_R9, 16)
+    a.alu_ri(X64_I_SUB, X64_R10, 4)
+    a.alu_ri(X64_I_CMP, X64_R10, 4)
+    a.jcc(X64_CC_AE, blocks)
+    a.bind(tail)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_E, add)
+    _load_one(a, 0, X64_R9)
+    a.movdqu_load_at(1, 4, 0)
+    _ps(a, _SUB, 0, 1)
+    _exp(a)
+    a.movd_store(X64_R9, 1)
+    a.alu_ri(X64_I_ADD, X64_R9, 4)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.jmp(tail)
+
+    # XMM0 = the sum in index order.
+    a.bind(add)
+    a.alu_ri(X64_I_ADD, 4, 16)
+    a.mov_rr(X64_R9, X64_RCX)
+    a.mov_rr(X64_R10, X64_RDX)
+    _const(a, 0, 0)
+    a.bind(total)
+    _load_one(a, 1, X64_R9)
+    _ss(a, _ADD, 0, 1)
+    a.alu_ri(X64_I_ADD, X64_R9, 4)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.jcc(X64_CC_NE, total)
+    a.pshufd(0, 0, 0)
+
+    a.alu_ri(X64_I_CMP, X64_RDX, 4)
+    a.jcc(X64_CC_B, last)
+    a.bind(divide)
+    a.movdqu_load_at(1, X64_RCX, 0)
+    _ps(a, _DIV, 1, 0)
+    a.movdqu_store_at(X64_RCX, 0, 1)
+    a.alu_ri(X64_I_ADD, X64_RCX, 16)
+    a.alu_ri(X64_I_SUB, X64_RDX, 4)
+    a.alu_ri(X64_I_CMP, X64_RDX, 4)
+    a.jcc(X64_CC_AE, divide)
+    a.bind(last)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, done)
+    _load_one(a, 1, X64_RCX)
+    _ps(a, _DIV, 1, 0)
+    a.movd_store(X64_RCX, 1)
+    a.alu_ri(X64_I_ADD, X64_RCX, 4)
+    a.alu_ri(X64_I_SUB, X64_RDX, 1)
+    a.jmp(last)
+    _leave(a, done, invalid)

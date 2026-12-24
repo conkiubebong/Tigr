@@ -1,0 +1,227 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+from native.arm64.asm import Arm64Asm, ARM64_XZR
+from native.arm64.asm import ARM64_EQ, ARM64_NE, ARM64_HS, ARM64_LO
+
+# SiLU and softmax over binary32 spans (baseline Advanced SIMD). e**z is the same
+# sequence of rounded multiplies and adds on every target (fmul/fadd, never fmla):
+# clamp to [-86, 86], k = nearest(z * log2 e), r = z - k*C1 - k*C2, a degree-7
+# polynomial (Cephes expf), then 2**k from the exponent bits.
+#
+# Registers: v16..v26 hold the constants, v0 the argument, v1 the result.
+
+_FMUL: int = 0x6e20dc00
+_FADD: int = 0x4e20d400
+_FSUB: int = 0x4ea0d400
+_FDIV: int = 0x6e20fc00
+_FMIN: int = 0x4ea0f400
+_FMAX: int = 0x4e20f400
+_ADD: int = 0x4ea08400  # four 32-bit integers
+
+
+def _op(a: Arm64Asm, base: int, d: int, n: int, m: int) -> None:
+    """op v(d).4s, v(n).4s, v(m).4s"""
+    a.words.append(base + m * 65536 + n * 32 + d)
+
+
+def _const(a: Arm64Asm, v: int, bits: int) -> None:
+    """All four lanes of v = the 32-bit pattern (uses x8)."""
+    a.mov_u64(8, u64(bits))
+    a.words.append(0x4e040c00 + 8 * 32 + v)  # dup v.4s, w8
+
+
+def _constants(a: Arm64Asm) -> None:
+    values: list[int] = [0x42ac0000, 0xc2ac0000, 0x3fb8aa3b, 0x3f318000, 0xb95e8083, 0x39506967,
+                         0x3ab743ce, 0x3c088908, 0x3d2aa9c1, 0x3e2aaaaa, 0x3f000000, 0x3f800000, 127]
+    for i in range(len(values)):
+        _const(a, 16 + i, values[i])
+
+
+def _exp(a: Arm64Asm) -> None:
+    """v1 = e**v0. Clobbers v0 and v2..v5."""
+    _op(a, _FMIN, 0, 0, 16)
+    _op(a, _FMAX, 0, 0, 17)
+    _op(a, _FMUL, 2, 0, 18)
+    a.words.append(0x4e21a800 + 2 * 32 + 2)  # fcvtns v2.4s, v2.4s
+    a.words.append(0x4e21d800 + 2 * 32 + 3)  # scvtf v3.4s, v2.4s
+    _op(a, _FMUL, 4, 3, 19)
+    _op(a, _FSUB, 0, 0, 4)
+    _op(a, _FMUL, 3, 3, 20)
+    _op(a, _FSUB, 0, 0, 3)  # v0 = r
+    _op(a, _FMUL, 1, 21, 0)
+    _op(a, _FADD, 1, 1, 22)
+    registers: list[int] = [23, 24, 25, 26]
+    for coefficient in registers:
+        _op(a, _FMUL, 1, 1, 0)
+        _op(a, _FADD, 1, 1, coefficient)
+    _op(a, _FMUL, 1, 1, 0)
+    _op(a, _FMUL, 1, 1, 0)
+    _op(a, _FADD, 1, 1, 0)
+    _op(a, _FADD, 1, 1, 27)
+    _op(a, _ADD, 2, 2, 28)
+    a.words.append(0x4f375400 + 2 * 32 + 2)  # shl v2.4s, v2.4s, #23
+    _op(a, _FMUL, 1, 1, 2)
+
+
+def _load_one(a: Arm64Asm, v: int, base: int) -> None:
+    """One f32 broadcast to all lanes (uses w8)."""
+    a.load32(8, base, 0)
+    a.words.append(0x4e040c00 + 8 * 32 + v)
+
+
+def _store_one(a: Arm64Asm, v: int, base: int) -> None:
+    """str s(v), [base]"""
+    a.words.append(0xbd000000 + base * 32 + v)
+
+
+def _checks(a: Arm64Asm, count: int, pointers: list[int], invalid: int) -> None:
+    a.lsr_imm(4, count, 53)
+    a.alu_imm(ARM64_XZR, 4, 0, True, True)
+    a.branch_if(invalid, ARM64_NE)
+    for p in pointers:
+        a.alu_imm(ARM64_XZR, p, 0, True, True)
+        a.branch_if(invalid, ARM64_EQ)
+
+
+def _leave(a: Arm64Asm, done: int, invalid: int) -> None:
+    a.bind(done)
+    a.mov_u64(0, u64(0))
+    a.ret()
+    a.bind(invalid)
+    a.mov_u64(0, u64(0xffffffffffffffff))
+    a.ret()
+
+
+def _silu_body(a: Arm64Asm) -> None:
+    """v1 = v6 / (1 + e**-v6)"""
+    a.words.append(0x6ea0f800 + 6 * 32 + 0)  # fneg v0.4s, v6.4s
+    _exp(a)
+    _op(a, _FADD, 1, 1, 27)
+    _op(a, _FDIV, 1, 6, 1)
+
+
+def arm64_emit_silu_mul_f32_span(a: Arm64Asm, label: int) -> None:
+    """x0: dst, x1: src, x2: count. dst[i] = silu(dst[i]) * src[i]. x0 returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    blocks: int = a.new_label()
+    tail: int = a.new_label()
+    a.bind(label)
+    a.alu_imm(ARM64_XZR, 2, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _checks(a, 2, [0, 1], invalid)
+    _constants(a)
+    a.alu_imm(ARM64_XZR, 2, 4, True, True)
+    a.branch_if(tail, ARM64_LO)
+    a.bind(blocks)
+    a.mem128(6, 0, 0, False)
+    _silu_body(a)
+    a.mem128(7, 1, 0, False)
+    _op(a, _FMUL, 1, 1, 7)
+    a.mem128(1, 0, 0, True)
+    a.alu_imm(0, 0, 16, False, False)
+    a.alu_imm(1, 1, 16, False, False)
+    a.alu_imm(2, 2, 4, True, False)
+    a.alu_imm(ARM64_XZR, 2, 4, True, True)
+    a.branch_if(blocks, ARM64_HS)
+    a.bind(tail)
+    a.alu_imm(ARM64_XZR, 2, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _load_one(a, 6, 0)
+    _silu_body(a)
+    _load_one(a, 7, 1)
+    _op(a, _FMUL, 1, 1, 7)
+    _store_one(a, 1, 0)
+    a.alu_imm(0, 0, 4, False, False)
+    a.alu_imm(1, 1, 4, False, False)
+    a.alu_imm(2, 2, 1, True, False)
+    a.branch(tail)
+    _leave(a, done, invalid)
+
+
+def arm64_emit_softmax_f32_span(a: Arm64Asm, label: int) -> None:
+    """x0: values, x1: count. In place; the sum runs in index order. x0 returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    largest: int = a.new_label()
+    blocks: int = a.new_label()
+    tail: int = a.new_label()
+    add: int = a.new_label()
+    total: int = a.new_label()
+    divide: int = a.new_label()
+    last: int = a.new_label()
+    a.bind(label)
+    a.alu_imm(ARM64_XZR, 1, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _checks(a, 1, [0], invalid)
+    _constants(a)
+
+    # v6 = the largest value in every lane.
+    a.alu_imm(5, 0, 0, False, False)
+    a.alu_imm(6, 1, 0, False, False)
+    _load_one(a, 6, 5)
+    a.bind(largest)
+    _load_one(a, 7, 5)
+    _op(a, _FMAX, 6, 6, 7)
+    a.alu_imm(5, 5, 4, False, False)
+    a.alu_imm(6, 6, 1, True, False)
+    a.alu_imm(ARM64_XZR, 6, 0, True, True)
+    a.branch_if(largest, ARM64_NE)
+
+    # p[i] = e**(p[i] - largest)
+    a.alu_imm(5, 0, 0, False, False)
+    a.alu_imm(6, 1, 0, False, False)
+    a.alu_imm(ARM64_XZR, 6, 4, True, True)
+    a.branch_if(tail, ARM64_LO)
+    a.bind(blocks)
+    a.mem128(0, 5, 0, False)
+    _op(a, _FSUB, 0, 0, 6)
+    _exp(a)
+    a.mem128(1, 5, 0, True)
+    a.alu_imm(5, 5, 16, False, False)
+    a.alu_imm(6, 6, 4, True, False)
+    a.alu_imm(ARM64_XZR, 6, 4, True, True)
+    a.branch_if(blocks, ARM64_HS)
+    a.bind(tail)
+    a.alu_imm(ARM64_XZR, 6, 0, True, True)
+    a.branch_if(add, ARM64_EQ)
+    _load_one(a, 0, 5)
+    _op(a, _FSUB, 0, 0, 6)
+    _exp(a)
+    _store_one(a, 1, 5)
+    a.alu_imm(5, 5, 4, False, False)
+    a.alu_imm(6, 6, 1, True, False)
+    a.branch(tail)
+
+    # v6 = the sum in index order.
+    a.bind(add)
+    a.alu_imm(5, 0, 0, False, False)
+    a.alu_imm(6, 1, 0, False, False)
+    _const(a, 6, 0)
+    a.bind(total)
+    _load_one(a, 7, 5)
+    _op(a, _FADD, 6, 6, 7)
+    a.alu_imm(5, 5, 4, False, False)
+    a.alu_imm(6, 6, 1, True, False)
+    a.alu_imm(ARM64_XZR, 6, 0, True, True)
+    a.branch_if(total, ARM64_NE)
+
+    a.alu_imm(ARM64_XZR, 1, 4, True, True)
+    a.branch_if(last, ARM64_LO)
+    a.bind(divide)
+    a.mem128(1, 0, 0, False)
+    _op(a, _FDIV, 1, 1, 6)
+    a.mem128(1, 0, 0, True)
+    a.alu_imm(0, 0, 16, False, False)
+    a.alu_imm(1, 1, 4, True, False)
+    a.alu_imm(ARM64_XZR, 1, 4, True, True)
+    a.branch_if(divide, ARM64_HS)
+    a.bind(last)
+    a.alu_imm(ARM64_XZR, 1, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _load_one(a, 1, 0)
+    _op(a, _FDIV, 1, 1, 6)
+    _store_one(a, 1, 0)
+    a.alu_imm(0, 0, 4, False, False)
+    a.alu_imm(1, 1, 1, True, False)
+    a.branch(last)
+    _leave(a, done, invalid)

@@ -1,0 +1,143 @@
+# win_test_mem_exp_span: mem.silu_mul_f32_span and mem.softmax_f32_span against the same
+# binary32 operation sequence written in Tigr, bit for bit, for every length around the
+# block size, with clamped and ordinary values; plus accuracy and refused operands.
+import mem
+import math
+
+
+def single(scratch: int, value: float) -> float:
+    mem.write_f32(scratch, value)
+    return mem.read_f32(scratch)
+
+
+def bits_of(scratch: int, pattern: int) -> float:
+    mem.write_u32(scratch, pattern)
+    return mem.read_f32(scratch)
+
+
+def exp_single(scratch: int, value: float) -> float:
+    z: float = 86.0 if value > 86.0 else (-86.0 if value < -86.0 else value)
+    scaled: float = single(scratch, z * bits_of(scratch, 0x3fb8aa3b))
+    k: int = int(scaled)
+    part: float = scaled - float(k)
+    if part > 0.5 or (part == 0.5 and k & 1 != 0):
+        k += 1
+    elif part < -0.5 or (part == -0.5 and k & 1 != 0):
+        k -= 1
+    r: float = single(scratch, z - single(scratch, float(k) * bits_of(scratch, 0x3f318000)))
+    r = single(scratch, r - single(scratch, float(k) * bits_of(scratch, 0xb95e8083)))
+    p: float = bits_of(scratch, 0x39506967)
+    patterns: list[int] = [0x3ab743ce, 0x3c088908, 0x3d2aa9c1, 0x3e2aaaaa, 0x3f000000]
+    for pattern in patterns:
+        p = single(scratch, single(scratch, p * r) + bits_of(scratch, pattern))
+    p = single(scratch, single(scratch, p * r) * r)
+    p = single(scratch, single(scratch, p + r) + 1.0)
+    return single(scratch, p * bits_of(scratch, (k + 127) << 23))
+
+
+def fill(buffer: int, n: int, seed: int, divisor: float) -> None:
+    for i in range(n):
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        mem.write_f32(buffer + i * 4, float(seed % 2000001 - 1000000) / divisor)
+
+
+def check_silu(x: int, gate: int, up: int, scratch: int, n: int) -> int:
+    for i in range(n + 2):
+        mem.write_u32(gate + i * 4, mem.read_u32(x + i * 4))
+    if mem.silu_mul_f32_span(gate, up, n) != 0:
+        raise RuntimeError("silu refused n=" + str(n))
+    total: int = 0
+    for i in range(n):
+        v: float = mem.read_f32(x + i * 4)
+        power: float = exp_single(scratch, single(scratch, 0.0 - v))
+        want: float = single(scratch, single(scratch, v / single(scratch, power + 1.0)) * mem.read_f32(up + i * 4))
+        mem.write_f32(scratch, want)
+        if mem.read_u32(gate + i * 4) != mem.read_u32(scratch):
+            raise RuntimeError("silu n=" + str(n) + " i=" + str(i) + " x=" + str(v) + " got " + str(mem.read_f32(gate + i * 4)) + " want " + str(want))
+        total = (total * 31 + mem.read_u32(gate + i * 4)) % 1000000007
+    for i in range(n, n + 2):
+        if mem.read_u32(gate + i * 4) != mem.read_u32(x + i * 4):
+            raise RuntimeError("silu wrote past the end n=" + str(n))
+    return total
+
+
+def check_softmax(x: int, work: int, scratch: int, n: int) -> int:
+    for i in range(n + 2):
+        mem.write_u32(work + i * 4, mem.read_u32(x + i * 4))
+    if mem.softmax_f32_span(work, n) != 0:
+        raise RuntimeError("softmax refused n=" + str(n))
+    want: list[float] = []
+    top: float = -1.0e30
+    for i in range(n):
+        top = max(top, mem.read_f32(x + i * 4))
+    total: float = 0.0
+    for i in range(n):
+        power: float = exp_single(scratch, single(scratch, mem.read_f32(x + i * 4) - top))
+        want.append(power)
+        total = single(scratch, total + power)
+    check: int = 0
+    for i in range(n):
+        mem.write_f32(scratch, want[i] / total)
+        if mem.read_u32(work + i * 4) != mem.read_u32(scratch):
+            raise RuntimeError("softmax n=" + str(n) + " i=" + str(i) + " got " + str(mem.read_f32(work + i * 4)))
+        check = (check * 31 + mem.read_u32(work + i * 4)) % 1000000007
+    for i in range(n, n + 2):
+        if mem.read_u32(work + i * 4) != mem.read_u32(x + i * 4):
+            raise RuntimeError("softmax wrote past the end n=" + str(n))
+    return check
+
+
+def main() -> None:
+    size: int = 503
+    x: int = mem.alloc((size + 2) * 4)
+    up: int = mem.alloc((size + 2) * 4)
+    work: int = mem.alloc((size + 2) * 4)
+    scratch: int = mem.alloc(4)
+    fill(up, size + 2, 99, 333333.0)
+    total: int = 0
+    # Ordinary activations, then values beyond both clamps.
+    divisors: list[float] = [100000.0, 5000.0]
+    for divisor in divisors:
+        fill(x, size + 2, 7, divisor)
+        for n in range(19):
+            total += check_silu(x, work, up, scratch, n)
+            total += check_softmax(x, work, scratch, n)
+        total += check_silu(x, work, up, scratch, size)
+        total += check_softmax(x, work, scratch, size)
+    print(total % 1000000007)
+
+    # Against math.exp: within a few parts in ten million.
+    worst: float = 0.0
+    for i in range(size):
+        v: float = float(i - 250) / 17.0
+        mem.write_f32(work, v)
+        mem.write_f32(up, 1.0)
+        mem.silu_mul_f32_span(work, up, 1)
+        exact: float = mem.read_f32(x)
+        mem.write_f32(x, v)
+        stored: float = mem.read_f32(x)
+        exact = stored / (1.0 + math.exp(-stored))
+        error: float = abs(mem.read_f32(work) - exact)
+        worst = max(worst, error / max(abs(exact), 0.000001))
+    if worst > 0.000002:
+        raise RuntimeError("silu inaccurate: " + str(worst))
+    for i in range(4):
+        mem.write_f32(work + i * 4, 3.5)
+    mem.softmax_f32_span(work, 4)
+    if mem.read_f32(work) != 0.25 or mem.read_f32(work + 12) != 0.25:
+        raise RuntimeError("softmax of equal values")
+
+    if mem.silu_mul_f32_span(0, up, 4) != -1 or mem.silu_mul_f32_span(work, 0, 4) != -1 or mem.silu_mul_f32_span(work, up, -1) != -1:
+        raise RuntimeError("silu bad operands not refused")
+    if mem.softmax_f32_span(0, 4) != -1 or mem.softmax_f32_span(work, -1) != -1:
+        raise RuntimeError("softmax bad operands not refused")
+    if mem.silu_mul_f32_span(0, 0, 0) != 0 or mem.softmax_f32_span(0, 0) != 0:
+        raise RuntimeError("empty span refused")
+    mem.free(x)
+    mem.free(up)
+    mem.free(work)
+    mem.free(scratch)
+    print("PASS silu and softmax spans")
+
+
+main()

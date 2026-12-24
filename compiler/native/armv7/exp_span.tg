@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+from native.armv7.asm import Armv7Asm, ARM32_EQ, ARM32_NE
+from native.armv7.asm import ARM32_SUB, ARM32_ADD
+
+# SiLU and softmax over binary32 spans (VFP scalar loops). e**z is the same sequence of
+# rounded multiplies and adds as on the vector targets (vmul/vadd, never vmla): clamp to
+# [-86, 86], k = nearest(z * log2 e), r = z - k*C1 - k*C2, a degree-7 polynomial
+# (Cephes expf), then 2**k from the exponent bits.
+#
+# Only even S registers are used; index i below means s(2*i), i in 0..7:
+# 0 the argument, 1 the result, 2 float(k), 3 k, 4 a constant, 5..7 kept by callers.
+
+_MUL: int = 0xee200a00
+_ADD: int = 0xee300a00
+_SUB: int = 0xee300a40
+_DIV: int = 0xee800a00
+_GT: int = 0xc
+_MI: int = 0x4
+
+
+def _vfp(a: Armv7Asm, op: int, dst: int, left: int, right: int) -> None:
+    a.words.append(op + left * 65536 + dst * 4096 + right)
+
+
+def _unary(a: Armv7Asm, op: int, dst: int, src: int) -> None:
+    a.words.append(op + dst * 4096 + src)
+
+
+def _from_core(a: Armv7Asm, s: int, reg: int) -> None:
+    """vmov s(2*s), reg"""
+    a.words.append(0xee000a10 + s * 65536 + reg * 4096)
+
+
+def _to_core(a: Armv7Asm, reg: int, s: int) -> None:
+    """vmov reg, s(2*s)"""
+    a.words.append(0xee100a10 + s * 65536 + reg * 4096)
+
+
+def _const(a: Armv7Asm, s: int, bits: int) -> None:
+    a.mov_bits(12, u32(bits))
+    _from_core(a, s, 12)
+
+
+def _load(a: Armv7Asm, s: int, base: int) -> None:
+    a.mem32(12, base, 0, False)
+    _from_core(a, s, 12)
+
+
+def _store(a: Armv7Asm, s: int, base: int) -> None:
+    _to_core(a, 12, s)
+    a.mem32(12, base, 0, True)
+
+
+def _move_if(a: Armv7Asm, condition: int, dst: int, src: int, left: int, right: int) -> None:
+    """Compare s(left) with s(right); under `condition` (false when unordered), dst = src."""
+    _unary(a, 0xeeb40a40, left, right)  # vcmp.f32
+    a.words.append(0xeef1fa10)  # vmrs APSR_nzcv, FPSCR
+    _unary(a, condition * 268435456 + 0x0eb00a40, dst, src)
+
+
+def _exp(a: Armv7Asm) -> None:
+    """s(1) = e**s(0). Clobbers 0, 2, 3, 4 and r12."""
+    _const(a, 4, 0x42ac0000)
+    _move_if(a, _GT, 0, 4, 0, 4)
+    _const(a, 4, 0xc2ac0000)
+    _move_if(a, _MI, 0, 4, 0, 4)
+    _const(a, 4, 0x3fb8aa3b)
+    _vfp(a, _MUL, 3, 0, 4)
+    _unary(a, 0xeebd0a40, 3, 3)  # vcvtr.s32.f32 (nearest, ties to even)
+    _unary(a, 0xeeb80ac0, 2, 3)  # vcvt.f32.s32
+    _const(a, 4, 0x3f318000)
+    _vfp(a, _MUL, 4, 2, 4)
+    _vfp(a, _SUB, 0, 0, 4)
+    _const(a, 4, 0xb95e8083)
+    _vfp(a, _MUL, 4, 2, 4)
+    _vfp(a, _SUB, 0, 0, 4)
+    _const(a, 1, 0x39506967)
+    coefficients: list[int] = [0x3ab743ce, 0x3c088908, 0x3d2aa9c1, 0x3e2aaaaa, 0x3f000000]
+    for coefficient in coefficients:
+        _vfp(a, _MUL, 1, 1, 0)
+        _const(a, 4, coefficient)
+        _vfp(a, _ADD, 1, 1, 4)
+    _vfp(a, _MUL, 1, 1, 0)
+    _vfp(a, _MUL, 1, 1, 0)
+    _vfp(a, _ADD, 1, 1, 0)
+    _const(a, 4, 0x3f800000)
+    _vfp(a, _ADD, 1, 1, 4)
+    _to_core(a, 12, 3)
+    a.alu_byte(ARM32_ADD, 12, 12, 127)
+    a.lsl(12, 12, 23)
+    _from_core(a, 4, 12)
+    _vfp(a, _MUL, 1, 1, 4)
+
+
+def _zero(a: Armv7Asm, reg: int, target: int) -> None:
+    a.alu_byte(ARM32_SUB, 12, reg, 0, True)
+    a.branch(target, ARM32_NE)
+
+
+def _nonnull(a: Armv7Asm, reg: int, invalid: int) -> None:
+    a.alu_byte(ARM32_SUB, 12, reg, 0, True)
+    a.branch(invalid, ARM32_EQ)
+
+
+def _leave(a: Armv7Asm, done: int, invalid: int) -> None:
+    leave: int = a.new_label()
+    a.bind(done)
+    a.mov_byte(0, 0)
+    a.mov_byte(1, 0)
+    a.branch(leave)
+    a.bind(invalid)
+    a.mov_bits(0, u32(0xffffffff))
+    a.mov_bits(1, u32(0xffffffff))
+    a.bind(leave)
+    a.stack_words(240, True)
+    a.ret()
+
+
+def armv7_emit_silu_mul_f32_span(a: Armv7Asm, label: int) -> None:
+    """dst, src, count. dst[i] = silu(dst[i]) * src[i]. Returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    loop: int = a.new_label()
+    a.bind(label)
+    a.stack_words(240, False)  # r4-r7
+    a.mem32(6, 13, 16, False)  # the count, then its high word
+    a.mem32(12, 13, 20, False)
+    _zero(a, 12, invalid)
+    a.alu_byte(ARM32_SUB, 12, 6, 0, True)
+    a.branch(done, ARM32_EQ)
+    a.lsr(12, 6, 29)
+    _zero(a, 12, invalid)
+    _zero(a, 1, invalid)
+    _zero(a, 3, invalid)
+    _nonnull(a, 0, invalid)
+    _nonnull(a, 2, invalid)
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)
+    a.alu_byte(ARM32_ADD, 5, 2, 0, True)
+    a.bind(loop)
+    _load(a, 5, 4)  # x
+    _const(a, 0, 0)
+    _vfp(a, _SUB, 0, 0, 5)
+    _exp(a)
+    _const(a, 4, 0x3f800000)
+    _vfp(a, _ADD, 1, 1, 4)
+    _vfp(a, _DIV, 1, 5, 1)
+    _load(a, 4, 5)
+    _vfp(a, _MUL, 1, 1, 4)
+    _store(a, 1, 4)
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_ADD, 5, 5, 4)
+    a.alu_byte(ARM32_SUB, 6, 6, 1, True)
+    a.branch(loop, ARM32_NE)
+    _leave(a, done, invalid)
+
+
+def armv7_emit_softmax_f32_span(a: Armv7Asm, label: int) -> None:
+    """values, count. In place; the sum runs in index order. Returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    largest: int = a.new_label()
+    power: int = a.new_label()
+    total: int = a.new_label()
+    divide: int = a.new_label()
+    a.bind(label)
+    a.stack_words(240, False)  # r4-r7
+    _zero(a, 3, invalid)  # the count's high word
+    a.alu_byte(ARM32_SUB, 12, 2, 0, True)
+    a.branch(done, ARM32_EQ)
+    a.lsr(12, 2, 29)
+    _zero(a, 12, invalid)
+    _zero(a, 1, invalid)
+    _nonnull(a, 0, invalid)
+
+    # s(5) = the largest value.
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)
+    a.alu_byte(ARM32_ADD, 6, 2, 0, True)
+    _load(a, 5, 4)
+    a.bind(largest)
+    _load(a, 4, 4)
+    _move_if(a, _GT, 5, 4, 4, 5)
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_SUB, 6, 6, 1, True)
+    a.branch(largest, ARM32_NE)
+
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)
+    a.alu_byte(ARM32_ADD, 6, 2, 0, True)
+    a.bind(power)
+    _load(a, 0, 4)
+    _vfp(a, _SUB, 0, 0, 5)
+    _exp(a)
+    _store(a, 1, 4)
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_SUB, 6, 6, 1, True)
+    a.branch(power, ARM32_NE)
+
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)
+    a.alu_byte(ARM32_ADD, 6, 2, 0, True)
+    _const(a, 5, 0)
+    a.bind(total)
+    _load(a, 4, 4)
+    _vfp(a, _ADD, 5, 5, 4)
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_SUB, 6, 6, 1, True)
+    a.branch(total, ARM32_NE)
+
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)
+    a.alu_byte(ARM32_ADD, 6, 2, 0, True)
+    a.bind(divide)
+    _load(a, 4, 4)
+    _vfp(a, _DIV, 4, 4, 5)
+    _store(a, 4, 4)
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_SUB, 6, 6, 1, True)
+    a.branch(divide, ARM32_NE)
+    _leave(a, done, invalid)
