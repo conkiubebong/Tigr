@@ -31,6 +31,16 @@ Unicode case conversion and a globally owned exception with a generated message.
 It checks the return code and equal allocation and free counts on Windows SSA
 and stack, including propagation of both global and newly constructed exceptions.
 
+### Classes with more than eight fields
+
+A class with more than eight own fields has a `class_refs` mask like any other class.
+`cl_wide_fields` (ownership/classification.tg) shares the types of its list, class and
+dict fields, so destroying the object gives back a count and never destroys a value the
+alias findings missed. `list[int]`, `list[str]` and lists of classes within the bound
+are released without that. A field whose type runs a `__del__` cannot be counted and is
+not released, and no field at slot 63 or above is (the mask is one signed 64-bit word).
+The paragraphs below record the earlier, per-shape rule.
+
 A focused follow-up keeps the eight-field safety cap for arbitrary nested
 ownership, but permits `class_refs` for a wider class only when its managed
 container field is a flat, non-array `list[int]`. Nested lists, lists of classes,
