@@ -380,6 +380,7 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.relu_i32_i16_span(dst, src, n, shift)` | `int` | as `narrow_i32_i16_span`, with negative results set to 0 |
 | `mem.muladd_f32_span(dst, src, n, factor)` | `int` | `dst[i] += src[i] * factor` over `n` binary32 values |
 | `mem.dot_f32_span(a, b, n)` | `float` | binary32 dot product in a fixed eight-lane order |
+| `mem.dot_i8_i16_span(a, b, n)` | `int` | exact dot product of `n` signed bytes at `a` and `n` signed 16-bit words at `b` (quantised weights and activations); the lowest `int` for a negative count or a null address |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
 | `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
