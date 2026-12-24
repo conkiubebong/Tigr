@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+from native.arm64.asm import Arm64Asm, ARM64_XZR
+from native.arm64.asm import ARM64_EQ, ARM64_NE, ARM64_LO
+
+# mem.dot_f32_span and mem.muladd_f32_span over consecutive rows in one call (baseline
+# Advanced SIMD, fmul then fadd, never fmla). Every product and sum is rounded in the same
+# order as the per-row kernels; only independent rows and elements run side by side.
+
+_FMUL4S: int = 0x6e20dc00
+_FADD4S: int = 0x4e20d400
+_FADDP4S: int = 0x6e20d400
+
+
+def _op(a: Arm64Asm, base: int, d: int, n: int, m: int) -> None:
+    a.words.append(base + m * 65536 + n * 32 + d)
+
+
+def _un(a: Arm64Asm, base: int, d: int, n: int) -> None:
+    a.words.append(base + n * 32 + d)
+
+
+def _checks(a: Arm64Asm, counts: list[int], pointers: list[int], invalid: int) -> None:
+    """Refuse counts of 2**29 and more (or negative) and null addresses."""
+    for count in counts:
+        a.lsr_imm(8, count, 29)
+        a.alu_imm(ARM64_XZR, 8, 0, True, True)
+        a.branch_if(invalid, ARM64_NE)
+    for p in pointers:
+        a.alu_imm(ARM64_XZR, p, 0, True, True)
+        a.branch_if(invalid, ARM64_EQ)
+
+
+def _leave(a: Arm64Asm, done: int, invalid: int) -> None:
+    a.bind(done)
+    a.mov_u64(0, u64(0))
+    a.ret()
+    a.bind(invalid)
+    a.mov_u64(0, u64(0xffffffffffffffff))
+    a.ret()
+
+
+def _one(a: Arm64Asm, v: int, base: int) -> None:
+    """s(v) = the f32 at `base`; the other lanes of v(v) become zero (uses w13)."""
+    a.load32(13, base, 0)
+    _un(a, 0x1e270000, v, 13)  # fmov s(v), w13
+
+
+def _dot_group(a: Arm64Asm, rows: int) -> None:
+    """The dot products of the next `rows` rows. x0: q, x1: the first row, x2: out,
+    x4: n, x6: the stride, d30: the scale. Advances x1 and x2.
+
+    Row r keeps its eight lanes in v(16+2r) and v(17+2r); its cursor is x(9+r)."""
+    blocks: int = a.new_label()
+    reduce: int = a.new_label()
+    for r in range(rows):
+        if r == 0:
+            a.alu_imm(9, 1, 0, False, False)
+        else:
+            a.alu_reg(9 + r, 8 + r, 6, False, False)
+        _un(a, 0x4f00e400, 16 + 2 * r, 0)  # movi v.16b, #0
+        _un(a, 0x4f00e400, 17 + 2 * r, 0)
+    a.alu_imm(7, 0, 0, False, False)  # q cursor
+    a.alu_imm(14, 4, 0, False, False)  # elements left
+    a.bind(blocks)
+    a.alu_imm(ARM64_XZR, 14, 8, True, True)
+    a.branch_if(reduce, ARM64_LO)
+    a.mem128(0, 7, 0, False)
+    a.mem128(1, 7, 16, False)
+    for r in range(rows):
+        a.mem128(2 + 2 * r, 9 + r, 0, False)
+        a.mem128(3 + 2 * r, 9 + r, 16, False)
+    for r in range(rows):
+        _op(a, _FMUL4S, 2 + 2 * r, 0, 2 + 2 * r)
+        _op(a, _FMUL4S, 3 + 2 * r, 1, 3 + 2 * r)
+    for r in range(rows):
+        _op(a, _FADD4S, 16 + 2 * r, 16 + 2 * r, 2 + 2 * r)
+        _op(a, _FADD4S, 17 + 2 * r, 17 + 2 * r, 3 + 2 * r)
+    a.alu_imm(7, 7, 32, False, False)
+    for r in range(rows):
+        a.alu_imm(9 + r, 9 + r, 32, False, False)
+    a.alu_imm(14, 14, 8, True, False)
+    a.branch(blocks)
+
+    a.bind(reduce)
+    for r in range(rows):
+        sum: int = 16 + 2 * r
+        _op(a, _FADD4S, sum, sum, sum + 1)
+        _op(a, _FADDP4S, sum, sum, sum)
+        _un(a, 0x7e30d800, sum, sum)  # faddp s, v.2s
+        tail: int = a.new_label()
+        done: int = a.new_label()
+        a.alu_imm(15, 7, 0, False, False)
+        a.alu_imm(5, 14, 0, False, False)
+        a.bind(tail)
+        a.alu_imm(ARM64_XZR, 5, 0, True, True)
+        a.branch_if(done, ARM64_EQ)
+        _one(a, 0, 15)
+        _one(a, 1, 9 + r)
+        _op(a, 0x1e200800, 0, 0, 1)  # fmul s0, s0, s1
+        _op(a, 0x1e202800, sum, sum, 0)  # fadd
+        a.alu_imm(15, 15, 4, False, False)
+        a.alu_imm(9 + r, 9 + r, 4, False, False)
+        a.alu_imm(5, 5, 1, True, False)
+        a.branch(tail)
+        a.bind(done)
+        _un(a, 0x1e22c000, sum, sum)  # fcvt d, s
+        _op(a, 0x1e600800, sum, sum, 30)  # fmul d, d, d30
+        _un(a, 0x1e624000, sum, sum)  # fcvt s, d
+        a.words.append(0xbd000000 + r * 1024 + 2 * 32 + sum)  # str s, [x2, #4r]
+    # The last row's cursor now stands at the next group.
+    a.alu_imm(1, 9 + rows - 1, 0, False, False)
+    a.alu_imm(2, 2, 4 * rows, False, False)
+
+
+def arm64_emit_dot_f32_rows(a: Arm64Asm, label: int) -> None:
+    """x0: q, x1: rows, x2: out, x3: row count, x4: n, x5: the scale's f64 bits.
+    out[j] = dot_f32_span(q, rows + j*n*4, n) * scale. x0 returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    fours: int = a.new_label()
+    ones: int = a.new_label()
+    a.bind(label)
+    a.alu_imm(ARM64_XZR, 3, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _checks(a, [3, 4], [0, 1, 2], invalid)
+    a.mov_u64(6, u64(4))
+    a.mul(6, 4, 6)
+    a.move_double_bits(30, 5, True)
+
+    # Four rows at a time hide the latency of the additions.
+    a.bind(fours)
+    a.alu_imm(ARM64_XZR, 3, 4, True, True)
+    a.branch_if(ones, ARM64_LO)
+    _dot_group(a, 4)
+    a.alu_imm(3, 3, 4, True, False)
+    a.branch(fours)
+    a.bind(ones)
+    a.alu_imm(ARM64_XZR, 3, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _dot_group(a, 1)
+    a.alu_imm(3, 3, 1, True, False)
+    a.branch(ones)
+    _leave(a, done, invalid)
+
+
+def _tile(a: Arm64Asm, registers: int, done: int) -> None:
+    """While 4 * registers elements are left: keep that tile of dst in v16.. over all rows.
+    x0: dst, x1: rows, x2: weights, x3: row count, x6: the stride, x7: elements left."""
+    tiles: int = a.new_label()
+    rows: int = a.new_label()
+    width: int = 4 * registers
+    a.bind(tiles)
+    a.alu_imm(ARM64_XZR, 7, width, True, True)
+    a.branch_if(done, ARM64_LO)
+    for k in range(registers):
+        a.mem128(16 + k, 0, 16 * k, False)
+    a.alu_imm(9, 1, 0, False, False)
+    a.alu_imm(10, 2, 0, False, False)
+    a.alu_imm(11, 3, 0, False, False)
+    a.bind(rows)
+    _one(a, 0, 10)
+    a.words.append(0x4e040400)  # dup v0.4s, v0.s[0]
+    for k in range(registers):
+        a.mem128(1 + k if k < 7 else 17 + k, 9, 16 * k, False)
+    for k in range(registers):
+        temp: int = 1 + k if k < 7 else 17 + k
+        _op(a, _FMUL4S, temp, temp, 0)
+        _op(a, _FADD4S, 16 + k, 16 + k, temp)
+    a.alu_reg(9, 9, 6, False, False)
+    a.alu_imm(10, 10, 4, False, False)
+    a.alu_imm(11, 11, 1, True, False)
+    a.alu_imm(ARM64_XZR, 11, 0, True, True)
+    a.branch_if(rows, ARM64_NE)
+    for k in range(registers):
+        a.mem128(16 + k, 0, 16 * k, True)
+    a.alu_imm(0, 0, 4 * width, False, False)
+    a.alu_imm(1, 1, 4 * width, False, False)
+    a.alu_imm(7, 7, width, True, False)
+    a.branch(tiles)
+
+
+def arm64_emit_muladd_f32_rows(a: Arm64Asm, label: int) -> None:
+    """x0: dst, x1: rows, x2: weights, x3: row count, x4: n.
+    For j in order: dst[i] += rows[j*n + i] * weights[j]. x0 returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    fours: int = a.new_label()
+    singles: int = a.new_label()
+    rows: int = a.new_label()
+    a.bind(label)
+    a.alu_imm(ARM64_XZR, 3, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _checks(a, [3, 4], [0, 1, 2], invalid)
+    a.mov_u64(6, u64(4))
+    a.mul(6, 4, 6)
+    a.alu_imm(7, 4, 0, False, False)  # elements left
+    _tile(a, 8, fours)  # 32 elements: v16..v23, temporaries v1..v7 and v24
+    a.bind(fours)
+    _tile(a, 1, singles)
+    a.bind(singles)
+    a.alu_imm(ARM64_XZR, 7, 0, True, True)
+    a.branch_if(done, ARM64_EQ)
+    _one(a, 16, 0)
+    a.alu_imm(9, 1, 0, False, False)
+    a.alu_imm(10, 2, 0, False, False)
+    a.alu_imm(11, 3, 0, False, False)
+    a.bind(rows)
+    _one(a, 0, 10)
+    _one(a, 1, 9)
+    _op(a, 0x1e200800, 1, 1, 0)  # fmul s1, s1, s0
+    _op(a, 0x1e202800, 16, 16, 1)  # fadd
+    a.alu_reg(9, 9, 6, False, False)
+    a.alu_imm(10, 10, 4, False, False)
+    a.alu_imm(11, 11, 1, True, False)
+    a.alu_imm(ARM64_XZR, 11, 0, True, True)
+    a.branch_if(rows, ARM64_NE)
+    a.words.append(0xbd000010)  # str s16, [x0]
+    a.alu_imm(0, 0, 4, False, False)
+    a.alu_imm(1, 1, 4, False, False)
+    a.alu_imm(7, 7, 1, True, False)
+    a.branch(singles)
+    _leave(a, done, invalid)

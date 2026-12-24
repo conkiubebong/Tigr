@@ -1,0 +1,196 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+from native.win.x64 import X64Asm
+from native.win.x64 import X64_RAX, X64_RCX, X64_RDX, X64_R8, X64_R9, X64_R10, X64_R11
+from native.win.x64 import X64_TEST, X64_XOR, X64_ADD
+from native.win.x64 import X64_I_ADD, X64_I_SUB, X64_I_CMP
+from native.win.x64 import X64_CC_E, X64_CC_NE, X64_CC_LE, X64_CC_B
+from native.win.x64 import X64_S_SHL, X64_S_SHR
+
+# mem.dot_f32_span and mem.muladd_f32_span over consecutive rows in one call (SSE2, no
+# FMA). Every product and sum is rounded in the same order as the per-row kernels.
+
+_RSP: int = 4
+_ADD: int = 0x58
+_MUL: int = 0x59
+_CVT: int = 0x5a  # with F3: cvtss2sd; with F2: cvtsd2ss
+
+
+def _ps(a: X64Asm, op: int, dst: int, src: int) -> None:
+    """An unprefixed operation between XMM0..XMM5."""
+    a.code.append(0x0f)
+    a.code.append(op)
+    a.code.append(0xc0 + dst * 8 + src)
+
+
+def _ss(a: X64Asm, op: int, dst: int, src: int) -> None:
+    a.code.append(0xf3)
+    _ps(a, op, dst, src)
+
+
+def _scalar(a: X64Asm, xmm: int, base: int) -> None:
+    """movss xmm, [base]: the other lanes become zero."""
+    a.code.append(0xf3)
+    a.rex(0, xmm, 0, base)
+    a.code.append(0x0f)
+    a.code.append(0x10)
+    a.mem(xmm, base, 0)
+
+
+def _checks(a: X64Asm, counts: list[int], pointers: list[int], invalid: int) -> None:
+    """Refuse counts of 2**29 and more (or negative) and null addresses."""
+    for count in counts:
+        a.mov_rr(X64_RAX, count)
+        a.shift_ri(X64_S_SHR, X64_RAX, 29)
+        a.jcc(X64_CC_NE, invalid)
+    for p in pointers:
+        a.alu_rr(X64_TEST, p, p)
+        a.jcc(X64_CC_LE, invalid)
+
+
+def _leave(a: X64Asm, done: int, invalid: int) -> None:
+    a.bind(done)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+
+def x64_emit_dot_f32_rows(a: X64Asm, label: int) -> None:
+    """RCX: q, RDX: rows, R8: out, R9: row count, [RSP+40]: n, [RSP+48]: scale's f64 bits.
+    out[j] = dot_f32_span(q, rows + j*n*4, n) * scale. RAX returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    row: int = a.new_label()
+    blocks: int = a.new_label()
+    reduce: int = a.new_label()
+    tail: int = a.new_label()
+    store: int = a.new_label()
+    a.bind(label)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, done)
+    a.load(X64_R10, _RSP, 40)
+    _checks(a, [X64_R9, X64_R10], [X64_RCX, X64_RDX, X64_R8], invalid)
+
+    a.bind(row)  # RDX runs on through the rows
+    a.packed_rr(0xef, 0, 0)  # pxor
+    a.packed_rr(0xef, 1, 1)
+    a.mov_rr(X64_R11, X64_RCX)
+    a.load(X64_R10, _RSP, 40)
+    a.bind(blocks)
+    a.alu_ri(X64_I_CMP, X64_R10, 8)
+    a.jcc(X64_CC_B, reduce)
+    a.movdqu_load_at(2, X64_R11, 0)
+    a.movdqu_load_at(3, X64_R11, 16)
+    a.movdqu_load_at(4, X64_RDX, 0)
+    a.movdqu_load_at(5, X64_RDX, 16)
+    _ps(a, _MUL, 2, 4)
+    _ps(a, _MUL, 3, 5)
+    _ps(a, _ADD, 0, 2)
+    _ps(a, _ADD, 1, 3)
+    a.alu_ri(X64_I_ADD, X64_R11, 32)
+    a.alu_ri(X64_I_ADD, X64_RDX, 32)
+    a.alu_ri(X64_I_SUB, X64_R10, 8)
+    a.jmp(blocks)
+
+    a.bind(reduce)
+    _ps(a, _ADD, 0, 1)
+    a.pshufd(1, 0, 0xb1)
+    _ps(a, _ADD, 0, 1)
+    a.pshufd(1, 0, 0x4e)
+    _ss(a, _ADD, 0, 1)
+    a.bind(tail)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_E, store)
+    _scalar(a, 2, X64_R11)
+    _scalar(a, 3, X64_RDX)
+    _ss(a, _MUL, 2, 3)
+    _ss(a, _ADD, 0, 2)
+    a.alu_ri(X64_I_ADD, X64_R11, 4)
+    a.alu_ri(X64_I_ADD, X64_RDX, 4)
+    a.alu_ri(X64_I_SUB, X64_R10, 1)
+    a.jmp(tail)
+
+    a.bind(store)
+    _ss(a, _CVT, 0, 0)  # to f64
+    a.load(X64_RAX, _RSP, 48)
+    a.movq_xr(1, X64_RAX)
+    a.sse_rr(_MUL, 0, 1)
+    a.sse_rr(_CVT, 0, 0)  # to f32
+    a.movd_store(X64_R8, 0)
+    a.alu_ri(X64_I_ADD, X64_R8, 4)
+    a.alu_ri(X64_I_SUB, X64_R9, 1)
+    a.jcc(X64_CC_NE, row)
+    _leave(a, done, invalid)
+
+
+def x64_emit_muladd_f32_rows(a: X64Asm, label: int) -> None:
+    """RCX: dst, RDX: rows, R8: weights, R9: row count, [RSP+40]: n.
+    For j in order: dst[i] += rows[j*n + i] * weights[j]. RAX returns 0 or -1.
+
+    Walks dst in tiles that stay in registers over all rows."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    tiles: int = a.new_label()
+    tile_rows: int = a.new_label()
+    singles: int = a.new_label()
+    single_rows: int = a.new_label()
+    a.bind(label)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, done)
+    a.load(X64_R11, _RSP, 40)  # elements left
+    _checks(a, [X64_R9, X64_R11], [X64_RCX, X64_RDX, X64_R8], invalid)
+    a.mov_rr(X64_RAX, X64_R11)
+    a.shift_ri(X64_S_SHL, X64_RAX, 2)
+    a.store(_RSP, 8, X64_RAX)  # the row stride, in our shadow space
+    a.shift_ri(X64_S_SHL, X64_R9, 2)
+    a.alu_rr(X64_ADD, X64_R9, X64_R8)  # the end of the weights
+
+    a.bind(tiles)
+    a.alu_ri(X64_I_CMP, X64_R11, 8)
+    a.jcc(X64_CC_B, singles)
+    a.movdqu_load_at(0, X64_RCX, 0)
+    a.movdqu_load_at(1, X64_RCX, 16)
+    a.mov_rr(X64_RAX, X64_RDX)
+    a.mov_rr(X64_R10, X64_R8)
+    a.bind(tile_rows)
+    _scalar(a, 2, X64_R10)
+    a.pshufd(2, 2, 0)
+    a.movdqu_load_at(3, X64_RAX, 0)
+    a.movdqu_load_at(4, X64_RAX, 16)
+    _ps(a, _MUL, 3, 2)
+    _ps(a, _MUL, 4, 2)
+    _ps(a, _ADD, 0, 3)
+    _ps(a, _ADD, 1, 4)
+    a.op_rm(0x03, X64_RAX, _RSP, 8)  # add rax, stride
+    a.alu_ri(X64_I_ADD, X64_R10, 4)
+    a.alu_rr(0x39, X64_R10, X64_R9)  # cmp
+    a.jcc(X64_CC_NE, tile_rows)
+    a.movdqu_store_at(X64_RCX, 0, 0)
+    a.movdqu_store_at(X64_RCX, 16, 1)
+    a.alu_ri(X64_I_ADD, X64_RCX, 32)
+    a.alu_ri(X64_I_ADD, X64_RDX, 32)
+    a.alu_ri(X64_I_SUB, X64_R11, 8)
+    a.jmp(tiles)
+
+    a.bind(singles)
+    a.alu_rr(X64_TEST, X64_R11, X64_R11)
+    a.jcc(X64_CC_E, done)
+    _scalar(a, 0, X64_RCX)
+    a.mov_rr(X64_RAX, X64_RDX)
+    a.mov_rr(X64_R10, X64_R8)
+    a.bind(single_rows)
+    _scalar(a, 2, X64_R10)
+    _scalar(a, 3, X64_RAX)
+    _ss(a, _MUL, 3, 2)
+    _ss(a, _ADD, 0, 3)
+    a.op_rm(0x03, X64_RAX, _RSP, 8)
+    a.alu_ri(X64_I_ADD, X64_R10, 4)
+    a.alu_rr(0x39, X64_R10, X64_R9)
+    a.jcc(X64_CC_NE, single_rows)
+    a.movd_store(X64_RCX, 0)
+    a.alu_ri(X64_I_ADD, X64_RCX, 4)
+    a.alu_ri(X64_I_ADD, X64_RDX, 4)
+    a.alu_ri(X64_I_SUB, X64_R11, 1)
+    a.jmp(singles)
+    _leave(a, done, invalid)

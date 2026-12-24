@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+from native.armv7.asm import Armv7Asm, ARM32_EQ, ARM32_NE, ARM32_LO
+from native.armv7.asm import ARM32_SUB, ARM32_ADD
+
+# mem.dot_f32_span and mem.muladd_f32_span over consecutive rows in one call (VFP scalar,
+# never vmla; NEON would flush subnormals). Every product and sum is rounded in the same
+# order as the per-row kernels. The eight lanes live in s8..s15.
+
+_VMUL: int = 0xee200a00
+_VADD: int = 0xee300a00
+_STACK: int = 4080  # r4-r11; the stacked arguments start at sp + 32
+
+
+def _vfp(a: Armv7Asm, op: int, dst: int, left: int, right: int) -> None:
+    """op s(dst), s(left), s(right) for any S register."""
+    word: int = op + (dst >> 1) * 4096 + (dst & 1) * 4194304
+    word += (left >> 1) * 65536 + (left & 1) * 128
+    a.words.append(word + (right >> 1) + (right & 1) * 32)
+
+
+def _from_core(a: Armv7Asm, s: int, reg: int) -> None:
+    """vmov s(s), reg"""
+    a.words.append(0xee000a10 + (s >> 1) * 65536 + (s & 1) * 128 + reg * 4096)
+
+
+def _load(a: Armv7Asm, s: int, base: int, offset: int) -> None:
+    """s(s) = the word at base + offset, through r12 (so it may be unaligned)."""
+    a.mem32(12, base, offset, False)
+    _from_core(a, s, 12)
+
+
+def _store(a: Armv7Asm, s: int, base: int, offset: int) -> None:
+    a.words.append(0xee100a10 + (s >> 1) * 65536 + (s & 1) * 128 + 12 * 4096)  # vmov r12, s
+    a.mem32(12, base, offset, True)
+
+
+def _zero(a: Armv7Asm, reg: int, target: int) -> None:
+    a.alu_byte(ARM32_SUB, 12, reg, 0, True)
+    a.branch(target, ARM32_NE)
+
+
+def _nonnull(a: Armv7Asm, reg: int, invalid: int) -> None:
+    a.alu_byte(ARM32_SUB, 12, reg, 0, True)
+    a.branch(invalid, ARM32_EQ)
+
+
+def _count(a: Armv7Asm, low: int, offset: int, invalid: int) -> None:
+    """Refuse the count in `low` (high word at sp + offset) from 2**29 or if negative."""
+    a.mem32(12, 13, offset, False)
+    a.alu_byte(ARM32_SUB, 12, 12, 0, True)
+    a.branch(invalid, ARM32_NE)
+    a.lsr(12, low, 29)
+    _zero(a, 12, invalid)
+
+
+def _leave(a: Armv7Asm, done: int, invalid: int) -> None:
+    leave: int = a.new_label()
+    a.bind(done)
+    a.mov_byte(0, 0)
+    a.mov_byte(1, 0)
+    a.branch(leave)
+    a.bind(invalid)
+    a.mov_bits(0, u32(0xffffffff))
+    a.mov_bits(1, u32(0xffffffff))
+    a.bind(leave)
+    a.stack_words(_STACK, True)
+    a.ret()
+
+
+def armv7_emit_dot_f32_rows(a: Armv7Asm, label: int) -> None:
+    """q, rows, out, row count, n, scale (f64 bits).
+    out[j] = dot_f32_span(q, rows + j*n*4, n) * scale. Returns 0 or -1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    row: int = a.new_label()
+    blocks: int = a.new_label()
+    reduce: int = a.new_label()
+    tail: int = a.new_label()
+    store: int = a.new_label()
+    a.bind(label)
+    a.stack_words(_STACK, False)
+    a.mem32(7, 13, 40, False)  # the row count
+    a.mem32(12, 13, 44, False)
+    a.alu_byte(ARM32_SUB, 12, 12, 0, True)
+    a.branch(invalid, ARM32_NE)
+    a.alu_byte(ARM32_SUB, 12, 7, 0, True)
+    a.branch(done, ARM32_EQ)
+    a.lsr(12, 7, 29)
+    _zero(a, 12, invalid)
+    a.mem32(8, 13, 48, False)  # n
+    _count(a, 8, 52, invalid)
+    a.mem32(6, 13, 32, False)  # out
+    a.mem32(12, 13, 36, False)
+    a.alu_byte(ARM32_SUB, 12, 12, 0, True)
+    a.branch(invalid, ARM32_NE)
+    _zero(a, 1, invalid)
+    _zero(a, 3, invalid)
+    _nonnull(a, 0, invalid)
+    _nonnull(a, 2, invalid)
+    _nonnull(a, 6, invalid)
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)  # q
+    a.alu_byte(ARM32_ADD, 5, 2, 0, True)  # the rows cursor
+
+    a.bind(row)
+    a.mov_byte(12, 0)
+    for lane in range(8):
+        _from_core(a, 8 + lane, 12)
+    a.alu_byte(ARM32_ADD, 9, 4, 0, True)
+    a.alu_byte(ARM32_ADD, 10, 8, 0, True)  # elements left
+    a.bind(blocks)
+    a.alu_byte(ARM32_SUB, 12, 10, 8, True)
+    a.branch(reduce, ARM32_LO)
+    for lane in range(8):
+        _load(a, 0, 9, lane * 4)
+        _load(a, 1, 5, lane * 4)
+        _vfp(a, _VMUL, 0, 0, 1)
+        _vfp(a, _VADD, 8 + lane, 8 + lane, 0)
+    a.alu_byte(ARM32_ADD, 9, 9, 32)
+    a.alu_byte(ARM32_ADD, 5, 5, 32)
+    a.alu_byte(ARM32_SUB, 10, 10, 8)
+    a.branch(blocks)
+
+    a.bind(reduce)
+    for k in range(4):
+        _vfp(a, _VADD, 8 + k, 8 + k, 12 + k)
+    _vfp(a, _VADD, 8, 8, 9)
+    _vfp(a, _VADD, 10, 10, 11)
+    _vfp(a, _VADD, 8, 8, 10)
+    a.bind(tail)
+    a.alu_byte(ARM32_SUB, 12, 10, 0, True)
+    a.branch(store, ARM32_EQ)
+    _load(a, 0, 9, 0)
+    _load(a, 1, 5, 0)
+    _vfp(a, _VMUL, 0, 0, 1)
+    _vfp(a, _VADD, 8, 8, 0)
+    a.alu_byte(ARM32_ADD, 9, 9, 4)
+    a.alu_byte(ARM32_ADD, 5, 5, 4)
+    a.alu_byte(ARM32_SUB, 10, 10, 1)
+    a.branch(tail)
+
+    a.bind(store)
+    a.words.append(0xeeb70ac4)  # vcvt.f64.f32 d0, s8
+    _load(a, 2, 13, 56)
+    _load(a, 3, 13, 60)  # d1 = the scale
+    a.words.append(0xee200b01)  # vmul.f64 d0, d0, d1
+    a.words.append(0xeeb70bc0)  # vcvt.f32.f64 s0, d0
+    _store(a, 0, 6, 0)
+    a.alu_byte(ARM32_ADD, 6, 6, 4)
+    a.alu_byte(ARM32_SUB, 7, 7, 1, True)
+    a.branch(row, ARM32_NE)
+    _leave(a, done, invalid)
+
+
+def armv7_emit_muladd_f32_rows(a: Armv7Asm, label: int) -> None:
+    """dst, rows, weights, row count, n.
+    For j in order: dst[i] += rows[j*n + i] * weights[j]. Returns 0 or -1.
+
+    Walks dst in tiles of eight that stay in registers over all rows."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    tiles: int = a.new_label()
+    tile_rows: int = a.new_label()
+    singles: int = a.new_label()
+    single_rows: int = a.new_label()
+    a.bind(label)
+    a.stack_words(_STACK, False)
+    a.mem32(7, 13, 40, False)  # the row count
+    a.mem32(12, 13, 44, False)
+    a.alu_byte(ARM32_SUB, 12, 12, 0, True)
+    a.branch(invalid, ARM32_NE)
+    a.alu_byte(ARM32_SUB, 12, 7, 0, True)
+    a.branch(done, ARM32_EQ)
+    a.lsr(12, 7, 29)
+    _zero(a, 12, invalid)
+    a.mem32(8, 13, 48, False)  # elements left
+    _count(a, 8, 52, invalid)
+    a.mem32(6, 13, 32, False)  # weights
+    a.mem32(12, 13, 36, False)
+    a.alu_byte(ARM32_SUB, 12, 12, 0, True)
+    a.branch(invalid, ARM32_NE)
+    _zero(a, 1, invalid)
+    _zero(a, 3, invalid)
+    _nonnull(a, 0, invalid)
+    _nonnull(a, 2, invalid)
+    _nonnull(a, 6, invalid)
+    a.alu_byte(ARM32_ADD, 4, 0, 0, True)  # dst
+    a.alu_byte(ARM32_ADD, 5, 2, 0, True)  # the first row's column
+    a.lsl(9, 8, 2)  # the row stride
+
+    a.bind(tiles)
+    a.alu_byte(ARM32_SUB, 12, 8, 8, True)
+    a.branch(singles, ARM32_LO)
+    for k in range(8):
+        _load(a, 8 + k, 4, k * 4)
+    a.alu_byte(ARM32_ADD, 10, 5, 0, True)  # row
+    a.alu_byte(ARM32_ADD, 11, 6, 0, True)  # weight
+    a.alu_byte(ARM32_ADD, 3, 7, 0, True)  # rows left
+    a.bind(tile_rows)
+    _load(a, 1, 11, 0)
+    for k in range(8):
+        _load(a, 0, 10, k * 4)
+        _vfp(a, _VMUL, 0, 0, 1)
+        _vfp(a, _VADD, 8 + k, 8 + k, 0)
+    a.add(10, 10, 9)
+    a.alu_byte(ARM32_ADD, 11, 11, 4)
+    a.alu_byte(ARM32_SUB, 3, 3, 1, True)
+    a.branch(tile_rows, ARM32_NE)
+    for k in range(8):
+        _store(a, 8 + k, 4, k * 4)
+    a.alu_byte(ARM32_ADD, 4, 4, 32)
+    a.alu_byte(ARM32_ADD, 5, 5, 32)
+    a.alu_byte(ARM32_SUB, 8, 8, 8)
+    a.branch(tiles)
+
+    a.bind(singles)
+    a.alu_byte(ARM32_SUB, 12, 8, 0, True)
+    a.branch(done, ARM32_EQ)
+    _load(a, 8, 4, 0)
+    a.alu_byte(ARM32_ADD, 10, 5, 0, True)
+    a.alu_byte(ARM32_ADD, 11, 6, 0, True)
+    a.alu_byte(ARM32_ADD, 3, 7, 0, True)
+    a.bind(single_rows)
+    _load(a, 1, 11, 0)
+    _load(a, 0, 10, 0)
+    _vfp(a, _VMUL, 0, 0, 1)
+    _vfp(a, _VADD, 8, 8, 0)
+    a.add(10, 10, 9)
+    a.alu_byte(ARM32_ADD, 11, 11, 4)
+    a.alu_byte(ARM32_SUB, 3, 3, 1, True)
+    a.branch(single_rows, ARM32_NE)
+    _store(a, 8, 4, 0)
+    a.alu_byte(ARM32_ADD, 4, 4, 4)
+    a.alu_byte(ARM32_ADD, 5, 5, 4)
+    a.alu_byte(ARM32_SUB, 8, 8, 1)
+    a.branch(singles)
+    _leave(a, done, invalid)
