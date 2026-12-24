@@ -12,18 +12,22 @@ front end - the lowered MIR text (`compiler/pipeline/core.tg`'s
 of an unchanged program skips straight to interpretation or native code
 generation.
 
+`daomai run --native` keeps the executable image it built, not the MIR, so a
+second run of an unchanged program compiles nothing. It loads the image into
+the compiler's process as before.
+
 ## Storage
 
 A `__tgcache__/` folder next to the entry source file (already in
 `.gitignore`), one `<key>.mir` file per way of compiling a program there. A
-later compile of the same kind overwrites it.
-
+later compile of the same kind overwrites it. `run --native` adds `<key>.img`,
+and its `<key>.mir` holds the image's digest in place of MIR.
 ## Key and validation
 
 The cache key includes a digest of the compiler executable, the directory
 from its invocation path, the working directory, the source path, the ordered
-`--path` folders, and the mode (`run`, or `build` with target, library and
-strict). The front end uses the invocation directory as its first runtime
+`--path` folders, and the mode (`run`, `build` with target, library and strict,
+or `run --native` with its memory statistics options). The front end uses the invocation directory as its first runtime
 search base when the host provides it.
 
 The entry records what the front end depended on, as observed by the module
@@ -39,11 +43,12 @@ adding a module that takes precedence, or reordering `--path` recompiles.
 ## When the cache is not used
 
 - `--no-cache`.
-- The compiler was started by a bare name found through `PATH` (its own file
-  cannot be identified).
+- A compiler built from `compiler/main.tg` was started by a bare name found
+  through `PATH` (its own file cannot be identified). Release executables ask
+  the system for their path and use the cache however they were started.
 - `--own-notes`, `--explain-shared`, `--rt-report`, `--emit-drops`.
 - UEFI builds, whose entry check needs the type information.
-- `run --native`, `graph` and `--target wasm32`.
+- `graph` and `--target wasm32`.
 
 A back-end error after a cache hit runs the front end again to report the line.
 
@@ -51,6 +56,7 @@ A back-end error after a cache hit runs the front end again to report the line.
 
 - Each entry has a checksum, verified on the bytes before they are decoded. A
   damaged entry is a miss.
+- A cached image is used only when its digest matches the entry's.
 - Entries are published by an atomic rename. An unwritable cache folder is
   skipped. A write that fails for another reason, such as a full disk, still
   stops the compiler, as any failed file write does.

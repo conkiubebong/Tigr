@@ -89,10 +89,20 @@ def mc_unescape_line(line: str) -> str:
     return out + line[start:n]
 
 
-def mc_dependency_holds(line: str) -> bool:
-    """`- <path>`: still absent. `<digest> <path>`: the file still has that content."""
+def mc_dependency_holds(line: str, folders: dict[str, int]) -> bool:
+    """`- <path>`: still absent. `<digest> <path>`: the file still has that content.
+
+    `folders` remembers, for one entry, which parent folders of absent paths
+    exist: most lie in a folder that does not, so one test answers for all.
+    """
     if line.startswith("- "):
         absent_path: str = line[2:len(line)]
+        folder: str = path_dir(absent_path)
+        if folder != "":
+            if folder not in folders:
+                folders[folder] = 1 if fs.exists(folder + "/") else 0
+            if folders[folder] == 0:
+                return True
         return not fs.exists(absent_path)
     if len(line) < 34 or line[32] != " ":
         return False
@@ -125,8 +135,9 @@ def mc_lookup(probe: MirCacheProbe) -> MirCacheLookup:
     lines: list[str] = fs.read_text(probe.cache_path).split("\n")
     # magic, key, checksum, dependency count, dependencies, instructions, ""
     deps: int = int(lines[3])
+    folders: dict[str, int] = {}
     for i in range(4, 4 + deps):
-        if not mc_dependency_holds(lines[i]):
+        if not mc_dependency_holds(lines[i], folders):
             return out
     for i in range(4 + deps, len(lines) - 1):
         out.instrs.append(mc_unescape_line(lines[i]))
@@ -134,8 +145,33 @@ def mc_lookup(probe: MirCacheProbe) -> MirCacheLookup:
     return out
 
 
+def mc_write(probe: MirCacheProbe, path: str, content: list[int]) -> None:
+    """Replace `path` inside the cache folder with a temporary file and an atomic
+    rename. An unwritable folder is skipped."""
+    # A failed file write traps, so try the folder with a call that only reports
+    # failure before writing into it.
+    windows: bool = host_platform_id() == HOST_WINDOWS_X64
+    dir_path: str = probe.cache_dir + "/"
+    if not fs.exists(dir_path):
+        host_install_path(probe.cache_dir, "", 2)
+    stage: str = host_lock_stage(path)
+    made: int = host_install_path(stage + ".d", "", 2)
+    if (made == 0) if windows else (made != 0):
+        return
+    host_install_path(stage + ".d", "", 3)
+    fs.write_bytes(stage, content)
+    if not host_lock_replace(stage, path, not windows):
+        if fs.exists(stage):
+            host_lock_remove(stage)
+
+
 def mc_store(probe: MirCacheProbe, comp: Compilation) -> None:
-    """Publish the entry with a temporary file and an atomic rename. Nothing is
+    """Publish the lowered MIR of `comp`."""
+    mc_publish(probe, comp, comp.mir.instrs)
+
+
+def mc_publish(probe: MirCacheProbe, comp: Compilation, body: list[str]) -> None:
+    """Publish an entry holding `body` and the dependencies of `comp`. Nothing is
     written when a dependency changed during the compile or the folder is not
     writable: a missing entry only costs a recompile."""
     if probe.key == "":
@@ -163,26 +199,37 @@ def mc_store(probe: MirCacheProbe, comp: Compilation) -> None:
     win_append_utf8(content, str(len(deps)) + "\n")
     for line in deps:
         win_append_utf8(content, line + "\n")
-    for instr in comp.mir.instrs:
+    for instr in body:
         win_append_utf8(content, mir_text_line(instr) + "\n")
     checksum: str = build_cache_fingerprint_from(content, body_at)
     for i in range(len(checksum)):
         content[checksum_at + i] = ord(checksum[i])
-    # A failed file write traps, so try the folder with a call that only reports
-    # failure before writing into it.
-    windows: bool = host_platform_id() == HOST_WINDOWS_X64
-    dir_path: str = probe.cache_dir + "/"
-    if not fs.exists(dir_path):
-        host_install_path(probe.cache_dir, "", 2)
-    stage: str = host_lock_stage(probe.cache_path)
-    made: int = host_install_path(stage + ".d", "", 2)
-    if (made == 0) if windows else (made != 0):
+    mc_write(probe, probe.cache_path, content)
+
+
+def mc_image_path(probe: MirCacheProbe) -> str:
+    """The executable image beside the entry of one `run --native`."""
+    return path_join(probe.cache_dir, probe.key + ".img")
+
+
+def mc_lookup_image(probe: MirCacheProbe) -> list[int]:
+    """The cached image, or an empty list. The entry names the image's digest, so
+    an image from another compile is a miss."""
+    hit: MirCacheLookup = mc_lookup(probe)
+    if not hit.hit or len(hit.instrs) != 1 or not build_cache_file(mc_image_path(probe)):
+        return []
+    image: list[int] = fs.read_bytes(mc_image_path(probe))
+    if build_cache_fingerprint(image) != hit.instrs[0]:
+        return []
+    return image
+
+
+def mc_store_image(probe: MirCacheProbe, comp: Compilation, image: list[int]) -> None:
+    """Publish a built image, then the entry that vouches for it."""
+    if probe.key == "":
         return
-    host_install_path(stage + ".d", "", 3)
-    fs.write_bytes(stage, content)
-    if not host_lock_replace(stage, probe.cache_path, not windows):
-        if fs.exists(stage):
-            host_lock_remove(stage)
+    mc_write(probe, mc_image_path(probe), image)
+    mc_publish(probe, comp, [build_cache_fingerprint(image)])
 
 
 def mc_compile_program(source_path: str, paths: list[str], no_cache: bool) -> Compilation:
