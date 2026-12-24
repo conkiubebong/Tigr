@@ -378,6 +378,8 @@ pointers, vtables, blocks the API keeps after the call. **Native builds only.**
 | `mem.muladd_i16_span(acc, src, n, factor)` | `int` | adds `src[i] * factor` to `n` 32-bit accumulators; `src` and `factor` are signed 16-bit |
 | `mem.narrow_i32_i16_span(dst, src, n, shift)` | `int` | shifts `n` signed 32-bit values right with rounding and saturates them to 16 bits |
 | `mem.relu_i32_i16_span(dst, src, n, shift)` | `int` | as `narrow_i32_i16_span`, with negative results set to 0 |
+| `mem.muladd_f32_span(dst, src, n, factor)` | `int` | `dst[i] += src[i] * factor` over `n` binary32 values |
+| `mem.dot_f32_span(a, b, n)` | `float` | binary32 dot product in a fixed eight-lane order |
 | `mem.fill(addr, byte, n)` | | sets `n` bytes to the low 8 bits of `byte` (`memset`) |
 | `mem.rgba8_luma(dst, src, pixels)` | `None` | converts packed RGBA8 into Gray8 using `(77*r + 150*g + 29*b + 128) >> 8` |
 | `mem.alloc(n)` | `int` | the address of a new block of `n` zero bytes |
@@ -460,6 +462,15 @@ also accept `dst == src`, which narrows in place. Accumulators add modulo 2^32.
 The shift rounds half up: `(x >> s) + ((x >> (s - 1)) & 1)`. x64 uses SSE2, ARM64
 uses Advanced SIMD and preserves pointer tags, and ARMv7 and the MIR interpreter
 use scalar integer code.
+
+`mem.muladd_f32_span` and `mem.dot_f32_span` are the binary32 kernels for matrix
+and convolution work. Every backend rounds the product and the sum separately (no
+fused multiply-add) and adds in the same order, so results are identical bit for
+bit: the dot product keeps eight accumulators over the full blocks, adds lane `k`
+to lane `k + 4`, combines `(0 + 1) + (2 + 3)` and then adds the remaining
+products in order. `muladd_f32_span` returns `-1` for a negative count, a null
+address or a partial overlap (`dst == src` is allowed); `dot_f32_span` returns
+NaN for a negative count or a null address.
 
 `mem.histogram_u8_span` increments `counters[src[i]]` for each of the `n`
 bytes. The caller initializes 256 consecutive, 8-byte-aligned `u64` counters.
