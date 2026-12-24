@@ -1,0 +1,874 @@
+"""Tests of `gpu.spirv` on the PC GPU.
+
+Each case compiles a kernel, checks the module with `spvcheck`, runs it and compares
+every buffer word with the same computation done in ordinary Tigr here. CPU Tigr has no
+f32 type, so the expected values are computed with int / float and narrowed to 32 bits
+(`s32`, `r32`) after each operation. The last group feeds the emitter constructs it must
+refuse.
+
+Not part of the CPU gates: it needs a Vulkan device. Build from the repository root
+(Android: `--path compiler/gpu/tests/android --target android-arm64`), then run it:
+`<compiler> build compiler/gpu/tests/test_spirv.tg --path compiler/gpu/tests
+--path compiler/gpu/tests/win --path . --path compiler --path compiler/runtime
+--path compiler/modules/tigr_bytesutil --no-cache -o test_spirv.exe`"""
+
+import mem
+import sys
+from gpu.spirv import SpirvKernel, first_function
+from lexer.core import Lexer, lex_errors
+from parser.core import Parser
+from gpurun import Gpu
+from spvcheck import problem_of
+
+N: int = 256
+GROUPS: int = 4
+MIN: int = -2147483648
+
+
+class Module:
+    words: list[int]
+    error: str
+
+    def __init__(self, words: list[int], error: str) -> None:
+        self.words = words
+        self.error = error
+
+
+class Suite:
+    gpu: Gpu
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.gpu = Gpu()
+        self.passed = 0
+        self.failed = 0
+
+    def report(self, name: str, problem: str) -> None:
+        if problem == "":
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name + ": " + problem)
+
+    def expect(self, name: str, source: str, data: list[list[int]], push: list[int],
+               want: list[list[int]], ulps: int = 0) -> None:
+        """`ulps`: the distance allowed in the last buffer (f32 division only)."""
+        module: Module = compile(source)
+        if module.error != "":
+            self.report(name, "not compiled: " + module.error)
+            return
+        invalid: str = problem_of(module.words)
+        if invalid != "":
+            # A driver may crash on an invalid module: do not run it.
+            self.report(name, "invalid module: " + invalid)
+            return
+        got: list[list[int]] = self.gpu.run(module.words, data, push, GROUPS)
+        wrong: int = 0
+        first: str = ""
+        for b in range(len(want)):
+            allowed: int = ulps if b == len(want) - 1 else 0
+            for i in range(len(want[b])):
+                if not same(got[b][i], want[b][i], allowed):
+                    wrong += 1
+                    if first == "":
+                        first = "buffer " + str(b) + " word " + str(i) + ": got " + str(got[b][i]) + ", want " + str(want[b][i])
+        self.report(name, "" if wrong == 0 else str(wrong) + " wrong words; " + first)
+
+    def refuse(self, name: str, source: str, part: str) -> None:
+        module: Module = compile(source)
+        problem: str = ""
+        if module.error == "":
+            problem = "accepted"
+        elif len(module.words) != 0:
+            problem = "an error and a module"
+        elif not (part in module.error):
+            problem = "unexpected message: " + module.error
+        self.report("refuse " + name, problem)
+
+
+def compile(source: str) -> Module:
+    none: list[int] = []
+    lexer: Lexer = Lexer()
+    parser: Parser = Parser()
+    parser.tokens = lexer.tokenize(source)
+    problems: list[str] = lex_errors(parser.tokens, parser.file)
+    if len(problems) > 0:
+        return Module(none, "syntax: " + problems[0])
+    root: int = parser.parse()
+    if len(parser.errors) > 0:
+        return Module(none, "syntax: " + parser.errors[0])
+    kernel: SpirvKernel = SpirvKernel(parser.ast)
+    words: list[int] = kernel.emit(first_function(parser.ast, root))
+    return Module(words, kernel.error)
+
+
+# -- 32-bit values on the CPU ------------------------------------------------
+
+def s32(x: int) -> int:
+    return ((x + 2147483648) & 4294967295) - 2147483648
+
+
+def u32(x: int) -> int:
+    return x & 4294967295
+
+
+def bits(x: float) -> int:
+    """The f32 bits nearest to `x`."""
+    cell: int = mem.alloc(8)
+    mem.write_u64(cell, 0)
+    mem.write_f32(cell, x)
+    result: int = mem.read_u32(cell)
+    mem.free(cell)
+    return result
+
+
+def real(word: int) -> float:
+    cell: int = mem.alloc(8)
+    mem.write_u64(cell, word)
+    x: float = mem.read_f32(cell)
+    mem.free(cell)
+    return x
+
+
+def r32(x: float) -> float:
+    return real(bits(x))
+
+
+def is_nan(word: int) -> bool:
+    return (word & 2147483647) > 2139095040
+
+
+def same(got: int, want: int, ulps: int) -> bool:
+    if got == want or (is_nan(got) and is_nan(want)):
+        return True
+    return ulps > 0 and got - want <= ulps and want - got <= ulps
+
+
+def words_of(values: list[int]) -> list[int]:
+    out: list[int] = []
+    for v in values:
+        out.append(u32(v))
+    return out
+
+
+def filled(n: int, word: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append(word)
+    return out
+
+
+def interesting(k: int) -> int:
+    values: list[int] = [0, 1, -1, 2, -2, 3, -3, 7, -7, 13, 100, -100, 65535, -65536, 2147483647, -2147483648]
+    return values[k]
+
+
+# -- i32 ----------------------------------------------------------------------
+
+def test_int_operators(t: Suite) -> None:
+    source: str = """
+def k(i: i32, a: buffer[i32], b: buffer[i32], out: buffer[i32]) -> None:
+    x: i32 = a[i]
+    y: i32 = b[i]
+    d: i32 = y
+    if d == 0 or x == -2147483648 and d == -1:
+        d = 3
+    out[i * 12] = x + y
+    out[i * 12 + 1] = x - y
+    out[i * 12 + 2] = x * y
+    out[i * 12 + 3] = x // d
+    out[i * 12 + 4] = x % d
+    out[i * 12 + 5] = x & y
+    out[i * 12 + 6] = x | y
+    out[i * 12 + 7] = x ^ y
+    out[i * 12 + 8] = -x
+    out[i * 12 + 9] = ~x
+    out[i * 12 + 10] = +x
+    out[i * 12 + 11] = x // -7 + x % 5 * 100
+"""
+    a: list[int] = []
+    b: list[int] = []
+    want: list[int] = []
+    for i in range(N):
+        x: int = interesting(i // 16)
+        y: int = interesting(i % 16)
+        a.append(u32(x))
+        b.append(u32(y))
+        d: int = y
+        if d == 0 or x == MIN and d == -1:
+            d = 3
+        row: list[int] = [x + y, x - y, x * y, x // d, x % d, x & y, x | y, x ^ y, -x, ~x, x, x // -7 + x % 5 * 100]
+        for v in row:
+            want.append(u32(v))
+    data: list[list[int]] = [a, b, filled(N * 12, 5)]
+    after: list[list[int]] = [a, b, want]
+    none: list[int] = []
+    t.expect("i32 operators", source, data, none, after)
+
+
+def test_shifts(t: Suite) -> None:
+    source: str = """
+def k(i: i32, a: buffer[i32], s: buffer[i32], out: buffer[i32]) -> None:
+    x: i32 = a[i]
+    n: i32 = s[i]
+    out[i * 8] = x << n
+    out[i * 8 + 1] = x >> n
+    out[i * 8 + 2] = x << 0
+    out[i * 8 + 3] = x >> 1
+    out[i * 8 + 4] = x << 31
+    out[i * 8 + 5] = x >> 31
+    y: i32 = x
+    y <<= n
+    out[i * 8 + 6] = y
+    y = x
+    y >>= n
+    out[i * 8 + 7] = y
+"""
+    a: list[int] = []
+    s: list[int] = []
+    want: list[int] = []
+    for i in range(N):
+        x: int = interesting(i % 16)
+        n: int = i // 4  # 0 .. 63: the counts past 31 take the checked path
+        a.append(u32(x))
+        s.append(n)
+        row: list[int] = [x << n if n < 32 else 0, x >> n, x, x >> 1, x << 31, x >> 31, x << n if n < 32 else 0, x >> n]
+        for v in row:
+            want.append(u32(v))
+    data: list[list[int]] = [a, s, filled(N * 8, 5)]
+    after: list[list[int]] = [a, s, want]
+    none: list[int] = []
+    t.expect("shifts", source, data, none, after)
+
+
+def test_int_compare_and_logic(t: Suite) -> None:
+    source: str = """
+def k(i: i32, a: buffer[i32], b: buffer[i32], out: buffer[i32]) -> None:
+    x: i32 = a[i]
+    y: i32 = b[i]
+    r: i32 = 0
+    if x == y:
+        r |= 1
+    if x != y:
+        r |= 2
+    if x < y:
+        r |= 4
+    if x > y:
+        r |= 8
+    if x <= y:
+        r |= 16
+    if x >= y:
+        r |= 32
+    if x > 0 and y > 0:
+        r |= 64
+    if x > 0 or y > 0:
+        r |= 128
+    if not x > 0:
+        r |= 256
+    if not (x > 0 or y > 0) and x != y:
+        r |= 512
+    if x == 0 or y == 0 and x > y or not y < 3:
+        r |= 1024
+    if True and not False:
+        r |= 2048
+    if False or x == 1:
+        r |= 4096
+    if y != 0 and (x != -2147483648 or y != -1) and x // y > 1:
+        r |= 8192
+    j: i32 = i + y
+    if j >= 0 and j < 256 and a[j] > 0:
+        r |= 16384
+    if j < 0 or j >= 256 or b[j] == 0:
+        r |= 32768
+    out[i] = r
+"""
+    a: list[int] = []
+    b: list[int] = []
+    xs: list[int] = []
+    ys: list[int] = []
+    for i in range(N):
+        xs.append(interesting(i // 16))
+        ys.append(interesting(i % 16))
+    want: list[int] = []
+    for i in range(N):
+        x: int = xs[i]
+        y: int = ys[i]
+        a.append(u32(x))
+        b.append(u32(y))
+        r: int = 0
+        if x == y:
+            r |= 1
+        if x != y:
+            r |= 2
+        if x < y:
+            r |= 4
+        if x > y:
+            r |= 8
+        if x <= y:
+            r |= 16
+        if x >= y:
+            r |= 32
+        if x > 0 and y > 0:
+            r |= 64
+        if x > 0 or y > 0:
+            r |= 128
+        if not x > 0:
+            r |= 256
+        if not (x > 0 or y > 0) and x != y:
+            r |= 512
+        if x == 0 or y == 0 and x > y or not y < 3:
+            r |= 1024
+        r |= 2048
+        if x == 1:
+            r |= 4096
+        if y != 0 and (x != MIN or y != -1) and x // y > 1:
+            r |= 8192
+        j: int = s32(i + y)
+        if j >= 0 and j < 256 and xs[j] > 0:
+            r |= 16384
+        if j < 0 or j >= 256 or ys[j] == 0:
+            r |= 32768
+        want.append(r)
+    data: list[list[int]] = [a, b, filled(N, 5)]
+    after: list[list[int]] = [a, b, want]
+    none: list[int] = []
+    t.expect("i32 comparisons, and / or / not", source, data, none, after)
+
+
+# -- f32 ----------------------------------------------------------------------
+
+def test_float_operators(t: Suite) -> None:
+    source: str = """
+def k(i: i32, a: buffer[f32], b: buffer[f32], out: buffer[f32], q: buffer[f32]) -> None:
+    x: f32 = a[i]
+    y: f32 = b[i]
+    out[i * 5] = x + y
+    out[i * 5 + 1] = x - y
+    out[i * 5 + 2] = x * y
+    out[i * 5 + 3] = -x
+    out[i * 5 + 4] = +y
+    q[i] = x / y
+"""
+    a: list[int] = []
+    b: list[int] = []
+    want: list[int] = []
+    quotient: list[int] = []
+    for i in range(N):
+        x: float = r32(float(i - 128) * 0.37)
+        y: float = r32(float(i * 7 % 31) * 1.1 + 0.3)
+        if i % 3 == 0:
+            y = -y
+        a.append(bits(x))
+        b.append(bits(y))
+        want.append(bits(x + y))
+        want.append(bits(x - y))
+        want.append(bits(x * y))
+        want.append(bits(x) ^ 2147483648)
+        want.append(bits(y))
+        quotient.append(bits(x / y))
+    data: list[list[int]] = [a, b, filled(N * 5, 5), filled(N, 5)]
+    after: list[list[int]] = [a, b, want, quotient]
+    none: list[int] = []
+    t.expect("f32 operators", source, data, none, after, 3)
+
+
+def special(k: int) -> int:
+    """f32 bits: 0, -0, 1.5, -1.5, 2, inf, -inf, NaN."""
+    values: list[int] = [0, 2147483648, 1069547520, 3217031168, 1073741824, 2139095040, 4286578688, 2143289344]
+    return values[k]
+
+
+def test_float_compare(t: Suite) -> None:
+    source: str = """
+def k(i: i32, a: buffer[f32], b: buffer[f32], out: buffer[i32]) -> None:
+    x: f32 = a[i]
+    y: f32 = b[i]
+    r: i32 = 0
+    if x == y:
+        r += 1
+    if x != y:
+        r += 2
+    if x < y:
+        r += 4
+    if x > y:
+        r += 8
+    if x <= y:
+        r += 16
+    if x >= y:
+        r += 32
+    out[i] = r
+"""
+    a: list[int] = []
+    b: list[int] = []
+    want: list[int] = []
+    for i in range(N):
+        left: int = special(i // 8 % 8)
+        right: int = special(i % 8)
+        a.append(left)
+        b.append(right)
+        x: float = real(left)
+        y: float = real(right)
+        r: int = 0
+        if is_nan(left) or is_nan(right):
+            r = 2
+        else:
+            if x == y:
+                r += 1
+            if x != y:
+                r += 2
+            if x < y:
+                r += 4
+            if x > y:
+                r += 8
+            if x <= y:
+                r += 16
+            if x >= y:
+                r += 32
+        want.append(r)
+    data: list[list[int]] = [a, b, filled(N, 5)]
+    after: list[list[int]] = [a, b, want]
+    none: list[int] = []
+    t.expect("f32 comparisons with -0, inf, NaN", source, data, none, after)
+
+
+def test_casts(t: Suite) -> None:
+    source: str = """
+def k(i: i32, a: buffer[i32], x: buffer[f32], n: buffer[i32], f: buffer[f32]) -> None:
+    n[i * 3] = i32(x[i])
+    n[i * 3 + 1] = i32(a[i])
+    n[i * 3 + 2] = i32(f32(a[i]) * 0.5)
+    f[i * 2] = f32(a[i])
+    f[i * 2 + 1] = f32(x[i])
+"""
+    a: list[int] = []
+    x: list[int] = []
+    n: list[int] = []
+    f: list[int] = []
+    for i in range(N):
+        v: int = 16777216 + i if i % 4 == 0 else (i - 128) * 12345
+        y: float = r32(float(i - 128) * 1.75)
+        a.append(u32(v))
+        x.append(bits(y))
+        half: float = r32(r32(float(v)) * 0.5)
+        n.append(u32(int(y)))
+        n.append(u32(v))
+        n.append(u32(int(half)))
+        f.append(bits(float(v)))
+        f.append(bits(y))
+    data: list[list[int]] = [a, x, filled(N * 3, 5), filled(N * 2, 5)]
+    after: list[list[int]] = [a, x, n, f]
+    none: list[int] = []
+    t.expect("casts", source, data, none, after)
+
+
+def test_literals(t: Suite) -> None:
+    source: str = """
+def k(i: i32, n: buffer[i32], f: buffer[f32]) -> None:
+    if i == 0:
+        n[0] = 0xFFFFFFFF
+        n[1] = 0x80000000
+        n[2] = 0x7fffffff
+        n[3] = 0x10
+        n[4] = 0b101
+        n[5] = 0o17
+        n[6] = 1_000_000
+        n[7] = -2147483648
+        n[8] = 2147483647
+        n[9] = -5
+        n[10] = -(-5)
+        n[11] = 0x12_34
+        f[0] = 2.5
+        f[1] = 0.1
+        f[2] = 1e-3
+        f[3] = 3.0
+        f[4] = 1_000.5
+        f[5] = -0.0
+        f[6] = -1.25e2
+        f[7] = 3.4028235e38
+        f[8] = .5
+"""
+    n: list[int] = words_of([-1, -2147483648, 2147483647, 16, 5, 15, 1000000, -2147483648, 2147483647, -5, 5, 4660])
+    f: list[int] = [bits(2.5), bits(0.1), bits(0.001), bits(3.0), bits(1000.5), 2147483648, bits(-125.0), 2139095039, bits(0.5)]
+    data: list[list[int]] = [filled(12, 5), filled(9, 5)]
+    after: list[list[int]] = [n, f]
+    none: list[int] = []
+    t.expect("integer, hex and float literals", source, data, none, after)
+
+
+# -- statements ---------------------------------------------------------------
+
+def test_augmented(t: Suite) -> None:
+    source: str = """
+def k(i: i32, n: buffer[i32], f: buffer[f32]) -> None:
+    x: i32 = i - 128
+    x += 1000
+    x -= 7
+    x *= -3
+    x //= 7
+    x %= 100
+    x <<= 5
+    x >>= 2
+    x |= 9
+    x &= 61
+    x ^= i
+    n[i * 2] += x
+    n[i * 2 + 1] = 100
+    n[i * 2 + 1] -= i
+    n[i * 2 + 1] *= 3
+    n[i * 2 + 1] //= -4
+    y: f32 = f32(i)
+    y += 0.5
+    y -= 2.0
+    y *= 4.0
+    y /= 8.0
+    f[i] += y
+    f[i] *= 2.0
+"""
+    n: list[int] = []
+    f: list[int] = []
+    want_n: list[int] = []
+    want_f: list[int] = []
+    for i in range(N):
+        x: int = i - 128
+        x += 1000
+        x -= 7
+        x *= -3
+        x //= 7
+        x %= 100
+        x <<= 5
+        x >>= 2
+        x |= 9
+        x &= 61
+        x ^= i
+        n.append(i * 10)
+        n.append(5)
+        want_n.append(u32(i * 10 + x))
+        want_n.append(u32((100 - i) * 3 // -4))
+        f.append(bits(float(i) * 0.25))
+        y: float = float(i)
+        y += 0.5
+        y -= 2.0
+        y *= 4.0
+        y /= 8.0
+        want_f.append(bits((float(i) * 0.25 + y) * 2.0))
+    data: list[list[int]] = [n, f]
+    after: list[list[int]] = [want_n, want_f]
+    none: list[int] = []
+    t.expect("augmented assignment", source, data, none, after)
+
+
+def test_if(t: Suite) -> None:
+    source: str = """
+def k(i: i32, out: buffer[i32]) -> None:
+    \"\"\"A docstring.\"\"\"
+    r: i32
+    if i < 10:
+        r = 1
+    elif i < 20:
+        r = 2
+    elif i < 100:
+        if i % 2 == 0:
+            r = 3
+        elif i % 3 == 0:
+            r = 4
+        else:
+            r = 5
+    elif i == 100:
+        pass
+    else:
+        if i > 200:
+            late: i32 = 7
+            r = late
+    if i % 5 == 0:
+        r += 100
+    elif i % 7 == 0:
+        r += 200
+    out[i] = r
+"""
+    want: list[int] = []
+    for i in range(N):
+        r: int = 0
+        if i < 10:
+            r = 1
+        elif i < 20:
+            r = 2
+        elif i < 100:
+            if i % 2 == 0:
+                r = 3
+            elif i % 3 == 0:
+                r = 4
+            else:
+                r = 5
+        elif i == 100:
+            pass
+        else:
+            if i > 200:
+                r = 7
+        if i % 5 == 0:
+            r += 100
+        elif i % 7 == 0:
+            r += 200
+        want.append(r)
+    data: list[list[int]] = [filled(N, 5)]
+    after: list[list[int]] = [want]
+    none: list[int] = []
+    t.expect("if / elif / else", source, data, none, after)
+
+
+def test_for(t: Suite) -> None:
+    source: str = """
+def k(i: i32, out: buffer[i32]) -> None:
+    n: i32 = i % 9
+    a: i32 = 0
+    for j in range(n):
+        a = a * 3 + j
+    out[i * 10] = a
+    b: i32 = 0
+    for j in range(2, n):
+        b = b * 3 + j
+    out[i * 10 + 1] = b
+    c: i32 = 0
+    for j in range(-n, n + i % 4, 3):
+        c = c * 5 + j
+    out[i * 10 + 2] = c
+    d: i32 = 0
+    for j in range(n, -n - 1, -2):
+        d = d * 5 + j
+    out[i * 10 + 3] = d
+    last: i32 = 77
+    for last in range(n, 4):
+        pass
+    out[i * 10 + 4] = last
+    e: i32 = 0
+    for p in range(n):
+        for q in range(p, n):
+            if q % 2 == 0 and p > 0:
+                e += p * 10 + q
+            elif q > 3 or p == 0:
+                e -= 1
+            else:
+                for r in range(3):
+                    e += r
+    out[i * 10 + 5] = e
+    f: i32 = 0
+    for j in range(n):
+        f += j
+        j += 100
+        f += j
+    out[i * 10 + 6] = f
+    g: i32 = 0
+    bound: i32 = n
+    for j in range(bound):
+        bound += 2
+        g += 1
+    out[i * 10 + 7] = g * 1000 + bound
+    h: i32 = 0
+    for j in range(2147483640, 2147483647, 5):
+        h += 1
+    for j in range(-2147483640, -2147483648, -5):
+        h += 10
+    out[i * 10 + 8] = h
+    me: i32 = i
+    s: i32 = 0
+    for i in range(i % 6):
+        s += i
+    out[me * 10 + 9] = s * 1000 + i
+"""
+    want: list[int] = []
+    for i in range(N):
+        n: int = i % 9
+        a: int = 0
+        for j in range(n):
+            a = a * 3 + j
+        b: int = 0
+        for j in range(2, n):
+            b = b * 3 + j
+        c: int = 0
+        for j in range(-n, n + i % 4, 3):
+            c = c * 5 + j
+        d: int = 0
+        for j in range(n, -n - 1, -2):
+            d = d * 5 + j
+        last: int = 77
+        for v in range(n, 4):
+            last = v
+        e: int = 0
+        for p in range(n):
+            for q in range(p, n):
+                if q % 2 == 0 and p > 0:
+                    e += p * 10 + q
+                elif q > 3 or p == 0:
+                    e -= 1
+                else:
+                    for r in range(3):
+                        e += r
+        f: int = 0
+        for j in range(n):
+            f += j + j + 100
+        g: int = 0
+        bound: int = n
+        for j in range(n):
+            bound += 2
+            g += 1
+        s: int = 0
+        final: int = i
+        for v in range(i % 6):
+            s += v
+            final = v
+        row: list[int] = [a, b, c, d, last, e, f, g * 1000 + bound, 22, s * 1000 + final]
+        for value in row:
+            want.append(u32(s32(value)))
+    data: list[list[int]] = [filled(N * 10, 5)]
+    after: list[list[int]] = [want]
+    none: list[int] = []
+    t.expect("for / range, nested loops, loop variables", source, data, none, after)
+
+
+def test_push_constants(t: Suite) -> None:
+    source: str = """
+def k(i: i32, p: i32, x: f32, out: buffer[i32], q: i32, y: f32, z: i32, f: buffer[f32]) -> None:
+    if i < p:
+        out[i] = i * q + z
+        f[i] = x * f32(i) + y
+"""
+    out: list[int] = []
+    f: list[int] = []
+    for i in range(N):
+        out.append(u32(i * -3 + 123456) if i < 200 else 5)
+        f.append(bits(1.5 * float(i) - 0.25) if i < 200 else 5)
+    push: list[int] = [200, bits(1.5), u32(-3), bits(-0.25), 123456]
+    data: list[list[int]] = [filled(N, 5), filled(N, 5)]
+    after: list[list[int]] = [out, f]
+    t.expect("several push constants of both types", source, data, push, after)
+
+
+def test_matrix_vector(t: Suite) -> None:
+    source: str = """
+def k(i: i32, m: buffer[f32], v: buffer[f32], out: buffer[f32], rows: i32, cols: i32) -> None:
+    if i < rows:
+        total: f32 = 0.0
+        base: i32 = i * cols
+        for c in range(cols):
+            total += m[base + c] * v[c]
+        out[i] = total
+"""
+    rows: int = 200
+    cols: int = 48
+    m: list[int] = []
+    for i in range(rows * cols):
+        m.append(bits(float(i % 17 - 8)))
+    v: list[int] = []
+    for c in range(cols):
+        v.append(bits(float(c % 5 - 2)))
+    want: list[int] = []
+    for i in range(N):
+        total: float = 0.0
+        for c in range(cols):
+            if i < rows:
+                total += real(m[i * cols + c]) * real(v[c])
+        want.append(bits(total) if i < rows else 5)
+    data: list[list[int]] = [m, v, filled(N, 5)]
+    after: list[list[int]] = [m, v, want]
+    push: list[int] = [rows, cols]
+    t.expect("matrix-vector product", source, data, push, after)
+
+
+# -- constructs that must be refused -----------------------------------------
+
+def kernel(body: str) -> str:
+    return "def k(i: i32, a: buffer[i32], x: buffer[f32], n: i32) -> None:\n" + body
+
+
+def test_refused(t: Suite) -> None:
+    t.refuse("while", kernel("    while i < n:\n        a[i] = 0\n"), "`While` statement")
+    t.refuse("return", kernel("    return\n"), "`Return` statement")
+    t.refuse("break", kernel("    for j in range(n):\n        break\n"), "`Break` statement")
+    t.refuse("continue", kernel("    for j in range(n):\n        continue\n"), "`Continue` statement")
+    t.refuse("i32 /", kernel("    a[i] = i / n\n"), "`/` on i32")
+    t.refuse("i32 /=", kernel("    a[i] /= n\n"), "`/` on i32")
+    t.refuse("**", kernel("    a[i] = i ** 2\n"), "operator `**`")
+    t.refuse("f32 //", kernel("    x[i] = x[i] // 2.0\n"), "operator `//`")
+    t.refuse("f32 %", kernel("    x[i] %= 2.0\n"), "operator `%`")
+    t.refuse("f32 &", kernel("    x[i] = x[i] & x[i]\n"), "operator `&`")
+    t.refuse("f32 ~", kernel("    x[i] = ~x[i]\n"), "unary `~`")
+    t.refuse("unknown name", kernel("    a[i] = m\n"), "unknown name `m`")
+    t.refuse("buffer as value", kernel("    a[i] = a\n"), "unknown name `a`")
+    t.refuse("mixed operands", kernel("    a[i] = i + 1.5\n"), "same type")
+    t.refuse("mixed augmented", kernel("    a[i] += 1.5\n"), "mixes types")
+    t.refuse("wrong store", kernel("    a[i] = 1.5\n"), "wrong type")
+    t.refuse("undeclared local", kernel("    y = 1\n"), "declare a local")
+    t.refuse("redeclared type", kernel("    y: i32 = 1\n    y: f32 = 1.0\n"), "another type")
+    t.refuse("local named as a buffer", kernel("    a: i32 = 1\n"), "already a buffer")
+    t.refuse("loop variable named as a buffer", kernel("    for a in range(n):\n        pass\n"), "already a buffer")
+    t.refuse("f32 loop variable", kernel("    y: f32 = 1.0\n    for y in range(n):\n        pass\n"), "another type")
+    t.refuse("bool local", kernel("    y: bool = True\n"), "i32 or f32")
+    t.refuse("i64 local", kernel("    y: i64 = 1\n"), "i32 or f32")
+    t.refuse("f32 range", kernel("    for j in range(1.5):\n        pass\n"), "range() takes i32")
+    t.refuse("f32 range start", kernel("    for j in range(x[i], n):\n        pass\n"), "range() takes i32")
+    t.refuse("variable step", kernel("    for j in range(0, 8, n):\n        pass\n"), "step")
+    t.refuse("zero step", kernel("    for j in range(0, 8, 0):\n        pass\n"), "step")
+    t.refuse("four range arguments", kernel("    for j in range(0, 8, 1, 2):\n        pass\n"), "range(...)")
+    t.refuse("for over a buffer", kernel("    for j in a:\n        pass\n"), "range(...)")
+    t.refuse("tuple loop target", kernel("    for j, m in range(n):\n        pass\n"), "range(...)")
+    t.refuse("for else", kernel("    for j in range(n):\n        pass\n    else:\n        pass\n"), "else")
+    t.refuse("i32 condition", kernel("    if i:\n        pass\n"), "condition")
+    t.refuse("i32 and", kernel("    if i and n:\n        pass\n"), "bool operands")
+    t.refuse("right side of or", kernel("    if i > 0 or n:\n        pass\n"), "bool operands")
+    t.refuse("chained comparison", kernel("    if 0 < i < n:\n        pass\n"), "`CompareChain`")
+    t.refuse("conditional expression", kernel("    a[i] = 1 if i < n else 0\n"), "`IfExp`")
+    t.refuse("other call", kernel("    a[i] = abs(i)\n"), "calls other than")
+    t.refuse("method call", kernel("    a[i] = x.i32(i)\n"), "calls other than")
+    t.refuse("attribute", kernel("    a[i] = i.real\n"), "`Attr`")
+    t.refuse("slice", kernel("    a[i] = a[0:1]\n"), "`Slice`")
+    t.refuse("tuple assignment", kernel("    a[i], a[0] = 1, 2\n"), "not supported")
+    t.refuse("chained assignment", kernel("    a[i] = a[0] = 1\n"), "chained")
+    t.refuse("cast of bool", kernel("    a[i] = i32(i < n)\n"), "bool")
+    t.refuse("cast arity", kernel("    a[i] = i32(i, 2)\n"), "one argument")
+    t.refuse("scalar index", kernel("    a[i] = n[0]\n"), "only a buffer")
+    t.refuse("f32 index", kernel("    a[1.0] = 0\n"), "index must be i32")
+    t.refuse("large literal", kernel("    a[i] = 5000000000\n"), "32 bits")
+    t.refuse("2147483648", kernel("    a[i] = 2147483648\n"), "does not fit")
+    t.refuse("large hex literal", kernel("    a[i] = 0x100000000\n"), "32 bits")
+    t.refuse("shift by 32", kernel("    a[i] = i << 32\n"), "shift count")
+    t.refuse("negative shift", kernel("    a[i] = i >> -1\n"), "shift count")
+    t.refuse("// by zero", kernel("    a[i] = i // 0\n"), "by zero")
+    t.refuse("% by zero", kernel("    a[i] %= 0\n"), "by zero")
+    t.refuse("bool equality", kernel("    if (i < n) == True:\n        pass\n"), "comparison")
+    t.refuse("expression statement", kernel("    i + 1\n"), "statement")
+    t.refuse("with", kernel("    with a:\n        pass\n"), "`With`")
+    t.refuse("no parameters", "def k() -> None:\n    pass\n", "first parameter")
+    t.refuse("f32 invocation index", "def k(i: f32) -> None:\n    pass\n", "first parameter")
+    t.refuse("untyped parameter", "def k(i: i32, n) -> None:\n    pass\n", "needs a type")
+    t.refuse("i64 buffer", "def k(i: i32, a: buffer[i64]) -> None:\n    pass\n", "i32 or f32")
+    t.refuse("list parameter", "def k(i: i32, a: list[i32]) -> None:\n    pass\n", "i32 or f32")
+    t.refuse("default value", "def k(i: i32, n: i32 = 1) -> None:\n    pass\n", "defaults")
+    t.refuse("duplicate parameter", "def k(i: i32, n: i32, n: i32) -> None:\n    pass\n", "twice")
+    many: str = "def k(i: i32"
+    for p in range(33):
+        many += ", p" + str(p) + ": i32"
+    t.refuse("33 push constants", many + ") -> None:\n    pass\n", "128 bytes")
+
+
+def main() -> None:
+    t: Suite = Suite()
+    print("GPU: " + t.gpu.name)
+    test_int_operators(t)
+    test_shifts(t)
+    test_int_compare_and_logic(t)
+    test_float_operators(t)
+    test_float_compare(t)
+    test_casts(t)
+    test_literals(t)
+    test_augmented(t)
+    test_if(t)
+    test_for(t)
+    test_push_constants(t)
+    test_matrix_vector(t)
+    test_refused(t)
+    print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+    if t.failed > 0:
+        sys.exit(1)
+
+
+main()

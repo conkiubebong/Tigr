@@ -1,0 +1,779 @@
+"""SPIR-V 1.0 compute code for one `@gpu` function (first slice of the GPU backend).
+
+The function's first parameter is the invocation index (`i: i32`); `buffer[i32]` and
+`buffer[f32]` parameters are storage buffers bound in order at set 0; `i32` / `f32`
+parameters are push constants in order, 4 bytes each, at most 32 of them.
+
+Statements: annotated locals (`i32` / `f32`), assignment, augmented assignment,
+`if` / `elif` / `else`, `for name in range(1 to 3 arguments)` with a literal non-zero
+step, `pass`, docstrings. Expressions: i32 `+ - * // % & | ^ << >>` and unary `- + ~`;
+f32 `+ - * /` and unary `- +`; `== != < > <= >=`; `and` `or` (short-circuit) `not`;
+`True` `False`; `i32()` `f32()`; `buffer[index]`. Integers are 32-bit and wrap.
+Everything else is reported in `error`, and no module is produced.
+
+Not defined, unlike the CPU (nothing is checked at run time): a buffer index out of
+range or negative, division by zero, `-2147483648 // -1`, and `i32()` of a NaN or of a
+value outside the i32 range. A GPU may fuse `a * b + c` into one rounding, and `/` on
+f32 may be off by the 2.5 ULP that Vulkan allows."""
+
+import mem
+from ast.kind import N_ANNASSIGN, N_ASSIGN, N_AUGASSIGN, N_BINOP, N_BOOL, N_BOOLOP, N_CALL, N_COMPARE, N_EXPR, N_FLOAT, N_FOR, N_FUNCDEF, N_IF, N_INT, N_NAME, N_PASS, N_STR, N_SUBSCRIPT, N_UNARYOP, kind_name
+from ast.model import Ast
+from lexer.numeric_literals import int_literal_text
+
+TY_I: int = 1
+TY_F: int = 2
+TY_B: int = 3
+
+
+class SpirvKernel:
+    ast: Ast
+    error: str
+    ty: int  # type of the value the last `expr` call returned
+    bound: int
+    decorations: list[int]
+    globals_: list[int]
+    variables: list[int]
+    body: list[int]
+    type_keys: list[str]
+    type_ids: list[int]
+    names: list[str]
+    name_vars: list[int]
+    name_types: list[int]
+    buffers: list[str]
+    buffer_vars: list[int]
+    buffer_types: list[int]
+
+    def __init__(self, ast: Ast) -> None:
+        self.ast = ast
+        self.error = ""
+        self.ty = 0
+        self.bound = 1
+        self.decorations = []
+        self.globals_ = []
+        self.variables = []
+        self.body = []
+        self.type_keys = []
+        self.type_ids = []
+        self.names = []
+        self.name_vars = []
+        self.name_types = []
+        self.buffers = []
+        self.buffer_vars = []
+        self.buffer_types = []
+
+    # -- encoding ---------------------------------------------------------
+
+    def new_id(self) -> int:
+        self.bound += 1
+        return self.bound - 1
+
+    def fail(self, node: int, text: str) -> None:
+        if self.error == "":
+            self.error = "line " + str(self.ast.nodes[node].line) + ": " + text
+
+    def put(self, out: list[int], op: int, operands: list[int]) -> None:
+        out.append((len(operands) + 1) * 65536 + op)
+        for word in operands:
+            out.append(word)
+
+    def code(self, op: int, operands: list[int]) -> None:
+        self.put(self.body, op, operands)
+
+    def value(self, op: int, type_id: int, operands: list[int]) -> int:
+        """An instruction with a result: emits `op type result operands...`."""
+        result: int = self.new_id()
+        words: list[int] = [type_id, result]
+        for word in operands:
+            words.append(word)
+        self.code(op, words)
+        return result
+
+    def binary(self, op: int, ty: int, left: int, right: int) -> int:
+        """A two-operand instruction whose result has the type `ty`."""
+        both: list[int] = [left, right]
+        return self.value(op, self.type_of(ty), both)
+
+    def unary(self, op: int, ty: int, operand: int) -> int:
+        one: list[int] = [operand]
+        return self.value(op, self.type_of(ty), one)
+
+    def select(self, ty: int, condition: int, yes: int, no: int) -> int:
+        words: list[int] = [condition, yes, no]
+        return self.value(169, self.type_of(ty), words)
+
+    # -- types and constants ----------------------------------------------
+
+    def find(self, key: str) -> int:
+        for k in range(len(self.type_keys)):
+            if self.type_keys[k] == key:
+                return self.type_ids[k]
+        return 0
+
+    def declare(self, key: str, op: int, operands: list[int]) -> int:
+        found: int = self.find(key)
+        if found != 0:
+            return found
+        result: int = self.new_id()
+        words: list[int] = [result]
+        for word in operands:
+            words.append(word)
+        self.put(self.globals_, op, words)
+        self.type_keys.append(key)
+        self.type_ids.append(result)
+        return result
+
+    def type_of(self, ty: int) -> int:
+        if ty == TY_I:
+            args: list[int] = [32, 1]
+            return self.declare("int", 21, args)
+        if ty == TY_F:
+            width: list[int] = [32]
+            return self.declare("float", 22, width)
+        none: list[int] = []
+        return self.declare("bool", 20, none)
+
+    def pointer(self, storage: int, pointee: int) -> int:
+        args: list[int] = [storage, pointee]
+        return self.declare("ptr " + str(storage) + " " + str(pointee), 32, args)
+
+    def constant(self, ty: int, bits: int) -> int:
+        """The constant of type `ty` with these bits (for a bool: 0 is False)."""
+        key: str = "const " + str(ty) + " " + str(bits & 4294967295)
+        found: int = self.find(key)
+        if found != 0:
+            return found
+        type_id: int = self.type_of(ty)
+        result: int = self.new_id()
+        words: list[int] = [type_id, result]
+        if ty == TY_B:
+            self.put(self.globals_, 41 if bits != 0 else 42, words)
+        else:
+            words.append(bits & 4294967295)
+            self.put(self.globals_, 43, words)
+        self.type_keys.append(key)
+        self.type_ids.append(result)
+        return result
+
+    def float_literal(self, node: int) -> int:
+        """The f32 constant of an N_FLOAT, whose text is its binary64 bits in decimal."""
+        text: str = self.ast.nodes[node].text
+        self.ty = TY_F
+        if text == "":
+            self.fail(node, "malformed float literal")
+            return 0
+        cell: int = mem.alloc(8)
+        mem.write_u64(cell, int(text))
+        x: float = mem.read_f64(cell)
+        mem.write_u64(cell, 0)
+        mem.write_f32(cell, x)
+        bits: int = mem.read_u32(cell)
+        mem.free(cell)
+        return self.constant(TY_F, bits)
+
+    def int_value(self, node: int) -> int:
+        """The value of an N_INT: a decimal literal up to 2147483648 (which only fits
+        after a minus sign), or a 0x / 0o / 0b bit pattern up to 32 bits."""
+        text: str = self.ast.nodes[node].text
+        digits: str = int_literal_text(text)
+        pattern: bool = len(text) > 1 and text[0] == "0" and text[1] in "xXoObB"
+        limit: int = 4294967295 if pattern else 2147483648
+        if digits == "" or len(digits) > 10 or int(digits) > limit:
+            self.fail(node, "integer literal `" + text + "` does not fit in 32 bits")
+            return 0
+        return int(digits)
+
+    # -- variables --------------------------------------------------------
+
+    def local(self, name: str, ty: int) -> int:
+        """A new function variable, zero until it is assigned."""
+        var: int = self.new_id()
+        words: list[int] = [self.pointer(7, self.type_of(ty)), var, 7, self.constant(ty, 0)]
+        self.put(self.variables, 59, words)
+        self.names.append(name)
+        self.name_vars.append(var)
+        self.name_types.append(ty)
+        return var
+
+    def variable(self, node: int, name: str, ty: int) -> int:
+        """The variable `name` of type `ty`, created at its first declaration."""
+        for buffer_name in self.buffers:
+            if buffer_name == name:
+                self.fail(node, "`" + name + "` is already a buffer parameter")
+        k: int = self.lookup(name)
+        if k < 0:
+            return self.local(name, ty)
+        if self.name_types[k] != ty:
+            self.fail(node, "`" + name + "` cannot be declared again with another type")
+        return self.name_vars[k]
+
+    def lookup(self, name: str) -> int:
+        for k in range(len(self.names)):
+            if self.names[k] == name:
+                return k
+        return -1
+
+    def store(self, var: int, value: int) -> None:
+        words: list[int] = [var, value]
+        self.code(62, words)
+
+    def load(self, type_id: int, pointer: int) -> int:
+        words: list[int] = [pointer]
+        return self.value(61, type_id, words)
+
+    # -- expressions ------------------------------------------------------
+
+    def element(self, node: int) -> int:
+        """Pointer to `buffer[index]`; leaves the element type in `ty`."""
+        base: int = self.ast.nodes[node].a
+        k: int = 0
+        while k < len(self.buffers):
+            if self.ast.nodes[base].kind == N_NAME and self.buffers[k] == self.ast.nodes[base].text:
+                break
+            k += 1
+        if k == len(self.buffers):
+            self.fail(node, "only a buffer parameter can be indexed")
+            self.ty = TY_I
+            return 0
+        index: int = self.expr(self.ast.nodes[node].b)
+        if self.ty != TY_I:
+            self.fail(node, "a buffer index must be i32")
+        ty: int = self.buffer_types[k]
+        words: list[int] = [self.buffer_vars[k], self.constant(TY_I, 0), index]
+        result: int = self.value(65, self.pointer(2, self.type_of(ty)), words)
+        self.ty = ty
+        return result
+
+    def arithmetic(self, node: int, op: str, left: int, right: int, ty: int) -> int:
+        """`left op right`; `node` is the N_BINOP or N_AUGASSIGN, whose `b` is `right`."""
+        self.ty = ty
+        if ty == TY_F:
+            if op == "+":
+                return self.binary(129, ty, left, right)
+            if op == "-":
+                return self.binary(131, ty, left, right)
+            if op == "*":
+                return self.binary(133, ty, left, right)
+            if op == "/":
+                return self.binary(136, ty, left, right)
+        elif ty == TY_I:
+            if op == "+":
+                return self.binary(128, ty, left, right)
+            if op == "-":
+                return self.binary(130, ty, left, right)
+            if op == "*":
+                return self.binary(132, ty, left, right)
+            if op == "&":
+                return self.binary(199, ty, left, right)
+            if op == "|":
+                return self.binary(197, ty, left, right)
+            if op == "^":
+                return self.binary(198, ty, left, right)
+            if op == "<<" or op == ">>":
+                return self.shift(node, op, left, right)
+            if op == "//" or op == "%":
+                divisor: int = self.ast.nodes[node].b
+                if self.ast.nodes[divisor].kind == N_INT and self.int_value(divisor) == 0:
+                    self.fail(node, "`" + op + "` by zero")
+                return self.floor_divide(op, left, right)
+            if op == "/":
+                self.fail(node, "`/` on i32 is not supported on the GPU; use `//` or f32()")
+        self.fail(node, "operator `" + op + "` is not supported for this type on the GPU")
+        return left
+
+    def shift(self, node: int, op: str, a: int, amount: int) -> int:
+        """`<<` and `>>` (arithmetic). SPIR-V leaves a count of 32 or more undefined, so a
+        computed count is checked: `<<` then gives 0 and `>>` the sign, as on the CPU."""
+        count: int = self.ast.nodes[node].b
+        code: int = 196 if op == "<<" else 195
+        if self.ast.nodes[count].kind == N_INT:
+            if self.int_value(count) < 0 or self.int_value(count) > 31:
+                self.fail(node, "a shift count must be between 0 and 31")
+            return self.binary(code, TY_I, a, amount)
+        if self.ast.nodes[count].kind == N_UNARYOP and self.ast.nodes[count].text == "-" and self.ast.nodes[self.ast.nodes[count].a].kind == N_INT:
+            self.fail(node, "a shift count must be between 0 and 31")
+        fits: int = self.binary(176, TY_B, amount, self.constant(TY_I, 32))
+        if op == "<<":
+            shifted: int = self.binary(code, TY_I, a, amount)
+            return self.select(TY_I, fits, shifted, self.constant(TY_I, 0))
+        capped: int = self.select(TY_I, fits, amount, self.constant(TY_I, 31))
+        return self.binary(code, TY_I, a, capped)
+
+    def floor_divide(self, op: str, a: int, b: int) -> int:
+        """`//` and `%` round toward minus infinity, as on the CPU. Built from the
+        truncating divide: Vulkan leaves OpSMod undefined for negative operands."""
+        q: int = self.binary(135, TY_I, a, b)
+        product: int = self.binary(132, TY_I, q, b)
+        r: int = self.binary(130, TY_I, a, product)
+        zero: int = self.constant(TY_I, 0)
+        nonzero: int = self.binary(171, TY_B, r, zero)
+        r_negative: int = self.binary(177, TY_B, r, zero)
+        b_negative: int = self.binary(177, TY_B, b, zero)
+        differ: int = self.binary(165, TY_B, r_negative, b_negative)
+        fix: int = self.binary(167, TY_B, nonzero, differ)
+        self.ty = TY_I
+        if op == "//":
+            lower: int = self.binary(130, TY_I, q, self.constant(TY_I, 1))
+            return self.select(TY_I, fix, lower, q)
+        higher: int = self.binary(128, TY_I, r, b)
+        return self.select(TY_I, fix, higher, r)
+
+    def compare(self, node: int, op: str, left: int, right: int, ty: int) -> int:
+        ops: list[str] = ["==", "!=", "<", ">", "<=", ">="]
+        ints: list[int] = [170, 171, 177, 173, 179, 175]
+        # `!=` is the unordered one: NaN != NaN is true, every other test on NaN is false.
+        floats: list[int] = [180, 183, 184, 186, 188, 190]
+        self.ty = TY_B
+        for k in range(len(ops)):
+            if ops[k] == op and ty == TY_I:
+                return self.binary(ints[k], TY_B, left, right)
+            if ops[k] == op and ty == TY_F:
+                return self.binary(floats[k], TY_B, left, right)
+        self.fail(node, "comparison `" + op + "` is not supported on the GPU for this type")
+        return left
+
+    def short_circuit(self, node: int) -> int:
+        """`and` / `or`: the right side runs only when the left one does not decide, so
+        that `j < n and a[j] > 0` reads no element out of range."""
+        text: str = self.ast.nodes[node].text
+        left: int = self.expr(self.ast.nodes[node].a)
+        if self.ty != TY_B:
+            self.fail(node, "`" + text + "` needs bool operands")
+            return left
+        result: int = self.local("(" + text + " " + str(self.bound) + ")", TY_B)
+        self.store(result, left)
+        rest: int = self.new_id()
+        merge: int = self.new_id()
+        self.selection(left, rest if text == "and" else merge, merge if text == "and" else rest, merge)
+        self.label(rest)
+        right: int = self.expr(self.ast.nodes[node].b)
+        if self.ty != TY_B:
+            self.fail(node, "`" + text + "` needs bool operands")
+        self.store(result, right)
+        self.jump(merge)
+        self.label(merge)
+        self.ty = TY_B
+        return self.load(self.type_of(TY_B), result)
+
+    def cast(self, node: int, name: str) -> int:
+        if self.ast.nodes[node].n1 != 1:
+            self.fail(node, name + "() takes one argument on the GPU")
+            self.ty = TY_I
+            return 0
+        v: int = self.expr(self.ast.kid1(node, 0))
+        source: int = self.ty
+        if source == TY_B:
+            self.fail(node, name + "() of a bool is not supported on the GPU")
+        if name == "i32":
+            self.ty = TY_I
+            if source == TY_F:
+                return self.unary(110, TY_I, v)
+            return v
+        self.ty = TY_F
+        if source == TY_I:
+            return self.unary(111, TY_F, v)
+        return v
+
+    def sign(self, node: int) -> int:
+        """A unary operator."""
+        text: str = self.ast.nodes[node].text
+        inner: int = self.ast.nodes[node].a
+        if text == "-" and self.ast.nodes[inner].kind == N_INT:
+            self.ty = TY_I
+            return self.constant(TY_I, 0 - self.int_value(inner))
+        operand: int = self.expr(inner)
+        if text == "not" and self.ty == TY_B:
+            return self.unary(168, TY_B, operand)
+        if text == "-" and self.ty == TY_I:
+            return self.unary(126, TY_I, operand)
+        if text == "-" and self.ty == TY_F:
+            return self.unary(127, TY_F, operand)
+        if text == "~" and self.ty == TY_I:
+            return self.unary(200, TY_I, operand)
+        if text == "+" and self.ty != TY_B:
+            return operand
+        self.fail(node, "unary `" + text + "` is not supported for this type on the GPU")
+        return operand
+
+    def expr(self, node: int) -> int:
+        kind: int = self.ast.nodes[node].kind
+        text: str = self.ast.nodes[node].text
+        if kind == N_INT:
+            self.ty = TY_I
+            number: int = self.int_value(node)
+            if number == 2147483648 and text[0] != "0":
+                self.fail(node, "integer literal `" + text + "` does not fit in i32")
+            return self.constant(TY_I, number)
+        if kind == N_FLOAT:
+            return self.float_literal(node)
+        if kind == N_BOOL:
+            self.ty = TY_B
+            return self.constant(TY_B, 1 if text == "True" else 0)
+        if kind == N_NAME:
+            k: int = self.lookup(text)
+            if k < 0:
+                self.fail(node, "unknown name `" + text + "`")
+                self.ty = TY_I
+                return 0
+            self.ty = self.name_types[k]
+            return self.load(self.type_of(self.ty), self.name_vars[k])
+        if kind == N_SUBSCRIPT:
+            pointer: int = self.element(node)
+            return self.load(self.type_of(self.ty), pointer)
+        if kind == N_CALL:
+            function: int = self.ast.nodes[node].a
+            callee: str = self.ast.nodes[function].text
+            if self.ast.nodes[function].kind == N_NAME and (callee == "i32" or callee == "f32"):
+                return self.cast(node, callee)
+            self.fail(node, "calls other than i32() and f32() are not supported on the GPU")
+            self.ty = TY_I
+            return 0
+        if kind == N_UNARYOP:
+            return self.sign(node)
+        if kind == N_BOOLOP:
+            return self.short_circuit(node)
+        if kind == N_BINOP or kind == N_COMPARE:
+            left: int = self.expr(self.ast.nodes[node].a)
+            left_type: int = self.ty
+            right: int = self.expr(self.ast.nodes[node].b)
+            if self.ty != left_type:
+                self.fail(node, "both sides of `" + text + "` must have the same type; use i32() or f32()")
+            if kind == N_BINOP:
+                return self.arithmetic(node, text, left, right, left_type)
+            return self.compare(node, text, left, right, left_type)
+        self.fail(node, "a `" + kind_name(kind) + "` expression is not supported on the GPU")
+        self.ty = TY_I
+        return 0
+
+    # -- statements -------------------------------------------------------
+
+    def annotation(self, node: int) -> int:
+        text: str = self.ast.nodes[node].text
+        if text == "i32" and self.ast.nodes[node].n1 == 0:
+            return TY_I
+        if text == "f32" and self.ast.nodes[node].n1 == 0:
+            return TY_F
+        self.fail(node, "GPU values are i32 or f32, not `" + text + "`")
+        return TY_I
+
+    def assign(self, node: int, target: int, value: int, ty: int) -> None:
+        kind: int = self.ast.nodes[target].kind
+        if kind == N_SUBSCRIPT:
+            pointer: int = self.element(target)
+            if self.ty != ty:
+                self.fail(node, "stored value has the wrong type for this buffer")
+            self.store(pointer, value)
+            return
+        k: int = self.lookup(self.ast.nodes[target].text) if kind == N_NAME else -1
+        if k < 0:
+            self.fail(node, "declare a local with a type before assigning it")
+            return
+        if self.name_types[k] != ty:
+            self.fail(node, "assigned value has the wrong type")
+        self.store(self.name_vars[k], value)
+
+    def statement(self, node: int) -> None:
+        kind: int = self.ast.nodes[node].kind
+        text: str = self.ast.nodes[node].text
+        if kind == N_PASS:
+            return
+        if kind == N_EXPR:
+            if self.ast.nodes[self.ast.nodes[node].a].kind != N_STR:
+                self.fail(node, "this statement is not supported on the GPU")
+            return
+        if kind == N_ANNASSIGN:
+            ty: int = self.annotation(self.ast.nodes[node].c)
+            initial: int = self.ast.nodes[node].b
+            named: int = self.ast.nodes[node].a
+            if self.ast.nodes[named].kind != N_NAME:
+                self.fail(node, "only a plain name can be declared on the GPU")
+                return
+            name: str = self.ast.nodes[named].text
+            v: int = self.constant(ty, 0)
+            if initial >= 0:
+                v = self.expr(initial)
+                if self.ty != ty:
+                    self.fail(node, "initial value of `" + name + "` has the wrong type")
+            self.store(self.variable(node, name, ty), v)
+            return
+        if kind == N_ASSIGN:
+            if self.ast.nodes[node].n1 > 0:
+                self.fail(node, "chained assignment is not supported on the GPU")
+            rhs: int = self.expr(self.ast.nodes[node].b)
+            self.assign(node, self.ast.nodes[node].a, rhs, self.ty)
+            return
+        if kind == N_AUGASSIGN:
+            target: int = self.ast.nodes[node].a
+            current: int = self.expr(target)
+            current_type: int = self.ty
+            other: int = self.expr(self.ast.nodes[node].b)
+            if self.ty != current_type:
+                self.fail(node, "augmented assignment mixes types")
+            op: str = text
+            if len(op) > 1 and op[len(op) - 1] == "=":
+                op = op[0:len(op) - 1]
+            result: int = self.arithmetic(node, op, current, other, current_type)
+            self.assign(node, target, result, current_type)
+            return
+        if kind == N_IF:
+            self.branch(node, -1)
+            return
+        if kind == N_FOR:
+            self.loop(node)
+            return
+        self.fail(node, "a `" + kind_name(kind) + "` statement is not supported on the GPU")
+
+    def block(self, node: int) -> None:
+        for k in range(self.ast.nodes[node].n2):
+            self.statement(self.ast.kid2(node, k))
+
+    def label(self, target: int) -> None:
+        words: list[int] = [target]
+        self.code(248, words)
+
+    def jump(self, target: int) -> None:
+        words: list[int] = [target]
+        self.code(249, words)
+
+    def selection(self, condition: int, yes: int, no: int, merge: int) -> None:
+        """The two-way branch that ends a block and opens a structured selection."""
+        header: list[int] = [merge, 0]
+        self.code(247, header)
+        targets: list[int] = [condition, yes, no]
+        self.code(250, targets)
+
+    def branch(self, node: int, elif_index: int) -> None:
+        """`if` (elif_index -1) or its elif number `elif_index`, with what follows it."""
+        arm: int = node if elif_index < 0 else self.ast.kid1(node, elif_index)
+        cond: int = self.expr(self.ast.nodes[arm].a)
+        if self.ty != TY_B:
+            self.fail(arm, "a condition must be a comparison")
+        then: int = self.new_id()
+        other: int = self.new_id()
+        merge: int = self.new_id()
+        self.selection(cond, then, other, merge)
+        self.label(then)
+        self.block(arm)
+        self.jump(merge)
+        self.label(other)
+        if elif_index + 1 < self.ast.nodes[node].n1:
+            self.branch(node, elif_index + 1)
+        elif self.ast.nodes[node].c >= 0:
+            self.block(self.ast.nodes[node].c)
+        self.jump(merge)
+        self.label(merge)
+
+    def bound_of_range(self, node: int) -> int:
+        """A `start` or `stop` argument of range()."""
+        result: int = self.expr(node)
+        if self.ty != TY_I:
+            self.fail(node, "range() takes i32 values on the GPU")
+        return result
+
+    def loop(self, node: int) -> None:
+        call: int = self.ast.nodes[node].a
+        name: str = self.ast.nodes[node].text
+        count: int = self.ast.nodes[call].n1 if self.ast.nodes[call].kind == N_CALL else 0
+        if name == "" or self.ast.nodes[node].b >= 0 or count < 1 or count > 3 or self.ast.nodes[self.ast.nodes[call].a].text != "range":
+            self.fail(node, "only `for name in range(...)` is supported on the GPU")
+            return
+        if self.ast.nodes[node].c >= 0:
+            self.fail(node, "`else` after a loop is not supported on the GPU")
+        start: int = self.constant(TY_I, 0)
+        if count > 1:
+            start = self.bound_of_range(self.ast.kid1(call, 0))
+        limit: int = self.bound_of_range(self.ast.kid1(call, 0 if count == 1 else 1))
+        stride: int = 1
+        if count == 3:
+            step_node: int = self.ast.kid1(call, 2)
+            direction: int = 1
+            if self.ast.nodes[step_node].kind == N_UNARYOP and self.ast.nodes[step_node].text == "-":
+                direction = -1
+                step_node = self.ast.nodes[step_node].a
+            if self.ast.nodes[step_node].kind == N_INT:
+                stride = direction * self.int_value(step_node)
+            else:
+                stride = 0
+            if stride == 0 or stride > 2147483647:
+                self.fail(node, "the range step must be a non-zero integer literal")
+        step: int = self.constant(TY_I, stride)
+        # SLessThan counting up, SGreaterThan counting down.
+        before: int = 177 if stride > 0 else 173
+        type_id: int = self.type_of(TY_I)
+        var: int = self.variable(node, name, TY_I)
+        counter: int = self.local(name + " (counter " + str(self.bound) + ")", TY_I)
+        bound_var: int = self.local(name + " (limit " + str(self.bound) + ")", TY_I)
+        self.store(counter, start)
+        self.store(bound_var, limit)
+        header: int = self.new_id()
+        check: int = self.new_id()
+        body: int = self.new_id()
+        advance: int = self.new_id()
+        merge: int = self.new_id()
+        self.jump(header)
+        self.label(header)
+        merge_words: list[int] = [merge, advance, 0]
+        self.code(246, merge_words)
+        self.jump(check)
+        self.label(check)
+        at: int = self.load(type_id, counter)
+        end: int = self.load(type_id, bound_var)
+        more: int = self.binary(before, TY_B, at, end)
+        targets: list[int] = [more, body, merge]
+        self.code(250, targets)
+        self.label(body)
+        self.store(var, self.load(type_id, counter))
+        self.block(node)
+        self.jump(advance)
+        self.label(advance)
+        now: int = self.load(type_id, counter)
+        following: int = self.binary(128, TY_I, now, step)
+        # A counter that wrapped past the end of i32 stops at the limit.
+        wrapped: int = self.binary(before, TY_B, following, now)
+        self.store(counter, self.select(TY_I, wrapped, self.load(type_id, bound_var), following))
+        self.jump(header)
+        self.label(merge)
+
+    # -- the module -------------------------------------------------------
+
+    def decorate(self, target: int, what: int, extra: int) -> None:
+        words: list[int] = [target, what]
+        if extra >= 0:
+            words.append(extra)
+        self.put(self.decorations, 71, words)
+
+    def buffer_block(self, ty: int) -> int:
+        """The `struct { T data[]; }` type of a storage buffer of element type `ty`."""
+        key: str = "block " + str(ty)
+        found: int = self.find(key)
+        if found != 0:
+            return found
+        element: list[int] = [self.type_of(ty)]
+        array: int = self.declare("array " + str(ty), 29, element)
+        self.decorate(array, 6, 4)
+        members: list[int] = [array]
+        block: int = self.declare(key, 30, members)
+        self.decorate(block, 3, -1)
+        offset: list[int] = [block, 0, 35, 0]
+        self.put(self.decorations, 72, offset)
+        return block
+
+    def emit(self, function: int) -> list[int]:
+        """The module words for the N_FUNCDEF `function`; empty when `error` is set."""
+        capability: list[int] = [1]
+        void_args: list[int] = []
+        void_type: int = self.declare("void", 19, void_args)
+        fn_args: list[int] = [void_type]
+        fn_type: int = self.declare("fn", 33, fn_args)
+        uvec_args: list[int] = [self.type_of(TY_I), 3]
+        vec3: int = self.declare("ivec3", 23, uvec_args)
+        invocation: int = self.new_id()
+        invocation_words: list[int] = [self.pointer(1, vec3), invocation, 1]
+        self.put(self.globals_, 59, invocation_words)
+        self.decorate(invocation, 11, 28)
+
+        nothing: list[int] = []
+        params: int = self.ast.nodes[function].n1
+        if params == 0:
+            self.fail(function, "the first parameter of a @gpu function is the index `i: i32`")
+            return nothing
+        scalar_names: list[str] = []
+        scalar_types: list[int] = []
+        seen: list[str] = []
+        for p in range(params):
+            param: int = self.ast.kid1(function, p)
+            name: str = self.ast.nodes[param].text
+            annotation: int = self.ast.nodes[param].a
+            if name in seen:
+                self.fail(param, "parameter `" + name + "` is declared twice")
+            seen.append(name)
+            # c = -4 / -5: `*args` / `**kwargs`.
+            if self.ast.nodes[param].b >= 0 or self.ast.nodes[param].c <= -4:
+                self.fail(param, "defaults and `*` parameters are not supported on the GPU")
+            if p == 0:
+                if annotation >= 0 and (self.ast.nodes[annotation].text != "i32" or self.ast.nodes[annotation].n1 != 0):
+                    self.fail(param, "the first parameter of a @gpu function is the index `i: i32`")
+            elif annotation < 0:
+                self.fail(param, "parameter `" + name + "` needs a type")
+            elif self.ast.nodes[annotation].text == "buffer" and self.ast.nodes[annotation].n1 == 1:
+                ty: int = self.annotation(self.ast.kid1(annotation, 0))
+                block: int = self.buffer_block(ty)
+                var: int = self.new_id()
+                words: list[int] = [self.pointer(2, block), var, 2]
+                self.put(self.globals_, 59, words)
+                self.decorate(var, 34, 0)
+                self.decorate(var, 33, len(self.buffers))
+                self.buffers.append(name)
+                self.buffer_vars.append(var)
+                self.buffer_types.append(ty)
+            else:
+                scalar_names.append(name)
+                scalar_types.append(self.annotation(annotation))
+        if len(scalar_names) > 32:
+            self.fail(function, "more than 32 scalar parameters (128 bytes of push constants)")
+        index_name: str = self.ast.nodes[self.ast.kid1(function, 0)].text
+
+        push: int = 0
+        if len(scalar_names) > 0:
+            members: list[int] = []
+            for ty_of_member in scalar_types:
+                members.append(self.type_of(ty_of_member))
+            block_type: int = self.declare("push", 30, members)
+            self.decorate(block_type, 2, -1)
+            for m in range(len(scalar_types)):
+                offset: list[int] = [block_type, m, 35, 4 * m]
+                self.put(self.decorations, 72, offset)
+            push = self.new_id()
+            push_words: list[int] = [self.pointer(9, block_type), push, 9]
+            self.put(self.globals_, 59, push_words)
+
+        entry: int = self.new_id()
+        first: int = self.new_id()
+        loaded: int = self.load(vec3, invocation)
+        parts: list[int] = [loaded, 0]
+        x: int = self.value(81, self.type_of(TY_I), parts)
+        self.store(self.local(index_name, TY_I), x)
+        for m in range(len(scalar_names)):
+            chain: list[int] = [push, self.constant(TY_I, m)]
+            pointer: int = self.value(65, self.pointer(9, self.type_of(scalar_types[m])), chain)
+            v: int = self.load(self.type_of(scalar_types[m]), pointer)
+            self.store(self.local(scalar_names[m], scalar_types[m]), v)
+        self.block(function)
+        if self.error != "":
+            return nothing
+
+        module: list[int] = [119734787, 65536, 0, 0, 0]
+        self.put(module, 17, capability)
+        model: list[int] = [0, 1]
+        self.put(module, 14, model)
+        # "main" and its terminating zero, as two little-endian words.
+        point: list[int] = [5, entry, 1852399981, 0, invocation]
+        self.put(module, 15, point)
+        local_size: list[int] = [entry, 17, 64, 1, 1]
+        self.put(module, 16, local_size)
+        for word in self.decorations:
+            module.append(word)
+        for word in self.globals_:
+            module.append(word)
+        head: list[int] = [void_type, entry, 0, fn_type]
+        self.put(module, 54, head)
+        label_words: list[int] = [first]
+        self.put(module, 248, label_words)
+        for word in self.variables:
+            module.append(word)
+        for word in self.body:
+            module.append(word)
+        empty: list[int] = []
+        self.put(module, 253, empty)
+        self.put(module, 56, empty)
+        module[3] = self.bound
+        return module
+
+
+def first_function(ast: Ast, root: int) -> int:
+    """The first top-level `def` of the module, or -1."""
+    for k in range(ast.nodes[root].n2):
+        node: int = ast.kid2(root, k)
+        if ast.nodes[node].kind == N_FUNCDEF:
+            return node
+    return -1
