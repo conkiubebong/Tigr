@@ -2484,7 +2484,11 @@ instead of a new allocation.
 
 - **Depth limit.** Every function of the program (both back ends; `tigrc run --native`
   runs the same image) calls `l_depth_enter` in its prologue and `l_depth_leave` before
-  `leave; ret`: a counter in `.bss`. The 100,000th nested call ends the program with
+  `leave; ret`: one counter per thread, in a TEB TLS slot (`TlsAlloc` at start; `.bss`
+  holds the slot's `gs:` offset; a library frees the slot on unload, and an index past the
+  TEB's 64 slots uses `gs:[0x28]`). A single shared counter drifted into false overflows
+  under `mem.thread_create` and its cache line serialized the threads. The 100,000th nested
+  call of a thread ends the program with
   `trap: stack overflow` and status 70, which is exactly the reference interpreter's
   limit (`f(99998)` of a function recursing to 0 runs, `f(99999)` traps), whatever the
   frame sizes. `tigrc run` (mir_interp) has the same limit. Cost: two calls of a 5-instruction

@@ -1,21 +1,35 @@
 """Logical call-depth operations for the x64 emitter."""
 
-from native.win.x64 import X64Asm, X64_RAX, X64_RCX, X64_R15, X64_CC_GE
+from native.win.x64 import X64Asm, X64_RAX, X64_RCX, X64_R15, X64_CC_GE, X64_CC_AE
+from native.win.x64 import X64_S_SHL
 from native.win.x64 import X64_I_ADD, X64_I_CMP, X64_I_SUB, X64_SUB
 
 
 # Logical frames, including inlined calls, are counted independently of stack bytes.
 X64_MAX_CALL_DEPTH: int = 100000
 
+# Windows x64 TEB: TlsSlots[64] starts at gs:[0x1480]; gs:[0x28] is ArbitraryUserPointer.
+WIN_TEB_TLS_SLOTS: int = 0x1480
+WIN_TEB_TLS_COUNT: int = 64
+WIN_TEB_USER_SLOT: int = 0x28
+X64_PREFIX_GS: int = 0x65
+
 
 class X64DepthGuard:
-    """Disabled by default. Windows uses the existing image-wide counter."""
+    """Disabled by default.
+
+    Windows keeps one counter per thread in a TEB TLS slot: `counter_rva` then
+    names the image word holding that slot's gs offset. A single image-wide
+    counter is wrong with mem.thread_create: the unlocked updates of several
+    threads drift it up to a false "stack overflow", and the shared cache line
+    stops the threads from running in parallel."""
 
     trap: int
     enter: int
     leave: int
     counter_rva: int
     thread_context: bool
+    teb_slot: bool
 
     def __init__(self) -> None:
         self.trap = 0
@@ -23,6 +37,7 @@ class X64DepthGuard:
         self.leave = 0
         self.counter_rva = 0
         self.thread_context = False
+        self.teb_slot = False
 
     def enable(self, a: X64Asm) -> None:
         self.trap = a.new_label()
@@ -34,8 +49,32 @@ class X64DepthGuard:
         self.enable(a)
         self.thread_context = True
 
+    def set_slot(self, a: X64Asm, index_reg: int) -> None:
+        """Store the gs offset of the TlsAlloc index in `index_reg` (clobbers it). An
+        index beyond the TEB's 64 slots (a crowded DLL host) uses the user pointer."""
+        high: int = a.new_label()
+        done: int = a.new_label()
+        a.alu_ri(X64_I_CMP, index_reg, WIN_TEB_TLS_COUNT)
+        a.jcc(X64_CC_AE, high)
+        a.shift_ri(X64_S_SHL, index_reg, 3)
+        a.alu_ri(X64_I_ADD, index_reg, WIN_TEB_TLS_SLOTS)
+        a.jmp(done)
+        a.bind(high)
+        a.mov_ri(index_reg, WIN_TEB_USER_SLOT)
+        a.bind(done)
+        a.store_rip(self.counter_rva, index_reg)
+
+    def teb_alu(self, a: X64Asm, op: int, offset_reg: int, value: int) -> None:
+        """op qword gs:[offset_reg], value"""
+        a.b(X64_PREFIX_GS)
+        a.alu_mi(op, offset_reg, 0, value)
+
     def load_counter(self, a: X64Asm, target: int) -> None:
-        if self.thread_context:
+        if self.teb_slot:
+            a.load_rip(target, self.counter_rva)
+            a.b(X64_PREFIX_GS)
+            a.load(target, target, 0)
+        elif self.thread_context:
             a.load(target, X64_R15, 0)
         else:
             a.load_rip(target, self.counter_rva)
@@ -55,7 +94,12 @@ class X64DepthGuard:
 
     def check_next(self, a: X64Asm) -> None:
         """Check a logical leaf call without changing the counter."""
-        if self.thread_context:
+        if self.teb_slot:
+            a.push(X64_RAX)
+            a.load_rip(X64_RAX, self.counter_rva)
+            self.teb_alu(a, X64_I_CMP, X64_RAX, X64_MAX_CALL_DEPTH - 1)
+            a.pop(X64_RAX)
+        elif self.thread_context:
             a.alu_mi(X64_I_CMP, X64_R15, 0, X64_MAX_CALL_DEPTH - 1)
         else:
             a.cmp_rip_imm(self.counter_rva, X64_MAX_CALL_DEPTH - 1)
@@ -64,13 +108,25 @@ class X64DepthGuard:
     def adjust_unchecked(self, a: X64Asm, enter: bool) -> None:
         """Balance a frame whose depth has already been checked."""
         op: int = X64_I_ADD if enter else X64_I_SUB
-        if self.thread_context:
+        if self.teb_slot:
+            a.push(X64_RAX)
+            a.load_rip(X64_RAX, self.counter_rva)
+            self.teb_alu(a, op, X64_RAX, 1)
+            a.pop(X64_RAX)
+        elif self.thread_context:
             a.alu_mi(op, X64_R15, 0, 1)
         else:
             a.alu_rip_imm(op, self.counter_rva, 1)
 
     def update(self, a: X64Asm, tmp: int, enter: bool) -> None:
         """Enter a checked frame or leave a counted frame."""
+        if self.teb_slot:
+            a.load_rip(tmp, self.counter_rva)
+            self.teb_alu(a, X64_I_ADD if enter else X64_I_SUB, tmp, 1)
+            if enter:
+                self.teb_alu(a, X64_I_CMP, tmp, X64_MAX_CALL_DEPTH)
+                a.jcc(X64_CC_GE, self.trap)
+            return
         self.load_counter(a, tmp)
         a.alu_ri(X64_I_ADD if enter else X64_I_SUB, tmp, 1)
         if self.thread_context:
