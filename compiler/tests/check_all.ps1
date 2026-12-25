@@ -84,6 +84,8 @@ $layers += @{ Id = "L4f"; Name = "float-exit"; Script = "check_float_exit.ps1"; 
               Args = @("-Compiler", $compiler) }
 $layers += @{ Id = "L4d"; Name = "definite-assignment"; Script = "check_definite_assignment.ps1"; Needs = @("L0"); Gates = "merge round full"
               Args = @("-Compiler", $compiler) }
+$layers += @{ Id = "L4l"; Name = "leak-matrix"; Script = "check_leakmatrix.ps1"; Needs = @("L0"); Gates = "merge round full"
+              Args = @("-Compiler", $compiler) }
 $layers += @{ Id = "L6"; Name = "limits"; Script = "check_limits.ps1"; Needs = @("L0"); Gates = "merge round full"
               Args = @("-Compiler", $compiler) }
 $layers += @{ Id = "L4h"; Name = "runtime-precedence"; Script = "check_runtime_precedence.ps1"; Needs = @("L0"); Gates = "merge round full"

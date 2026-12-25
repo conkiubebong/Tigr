@@ -13,6 +13,7 @@ with `TMP`/`TEMP` on `F:\tigr-target\tmp` (the scripts set it when that folder e
 | `check_native_win.ps1` | L1 | Every test program compiled natively; stdout and exit status equal the Rust-hosted path, tie-broken by `tigr run`. With `-Compiler` the images must equal the interpreted compiler's. Verdicts PASS, DIFF-REF, FAIL. |
 | `check_interp.ps1` | L2 | `tigrc run <program>` equals the native executable (stdout, stderr, exit status). FFI programs are skipped, listed. |
 | `check_ownership.ps1` | L4 | Verdicts and drop points of `ownership/` against the Rust-hosted checker (`-Tigr` is the build with the reference checker, `.scratch\bin-own`). |
+| `check_leakmatrix.ps1` | L4l | The cases of `leakmatrix/`, debug and release: output values, traps and compile errors, and for scaled cases live allocations at N and 10N. `leakmatrix/known_failures.txt` lists today's defects; a new failure, a changed one or a listed case that passes fails the check. `-Compiler <daomai.exe>`, `-Only`, `-Jobs`. About 4 minutes with 8 jobs. |
 | `check_wasm.ps1` | L2/L11 | The wasm32 target: every test program built with `daomai build --target wasm32` and run under Node; stdout and exit status equal the Windows executable of the same compiler. Programs a page cannot run are refused with a message that names the construct. `-Daomai <compiler>`. |
 | `check_wasm_demo.ps1` | L11 | Real-time WebSocket echo (Node, and a headless Chrome or Edge over the DevTools protocol) and tigr-task driven by host timers. |
 | `check_wasm_modules.ps1` | L11 | Released modules (tigr-json, tigr-bytes, tigr-websocket, tigr-cbor, tigr-url) compiled to wasm32 and compared with the Windows build. |
@@ -27,7 +28,7 @@ with `TMP`/`TEMP` on `F:\tigr-target\tmp` (the scripts set it when that folder e
 
 | Gate | Layers |
 |---|---|
-| merge | L0 fixedpoint, L1 native, L2i interp, L4 ownership |
+| merge | L0 fixedpoint, L1 native, L2i interp, L4 ownership, L4l leak matrix |
 | round | merge + L3 strict, L2s ssa, L2m memrun, L5 corpus (each `ABSENT` until its script exists), L9 determinism, L10 cost (recorded, never fails) |
 | full | round + L2w wasm, L4s ownership self-check |
 
