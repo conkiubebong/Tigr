@@ -86,6 +86,8 @@ $layers += @{ Id = "L4d"; Name = "definite-assignment"; Script = "check_definite
               Args = @("-Compiler", $compiler) }
 $layers += @{ Id = "L6"; Name = "limits"; Script = "check_limits.ps1"; Needs = @("L0"); Gates = "merge round full"
               Args = @("-Compiler", $compiler) }
+$layers += @{ Id = "L4h"; Name = "runtime-precedence"; Script = "check_runtime_precedence.ps1"; Needs = @("L0"); Gates = "merge round full"
+              Args = @("-Compiler", $compiler) }
 $layers += @{ Id = "L5"; Name = "corpus"; Script = "check_corpus.ps1"; Needs = @("L0"); Gates = "round full"; Generic = $true }
 $layers += @{ Id = "L9"; Name = "determinism"; Script = "check_determinism.ps1"; Needs = @("L0"); Gates = "round full"
               Args = @("-Compiler", $compiler) }
