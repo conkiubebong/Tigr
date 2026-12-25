@@ -209,8 +209,19 @@ function Test-Runtime {
     }
 }
 
+# docs/ffi.md "What may be a callback": a float parameter or result is rejected.
+function Test-FloatCallback {
+    foreach ($case in @(@{ n = "cbparam"; sig = "x: float) -> i32"; body = "i32(0)" },
+                        @{ n = "cbresult"; sig = "x: int) -> float"; body = "1.5" })) {
+        Write-Program $case.n "@callback(`"C`")`ndef f($($case.sig):`n    return $($case.body)`n`nprint(callback_address(f) != 0)`n"
+        $r = Invoke-Daomai @("run", "--native", "--no-cache", "$($case.n).tg") "cb"
+        Assert-That "float callback rejected ($($case.n))" ($r.Code -eq 1 -and ($r.Text + $r.Err) -match 'E0394') "exit $($r.Code) '$($r.Text)' $($r.Err)"
+    }
+}
+
 try {
     Push-Location $work
+    if (Test-Wanted "callback") { Test-FloatCallback }
     if (Test-Wanted "runtime") { Test-Runtime }
     if (Test-Wanted "dll") { Test-DllSearch }
     if (Test-Wanted "chain") { Test-LongChain }

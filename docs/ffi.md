@@ -980,12 +980,13 @@ print(count)                                       # the number of top-level win
   receiver. Both are rejected (`E0394`). Keep the state a callback needs in module-level
   variables (`global`), or behind an `int` the API passes back to you (`LPARAM`, a user-data
   pointer) that you use as an index.
-* **Every parameter and the return type are annotated**, each parameter with `int`, `float` or a
+* **Every parameter and the return type are annotated**, each parameter with `int` or a
   fixed-width integer of at most 64 bits, the return type with one of those or `None` (`void`).
   Use the type mapping table above: `int` for a pointer, handle, `WPARAM`, `LPARAM`, `LRESULT`;
-  `u32` for `UINT`; `i32` for `BOOL` and C `int`. `bool`, `str`, lists, class instances and
-  128-bit integers are rejected (`E0394`): `bool` because a Tigr `bool` must be exactly 0 or 1
-  and C makes no such promise, the others because they have no single C scalar form.
+  `u32` for `UINT`; `i32` for `BOOL` and C `int`. `float`, `bool`, `str`, lists, class instances and
+  128-bit integers are rejected (`E0394`): `float` because a callback cannot yet receive or
+  return a floating-point value, `bool` because a Tigr `bool` must be exactly 0 or 1 and C makes
+  no such promise, the others because they have no single C scalar form.
 * `"C"`, the platform C calling convention, is the only convention. On Windows x64 it is also
   what `CALLBACK`/`WINAPI`/`stdcall` mean, so every Win32 callback type fits.
 * `@callback("C")` must be the only decorator and the function cannot be `async`.
