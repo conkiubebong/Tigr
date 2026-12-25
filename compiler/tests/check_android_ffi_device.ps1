@@ -50,7 +50,7 @@ function Get-Needed([string]$path) {
         [Text.Encoding]::ASCII.GetString($b, $start, $end - $start)
     }
 }
-$probes = @("str_nul", "c_types", "math_time", "system_libs", "dict_refs")
+$probes = @("str_nul", "c_types", "math_time", "system_libs", "dict_refs", "str_repeat")
 $failed = 0
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
