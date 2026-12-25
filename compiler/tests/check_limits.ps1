@@ -151,8 +151,25 @@ function Test-PlantedCache {
     }
 }
 
+# An operator chain at the limit compiles; a longer one is a diagnostic, not a
+# stack overflow of the compiler.
+function Test-LongChain {
+    foreach ($case in @(@{ n = "sum"; head = "x: int = "; term = "1"; op = " + "; want = "16001" },
+                        @{ n = "all"; head = "x: bool = "; term = "True"; op = " and "; want = "True" })) {
+        Write-Program $case.n ($case.head + ((@($case.term) * 16001) -join $case.op) + "`nprint(x)`n")
+        $r = Invoke-Daomai @("run", "--native", "--no-cache", "$($case.n).tg") "chain"
+        Assert-That "chain at limit ($($case.n))" ($r.Code -eq 0 -and $r.Text.Trim() -eq $case.want) "exit $($r.Code) '$($r.Text)' $($r.Err)"
+        Write-Program $case.n ($case.head + ((@($case.term) * 20000) -join $case.op) + "`nprint(x)`n")
+        foreach ($mode in @("--native", "--interpret")) {
+            $r = Invoke-Daomai @("run", $mode, "--no-cache", "$($case.n).tg") "chain"
+            Assert-That "chain too long ($($case.n) $mode)" ($r.Code -eq 1 -and ($r.Text + $r.Err) -match 'expression too long') "exit $($r.Code) '$($r.Text)' $($r.Err)"
+        }
+    }
+}
+
 try {
     Push-Location $work
+    if (Test-Wanted "chain") { Test-LongChain }
     if (Test-Wanted "cache") { Test-PlantedCache }
     if (Test-Wanted "wide") { Test-WideFields }
     if (Test-Wanted "hash") { Test-HashSeed }
