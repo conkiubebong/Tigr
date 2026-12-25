@@ -78,6 +78,10 @@ $ffiOnly = @($names | Where-Object {
 })
 $names = @($names | Where-Object { $ffiOnly -notcontains $_ })
 foreach ($s in $ffiOnly) { Write-Host "SKIP      $s  (outside the interpreter FFI parity gate)" }
+# Calls the hash internals of runtime/collections.tg with the seed of the running process; `tigr run`
+# uses the oracle's own runtime, which may not have them. check_native_win.ps1 runs it.
+$names = @($names | Where-Object { $_ -ne "win_test_dict_hash_probe" })
+if (-not $Only -or $Only -contains "win_test_dict_hash_probe") { Write-Host "SKIP      win_test_dict_hash_probe  (reads this runtime's hash internals)" }
 # --- ONO-0416: floats. A program that calls math.sin / cos / exp / log has the instruction `fcall`
 # (a function of the C run-time library), which the interpreter does not have: `tigrc run` refuses
 # it ("unsupported instruction fcall ..."), and it is not part of this check. (ONO-0429: the rt
