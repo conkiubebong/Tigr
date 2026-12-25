@@ -85,13 +85,14 @@ foreach ($n in $names) {
     }
     $want = Invoke-Captured $exe @() (Join-Path $Out "$n.native") 60000
     if ($want.Code -lt 0 -or $want.Code -ge 256) { $skip++; if ($Skips) { Write-Host "SKIP  $n  (the native program crashed, exit $($want.Code): no oracle)" }; continue }
-    if ($n -eq "wasm_test_memory") { $env:TIGR_REPORT_MEMORY = "1" } else { Remove-Item Env:\TIGR_REPORT_MEMORY -ErrorAction SilentlyContinue }
+    if ($n -eq "wasm_test_memory" -or $n -eq "wasm_test_wide_fields") { $env:TIGR_REPORT_MEMORY = "1" } else { Remove-Item Env:\TIGR_REPORT_MEMORY -ErrorAction SilentlyContinue }
     $got = Invoke-Captured $Node @("`"$runner`"", "`"$wasm`"") (Join-Path $Out "$n.wasmrun") 120000
-    if ($n -eq "wasm_test_memory") {
+    # wasm_test_wide_fields leaks past the limit when a field at slot 64 or up is kept.
+    if ($n -eq "wasm_test_memory" -or $n -eq "wasm_test_wide_fields") {
         $bytes = 0
         if ($got.Err -match "memory: (\d+) bytes") { $bytes = [long]$Matches[1] }
         if ($bytes -eq 0 -or $bytes -gt 4MB) { $fail++; Write-Host "FAIL  $n  linear memory ended at $bytes bytes (limit 4 MiB): the free lists do not bound it"; continue }
-        Write-Host "memory  $n  ends with $bytes bytes of linear memory after 2 million allocations"
+        Write-Host "memory  $n  ends with $bytes bytes of linear memory after its allocations"
     }
     $same = ($got.Code -eq $want.Code) -and ([BitConverter]::ToString($got.Bytes) -eq [BitConverter]::ToString($want.Bytes))
     if ($same) {

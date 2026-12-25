@@ -101,6 +101,18 @@ try {
             else { Write-Output "FAIL $probe ${target}:`n$actual"; $failed++ }
         }
     }
+    # Fields past slot 64 are released: the program keeps 20000 objects' worth of
+    # strings (over 600 MB) resident when one is not.
+    foreach ($target in "android-arm64", "android-armv7") {
+        $image = Join-Path $OutputDirectory "wide_fields-$target"
+        & $Daomai build (Join-Path $PSScriptRoot "wasm_test_wide_fields.tg") --target $target --release --no-cache -o $image --quiet
+        if ($LASTEXITCODE -ne 0) { Write-Output "FAIL wide_fields $target build"; $failed++; continue }
+        if ($Serial -eq "") { Write-Output "BUILT wide_fields $target (not run: no -Serial)"; continue }
+        & $Adb -s $Serial push $image "$remote/wide_fields-$target" | Out-Null
+        $actual = (& $Adb -s $Serial shell "cd $remote && chmod 755 wide_fields-$target && /system/bin/time -v ./wide_fields-$target 2>&1") -join "`n"
+        if ($actual -match "(?m)^395560$" -and $actual -match "Max RSS \(KiB\): (\d+)" -and [long]$Matches[1] -lt 65536) { Write-Output "PASS wide_fields $target" }
+        else { Write-Output "FAIL wide_fields ${target}:`n$actual"; $failed++ }
+    }
 } finally {
     if ($Serial -ne "") { & $Adb -s $Serial shell "rm -rf $remote" }
 }
