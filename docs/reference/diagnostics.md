@@ -387,6 +387,22 @@ The self-hosted checker (`compiler/typeck/flow.tg`) demands only the globals of 
 holds the reference (those of imported files are assigned by then), and reports E0201, E0202,
 E0309 and the unassigned-field form of E0352 as a message that ends with the code.
 
+It makes E0201, E0202 and E0352 errors only when the read is unassigned on **every** path that
+reaches it. When only some path leaves it unassigned (a branch, a loop that may not run, a field
+assigned at one iteration or set by the owner after `__init__`), the program builds with a warning,
+`file:line: warning: ... (W0201)`, `(W0202)` for a module variable read through a call, or `(W0352)`
+for a field, and gets a run-time check:
+
+- A reference (`str`, `bytes`, list, dict, set, tuple, object, function) is tested for null where
+  it is read. An unassigned one ends the program with exit status 70 and
+  `trap: UnboundLocalError: ... is read before it is assigned (file:line)`.
+- An `int`, `bool`, fixed-width or `float` local starts at zero, so an unassigned one reads as 0.
+- `T | None`, a name or attribute the program assigns `None`, and an operand of a comparison with
+  `None` are not tested: the unassigned value is `None`.
+
+Reads that are proven assigned get no code. E0309 is always an error. After a `del x` that only
+some path runs, a number (and, under `--interpret`, any value) still reads as before.
+
 ```python
 def area():
     return width * 2

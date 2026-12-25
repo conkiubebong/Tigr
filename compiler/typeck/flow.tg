@@ -1,9 +1,15 @@
-"""Definite assignment and missing-return analysis (E0201, E0202, E0309).
+"""Definite assignment and missing-return analysis (E0201, E0202, E0309, E0352).
 
 A variable slot that no statement has stored into holds whatever was on the
 stack, and a function that reaches the end of its body without `return` hands
-its caller a zero word. Both are compile errors here
-(docs/reference/diagnostics.md, E0201, E0202 and E0309).
+its caller a zero word (docs/reference/diagnostics.md).
+
+A read that no path has assigned, and a missing return, are compile errors. A
+read that only some path leaves unassigned is a warning (W0201, W0202, W0352):
+a reference gets a null check at that read, which ends the program with a
+message, and a number or bool starts at zero. The walk runs once with "assigned
+on every path" and, when that finds something, again with "assigned on some
+path" (`may`) to tell the two apart.
 
 The pass reads the merged AST after type checking. `state` marks the assigned
 variables of the body being walked; it only grows along a path, so a branch is
@@ -22,6 +28,8 @@ from loader.core import mod_is_extern
 from parser.core import str_list_contains
 from source.mapping import SourceMap
 from typeck.patterns import pattern_bool_mask, pattern_irrefutable
+from typeck.flow_guard import flow_plan
+from typeck.flow_model import FlowClass, FlowSite
 from typeck.model import *
 
 
@@ -80,6 +88,8 @@ class FlowScope:
     bound: dict[str, int]
     live: bool
     module: bool
+    may: bool
+    owner: int
     fi: int
     self_name: str
     cls: str
@@ -94,6 +104,8 @@ class FlowScope:
         self.bound = {}
         self.live = True
         self.module = module
+        self.may = False
+        self.owner = -1
         self.fi = 0
         self.self_name = ""
         self.cls = ""
@@ -165,7 +177,7 @@ class FlowScope:
 
 class FlowMerge:
     """The meet of the branches that reach a join: assigned by all of them, or
-    deleted by any."""
+    deleted by any. A `may` scope takes the union instead."""
 
     branches: int
     hits: dict[int, int]
@@ -190,7 +202,8 @@ class FlowMerge:
         """Continue after the join."""
         scope.live = self.branches > 0
         for code in self.hits:
-            if code < 0 or self.hits[code] == self.branches:
+            every: bool = self.hits[code] == self.branches
+            if every or (code >= 0) == scope.may:
                 scope.apply(code)
 
 class FlowError:
@@ -202,19 +215,6 @@ class FlowError:
     def __init__(self, node: int, text: str) -> None:
         self.node = node
         self.text = text
-
-
-class FlowClass:
-    """The fields and methods of one class."""
-
-    bases: list[str]
-    fields: list[str]
-    methods: dict[str, int]
-
-    def __init__(self) -> None:
-        self.bases = []
-        self.fields = []
-        self.methods = {}
 
 
 class FlowMethod:
@@ -234,6 +234,9 @@ class FlowCheck:
     """Walk every body of the module once."""
 
     errors: list[FlowError]
+    sites: list[FlowSite]
+    proven: dict[int, int]
+    may: bool
     facts: list[FlowFacts]
     fact_of: dict[str, int]
     attr_keys: dict[int, str]
@@ -251,6 +254,9 @@ class FlowCheck:
 
     def __init__(self) -> None:
         self.errors = []
+        self.sites = []
+        self.proven = {}
+        self.may = False
         self.facts = []
         self.fact_of = {}
         self.attr_keys = {}
@@ -282,7 +288,8 @@ class FlowCheck:
         if k == N_GLOBAL:
             g: int = 0
             while g < ast.nodes[node].n1:
-                outer.append(ast.nodes[ast.kid1(node, g)].text)
+                kid: int = ast.kid1(node, g)
+                outer.append(ast.nodes[kid].text)
                 g += 1
             return
         if k == N_ASSIGN:
@@ -354,12 +361,12 @@ class FlowCheck:
 
     # ── Globals a function needs ─────────────────────────────────────────
 
-    def fact(self, name: str) -> FlowFacts:
-        """The facts row of `name`."""
+    def fact(self, name: str) -> int:
+        """The index in `facts` of the row of `name`."""
         if not (name in self.fact_of):
             self.fact_of[name] = len(self.facts)
             self.facts.append(FlowFacts())
-        return self.facts[self.fact_of[name]]
+        return self.fact_of[name]
 
     def scan_body(self, ast: Ast, fnode: int, key: str) -> None:
         """Record under `key` the globals function `fnode` reads and writes and the
@@ -373,13 +380,15 @@ class FlowCheck:
         local: dict[str, int] = {}
         j = 0
         while j < ast.nodes[fnode].n1:
-            local[ast.nodes[ast.kid1(fnode, j)].text] = 1
+            param: int = ast.kid1(fnode, j)
+            local[ast.nodes[param].text] = 1
             j += 1
         j = 0
         while j < len(names):
             local[names[j]] = 1
             j += 1
-        row: FlowFacts = self.fact(key)
+        at: int = self.fact(key)
+        row: FlowFacts = self.facts[at]
         j = 0
         while j < len(outer):
             row.writes.append(outer[j])
@@ -523,7 +532,9 @@ class FlowCheck:
         t: int = info.syntax.node_type[value]
         if t < T_FIRST_COMPOUND or info.kind(t) != TK_CLASS:
             return ""
-        return self.key_of(info.classes.cls_name[info.elem(t)], ast.nodes[node].text)
+        ci: int = info.elem(t)
+        attr: str = ast.nodes[node].text
+        return self.key_of(info.classes.cls_name[ci], attr)
     def demand(self, ast: Ast, at: int, name: str) -> None:
         """Module-level code refers to the function or class `name` at `at`: what it
         can read must be assigned, what it can write is assigned afterwards."""
@@ -562,11 +573,7 @@ class FlowCheck:
             k += 1
             if g in writes or not (g in scope.slot) or scope.state[scope.slot[g]] or self.home[g] != self.at_file:
                 continue
-            key_g: str = "E0202 " + g
-            if not (key_g in scope.reported):
-                scope.reported[key_g] = 1
-                shown: str = name
-                self.report(at, "`" + shown + "` is used before the module variable `" + g + "`, which it reads, is assigned (E0202)")
+            self.site(at, "e", g, "`" + name + "` is used before the module variable `" + g + "`, which it reads, is")
         for w in writes:
             scope.assign(w)
 
@@ -576,6 +583,11 @@ class FlowCheck:
         """Record one rejected place."""
         if not self.quiet:
             self.errors.append(FlowError(node, text))
+
+    def site(self, node: int, kind: str, name: str, text: str) -> None:
+        """Record a place that may see `name` unassigned."""
+        if not self.quiet:
+            self.sites.append(FlowSite(node, kind, name, self.scope.cls, self.scope.owner, text))
 
     def released(self, ast: Ast, call: int) -> bool:
         """True for `__rt_release(x)`: releasing a slot nothing was stored into does
@@ -592,10 +604,9 @@ class FlowCheck:
             if scope.module and scope.live:
                 self.demand(ast, node, name)
             return
-        if not scope.live or scope.state[scope.slot[name]] or name in scope.reported:
+        if not scope.live or scope.state[scope.slot[name]]:
             return
-        scope.reported[name] = 1
-        self.report(node, "`" + name + "` may be unassigned here: not every path to this read assigns it (E0201)")
+        self.site(node, "v", name, "`" + name + "`")
 
     def expr(self, ast: Ast, node: int) -> None:
         """Evaluate the expression `node`."""
@@ -875,6 +886,31 @@ class FlowCheck:
         if live_else:
             merge.add(added_else)
         merge.apply(scope)
+    def assign_below(self, ast: Ast, node: int) -> None:
+        """For the `may` walk: whatever the loop or `try` at `node` stores anywhere
+        may be assigned by the time any part of it runs again or is left."""
+        if not self.may:
+            return
+        names: list[str] = []
+        outer: list[str] = []
+        self.collect_locals(ast, node, names, outer)
+        k: int = 0
+        while k < len(names):
+            self.scope.assign(names[k])
+            k += 1
+        if self.scope.self_name == "":
+            return
+        row: FlowMethod = FlowMethod()
+        self.scan_method(ast, node, self.scope.self_name, row)
+        if len(row.writes) == 0 and len(row.calls) == 0:
+            return
+        k = 0
+        while k < len(self.scope.required):
+            key: str = "self." + self.scope.required[k]
+            if len(row.calls) > 0 or str_list_contains(row.writes, self.scope.required[k]):
+                self.scope.assign(key)
+            k += 1
+
     def loop_stmt(self, ast: Ast, info: TypeInfo, node: int) -> None:
         """A loop body may not run; a loop is left when its condition fails (then
         `else` runs) or by `break`."""
@@ -882,7 +918,11 @@ class FlowCheck:
         is_for: bool = ast.nodes[node].kind == N_FOR
         entry: bool = scope.live
         forever: bool = False
-        self.expr(ast, ast.nodes[node].a)
+        if is_for:
+            self.expr(ast, ast.nodes[node].a)
+        self.assign_below(ast, node)
+        if not is_for:
+            self.expr(ast, ast.nodes[node].a)
         start: int = len(scope.trail)
         if not is_for:
             forever = flow_is_true(ast, ast.nodes[node].a)
@@ -918,7 +958,7 @@ class FlowCheck:
         merge.apply(scope)
         k: int = 0
         while k < len(in_body):
-            if in_body[k] < 0:
+            if in_body[k] < 0 and not self.may:
                 scope.apply(in_body[k])
             k += 1
 
@@ -942,7 +982,7 @@ class FlowCheck:
         deleted: list[int] = []
         d: int = 0
         while d < len(added):
-            if added[d] < 0:
+            if added[d] < 0 and not self.may:
                 deleted.append(added[d])
             d += 1
         h: int = 0
@@ -955,6 +995,7 @@ class FlowCheck:
                 d += 1
             if ast.nodes[handler].text != "":
                 scope.assign(ast.nodes[handler].text)
+            self.assign_below(ast, node)
             self.body(ast, info, handler)
             live = scope.live
             added = scope.undo(start)
@@ -966,6 +1007,7 @@ class FlowCheck:
             merge.apply(scope)
             return
         scope.live = entry
+        self.assign_below(ast, node)
         self.body(ast, info, finally_node)
         done: bool = scope.live
         # What `finally` assigns holds on every way out, `break` included.
@@ -1076,10 +1118,12 @@ class FlowCheck:
         key: str = "self." + name
         if not (key in scope.slot):
             return
-        if not scope.live or scope.state[scope.slot[key]] or key in scope.reported:
+        if not scope.live:
             return
-        scope.reported[key] = 1
-        self.report(node, "field `" + key + "` is read before `__init__` assigns it (E0352)")
+        if scope.state[scope.slot[key]]:
+            self.proven[node] = 1
+            return
+        self.site(node, "f", name, "field `" + key + "` is read before `__init__` assigns it")
 
     def find_method(self, cls: str, name: str) -> int:
         """The method `name` of class `cls` or of a base, or -1."""
@@ -1133,10 +1177,9 @@ class FlowCheck:
             k += 1
             if reads[k - 1] in writes or not (key in scope.slot) or not scope.live:
                 continue
-            if scope.state[scope.slot[key]] or key in scope.reported:
+            if scope.state[scope.slot[key]]:
                 continue
-            scope.reported[key] = 1
-            self.report(node, "`self." + name + "()` is called before `__init__` assigns the field `" + key + "`, which it reads (E0352)")
+            self.site(node, "m", reads[k - 1], "`self." + name + "()` is called before `__init__` assigns the field `" + key + "`, which it reads")
         for w in writes:
             scope.assign("self." + w)
 
@@ -1148,10 +1191,9 @@ class FlowCheck:
             name: str = scope.required[k]
             k += 1
             key: str = "self." + name
-            if scope.state[scope.slot[key]] or ("end " + name) in scope.reported:
+            if scope.state[scope.slot[key]]:
                 continue
-            scope.reported["end " + name] = 1
-            self.report(node, "field `" + name + "` is not assigned on every path through `__init__` of class `" + scope.cls + "` (E0352)")
+            self.site(node, "end", name, "field `" + name + "` is not assigned on every path through `__init__` of class `" + scope.cls + "`")
 
     def scan_method(self, ast: Ast, node: int, me: str, row: FlowMethod) -> None:
         """Record how the statements below `node` use the receiver `me`."""
@@ -1196,7 +1238,8 @@ class FlowCheck:
         cls: FlowClass = FlowClass()
         k: int = 0
         while k < ast.nodes[stmt].n1:
-            cls.bases.append(ast.nodes[ast.kid1(stmt, k)].text)
+            base: int = ast.kid1(stmt, k)
+            cls.bases.append(ast.nodes[base].text)
             k += 1
         k = 0
         while k < ast.nodes[stmt].n2:
@@ -1209,7 +1252,8 @@ class FlowCheck:
                 continue
             row: FlowMethod = FlowMethod()
             if ast.nodes[member].n1 > 0:
-                me: str = ast.nodes[ast.kid1(member, 0)].text
+                receiver: int = ast.kid1(member, 0)
+                me: str = ast.nodes[receiver].text
                 j: int = 0
                 while j < ast.nodes[member].n2:
                     self.scan_method(ast, ast.kid2(member, j), me, row)
@@ -1283,17 +1327,20 @@ class FlowCheck:
                     self.scan_body(ast, member, cname + "." + mname)
                 init: str = self.key_of(cname, "__init__")
                 if init != "":
-                    self.fact(cname).refs.append(init)
+                    at: int = self.fact(cname)
+                    self.facts[at].refs.append(init)
                 post: str = self.key_of(cname, "__post_init__")
                 if post != "":
-                    self.fact(cname).refs.append(post)
+                    to: int = self.fact(cname)
+                    self.facts[to].refs.append(post)
 
     def enter(self, ast: Ast, info: TypeInfo, fnode: int, cls: str) -> None:
         """Walk the body of the function `fnode` (a method of `cls`, or ""). The
         caller reads `scope.live`: the end of the body can be reached."""
-        scope: FlowScope = FlowScope(False)
-        scope.fi = info.find_fn_node(fnode)
-        self.scope = scope
+        self.scope = FlowScope(False)
+        self.scope.may = self.may
+        self.scope.owner = fnode
+        self.scope.fi = info.find_fn_node(fnode)
         self.loops.clear()
         self.returns = 0
         names: list[str] = []
@@ -1304,27 +1351,29 @@ class FlowCheck:
             k += 1
         k = 0
         while k < ast.nodes[fnode].n1:
-            param: str = ast.nodes[ast.kid1(fnode, k)].text
-            scope.declare(param)
-            scope.assign(param)
+            arg: int = ast.kid1(fnode, k)
+            param: str = ast.nodes[arg].text
+            self.scope.declare(param)
+            self.scope.assign(param)
             k += 1
         k = 0
         while k < len(names):
             if not str_list_contains(outer, names[k]):
-                scope.declare(names[k])
+                self.scope.declare(names[k])
             k += 1
         if cls != "" and ast.nodes[fnode].text == "__init__" and ast.nodes[fnode].n1 > 0:
-            scope.self_name = ast.nodes[ast.kid1(fnode, 0)].text
-            scope.cls = cls
+            receiver: int = ast.kid1(fnode, 0)
+            self.scope.self_name = ast.nodes[receiver].text
+            self.scope.cls = cls
             row: int = self.class_of[cls]
             k = 0
             while k < len(self.classes[row].fields):
                 field: str = self.classes[row].fields[k]
                 k += 1
-                if ("self." + field) in scope.slot or self.inherited_field(cls, field):
+                if ("self." + field) in self.scope.slot or self.inherited_field(cls, field):
                     continue
-                scope.declare("self." + field)
-                scope.required.append(field)
+                self.scope.declare("self." + field)
+                self.scope.required.append(field)
         self.body(ast, info, fnode)
 
     def del_stmt(self, ast: Ast, info: TypeInfo, node: int) -> None:
@@ -1387,10 +1436,8 @@ def flow_yields(ast: Ast, node: int) -> bool:
     return False
 
 
-def flow_check(ast: Ast, root: int, info: TypeInfo, sources: SourceMap) -> list[FlowError]:
-    """The places of the module at `root` that read what may be unassigned, or
-    reach the end of a function that has to return a value."""
-    check: FlowCheck = FlowCheck()
+def flow_walk(check: FlowCheck, ast: Ast, root: int, info: TypeInfo, sources: SourceMap) -> None:
+    """Walk every body once, filling `errors` (E0309) and `sites`."""
     check.declare_program(ast, info, root, sources)
     # The classes of the methods.
     owner: dict[int, str] = {}
@@ -1422,6 +1469,8 @@ def flow_check(ast: Ast, root: int, info: TypeInfo, sources: SourceMap) -> list[
                 again = True
     check.quiet = False
     check.scope = FlowScope(True)
+    check.scope.may = check.may
+    check.scope.owner = root
     check.loops.clear()
     for g in check.globals:
         check.scope.declare(g)
@@ -1469,11 +1518,59 @@ def flow_check(ast: Ast, root: int, info: TypeInfo, sources: SourceMap) -> list[
             at = ast.kid1(fnode, 0)
         check.report(at, wants + ", but the end of its body is reachable without a `return` (E0309)")
 
+def flow_check(ast: Ast, root: int, info: TypeInfo, sources: SourceMap, warnings: list[FlowError]) -> list[FlowError]:
+    """The errors of the module at `root`: a read that no path assigns, or the
+    reachable end of a function that has to return a value. A read that only
+    some path leaves unassigned goes to `warnings`, and `info.syntax` records the
+    run-time checks and zero initialisations that lowering adds for it."""
+    check: FlowCheck = FlowCheck()
+    flow_walk(check, ast, root, info, sources)
     out: list[FlowError] = []
-    k = 0
+    k: int = 0
     while k < len(check.errors):
         out.append(FlowError(check.errors[k].node, check.errors[k].text))
         k += 1
+    if len(check.sites) == 0:
+        return out
+    some: FlowCheck = FlowCheck()
+    some.may = True
+    flow_walk(some, ast, root, info, sources)
+    never_assigned: dict[str, int] = {}
+    k = 0
+    while k < len(some.sites):
+        never_assigned[some.sites[k].kind + " " + int_to_str(some.sites[k].node) + " " + some.sites[k].name] = 1
+        k += 1
+    said: dict[str, int] = {}
+    maybe: list[FlowSite] = []
+    k = 0
+    while k < len(check.sites):
+        kind: str = check.sites[k].kind
+        node: int = check.sites[k].node
+        name: str = check.sites[k].name
+        definite: bool = kind != "end" and (kind + " " + int_to_str(node) + " " + name) in never_assigned
+        once: str = kind + " " + int_to_str(check.sites[k].owner) + " " + name
+        if not definite:
+            maybe.append(FlowSite(node, kind, name, check.sites[k].cls, check.sites[k].owner, check.sites[k].text))
+        if once in said:
+            k += 1
+            continue
+        said[once] = 1
+        text: str = check.sites[k].text
+        if kind == "v" and definite:
+            text = text + " is unassigned here: no path to this read assigns it (E0201)"
+        elif kind == "v":
+            text = text + " may be unassigned here: not every path to this read assigns it (W0201)"
+        elif kind == "e":
+            text = text + (" assigned (E0202)" if definite else " not certainly assigned (W0202)")
+        else:
+            text = text + (" (E0352)" if definite else " (W0352)")
+        if definite:
+            out.append(FlowError(node, text))
+        else:
+            warnings.append(FlowError(node, text))
+        k += 1
+    if len(out) == 0:
+        flow_plan(ast, root, info, sources, maybe, check.classes, check.class_of, check.proven)
     return out
 
 

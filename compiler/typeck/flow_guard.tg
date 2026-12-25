@@ -1,0 +1,200 @@
+"""What lowering adds for the reads that only some path leaves unassigned.
+
+typeck/flow.tg finds the reads; this fills `info.syntax`: `guard` holds the
+message of each name or field read that gets a null check, `capture_*` the
+checks made where a closure copies a variable, and `zero_*` the locals that start
+at zero (every one a warned read names, so that a number is 0 and the null check
+of a reference sees a null).
+
+A value that may be None needs no check: None is the zero word, which is what an
+unassigned slot holds. That covers `T | None`, a name or attribute that the
+program assigns None, and an operand of a comparison with None.
+"""
+
+from ast.kind import *
+from ast.model import Ast
+from source.mapping import SourceMap
+from lexer.text_utils import int_to_str
+from typeck.flow_model import FlowClass, FlowSite
+from typeck.model import *
+
+
+class FlowPlan:
+    """The fields and module variables whose every read needs a check."""
+
+    fields: dict[str, list[str]]
+    globals: dict[str, str]
+    nones: dict[str, int]
+    exempt: dict[int, int]
+
+    def __init__(self) -> None:
+        self.fields = {}
+        self.globals = {}
+        self.nones = {}
+        self.exempt = {}
+
+
+def flow_checked_type(info: TypeInfo, t: int) -> bool:
+    """True when an unassigned value of type `t` is a null reference to report."""
+    if t == T_UNKNOWN or t == T_NONE or t == T_INT or t == T_BOOL or t == info.t_float or is_fixed_width(t):
+        return False
+    return not (t >= T_FIRST_COMPOUND and info.kind(t) == TK_NULLABLE)
+
+
+def flow_message(ast: Ast, sources: SourceMap, node: int, what: str) -> str:
+    """The text a failed check prints."""
+    where: str = sources.name_of(node, "<input>").replace("\\", "/")
+    return "trap: UnboundLocalError: " + what + " is read before it is assigned (" + where + ":" + int_to_str(ast.nodes[node].line) + ")"
+
+
+def flow_derives(classes: list[FlowClass], class_of: dict[str, int], cls: str, base: str) -> bool:
+    """True when `cls` is `base` or inherits from it."""
+    if cls == base:
+        return True
+    if not (cls in class_of):
+        return False
+    row: int = class_of[cls]
+    k: int = 0
+    while k < len(classes[row].bases):
+        if flow_derives(classes, class_of, classes[row].bases[k], base):
+            return True
+        k += 1
+    return False
+
+
+def flow_find_nones(ast: Ast, node: int, plan: FlowPlan) -> None:
+    """Record the names and attributes assigned None, and the operands compared
+    with None."""
+    if node < 0:
+        return
+    k: int = ast.nodes[node].kind
+    a: int = ast.nodes[node].a
+    b: int = ast.nodes[node].b
+    if k == N_TYPE:
+        return
+    if (k == N_ASSIGN or k == N_ANNASSIGN) and b >= 0 and ast.nodes[b].kind == N_NONE:
+        plan.nones[ast.nodes[a].text] = 1
+    if k == N_COMPARE and a >= 0 and b >= 0:
+        if ast.nodes[b].kind == N_NONE:
+            plan.exempt[a] = 1
+        if ast.nodes[a].kind == N_NONE:
+            plan.exempt[b] = 1
+    flow_find_nones(ast, a, plan)
+    flow_find_nones(ast, b, plan)
+    flow_find_nones(ast, ast.nodes[node].c, plan)
+    j: int = 0
+    while j < ast.nodes[node].n1:
+        flow_find_nones(ast, ast.kid1(node, j), plan)
+        j += 1
+    j = 0
+    while j < ast.nodes[node].n2:
+        flow_find_nones(ast, ast.kid2(node, j), plan)
+        j += 1
+
+
+def flow_mark(ast: Ast, info: TypeInfo, sources: SourceMap, node: int, fi: int, plan: FlowPlan,
+              classes: list[FlowClass], class_of: dict[str, int], proven: dict[int, int]) -> None:
+    """Give every read below `node` of a checked field or module variable its
+    message. `fi` is the function the node is in (0: module level)."""
+    if node < 0:
+        return
+    k: int = ast.nodes[node].kind
+    if k == N_TYPE:
+        return
+    if k == N_FUNCDEF:
+        found: int = info.find_fn_node(node)
+        if found >= 0:
+            fi = found
+    name: str = ast.nodes[node].text
+    if k == N_NAME and name in plan.globals and not (node in plan.exempt) and not (name in plan.nones):
+        if (fi == 0 or info.is_global_in(fi, name) or info.find_var(fi, name) < 0) and flow_checked_type(info, info.syntax.node_type[node]):
+            info.syntax.guard[node] = flow_message(ast, sources, node, "`" + name + "`")
+    if k == N_ATTR and name in plan.fields and not (node in proven) and not (node in plan.exempt) and not (name in plan.nones):
+        value: int = ast.nodes[node].a
+        t: int = info.syntax.node_type[value] if value >= 0 else T_UNKNOWN
+        if t >= T_FIRST_COMPOUND:
+            t = info.nonnull(t)
+        if t >= T_FIRST_COMPOUND and info.kind(t) == TK_CLASS and flow_checked_type(info, info.syntax.node_type[node]):
+            ci: int = info.elem(t)
+            seen: str = info.classes.cls_name[ci]
+            j: int = 0
+            while j < len(plan.fields[name]):
+                owner: str = plan.fields[name][j]
+                if flow_derives(classes, class_of, seen, owner) or flow_derives(classes, class_of, owner, seen):
+                    info.syntax.guard[node] = flow_message(ast, sources, node, "field `" + name + "` of class `" + owner + "`")
+                    break
+                j += 1
+    flow_mark(ast, info, sources, ast.nodes[node].a, fi, plan, classes, class_of, proven)
+    flow_mark(ast, info, sources, ast.nodes[node].b, fi, plan, classes, class_of, proven)
+    flow_mark(ast, info, sources, ast.nodes[node].c, fi, plan, classes, class_of, proven)
+    c: int = 0
+    while c < ast.nodes[node].n1:
+        flow_mark(ast, info, sources, ast.kid1(node, c), fi, plan, classes, class_of, proven)
+        c += 1
+    c = 0
+    while c < ast.nodes[node].n2:
+        flow_mark(ast, info, sources, ast.kid2(node, c), fi, plan, classes, class_of, proven)
+        c += 1
+
+
+def flow_zero(info: TypeInfo, owner: int, fi: int, name: str, done: dict[str, int]) -> None:
+    """Start the local `name` of the body `owner` at zero."""
+    key: str = int_to_str(owner) + " " + name
+    if key in done:
+        return
+    done[key] = 1
+    vi: int = info.find_var(fi, name)
+    if vi < 0:
+        return
+    t: int = info.bindings.var_type[vi]
+    code: str = "none"
+    if t == T_INT or is_fixed_width(t):
+        code = "iconst 0"
+    elif t == T_BOOL:
+        code = "bconst false"
+    elif t == info.t_float:
+        code = "fconst 0"
+    info.syntax.zero_owner.append(owner)
+    info.syntax.zero_code.append(code)
+    info.syntax.zero_name.append(name)
+
+
+def flow_plan(ast: Ast, root: int, info: TypeInfo, sources: SourceMap, sites: list[FlowSite],
+              classes: list[FlowClass], class_of: dict[str, int], proven: dict[int, int]) -> None:
+    """Fill the check tables of `info.syntax` for the sites that are warnings."""
+    plan: FlowPlan = FlowPlan()
+    flow_find_nones(ast, root, plan)
+    done: dict[str, int] = {}
+    k: int = 0
+    while k < len(sites):
+        node: int = sites[k].node
+        kind: str = sites[k].kind
+        name: str = sites[k].name
+        owner: int = sites[k].owner
+        cls: str = sites[k].cls
+        k += 1
+        if kind == "e":
+            plan.globals[name] = name
+            continue
+        if kind != "v":
+            if not (name in plan.fields):
+                plan.fields[name] = []
+            plan.fields[name].append(cls)
+            continue
+        fi: int = 0 if owner == root else info.find_fn_node(owner)
+        if fi < 0:
+            continue
+        flow_zero(info, owner, fi, name, done)
+        t: int = info.syntax.node_type[node]
+        if ast.nodes[node].kind == N_NAME:
+            if flow_checked_type(info, t) and not (node in plan.exempt) and not (name in plan.nones):
+                info.syntax.guard[node] = flow_message(ast, sources, node, "`" + name + "`")
+            continue
+        # A closure that copies the variable is made at `node`.
+        vi: int = info.find_var(fi, name)
+        if vi >= 0 and flow_checked_type(info, info.bindings.var_type[vi]) and not (name in plan.nones):
+            info.syntax.capture_fn.append(node)
+            info.syntax.capture_name.append(name)
+            info.syntax.capture_text.append(flow_message(ast, sources, node, "`" + name + "`"))
+    if len(plan.globals) > 0 or len(plan.fields) > 0:
+        flow_mark(ast, info, sources, root, 0, plan, classes, class_of, proven)

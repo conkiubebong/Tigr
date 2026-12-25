@@ -108,7 +108,8 @@ class C:                       # a nominal type C (type-system-g2 §3)
 - `__init__` must assign **every** field of the fixed field set on **every** path before it returns
   (definite assignment of fields, the analogue of `name-resolution.md` definite assignment for
   locals). A field possibly unassigned at the end of `__init__` is `E0352` (reported at the `def
-  __init__`). `__init__` returns `None` implicitly; an explicit non-`None` `return` is `E0350`-class
+  __init__`); the self-hosted compiler reports it as warning `W0352` and tests each later read of
+  the field (diagnostics.md, E0202). `__init__` returns `None` implicitly; an explicit non-`None` `return` is `E0350`-class
   (a constructor returns nothing).
 - A `@dataclass` with **no** explicit `__init__` gets a **generated** `__init__` with one parameter
   per annotated field, in declaration order, each parameter typed by the field's annotation, with
