@@ -202,9 +202,65 @@ def rt_net_send_bytes(sock: int, data: list[u8]) -> int:
         rt_net_fail("send", int(WSAGetLastError()))
     return sent
 
-def rt_net_recv_bytes(sock: int, maxlen: int) -> list[u8]:
-    """Up to `maxlen` bytes (fewer if less is available right now; empty on a clean peer
-    close). Used internally by `rt_net_recv` below; see `rt_net_send_bytes`'s note."""
+# A UTF-8 character can arrive split across two reads. `recv` holds the unfinished
+# bytes (at most 3, packed into one int) for the next read of the same socket.
+rt_net_held_socks: list[int] = []
+rt_net_held_bytes: list[int] = []
+
+def rt_net_take_held(sock: int) -> list[u8]:
+    """Remove and return the bytes held for `sock`."""
+    out: list[u8] = []
+    i: int = 0
+    while i < len(rt_net_held_socks):
+        if rt_net_held_socks[i] == sock:
+            packed: int = rt_net_held_bytes[i]
+            while packed > 0:
+                out.append(u8(packed % 256))
+                packed = packed // 256
+            last: int = len(rt_net_held_socks) - 1
+            rt_net_held_socks[i] = rt_net_held_socks[last]
+            rt_net_held_bytes[i] = rt_net_held_bytes[last]
+            rt_net_held_socks.pop()
+            rt_net_held_bytes.pop()
+            return out
+        i += 1
+    return out
+
+def rt_net_hold(sock: int, data: list[u8], start: int) -> None:
+    """Hold `data[start:]` (no zero bytes, at most 7) for `sock`."""
+    packed: int = 0
+    i: int = len(data) - 1
+    while i >= start:
+        packed = packed * 256 + int(data[i])
+        i -= 1
+    if packed > 0:
+        rt_net_held_socks.append(sock)
+        rt_net_held_bytes.append(packed)
+
+def rt_net_utf8_cut(data: list[u8]) -> int:
+    """The length of `data` without a last character whose bytes have not all arrived."""
+    n: int = len(data)
+    back: int = 1
+    while back <= 3 and back <= n:
+        b: int = int(data[n - back])
+        if b < 128 or b >= 192:
+            if (b >= 194 and b <= 223 and back < 2) or (b >= 224 and b <= 239 and back < 3) or (b >= 240 and b <= 244):
+                return n - back
+            return n
+        back += 1
+    return n
+
+def rt_net_utf8_missing(data: list[u8]) -> int:
+    """How many bytes the unfinished character `data` still needs."""
+    lead: int = int(data[0])
+    width: int = 2
+    if lead >= 240:
+        width = 4
+    elif lead >= 224:
+        width = 3
+    return width - len(data)
+def rt_net_read(sock: int, maxlen: int) -> list[u8]:
+    """One Winsock read of up to `maxlen` bytes (empty on a clean peer close)."""
     if maxlen <= 0:
         return []
     buf: list[u8] = rt_net_zero_bytes(maxlen)
@@ -213,9 +269,23 @@ def rt_net_recv_bytes(sock: int, maxlen: int) -> list[u8]:
         rt_net_fail("recv", int(WSAGetLastError()))
     return buf[0:n]
 
+def rt_net_recv_bytes(sock: int, maxlen: int) -> list[u8]:
+    """Up to `maxlen` bytes (fewer if less is available right now; empty on a clean peer
+    close), starting with any bytes `rt_net_recv` held back."""
+    if maxlen <= 0:
+        return []
+    held: list[u8] = rt_net_take_held(sock)
+    if len(held) > 0:
+        if len(held) <= maxlen:
+            return held
+        rt_net_hold(sock, held, maxlen)
+        return held[0:maxlen]
+    return rt_net_read(sock, maxlen)
+
 def rt_net_close(sock: int) -> int:
     """Closes `sock`. Returns 0, matching the Rust-hosted `net.close`'s `int` result type
     (ONO-0305); the self-hosted bridge has no use for a nonzero result yet."""
+    rt_net_take_held(sock)
     ok: int = int(closesocket(sock))
     if ok == -1:
         rt_net_fail("close", int(WSAGetLastError()))
@@ -229,6 +299,27 @@ def rt_net_send(sock: int, text: str) -> int:
     return rt_net_send_bytes(sock, payload)
 
 def rt_net_recv(sock: int, maxlen: int) -> str:
-    """`net.recv(sock, maxlen)`: up to `maxlen` bytes, decoded as UTF-8."""
-    data: list[u8] = rt_net_recv_bytes(sock, maxlen)
-    return data.decode_utf8()
+    """`net.recv(sock, maxlen)`: up to `maxlen` bytes, decoded as UTF-8; "" when the peer
+    has closed. The result never ends inside a character: an unfinished one is kept for
+    the next call, and when a read holds nothing else its remaining bytes are read too."""
+    if maxlen <= 0:
+        return ""
+    data: list[u8] = rt_net_take_held(sock)
+    want: int = maxlen - len(data)
+    if want < 1:
+        want = 1
+    while True:
+        chunk: list[u8] = rt_net_read(sock, want)
+        if len(chunk) == 0:
+            return data.decode_utf8()
+        i: int = 0
+        while i < len(chunk):
+            data.append(chunk[i])
+            i += 1
+        cut: int = rt_net_utf8_cut(data)
+        if cut > 0:
+            rt_net_hold(sock, data, cut)
+            whole: list[u8] = data[0:cut]
+            return whole.decode_utf8()
+        want = rt_net_utf8_missing(data)
+    return ""
