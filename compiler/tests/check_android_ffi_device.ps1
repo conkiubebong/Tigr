@@ -1,4 +1,4 @@
-# Cross-build the Android FFI probes for arm64 and armv7 and, when a device is
+# Cross-build the Android FFI and runtime probes for arm64 and armv7 and, when a device is
 # named, run them there. Every probe `android_<name>_probe.tg` listed below prints
 # the lines of `android_<name>_probe.expected.txt`. The script writes only one new
 # folder under /data/local/tmp and removes it.
@@ -50,7 +50,7 @@ function Get-Needed([string]$path) {
         [Text.Encoding]::ASCII.GetString($b, $start, $end - $start)
     }
 }
-$probes = @("str_nul", "c_types", "math_time", "system_libs")
+$probes = @("str_nul", "c_types", "math_time", "system_libs", "dict_refs")
 $failed = 0
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
