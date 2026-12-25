@@ -185,8 +185,29 @@ function Test-DllSearch {
     }
 }
 
+# A repeat no memory holds is reported, an empty one returns at once, and removing
+# from a dict or set while looping over it stops instead of skipping entries.
+function Test-Runtime {
+    $changed = "changed size during iteration"
+    $cases = @(
+        @{ n = "strrepeat"; body = "n: int = 4611686018427387905`nprint(len(`"abcd`" * n))`n"; code = 71, 70; text = "out of memory" },
+        @{ n = "listrepeat"; body = "n: int = 2305843009213693953`nprint(len([1, 2, 3, 4, 5, 6, 7, 8] * n))`n"; code = 71, 70; text = "out of memory" },
+        @{ n = "emptyrepeat"; body = "xs: list[int] = []`nprint(len(xs * 4611686018427387904), len(`"`" * 4611686018427387904), `"ab`" * 3)`n"; code = , 0; text = "^0 0 ababab" },
+        @{ n = "dictdel"; body = "d: dict[str, int] = {str(i): i for i in range(10)}`nfor k in d:`n    del d[k]`nprint(len(d))`n"; code = , 70; text = $changed },
+        @{ n = "setdel"; body = "s: set[int] = {i for i in range(20)}`nfor x in s:`n    s.discard(x)`nprint(len(s))`n"; code = , 70; text = $changed },
+        @{ n = "delbefore"; body = "d: dict[int, int] = {i: i for i in range(10)}`ndel d[3]`ntotal: int = 0`nfor k in d:`n    total += k`nfor k in d:`n    if k == 5:`n        del d[k]`n        break`nprint(total, len(d))`n"; code = , 0; text = "^42 8" })
+    foreach ($case in $cases) {
+        Write-Program $case.n $case.body
+        foreach ($mode in @("--native", "--interpret")) {
+            $r = Invoke-Daomai @("run", $mode, "--no-cache", "$($case.n).tg") "rt" 60
+            Assert-That "$($case.n) $mode" ($case.code -contains $r.Code -and ($r.Text + " " + $r.Err) -match $case.text) "exit $($r.Code) '$($r.Text)' $($r.Err)"
+        }
+    }
+}
+
 try {
     Push-Location $work
+    if (Test-Wanted "runtime") { Test-Runtime }
     if (Test-Wanted "dll") { Test-DllSearch }
     if (Test-Wanted "chain") { Test-LongChain }
     if (Test-Wanted "cache") { Test-PlantedCache }
