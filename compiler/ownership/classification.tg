@@ -424,6 +424,9 @@ class OwnershipClassification(OwnCheckerScalars):
     def cl_stmt_slots(self, ast: Ast, info: TypeInfo, stmt: int, out: list[int]) -> None:
         """The owned slots statement `stmt` names: in its own expressions, its hoisted
         temporaries, the variable of a `for`."""
+        seen: dict[int, bool] = {}
+        for have in out:
+            seen[have] = True
         roots: list[int] = self.stmt_exprs(ast, stmt)
         names: list[int] = []
         for root in roots:
@@ -431,18 +434,21 @@ class OwnershipClassification(OwnCheckerScalars):
                 own_scan_names_in_expr(ast, root, names)
         for nm in names:
             s: int = self.name_slot(info, ast.nodes[nm].text)
-            if s >= 0 and not (s in out):
+            if s >= 0 and not (s in seen):
+                seen[s] = True
                 out.append(s)
         if ast.nodes[stmt].kind == N_FOR:
             fs0: int = self.name_slot(info, ast.nodes[stmt].text)
-            if fs0 >= 0 and not (fs0 in out):
+            if fs0 >= 0 and not (fs0 in seen):
+                seen[fs0] = True
                 out.append(fs0)
         r: int = 0
         while r < self.result.hoists.hoist_count[stmt]:
             tn: int = self.result.hoists.hoist_tmp[self.result.hoists.rec_node[self.result.hoists.hoist_first[stmt] + r]]
             if tn >= 0:
                 ts: int = self.nvars + tn - self.tmp_base
-                if ts >= 0 and ts < self.nslots and self.flow.scope.slot_ty[ts] != 0 and not (ts in out):
+                if ts >= 0 and ts < self.nslots and self.flow.scope.slot_ty[ts] != 0 and not (ts in seen):
+                    seen[ts] = True
                     out.append(ts)
             r += 1
 
@@ -465,13 +471,36 @@ class OwnershipClassification(OwnCheckerScalars):
             mark_reason.append("")
             mark_file.append("")
             k += 1
+        # A statement may carry one finding per node. Its expressions are walked once
+        # for each effect: a later finding would only repeat what the first one did.
+        marked: dict[int, bool] = {}
+        pended: dict[int, bool] = {}
+        temps_done: dict[int, bool] = {}
+        all_marked: bool = False
+        all_pended: bool = False
         p: int = 0
         while p < len(self.flow.findings.pf_stmt):
             stmt: int = self.flow.findings.pf_stmt[p]
             flags: int = self.flow.findings.pf_flags[p]
             reason: str = self.flow.findings.pf_reason[p]
+            aliasing: bool = flags % 2 == 0
+            walk_slots: bool = False
+            walk_temps: bool = False
+            walk_types: bool = False
+            if stmt >= 0:
+                walk_slots = not (stmt in marked) or (aliasing and not (stmt in pended))
+                walk_temps = flags % 4 >= 2 and not (stmt in temps_done)
+                walk_types = aliasing and not (stmt in pended)
+                marked[stmt] = True
+                if walk_temps:
+                    temps_done[stmt] = True
+                if aliasing:
+                    pended[stmt] = True
             subjects: list[int] = []
-            if flags >= 4:
+            if flags >= 4 and (not all_marked or (aliasing and not all_pended)):
+                all_marked = True
+                if aliasing:
+                    all_pended = True
                 k = 0
                 while k < n:
                     if self.flow.scope.slot_ty[k] != 0:
@@ -480,7 +509,7 @@ class OwnershipClassification(OwnCheckerScalars):
             hs: int = self.flow.findings.pf_slot[p]
             if hs >= 0 and hs < n and self.flow.scope.slot_ty[hs] != 0 and not (hs in subjects):
                 subjects.append(hs)
-            if stmt >= 0:
+            if walk_slots:
                 self.cl_stmt_slots(ast, info, stmt, subjects)
             for s in subjects:
                 if mark_reason[s] == "":
@@ -488,25 +517,26 @@ class OwnershipClassification(OwnCheckerScalars):
                     mark_line[s] = self.flow.findings.pf_line[p]
                     mark_file[s] = self.flow.findings.pf_file[p]
             nodes: list[int] = []
-            if stmt >= 0:
+            if walk_temps or walk_types:
                 roots: list[int] = self.stmt_exprs(ast, stmt)
                 for root in roots:
                     own_scan_expr_nodes(ast, root, nodes)
-            if flags % 4 >= 2:
+            if walk_temps:
                 # E0406: the owned temporaries of the statement that nobody binds.
                 for nd in nodes:
-                    if self.node_owned(info, nd) and self.result.hoists.hoist_tmp[nd] < 0 and self.fresh_owned(ast, info, nd) and not (nd in self.result.shared_nodes.sh_node):
+                    if self.node_owned(info, nd) and self.result.hoists.hoist_tmp[nd] < 0 and self.fresh_owned(ast, info, nd) and not (nd in self.result.shared_nodes.sh_node_has):
+                        self.result.shared_nodes.sh_node_has[nd] = True
                         self.result.shared_nodes.sh_node.append(nd)
                         self.result.shared_nodes.sh_node_fn.append(fi)
                         self.result.shared_nodes.sh_node_line.append(self.first_line(ast, nd))
                         self.result.shared_nodes.sh_node_reason.append(reason)
-            if flags % 2 == 0:
+            if aliasing:
                 # About aliasing a place: every owned type the statement handles.
                 self.result.diagnostics.file = self.flow.findings.pf_file[p]
                 for s2 in subjects:
                     self.cl_pend_type(self.flow.scope.slot_ty[s2], self.flow.findings.pf_line[p], reason)
                 for nd2 in nodes:
-                    if self.node_owned(info, nd2):
+                    if walk_types and self.node_owned(info, nd2):
                         self.cl_pend_type(info.syntax.node_type[nd2], self.flow.findings.pf_line[p], reason)
             p += 1
         # Aliases: a slot shares the reason of any slot it was bound from or to.
@@ -864,7 +894,7 @@ class OwnershipClassification(OwnCheckerScalars):
     def temp_class(self, info: TypeInfo, node: int) -> int:
         """Unique or shared: the value of expression `node` when it is not bound to a
         variable (a hoisted one is a binding: `binding_class` of its temporary)."""
-        if node in self.result.shared_nodes.sh_node:
+        if node in self.result.shared_nodes.sh_node_has:
             return CL_SHARED
         if self.owned(info, info.syntax.node_type[node]) and self.rt_erased_node(node):
             return CL_UNIQUE  # ONO-0468
