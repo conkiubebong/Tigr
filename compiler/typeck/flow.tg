@@ -1,0 +1,1487 @@
+"""Definite assignment and missing-return analysis (E0201, E0202, E0309).
+
+A variable slot that no statement has stored into holds whatever was on the
+stack, and a function that reaches the end of its body without `return` hands
+its caller a zero word. Both are compile errors here
+(docs/reference/diagnostics.md, E0201, E0202 and E0309).
+
+The pass reads the merged AST after type checking. `state` marks the assigned
+variables of the body being walked; it only grows along a path, so a branch is
+undone by clearing what `trail` recorded since the branch started. `live` is
+False where control cannot arrive: nothing is reported there.
+
+At module level a reference to a function also needs the globals of the same
+file that the function can read, through anything it refers to, to be assigned
+(E0202). The globals of an imported file are assigned by then. A global that a
+reachable function assigns through `global` is left out of that demand.
+"""
+
+from ast.kind import *
+from ast.model import Ast, comp_targets
+from loader.core import mod_is_extern
+from parser.core import str_list_contains
+from source.mapping import SourceMap
+from typeck.patterns import pattern_bool_mask, pattern_irrefutable
+from typeck.model import *
+
+
+def flow_is_true(ast: Ast, node: int) -> bool:
+    """True for a condition that is literally true."""
+    k: int = ast.nodes[node].kind
+    if k == N_BOOL:
+        return ast.nodes[node].text == "True"
+    return k == N_INT and ast.nodes[node].text != "0"
+
+
+def flow_is_false(ast: Ast, node: int) -> bool:
+    """True for a condition that is literally false."""
+    k: int = ast.nodes[node].kind
+    if k == N_BOOL:
+        return ast.nodes[node].text == "False"
+    return k == N_INT and ast.nodes[node].text == "0"
+
+
+class FlowFacts:
+    """What one top-level function, class or method name can do to the globals."""
+
+    reads: list[str]
+    writes: list[str]
+    refs: list[str]
+
+    def __init__(self) -> None:
+        self.reads = []
+        self.writes = []
+        self.refs = []
+
+
+class FlowLoop:
+    """The `break` exits of one loop: `marks` is the trail length at the loop's
+    entry, `count[k]` what `names` holds for exit k."""
+
+    mark: int
+    exits: int
+    names: list[int]
+    count: list[int]
+
+    def __init__(self, mark: int) -> None:
+        self.mark = mark
+        self.exits = 0
+        self.names = []
+        self.count = []
+
+
+class FlowScope:
+    """The variables of the body being walked and which of them are assigned."""
+
+    slot: dict[str, int]
+    state: list[bool]
+    trail: list[int]
+    reported: dict[str, int]
+    bound: dict[str, int]
+    live: bool
+    module: bool
+    fi: int
+    self_name: str
+    cls: str
+    required: list[str]
+    bare: list[int]
+
+    def __init__(self, module: bool) -> None:
+        self.slot = {}
+        self.state = []
+        self.trail = []
+        self.reported = {}
+        self.bound = {}
+        self.live = True
+        self.module = module
+        self.fi = 0
+        self.self_name = ""
+        self.cls = ""
+        self.required = []
+        self.bare = []
+
+    def declare(self, name: str) -> None:
+        """Make `name` a variable of this body."""
+        if not (name in self.slot):
+            self.slot[name] = len(self.state)
+            self.state.append(False)
+
+    def assign(self, name: str) -> None:
+        """`name` is stored into here."""
+        if name in self.slot:
+            self.set_slot(self.slot[name])
+
+    def set_slot(self, v: int) -> None:
+        """Slot `v` is assigned on the path that continues here."""
+        if not self.state[v]:
+            self.state[v] = True
+            self.trail.append(v)
+
+    def clear_slot(self, v: int) -> None:
+        """Slot `v` is deleted on the path that continues here."""
+        if self.state[v]:
+            self.state[v] = False
+            self.trail.append(-v - 1)
+
+    def apply(self, code: int) -> None:
+        """Redo one change: `v` assigns slot v, `-v - 1` deletes it."""
+        if code >= 0:
+            self.set_slot(code)
+        else:
+            self.clear_slot(-code - 1)
+
+    def net(self, mark: int) -> list[int]:
+        """The changes since the trail length `mark`, as apply() codes."""
+        changes: list[int] = []
+        seen: dict[int, int] = {}
+        k: int = mark
+        while k < len(self.trail):
+            code: int = self.trail[k]
+            v: int = code
+            if code < 0:
+                v = -code - 1
+            if not (v in seen):
+                seen[v] = 1
+                # the first change tells the value at `mark`
+                if self.state[v] != (code < 0):
+                    if self.state[v]:
+                        changes.append(v)
+                    else:
+                        changes.append(-v - 1)
+            k += 1
+        return changes
+
+    def undo(self, mark: int) -> list[int]:
+        """Go back to the trail length `mark`; returns what changed since."""
+        changes: list[int] = self.net(mark)
+        while len(self.trail) > mark:
+            code: int = self.trail.pop()
+            if code >= 0:
+                self.state[code] = False
+            else:
+                self.state[-code - 1] = True
+        return changes
+
+
+class FlowMerge:
+    """The meet of the branches that reach a join: assigned by all of them, or
+    deleted by any."""
+
+    branches: int
+    hits: dict[int, int]
+
+    def __init__(self) -> None:
+        self.branches = 0
+        self.hits = {}
+
+    def add(self, changes: list[int]) -> None:
+        """One live branch made `changes`."""
+        self.branches += 1
+        k: int = 0
+        while k < len(changes):
+            code: int = changes[k]
+            if code in self.hits:
+                self.hits[code] = self.hits[code] + 1
+            else:
+                self.hits[code] = 1
+            k += 1
+
+    def apply(self, scope: FlowScope) -> None:
+        """Continue after the join."""
+        scope.live = self.branches > 0
+        for code in self.hits:
+            if code < 0 or self.hits[code] == self.branches:
+                scope.apply(code)
+
+class FlowError:
+    """One rejected place."""
+
+    node: int
+    text: str
+
+    def __init__(self, node: int, text: str) -> None:
+        self.node = node
+        self.text = text
+
+
+class FlowClass:
+    """The fields and methods of one class."""
+
+    bases: list[str]
+    fields: list[str]
+    methods: dict[str, int]
+
+    def __init__(self) -> None:
+        self.bases = []
+        self.fields = []
+        self.methods = {}
+
+
+class FlowMethod:
+    """What a method does with `self`: fields read and written, methods called."""
+
+    reads: list[str]
+    writes: list[str]
+    calls: list[str]
+
+    def __init__(self) -> None:
+        self.reads = []
+        self.writes = []
+        self.calls = []
+
+
+class FlowCheck:
+    """Walk every body of the module once."""
+
+    errors: list[FlowError]
+    facts: list[FlowFacts]
+    fact_of: dict[str, int]
+    attr_keys: dict[int, str]
+    globals: dict[str, int]
+    home: dict[str, str]
+    at_file: str
+    never: dict[str, int]
+    scope: FlowScope
+    loops: list[FlowLoop]
+    quiet: bool
+    returns: int
+    classes: list[FlowClass]
+    class_of: dict[str, int]
+    methods: list[FlowMethod]
+
+    def __init__(self) -> None:
+        self.errors = []
+        self.facts = []
+        self.fact_of = {}
+        self.attr_keys = {}
+        self.globals = {}
+        self.home = {}
+        self.at_file = ""
+        self.never = {}
+        self.scope = FlowScope(True)
+        self.loops = []
+        self.quiet = False
+        self.returns = 0
+        self.classes = []
+        self.class_of = {}
+        self.methods = []
+
+    # ── Names ────────────────────────────────────────────────────────────
+
+    def collect_locals(self, ast: Ast, node: int, names: list[str], outer: list[str]) -> None:
+        """Gather the names the statement or expression `node` binds in its own body
+        (`names`) and those it declares `global` (`outer`)."""
+        if node < 0:
+            return
+        k: int = ast.nodes[node].kind
+        if k == N_FUNCDEF or k == N_CLASSDEF:
+            names.append(ast.nodes[node].text)
+            return
+        if k == N_LAMBDA:
+            return
+        if k == N_GLOBAL:
+            g: int = 0
+            while g < ast.nodes[node].n1:
+                outer.append(ast.nodes[ast.kid1(node, g)].text)
+                g += 1
+            return
+        if k == N_ASSIGN:
+            self.target_names(ast, ast.nodes[node].a, names)
+            t: int = 0
+            while t < ast.nodes[node].n1:
+                self.target_names(ast, ast.kid1(node, t), names)
+                t += 1
+        elif k == N_ANNASSIGN or k == N_AUGASSIGN:
+            self.target_names(ast, ast.nodes[node].a, names)
+        elif k == N_FOR:
+            b: int = ast.nodes[node].b
+            if b >= 0:
+                self.target_names(ast, b, names)
+            else:
+                names.append(ast.nodes[node].text)
+        elif k == N_EXCEPT:
+            if ast.nodes[node].text != "":
+                names.append(ast.nodes[node].text)
+        elif k == N_CASE:
+            self.pattern_names(ast, ast.nodes[node].a, names)
+        elif k == N_COMPFOR:
+            targets: list[str] = comp_targets(ast.nodes[node].text)
+            c: int = 0
+            while c < len(targets):
+                if not (targets[c] in self.globals):
+                    names.append(targets[c])
+                c += 1
+        self.collect_locals(ast, ast.nodes[node].a, names, outer)
+        self.collect_locals(ast, ast.nodes[node].b, names, outer)
+        self.collect_locals(ast, ast.nodes[node].c, names, outer)
+        j: int = 0
+        while j < ast.nodes[node].n1:
+            self.collect_locals(ast, ast.kid1(node, j), names, outer)
+            j += 1
+        j = 0
+        while j < ast.nodes[node].n2:
+            self.collect_locals(ast, ast.kid2(node, j), names, outer)
+            j += 1
+
+    def target_names(self, ast: Ast, target: int, names: list[str]) -> None:
+        """The variables an assignment target stores into."""
+        k: int = ast.nodes[target].kind
+        if k == N_NAME:
+            names.append(ast.nodes[target].text)
+        elif k == N_STARRED:
+            self.target_names(ast, ast.nodes[target].a, names)
+        elif k == N_TUPLE or k == N_LIST:
+            j: int = 0
+            while j < ast.nodes[target].n1:
+                self.target_names(ast, ast.kid1(target, j), names)
+                j += 1
+
+    def pattern_names(self, ast: Ast, p: int, names: list[str]) -> None:
+        """The captures of a `match` pattern."""
+        if p < 0:
+            return
+        k: int = ast.nodes[p].kind
+        if k == N_NAME:
+            if ast.nodes[p].text != "_":
+                names.append(ast.nodes[p].text)
+        elif k == N_PAT_KW:
+            self.pattern_names(ast, ast.nodes[p].a, names)
+        elif k == N_PAT_CLASS or k == N_PAT_SEQ:
+            j: int = 0
+            while j < ast.nodes[p].n1:
+                self.pattern_names(ast, ast.kid1(p, j), names)
+                j += 1
+
+    # ── Globals a function needs ─────────────────────────────────────────
+
+    def fact(self, name: str) -> FlowFacts:
+        """The facts row of `name`."""
+        if not (name in self.fact_of):
+            self.fact_of[name] = len(self.facts)
+            self.facts.append(FlowFacts())
+        return self.facts[self.fact_of[name]]
+
+    def scan_body(self, ast: Ast, fnode: int, key: str) -> None:
+        """Record under `key` the globals function `fnode` reads and writes and the
+        names it refers to."""
+        names: list[str] = []
+        outer: list[str] = []
+        j: int = 0
+        while j < ast.nodes[fnode].n2:
+            self.collect_locals(ast, ast.kid2(fnode, j), names, outer)
+            j += 1
+        local: dict[str, int] = {}
+        j = 0
+        while j < ast.nodes[fnode].n1:
+            local[ast.nodes[ast.kid1(fnode, j)].text] = 1
+            j += 1
+        j = 0
+        while j < len(names):
+            local[names[j]] = 1
+            j += 1
+        row: FlowFacts = self.fact(key)
+        j = 0
+        while j < len(outer):
+            row.writes.append(outer[j])
+            if outer[j] in local:
+                del local[outer[j]]
+            j += 1
+        j = 0
+        while j < ast.nodes[fnode].n2:
+            self.scan(ast, ast.kid2(fnode, j), local, row)
+            j += 1
+
+    def scan(self, ast: Ast, node: int, local: dict[str, int], row: FlowFacts) -> None:
+        """Every read written below `node` counts, reachable or not."""
+        if node < 0:
+            return
+        k: int = ast.nodes[node].kind
+        if k == N_NAME:
+            name: str = ast.nodes[node].text
+            if not (name in local):
+                if name in self.globals:
+                    row.reads.append(name)
+                else:
+                    row.refs.append(name)
+            return
+        if k == N_LAMBDA or k == N_FUNCDEF or k == N_LISTCOMP or k == N_DICTCOMP or k == N_GENERATOR:
+            self.scan_inner(ast, node, local, row)
+            return
+        if k == N_ATTR:
+            if node in self.attr_keys:
+                row.refs.append(self.attr_keys[node])
+        if k == N_AUGASSIGN:
+            target: int = ast.nodes[node].a
+            if ast.nodes[target].kind == N_NAME:
+                self.scan(ast, target, local, row)
+        if k == N_TYPE:
+            return
+        if k == N_ASSIGN or k == N_ANNASSIGN or k == N_AUGASSIGN:
+            # a plain name target is a store, not a read
+            if ast.nodes[ast.nodes[node].a].kind != N_NAME:
+                self.scan(ast, ast.nodes[node].a, local, row)
+            self.scan(ast, ast.nodes[node].b, local, row)
+        else:
+            self.scan(ast, ast.nodes[node].a, local, row)
+            self.scan(ast, ast.nodes[node].b, local, row)
+            self.scan(ast, ast.nodes[node].c, local, row)
+        j: int = 0
+        while j < ast.nodes[node].n1:
+            self.scan(ast, ast.kid1(node, j), local, row)
+            j += 1
+        j = 0
+        while j < ast.nodes[node].n2:
+            self.scan(ast, ast.kid2(node, j), local, row)
+            j += 1
+
+    def scan_inner(self, ast: Ast, node: int, outer_local: dict[str, int], row: FlowFacts) -> None:
+        """A lambda, nested `def` or comprehension: its own names hide the globals."""
+        local: dict[str, int] = {}
+        for name in outer_local:
+            local[name] = 1
+        k: int = ast.nodes[node].kind
+        j: int = 0
+        if k == N_LAMBDA or k == N_FUNCDEF:
+            while j < ast.nodes[node].n1:
+                param: int = ast.kid1(node, j)
+                self.scan(ast, ast.nodes[param].b, outer_local, row)
+                local[ast.nodes[param].text] = 1
+                j += 1
+            if k == N_LAMBDA:
+                self.scan(ast, ast.nodes[node].b, local, row)
+                return
+            names: list[str] = []
+            outer: list[str] = []
+            j = 0
+            while j < ast.nodes[node].n2:
+                self.collect_locals(ast, ast.kid2(node, j), names, outer)
+                j += 1
+            j = 0
+            while j < len(names):
+                if not str_list_contains(outer, names[j]):
+                    local[names[j]] = 1
+                j += 1
+            j = 0
+            while j < ast.nodes[node].n2:
+                self.scan(ast, ast.kid2(node, j), local, row)
+                j += 1
+            return
+        while j < ast.nodes[node].n1:
+            clause: int = ast.kid1(node, j)
+            if ast.nodes[clause].kind == N_COMPFOR:
+                targets: list[str] = comp_targets(ast.nodes[clause].text)
+                c: int = 0
+                while c < len(targets):
+                    local[targets[c]] = 1
+                    c += 1
+            self.scan(ast, ast.nodes[clause].a, local, row)
+            j += 1
+        self.scan(ast, ast.nodes[node].a, local, row)
+        self.scan(ast, ast.nodes[node].b, local, row)
+
+    def key_of(self, cls: str, name: str) -> str:
+        """The facts key of method `name` of class `cls` or of a base, or ""."""
+        if not (cls in self.class_of):
+            return ""
+        row: int = self.class_of[cls]
+        if name in self.classes[row].methods:
+            return cls + "." + name
+        k: int = 0
+        while k < len(self.classes[row].bases):
+            found: str = self.key_of(self.classes[row].bases[k], name)
+            if found != "":
+                return found
+            k += 1
+        return ""
+
+    def note_methods(self, ast: Ast, info: TypeInfo, node: int) -> None:
+        """Record which method each attribute below `node` names."""
+        if node < 0 or ast.nodes[node].kind == N_TYPE:
+            return
+        if ast.nodes[node].kind == N_ATTR:
+            key: str = self.method_key(ast, info, node)
+            if key != "":
+                self.attr_keys[node] = key
+        self.note_methods(ast, info, ast.nodes[node].a)
+        self.note_methods(ast, info, ast.nodes[node].b)
+        self.note_methods(ast, info, ast.nodes[node].c)
+        j: int = 0
+        while j < ast.nodes[node].n1:
+            self.note_methods(ast, info, ast.kid1(node, j))
+            j += 1
+        j = 0
+        while j < ast.nodes[node].n2:
+            self.note_methods(ast, info, ast.kid2(node, j))
+            j += 1
+
+    def method_key(self, ast: Ast, info: TypeInfo, node: int) -> str:
+        """The facts key of the method that the attribute `node` names, by the
+        static type of its receiver."""
+        value: int = ast.nodes[node].a
+        if value < 0:
+            return ""
+        t: int = info.syntax.node_type[value]
+        if t < T_FIRST_COMPOUND or info.kind(t) != TK_CLASS:
+            return ""
+        return self.key_of(info.classes.cls_name[info.elem(t)], ast.nodes[node].text)
+    def demand(self, ast: Ast, at: int, name: str) -> None:
+        """Module-level code refers to the function or class `name` at `at`: what it
+        can read must be assigned, what it can write is assigned afterwards."""
+        if not (name in self.fact_of):
+            return
+        scope: FlowScope = self.scope
+        work: list[str] = [name]
+        seen: dict[str, int] = {name: 1}
+        reads: list[str] = []
+        writes: dict[str, int] = {}
+        k: int = 0
+        while k < len(work):
+            key: str = work[k]
+            k += 1
+            if not (key in self.fact_of):
+                continue
+            row: int = self.fact_of[key]
+            j: int = 0
+            while j < len(self.facts[row].reads):
+                reads.append(self.facts[row].reads[j])
+                j += 1
+            j = 0
+            while j < len(self.facts[row].writes):
+                writes[self.facts[row].writes[j]] = 1
+                j += 1
+            j = 0
+            while j < len(self.facts[row].refs):
+                ref: str = self.facts[row].refs[j]
+                if not (ref in seen):
+                    seen[ref] = 1
+                    work.append(ref)
+                j += 1
+        k = 0
+        while k < len(reads):
+            g: str = reads[k]
+            k += 1
+            if g in writes or not (g in scope.slot) or scope.state[scope.slot[g]] or self.home[g] != self.at_file:
+                continue
+            key_g: str = "E0202 " + g
+            if not (key_g in scope.reported):
+                scope.reported[key_g] = 1
+                shown: str = name
+                self.report(at, "`" + shown + "` is used before the module variable `" + g + "`, which it reads, is assigned (E0202)")
+        for w in writes:
+            scope.assign(w)
+
+    # ── Reads ────────────────────────────────────────────────────────────
+
+    def report(self, node: int, text: str) -> None:
+        """Record one rejected place."""
+        if not self.quiet:
+            self.errors.append(FlowError(node, text))
+
+    def released(self, ast: Ast, call: int) -> bool:
+        """True for `__rt_release(x)`: releasing a slot nothing was stored into does
+        nothing (runtime/exc.tg releases the old message this way)."""
+        func: int = ast.nodes[call].a
+        return ast.nodes[func].kind == N_NAME and ast.nodes[func].text == "__rt_release"
+
+    def read(self, ast: Ast, node: int, name: str) -> None:
+        """The variable `name` is evaluated at `node`."""
+        scope: FlowScope = self.scope
+        if name in scope.bound and scope.bound[name] > 0:
+            return
+        if not (name in scope.slot):
+            if scope.module and scope.live:
+                self.demand(ast, node, name)
+            return
+        if not scope.live or scope.state[scope.slot[name]] or name in scope.reported:
+            return
+        scope.reported[name] = 1
+        self.report(node, "`" + name + "` may be unassigned here: not every path to this read assigns it (E0201)")
+
+    def expr(self, ast: Ast, node: int) -> None:
+        """Evaluate the expression `node`."""
+        if node < 0:
+            return
+        k: int = ast.nodes[node].kind
+        if k == N_NAME:
+            self.read(ast, node, ast.nodes[node].text)
+            return
+        if k == N_TYPE:
+            return
+        if k == N_BOOLOP:
+            a: int = ast.nodes[node].a
+            self.expr(ast, a)
+            op: str = ast.nodes[node].text
+            if not ((op == "and" and flow_is_false(ast, a)) or (op == "or" and flow_is_true(ast, a))):
+                self.expr(ast, ast.nodes[node].b)
+            return
+        if k == N_IFEXP:
+            cond: int = ast.nodes[node].b
+            self.expr(ast, cond)
+            if not flow_is_false(ast, cond):
+                self.expr(ast, ast.nodes[node].a)
+            if not flow_is_true(ast, cond):
+                self.expr(ast, ast.nodes[node].c)
+            return
+        if k == N_LAMBDA:
+            self.captures(ast, node)
+            return
+        if k == N_LISTCOMP or k == N_DICTCOMP or k == N_GENERATOR:
+            self.comprehension(ast, node)
+            return
+        if self.scope.self_name != "":
+            if k == N_CALL and self.released(ast, node):
+                return
+            if k == N_ATTR and self.is_self(ast, ast.nodes[node].a):
+                self.read_field(ast, node, ast.nodes[node].text)
+                return
+            if k == N_CALL and ast.nodes[ast.nodes[node].a].kind == N_ATTR and self.is_self(ast, ast.nodes[ast.nodes[node].a].a):
+                j: int = 0
+                while j < ast.nodes[node].n1:
+                    self.expr(ast, ast.kid1(node, j))
+                    j += 1
+                self.call_method(ast, node, ast.nodes[ast.nodes[node].a].text)
+                return
+        if k == N_ATTR and self.scope.module and self.scope.live:
+            if node in self.attr_keys:
+                self.demand(ast, node, self.attr_keys[node])
+        self.expr(ast, ast.nodes[node].a)
+        self.expr(ast, ast.nodes[node].b)
+        self.expr(ast, ast.nodes[node].c)
+        j: int = 0
+        while j < ast.nodes[node].n1:
+            self.expr(ast, ast.kid1(node, j))
+            j += 1
+        j = 0
+        while j < ast.nodes[node].n2:
+            self.expr(ast, ast.kid2(node, j))
+            j += 1
+
+    def bind(self, name: str, by: int) -> None:
+        """A comprehension target hides `name` while `by` is positive."""
+        scope: FlowScope = self.scope
+        if name in scope.bound:
+            scope.bound[name] = scope.bound[name] + by
+        else:
+            scope.bound[name] = by
+
+    def comprehension(self, ast: Ast, node: int) -> None:
+        """Clauses in order, then the element; the targets are bound inside."""
+        bound: list[str] = []
+        j: int = 0
+        while j < ast.nodes[node].n1:
+            clause: int = ast.kid1(node, j)
+            self.expr(ast, ast.nodes[clause].a)
+            if ast.nodes[clause].kind == N_COMPFOR:
+                targets: list[str] = comp_targets(ast.nodes[clause].text)
+                c: int = 0
+                while c < len(targets):
+                    bound.append(targets[c])
+                    self.bind(targets[c], 1)
+                    c += 1
+            j += 1
+        self.expr(ast, ast.nodes[node].a)
+        self.expr(ast, ast.nodes[node].b)
+        j = 0
+        while j < len(bound):
+            self.bind(bound[j], -1)
+            j += 1
+
+    def captures(self, ast: Ast, fnode: int) -> None:
+        """A closure is made here: the variables of this body that it reads are
+        copied now, so they must be assigned."""
+        names: list[str] = []
+        outer: list[str] = []
+        local: dict[str, int] = {}
+        j: int = 0
+        while j < ast.nodes[fnode].n1:
+            param: int = ast.kid1(fnode, j)
+            self.expr(ast, ast.nodes[param].b)
+            local[ast.nodes[param].text] = 1
+            j += 1
+        if self.scope.module:
+            return  # module variables are globals, not captures
+        if ast.nodes[fnode].kind == N_FUNCDEF:
+            j = 0
+            while j < ast.nodes[fnode].n2:
+                self.collect_locals(ast, ast.kid2(fnode, j), names, outer)
+                j += 1
+        j = 0
+        while j < len(names):
+            local[names[j]] = 1
+            j += 1
+        row: FlowFacts = FlowFacts()
+        saved: dict[str, int] = self.globals
+        none: dict[str, int] = {}
+        self.globals = none
+        if ast.nodes[fnode].kind == N_LAMBDA:
+            self.scan(ast, ast.nodes[fnode].b, local, row)
+        else:
+            j = 0
+            while j < ast.nodes[fnode].n2:
+                self.scan(ast, ast.kid2(fnode, j), local, row)
+                j += 1
+        self.globals = saved
+        j = 0
+        while j < len(row.refs):
+            name: str = row.refs[j]
+            if name in self.scope.slot:
+                self.read(ast, fnode, name)
+            j += 1
+
+    # ── Statements ───────────────────────────────────────────────────────
+
+    def store(self, ast: Ast, target: int) -> None:
+        """Assign the target of an assignment."""
+        k: int = ast.nodes[target].kind
+        if k == N_NAME:
+            self.scope.assign(ast.nodes[target].text)
+        elif k == N_STARRED:
+            self.store(ast, ast.nodes[target].a)
+        elif k == N_TUPLE or k == N_LIST:
+            j: int = 0
+            while j < ast.nodes[target].n1:
+                self.store(ast, ast.kid1(target, j))
+                j += 1
+        elif k == N_ATTR and self.scope.self_name != "" and self.is_self(ast, ast.nodes[target].a):
+            self.scope.assign("self." + ast.nodes[target].text)
+        else:
+            self.expr(ast, target)
+
+    def body(self, ast: Ast, info: TypeInfo, owner: int) -> None:
+        """The statements of a block."""
+        k: int = 0
+        while k < ast.nodes[owner].n2:
+            self.stmt(ast, info, ast.kid2(owner, k))
+            k += 1
+
+    def ends_process(self, ast: Ast, call: int) -> bool:
+        """True for a call that does not come back: `sys.exit`, `os._exit`, or a
+        function of the program whose body can only raise, exit or loop."""
+        if ast.nodes[call].kind != N_CALL:
+            return False
+        func: int = ast.nodes[call].a
+        if ast.nodes[func].kind == N_NAME:
+            name: str = ast.nodes[func].text
+            if name in self.scope.slot:
+                return False
+            return name in self.never or name == "sys.exit" or name == "os._exit"
+        if ast.nodes[func].kind == N_ATTR and ast.nodes[ast.nodes[func].a].kind == N_NAME:
+            module: str = ast.nodes[ast.nodes[func].a].text
+            attr: str = ast.nodes[func].text
+            return (module == "sys" and attr == "exit") or (module == "os" and attr == "_exit")
+        return False
+
+    def stmt(self, ast: Ast, info: TypeInfo, node: int) -> None:
+        """One statement."""
+        scope: FlowScope = self.scope
+        k: int = ast.nodes[node].kind
+        if k == N_ASSIGN:
+            self.expr(ast, ast.nodes[node].b)
+            self.store(ast, ast.nodes[node].a)
+            t: int = 0
+            while t < ast.nodes[node].n1:
+                self.store(ast, ast.kid1(node, t))
+                t += 1
+        elif k == N_ANNASSIGN:
+            if ast.nodes[node].b >= 0:
+                self.expr(ast, ast.nodes[node].b)
+                self.store(ast, ast.nodes[node].a)
+        elif k == N_AUGASSIGN:
+            self.expr(ast, ast.nodes[node].a)
+            self.expr(ast, ast.nodes[node].b)
+        elif k == N_EXPR:
+            value: int = ast.nodes[node].a
+            self.expr(ast, value)
+            if self.ends_process(ast, value):
+                scope.live = False
+        elif k == N_RETURN:
+            self.expr(ast, ast.nodes[node].a)
+            if scope.live:
+                self.returns += 1
+                if ast.nodes[node].a < 0:
+                    scope.bare.append(node)
+                self.fields_set(ast, node)
+            scope.live = False
+        elif k == N_RAISE:
+            self.expr(ast, ast.nodes[node].a)
+            self.expr(ast, ast.nodes[node].b)
+            scope.live = False
+        elif k == N_BREAK:
+            if scope.live and len(self.loops) > 0:
+                top: int = len(self.loops) - 1
+                changes: list[int] = scope.net(self.loops[top].mark)
+                n: int = 0
+                while n < len(changes):
+                    self.loops[top].names.append(changes[n])
+                    n += 1
+                self.loops[top].count.append(n)
+                self.loops[top].exits += 1
+            scope.live = False
+        elif k == N_CONTINUE:
+            scope.live = False
+        elif k == N_IF:
+            self.if_stmt(ast, info, node)
+        elif k == N_WHILE or k == N_FOR:
+            self.loop_stmt(ast, info, node)
+        elif k == N_TRY:
+            self.try_stmt(ast, info, node)
+        elif k == N_FUNCDEF:
+            scope.assign(ast.nodes[node].text)
+            self.captures(ast, node)
+        elif k == N_CLASSDEF or k == N_GLOBAL or k == N_IMPORT or k == N_FROM_IMPORT or k == N_PASS:
+            return
+        elif k == N_ASSERT:
+            self.expr(ast, ast.nodes[node].a)
+            if not flow_is_true(ast, ast.nodes[node].a):
+                mark: int = len(scope.trail)
+                self.expr(ast, ast.nodes[node].b)
+                scope.undo(mark)
+        elif k == N_DEL:
+            self.del_stmt(ast, info, node)
+        elif k == N_MATCH:
+            self.match_stmt(ast, info, node)
+        else:
+            self.expr(ast, node)
+
+    def if_stmt(self, ast: Ast, info: TypeInfo, node: int) -> None:
+        """`if` / `elif` / `else`: each condition runs on the path past the ones before."""
+        scope: FlowScope = self.scope
+        merge: FlowMerge = FlowMerge()
+        start: int = len(scope.trail)
+        rest: bool = scope.live
+        arm: int = -1
+        while arm < ast.nodes[node].n1:
+            owner: int = node
+            if arm >= 0:
+                owner = ast.kid1(node, arm)
+            cond: int = ast.nodes[owner].a
+            scope.live = rest
+            self.expr(ast, cond)
+            mark: int = len(scope.trail)
+            scope.live = rest and not flow_is_false(ast, cond)
+            self.body(ast, info, owner)
+            live: bool = scope.live
+            added: list[int] = scope.undo(mark)
+            if live:
+                merge.add(added)
+            rest = rest and not flow_is_true(ast, cond)
+            arm += 1
+        scope.live = rest
+        other: int = len(scope.trail)
+        if ast.nodes[node].c >= 0:
+            self.body(ast, info, ast.nodes[node].c)
+        live_else: bool = scope.live
+        added_else: list[int] = scope.undo(other)
+        if live_else:
+            merge.add(added_else)
+        merge.apply(scope)
+    def loop_stmt(self, ast: Ast, info: TypeInfo, node: int) -> None:
+        """A loop body may not run; a loop is left when its condition fails (then
+        `else` runs) or by `break`."""
+        scope: FlowScope = self.scope
+        is_for: bool = ast.nodes[node].kind == N_FOR
+        entry: bool = scope.live
+        forever: bool = False
+        self.expr(ast, ast.nodes[node].a)
+        start: int = len(scope.trail)
+        if not is_for:
+            forever = flow_is_true(ast, ast.nodes[node].a)
+            scope.live = entry and not flow_is_false(ast, ast.nodes[node].a)
+        self.loops.append(FlowLoop(start))
+        if is_for:
+            if ast.nodes[node].b >= 0:
+                self.store(ast, ast.nodes[node].b)
+            else:
+                scope.assign(ast.nodes[node].text)
+        self.body(ast, info, node)
+        in_body: list[int] = scope.undo(start)
+        loop: FlowLoop = self.loops.pop()
+        merge: FlowMerge = FlowMerge()
+        scope.live = entry and not forever
+        if ast.nodes[node].c >= 0:
+            self.body(ast, info, ast.nodes[node].c)
+        live_else: bool = scope.live
+        added: list[int] = scope.undo(start)
+        if live_else:
+            merge.add(added)
+        at: int = 0
+        e: int = 0
+        while e < loop.exits:
+            exit_names: list[int] = []
+            n: int = 0
+            while n < loop.count[e]:
+                exit_names.append(loop.names[at])
+                at += 1
+                n += 1
+            merge.add(exit_names)
+            e += 1
+        merge.apply(scope)
+        k: int = 0
+        while k < len(in_body):
+            if in_body[k] < 0:
+                scope.apply(in_body[k])
+            k += 1
+
+    def try_stmt(self, ast: Ast, info: TypeInfo, node: int) -> None:
+        """A handler and `finally` can be entered before the body assigned anything."""
+        scope: FlowScope = self.scope
+        entry: bool = scope.live
+        start: int = len(scope.trail)
+        depth: int = len(self.loops)
+        exits: int = 0
+        if depth > 0:
+            exits = self.loops[depth - 1].exits
+        merge: FlowMerge = FlowMerge()
+        self.body(ast, info, node)
+        if ast.nodes[node].b >= 0:
+            self.body(ast, info, ast.nodes[node].b)
+        live: bool = scope.live
+        added: list[int] = scope.undo(start)
+        if live:
+            merge.add(added)
+        deleted: list[int] = []
+        d: int = 0
+        while d < len(added):
+            if added[d] < 0:
+                deleted.append(added[d])
+            d += 1
+        h: int = 0
+        while h < ast.nodes[node].n1:
+            handler: int = ast.kid1(node, h)
+            scope.live = entry
+            d = 0
+            while d < len(deleted):
+                scope.apply(deleted[d])
+                d += 1
+            if ast.nodes[handler].text != "":
+                scope.assign(ast.nodes[handler].text)
+            self.body(ast, info, handler)
+            live = scope.live
+            added = scope.undo(start)
+            if live:
+                merge.add(added)
+            h += 1
+        finally_node: int = ast.nodes[node].c
+        if finally_node < 0:
+            merge.apply(scope)
+            return
+        scope.live = entry
+        self.body(ast, info, finally_node)
+        done: bool = scope.live
+        # What `finally` assigns holds on every way out, `break` included.
+        if depth > 0:
+            self.extend_exits(depth - 1, exits, start)
+        final_added: list[int] = scope.undo(start)
+        merge.apply(scope)
+        k: int = 0
+        while k < len(final_added):
+            scope.apply(final_added[k])
+            k += 1
+        if not done:
+            scope.live = False
+
+    def extend_exits(self, li: int, first: int, start: int) -> None:
+        """Add what the trail holds past `start` to the `break` exits from `first` on."""
+        if first >= self.loops[li].exits:
+            return
+        names: list[int] = []
+        count: list[int] = []
+        at: int = 0
+        e: int = 0
+        while e < self.loops[li].exits:
+            n: int = self.loops[li].count[e]
+            one: list[int] = []
+            j: int = 0
+            while j < n:
+                one.append(self.loops[li].names[at])
+                at += 1
+                j += 1
+            if e >= first:
+                extra: list[int] = self.scope.net(start)
+                t: int = 0
+                while t < len(extra):
+                    one.append(extra[t])
+                    t += 1
+            j = 0
+            while j < len(one):
+                names.append(one[j])
+                j += 1
+            count.append(len(one))
+            e += 1
+        self.loops[li].names.clear()
+        self.loops[li].count.clear()
+        j = 0
+        while j < len(names):
+            self.loops[li].names.append(names[j])
+            j += 1
+        j = 0
+        while j < len(count):
+            self.loops[li].count.append(count[j])
+            j += 1
+
+    def match_stmt(self, ast: Ast, info: TypeInfo, node: int) -> None:
+        """Cases are alternatives; without an exhaustive one, none may run."""
+        scope: FlowScope = self.scope
+        subject: int = ast.nodes[node].a
+        self.expr(ast, subject)
+        st: int = info.syntax.node_type[subject]
+        ci: int = -1
+        if st >= T_FIRST_COMPOUND and info.kind(st) == TK_CLASS:
+            ci = info.elem(st)
+        entry: bool = scope.live
+        start: int = len(scope.trail)
+        merge: FlowMerge = FlowMerge()
+        final_seen: bool = False
+        mask: int = 0
+        c: int = 0
+        while c < ast.nodes[node].n2:
+            case_node: int = ast.kid2(node, c)
+            c += 1
+            if ast.nodes[case_node].kind != N_CASE:
+                continue
+            pat: int = ast.nodes[case_node].a
+            guard: int = ast.nodes[case_node].b
+            scope.live = entry and not final_seen
+            names: list[str] = []
+            self.pattern_names(ast, pat, names)
+            j: int = 0
+            while j < len(names):
+                scope.assign(names[j])
+                j += 1
+            if guard >= 0:
+                self.expr(ast, guard)
+            elif pattern_irrefutable(ast, info, pat, ci):
+                final_seen = True
+            else:
+                mask = mask | pattern_bool_mask(ast, pat)
+            self.body(ast, info, case_node)
+            live: bool = scope.live
+            added: list[int] = scope.undo(start)
+            if live:
+                merge.add(added)
+        if entry and not final_seen and not (st == T_BOOL and mask == 3):
+            none: list[int] = []
+            merge.add(none)
+        merge.apply(scope)
+
+    # ── Fields ───────────────────────────────────────────────────────────
+
+    def is_self(self, ast: Ast, node: int) -> bool:
+        """True for the receiver of the `__init__` being walked."""
+        return node >= 0 and ast.nodes[node].kind == N_NAME and ast.nodes[node].text == self.scope.self_name
+
+    def read_field(self, ast: Ast, node: int, name: str) -> None:
+        """`self.name` is evaluated inside `__init__`."""
+        scope: FlowScope = self.scope
+        key: str = "self." + name
+        if not (key in scope.slot):
+            return
+        if not scope.live or scope.state[scope.slot[key]] or key in scope.reported:
+            return
+        scope.reported[key] = 1
+        self.report(node, "field `" + key + "` is read before `__init__` assigns it (E0352)")
+
+    def find_method(self, cls: str, name: str) -> int:
+        """The method `name` of class `cls` or of a base, or -1."""
+        if not (cls in self.class_of):
+            return -1
+        row: int = self.class_of[cls]
+        if name in self.classes[row].methods:
+            return self.classes[row].methods[name]
+        k: int = 0
+        while k < len(self.classes[row].bases):
+            found: int = self.find_method(self.classes[row].bases[k], name)
+            if found >= 0:
+                return found
+            k += 1
+        return -1
+
+    def call_method(self, ast: Ast, node: int, name: str) -> None:
+        """`self.name(...)` inside `__init__`: what the method can read must be
+        assigned, what it can write is assigned afterwards."""
+        scope: FlowScope = self.scope
+        first: int = self.find_method(scope.cls, name)
+        if first < 0:
+            self.read_field(ast, node, name)
+            return
+        work: list[int] = [first]
+        seen: dict[int, int] = {first: 1}
+        writes: dict[str, int] = {}
+        reads: list[str] = []
+        k: int = 0
+        while k < len(work):
+            m: int = work[k]
+            k += 1
+            j: int = 0
+            while j < len(self.methods[m].reads):
+                reads.append(self.methods[m].reads[j])
+                j += 1
+            j = 0
+            while j < len(self.methods[m].writes):
+                writes[self.methods[m].writes[j]] = 1
+                j += 1
+            j = 0
+            while j < len(self.methods[m].calls):
+                callee: int = self.find_method(scope.cls, self.methods[m].calls[j])
+                if callee >= 0 and not (callee in seen):
+                    seen[callee] = 1
+                    work.append(callee)
+                j += 1
+        k = 0
+        while k < len(reads):
+            key: str = "self." + reads[k]
+            k += 1
+            if reads[k - 1] in writes or not (key in scope.slot) or not scope.live:
+                continue
+            if scope.state[scope.slot[key]] or key in scope.reported:
+                continue
+            scope.reported[key] = 1
+            self.report(node, "`self." + name + "()` is called before `__init__` assigns the field `" + key + "`, which it reads (E0352)")
+        for w in writes:
+            scope.assign("self." + w)
+
+    def fields_set(self, ast: Ast, node: int) -> None:
+        """`__init__` returns here: every field of the class is assigned."""
+        scope: FlowScope = self.scope
+        k: int = 0
+        while k < len(scope.required):
+            name: str = scope.required[k]
+            k += 1
+            key: str = "self." + name
+            if scope.state[scope.slot[key]] or ("end " + name) in scope.reported:
+                continue
+            scope.reported["end " + name] = 1
+            self.report(node, "field `" + name + "` is not assigned on every path through `__init__` of class `" + scope.cls + "` (E0352)")
+
+    def scan_method(self, ast: Ast, node: int, me: str, row: FlowMethod) -> None:
+        """Record how the statements below `node` use the receiver `me`."""
+        if node < 0:
+            return
+        k: int = ast.nodes[node].kind
+        if k == N_TYPE:
+            return
+        if k == N_ASSIGN or k == N_ANNASSIGN:
+            target: int = ast.nodes[node].a
+            if ast.nodes[target].kind == N_ATTR and self.named(ast, ast.nodes[target].a, me):
+                if k == N_ASSIGN or ast.nodes[node].b >= 0:
+                    row.writes.append(ast.nodes[target].text)
+                self.scan_method(ast, ast.nodes[node].b, me, row)
+                return
+        if k == N_CALL:
+            func: int = ast.nodes[node].a
+            if ast.nodes[func].kind == N_ATTR and self.named(ast, ast.nodes[func].a, me):
+                row.calls.append(ast.nodes[func].text)
+        if k == N_ATTR and self.named(ast, ast.nodes[node].a, me):
+            row.reads.append(ast.nodes[node].text)
+        self.scan_method(ast, ast.nodes[node].a, me, row)
+        self.scan_method(ast, ast.nodes[node].b, me, row)
+        self.scan_method(ast, ast.nodes[node].c, me, row)
+        j: int = 0
+        while j < ast.nodes[node].n1:
+            self.scan_method(ast, ast.kid1(node, j), me, row)
+            j += 1
+        j = 0
+        while j < ast.nodes[node].n2:
+            self.scan_method(ast, ast.kid2(node, j), me, row)
+            j += 1
+
+    def named(self, ast: Ast, node: int, name: str) -> bool:
+        """True when `node` is the name `name`."""
+        return node >= 0 and ast.nodes[node].kind == N_NAME and ast.nodes[node].text == name
+
+    # ── The program ──────────────────────────────────────────────────────
+
+    def declare_class(self, ast: Ast, stmt: int) -> None:
+        """The methods of a class, what each does with `self`, and its fields."""
+        cls: FlowClass = FlowClass()
+        k: int = 0
+        while k < ast.nodes[stmt].n1:
+            cls.bases.append(ast.nodes[ast.kid1(stmt, k)].text)
+            k += 1
+        k = 0
+        while k < ast.nodes[stmt].n2:
+            member: int = ast.kid2(stmt, k)
+            k += 1
+            mk: int = ast.nodes[member].kind
+            if mk == N_ANNASSIGN and ast.nodes[ast.nodes[member].a].kind == N_NAME:
+                cls.fields.append(ast.nodes[ast.nodes[member].a].text)
+            if mk != N_FUNCDEF:
+                continue
+            row: FlowMethod = FlowMethod()
+            if ast.nodes[member].n1 > 0:
+                me: str = ast.nodes[ast.kid1(member, 0)].text
+                j: int = 0
+                while j < ast.nodes[member].n2:
+                    self.scan_method(ast, ast.kid2(member, j), me, row)
+                    j += 1
+                if ast.nodes[member].text == "__init__":
+                    j = 0
+                    while j < len(row.writes):
+                        cls.fields.append(row.writes[j])
+                        j += 1
+            cls.methods[ast.nodes[member].text] = len(self.methods)
+            self.methods.append(row)
+        self.class_of[ast.nodes[stmt].text] = len(self.classes)
+        self.classes.append(cls)
+
+    def inherited_field(self, cls: str, name: str) -> bool:
+        """True when a base of `cls` has the field `name`."""
+        if not (cls in self.class_of):
+            return False
+        row: int = self.class_of[cls]
+        k: int = 0
+        while k < len(self.classes[row].bases):
+            base: str = self.classes[row].bases[k]
+            k += 1
+            if base in self.class_of:
+                if name in self.classes[self.class_of[base]].fields or self.inherited_field(base, name):
+                    return True
+        return False
+
+    def declare_program(self, ast: Ast, info: TypeInfo, root: int, sources: SourceMap) -> None:
+        """The globals, classes and functions of the merged module."""
+        names: list[str] = []
+        outer: list[str] = []
+        k: int = 0
+        while k < ast.nodes[root].n2:
+            stmt: int = ast.kid2(root, k)
+            kind: int = ast.nodes[stmt].kind
+            if kind != N_FUNCDEF and kind != N_CLASSDEF:
+                found: list[str] = []
+                self.collect_locals(ast, stmt, found, outer)
+                file: str = sources.name_of(stmt, "")
+                j: int = 0
+                while j < len(found):
+                    if not (found[j] in self.globals):
+                        self.globals[found[j]] = 1
+                        self.home[found[j]] = file
+                    j += 1
+            k += 1
+        k = 0
+        while k < ast.nodes[root].n2:
+            stmt = ast.kid2(root, k)
+            k += 1
+            if ast.nodes[stmt].kind == N_CLASSDEF:
+                self.declare_class(ast, stmt)
+        self.note_methods(ast, info, root)
+        k = 0
+        while k < ast.nodes[root].n2:
+            stmt = ast.kid2(root, k)
+            k += 1
+            if ast.nodes[stmt].kind == N_FUNCDEF:
+                self.scan_body(ast, stmt, ast.nodes[stmt].text)
+            elif ast.nodes[stmt].kind == N_CLASSDEF:
+                cname: str = ast.nodes[stmt].text
+                self.fact(cname)
+                j = 0
+                while j < ast.nodes[stmt].n2:
+                    member = ast.kid2(stmt, j)
+                    j += 1
+                    if ast.nodes[member].kind != N_FUNCDEF:
+                        continue
+                    mname: str = ast.nodes[member].text
+                    self.scan_body(ast, member, cname + "." + mname)
+                init: str = self.key_of(cname, "__init__")
+                if init != "":
+                    self.fact(cname).refs.append(init)
+                post: str = self.key_of(cname, "__post_init__")
+                if post != "":
+                    self.fact(cname).refs.append(post)
+
+    def enter(self, ast: Ast, info: TypeInfo, fnode: int, cls: str) -> None:
+        """Walk the body of the function `fnode` (a method of `cls`, or ""). The
+        caller reads `scope.live`: the end of the body can be reached."""
+        scope: FlowScope = FlowScope(False)
+        scope.fi = info.find_fn_node(fnode)
+        self.scope = scope
+        self.loops.clear()
+        self.returns = 0
+        names: list[str] = []
+        outer: list[str] = []
+        k: int = 0
+        while k < ast.nodes[fnode].n2:
+            self.collect_locals(ast, ast.kid2(fnode, k), names, outer)
+            k += 1
+        k = 0
+        while k < ast.nodes[fnode].n1:
+            param: str = ast.nodes[ast.kid1(fnode, k)].text
+            scope.declare(param)
+            scope.assign(param)
+            k += 1
+        k = 0
+        while k < len(names):
+            if not str_list_contains(outer, names[k]):
+                scope.declare(names[k])
+            k += 1
+        if cls != "" and ast.nodes[fnode].text == "__init__" and ast.nodes[fnode].n1 > 0:
+            scope.self_name = ast.nodes[ast.kid1(fnode, 0)].text
+            scope.cls = cls
+            row: int = self.class_of[cls]
+            k = 0
+            while k < len(self.classes[row].fields):
+                field: str = self.classes[row].fields[k]
+                k += 1
+                if ("self." + field) in scope.slot or self.inherited_field(cls, field):
+                    continue
+                scope.declare("self." + field)
+                scope.required.append(field)
+        self.body(ast, info, fnode)
+
+    def del_stmt(self, ast: Ast, info: TypeInfo, node: int) -> None:
+        """`del x` unassigns a value the ownership check does not track (it reports
+        the use of a deleted list, dict or object as E0400)."""
+        target: int = ast.nodes[node].a
+        self.expr(ast, target)
+        if ast.nodes[target].kind != N_NAME:
+            return
+        name: str = ast.nodes[target].text
+        if not (name in self.scope.slot):
+            return
+        vi: int = info.find_var(self.scope.fi, name)
+        if vi < 0:
+            return
+        t: int = info.bindings.var_type[vi]
+        if t == T_INT or t == T_BOOL or t == T_STR or t == T_BYTES or t == info.t_float:
+            self.scope.clear_slot(self.scope.slot[name])
+
+
+def flow_none_allowed(ast: Ast, t: int) -> bool:
+    """True when the annotation `t` names None, so the end of the body may return it."""
+    if t < 0:
+        return False
+    if ast.nodes[t].kind == N_NONE:
+        return True
+    name: str = ast.nodes[t].text
+    if name == "None" or name == "Optional" or name == "NoReturn" or name == "Any":
+        return True
+    if name == "|" or name == "Union":
+        k: int = 0
+        while k < ast.nodes[t].n1:
+            if flow_none_allowed(ast, ast.kid1(t, k)):
+                return True
+            k += 1
+    return False
+
+
+def flow_yields(ast: Ast, node: int) -> bool:
+    """True when the body below `node` suspends (a generator or coroutine)."""
+    if node < 0:
+        return False
+    k: int = ast.nodes[node].kind
+    if k == N_SUSPEND:
+        return True
+    if k == N_LAMBDA or k == N_TYPE:
+        return False
+    if flow_yields(ast, ast.nodes[node].a) or flow_yields(ast, ast.nodes[node].b) or flow_yields(ast, ast.nodes[node].c):
+        return True
+    j: int = 0
+    while j < ast.nodes[node].n1:
+        if flow_yields(ast, ast.kid1(node, j)):
+            return True
+        j += 1
+    j = 0
+    while j < ast.nodes[node].n2:
+        if flow_yields(ast, ast.kid2(node, j)):
+            return True
+        j += 1
+    return False
+
+
+def flow_check(ast: Ast, root: int, info: TypeInfo, sources: SourceMap) -> list[FlowError]:
+    """The places of the module at `root` that read what may be unassigned, or
+    reach the end of a function that has to return a value."""
+    check: FlowCheck = FlowCheck()
+    check.declare_program(ast, info, root, sources)
+    # The classes of the methods.
+    owner: dict[int, str] = {}
+    k: int = 0
+    while k < ast.nodes[root].n2:
+        stmt: int = ast.kid2(root, k)
+        k += 1
+        if ast.nodes[stmt].kind == N_CLASSDEF:
+            j: int = 0
+            while j < ast.nodes[stmt].n2:
+                owner[ast.kid2(stmt, j)] = ast.nodes[stmt].text
+                j += 1
+    # Functions that never come back, until no more are found.
+    check.quiet = True
+    again: bool = True
+    while again:
+        again = False
+        k = 0
+        while k < ast.nodes[root].n2:
+            stmt = ast.kid2(root, k)
+            k += 1
+            if ast.nodes[stmt].kind != N_FUNCDEF or ast.nodes[stmt].text in check.never:
+                continue
+            if mod_is_extern(ast, stmt) or flow_yields_body(ast, stmt):
+                continue
+            check.enter(ast, info, stmt, "")
+            if not check.scope.live and check.returns == 0:
+                check.never[ast.nodes[stmt].text] = 1
+                again = True
+    check.quiet = False
+    check.scope = FlowScope(True)
+    check.loops.clear()
+    for g in check.globals:
+        check.scope.declare(g)
+    check.scope.declare("__name__")
+    check.scope.assign("__name__")
+    k = 0
+    while k < ast.nodes[root].n2:
+        stmt = ast.kid2(root, k)
+        k += 1
+        kind: int = ast.nodes[stmt].kind
+        if kind != N_CLASSDEF and kind != N_FUNCDEF:
+            check.at_file = sources.name_of(stmt, "")
+            check.stmt(ast, info, stmt)
+    fi: int = 1
+    while fi < len(info.functions.fn_name):
+        fnode: int = info.functions.fn_node[fi]
+        fi += 1
+        if ast.nodes[fnode].kind != N_FUNCDEF or mod_is_extern(ast, fnode):
+            continue
+        cls: str = ""
+        if fnode in owner:
+            cls = owner[fnode]
+        check.enter(ast, info, fnode, cls)
+        if check.scope.live and check.scope.self_name != "":
+            check.fields_set(ast, ast.kid1(fnode, 0))
+        ret: int = info.functions.fn_ret[fi - 1]
+        if ret == T_NONE or ret == T_UNKNOWN or flow_yields_body(ast, fnode):
+            continue
+        rtype: int = ast.nodes[fnode].b
+        if flow_none_allowed(ast, rtype):
+            continue
+        if rtype < 0 and info.unify(ret, T_NONE) == ret:
+            continue
+        wants: str = "function `" + ast.nodes[fnode].text + "` returns " + info.type_name(ret)
+        r: int = 0
+        while r < len(check.scope.bare):
+            check.report(check.scope.bare[r], wants + ", but this `return` has no value (E0309)")
+            r += 1
+        if not check.scope.live:
+            continue
+        at: int = fnode
+        if rtype >= 0:
+            at = rtype
+        elif ast.nodes[fnode].n1 > 0:
+            at = ast.kid1(fnode, 0)
+        check.report(at, wants + ", but the end of its body is reachable without a `return` (E0309)")
+
+    out: list[FlowError] = []
+    k = 0
+    while k < len(check.errors):
+        out.append(FlowError(check.errors[k].node, check.errors[k].text))
+        k += 1
+    return out
+
+
+def flow_yields_body(ast: Ast, fnode: int) -> bool:
+    """True when the function `fnode` is a generator or coroutine."""
+    k: int = 0
+    while k < ast.nodes[fnode].n2:
+        if flow_yields(ast, ast.kid2(fnode, k)):
+            return True
+        k += 1
+    return False

@@ -383,6 +383,10 @@ to — is not yet assigned. Primary span: the reference; one diagnostic per miss
 on the read inside the function and on the first binding of the name. The check is conservative:
 every read written in the body counts.
 
+The self-hosted checker (`compiler/typeck/flow.tg`) demands only the globals of the file that
+holds the reference (those of imported files are assigned by then), and reports E0201, E0202,
+E0309 and the unassigned-field form of E0352 as a message that ends with the code.
+
 ```python
 def area():
     return width * 2
