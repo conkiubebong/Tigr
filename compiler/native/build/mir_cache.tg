@@ -7,6 +7,10 @@ working directory, the source path, the `--path` folders in order and the mode
 flags. It records a digest of every file the module loader read and every path
 it looked for and did not find. A file appearing there could change which module
 is chosen. The entry is used only while all of those still hold.
+
+The entry is authenticated with the user's secret (native/build/cache_key.tg),
+and names its image by SHA-256, so a `__tgcache__` that came with a project is
+never run.
 """
 
 import fs
@@ -14,7 +18,8 @@ import sys
 from pipeline.core import Compilation, compile_program, mir_text_line, path_dir, path_join, pipeline_features_key, pipeline_runtime_base
 from ownership.core import own_compile
 from ownership.model import OwnOptions
-from native.build.cache import build_cache_append, build_cache_compiler, build_cache_file, build_cache_fingerprint, build_cache_fingerprint_from
+from native.build.cache_key import cache_key_digest, cache_key_load, cache_key_mac
+from native.build.cache import build_cache_append, build_cache_compiler, build_cache_file, build_cache_fingerprint
 from __rt_host_environment import host_current_directory
 from __rt_host_lock import host_install_path, host_lock_remove, host_lock_replace, host_lock_stage
 from __rt_host_platform import host_platform_id
@@ -22,7 +27,7 @@ from native.host.platform import HOST_WINDOWS_X64
 from native.win.pe import win_append_utf8
 
 
-MIR_CACHE_MAGIC: str = "daomai-mir-cache/2"
+MIR_CACHE_MAGIC: str = "daomai-mir-cache/3"
 
 
 class MirCacheProbe:
@@ -31,8 +36,10 @@ class MirCacheProbe:
     key: str
     cache_dir: str
     cache_path: str
+    secret: str
 
     def __init__(self) -> None:
+        self.secret = ""
         self.key = ""
         self.cache_dir = ""
         self.cache_path = ""
@@ -53,6 +60,9 @@ def mc_probe(source_path: str, paths: list[str], flags: str, no_cache: bool) -> 
         return out
     compiler: str = build_cache_compiler()
     if compiler == "":
+        return out
+    out.secret = cache_key_load()
+    if out.secret == "":
         return out
     # Match the first runtime search base used by compile_front.
     compiler_dir: str = pipeline_runtime_base()
@@ -158,27 +168,33 @@ def mc_dependency_holds(line: str, folders: dict[str, int]) -> bool:
 
 
 def mc_lookup(probe: MirCacheProbe) -> MirCacheLookup:
-    """Read and verify an entry. Any mismatch is a miss. The checksum is checked
-    on the bytes before the text is decoded, so a damaged entry never traps."""
+    """Read and verify an entry. Any mismatch is a miss. The tag is checked on
+    the bytes before the text is decoded, so a damaged entry never traps."""
     out: MirCacheLookup = MirCacheLookup()
     if probe.key == "" or not build_cache_file(probe.cache_path):
         return out
     raw: list[int] = fs.read_bytes(probe.cache_path)
     head: list[int] = []
     win_append_utf8(head, MIR_CACHE_MAGIC + "\n" + probe.key + "\n")
-    start: int = len(head) + 33
+    start: int = len(head) + 65
     raw_head: list[int] = raw[0:len(head)]
     if len(raw) <= start or raw_head != head:
         return out
-    sum: list[int] = []
-    win_append_utf8(sum, build_cache_fingerprint_from(raw, start) + "\n")
-    raw_sum: list[int] = raw[len(head):start]
-    if raw_sum != sum:
+    tag: str = cache_key_mac(probe.secret, head, raw, start)
+    expected: list[int] = []
+    win_append_utf8(expected, tag + "\n")
+    raw_tag: list[int] = raw[len(head):start]
+    if raw_tag != expected:
         return out
-    lines: list[str] = fs.read_text(probe.cache_path).split("\n")
-    # magic, key, checksum, dependency count, dependencies, instructions, ""
+    text: str = fs.read_text(probe.cache_path)
     # Another process may have replaced the file since its bytes were checked.
-    if len(lines) < 5 or lines[1] != probe.key or lines[2] != build_cache_fingerprint_from(raw, start):
+    decoded: list[int] = []
+    win_append_utf8(decoded, text)
+    if decoded != raw:
+        return out
+    lines: list[str] = text.split("\n")
+    # magic, key, tag, dependency count, dependencies, instructions, ""
+    if len(lines) < 5:
         return out
     deps: int = int(lines[3])
     folders: dict[str, int] = {}
@@ -239,18 +255,19 @@ def mc_publish(probe: MirCacheProbe, comp: Compilation, body: list[str]) -> None
             deps.append("- " + path)
     content: list[int] = []
     win_append_utf8(content, MIR_CACHE_MAGIC + "\n" + probe.key + "\n")
-    checksum_at: int = len(content)
-    # Leave room for the 32 hex digits, then hash only the body.
-    win_append_utf8(content, "00000000000000000000000000000000\n")
+    head: list[int] = content.copy()
+    tag_at: int = len(content)
+    # Leave room for the 64 hex digits, then authenticate the head and the body.
+    win_append_utf8(content, "0000000000000000000000000000000000000000000000000000000000000000\n")
     body_at: int = len(content)
     win_append_utf8(content, str(len(deps)) + "\n")
     for line in deps:
         win_append_utf8(content, line + "\n")
     for instr in body:
         win_append_utf8(content, mir_text_line(instr) + "\n")
-    checksum: str = build_cache_fingerprint_from(content, body_at)
-    for i in range(len(checksum)):
-        content[checksum_at + i] = ord(checksum[i])
+    tag: str = cache_key_mac(probe.secret, head, content, body_at)
+    for i in range(len(tag)):
+        content[tag_at + i] = ord(tag[i])
     mc_write(probe, probe.cache_path, content)
 
 
@@ -266,7 +283,7 @@ def mc_lookup_image(probe: MirCacheProbe) -> list[int]:
     if not hit.hit or len(hit.instrs) != 1 or not build_cache_file(mc_image_path(probe)):
         return []
     image: list[int] = fs.read_bytes(mc_image_path(probe))
-    if build_cache_fingerprint(image) != hit.instrs[0]:
+    if cache_key_digest(image) != hit.instrs[0]:
         return []
     return image
 
@@ -276,7 +293,7 @@ def mc_store_image(probe: MirCacheProbe, comp: Compilation, image: list[int]) ->
     if probe.key == "":
         return
     mc_write(probe, mc_image_path(probe), image)
-    mc_publish(probe, comp, [build_cache_fingerprint(image)])
+    mc_publish(probe, comp, [cache_key_digest(image)])
 
 
 def mc_compile_program(source_path: str, paths: list[str], no_cache: bool) -> Compilation:

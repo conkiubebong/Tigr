@@ -64,9 +64,14 @@ A back-end error after a cache hit runs the front end again to report the line.
 
 ## Safety and limits
 
-- Each entry has a checksum, verified on the bytes before they are decoded. A
-  damaged entry is a miss.
-- A cached image is used only when its digest matches the entry's.
+- Each entry carries an HMAC-SHA256 tag under a per-user secret, verified on the
+  bytes before they are decoded. A damaged, planted or copied entry is a miss and
+  is rebuilt.
+- A cached image is used only when its SHA-256 matches the entry's.
+- The secret is `cache.key`, created beside the installed compiler on first use.
+  When it can neither be read nor created (an installation folder the user
+  cannot write to), nothing is cached. On Linux and macOS the file gets the
+  default permissions: keep the installation folder private on a shared machine.
 - Entries are published by an atomic rename, and the entry read is checked again
   in case another process replaced it meanwhile. An unwritable cache folder is
   skipped. A write that fails for another reason, such as a full disk, still

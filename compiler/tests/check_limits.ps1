@@ -120,8 +120,40 @@ main()
     Assert-That "hash seed released" ($b.Code -eq 0 -and $r.Code -eq 0 -and $r.Err -match 'live=0\b') "$($b.Err) $($r.Err)"
 }
 
+# A __tgcache__ entry that was not made with this user's secret is never run: the
+# image of another program is put under a resealed entry (compiler cache.key).
+function Test-PlantedCache {
+    Write-Program "benign" "print(`"benign`")`n"
+    Write-Program "other" "print(`"planted`")`n"
+    foreach ($n in @("benign", "other")) { $r = Invoke-Daomai @("run", "--native", "$n.tg") "plant-$n" }
+    $cache = Join-Path $work "__tgcache__"
+    $mir = @(Get-ChildItem $cache -Filter "benign.tg.memrun-*.mir")
+    $key = Join-Path (Split-Path $Compiler -Parent) "cache.key"
+    Assert-That "planted cache setup" ($mir.Count -eq 1 -and (Test-Path $key)) "no entry or no cache.key"
+    if ($mir.Count -ne 1) { return }
+    $mir = $mir[0].FullName
+    $img = $mir -replace '\.mir$', '.img'
+    $planted = [IO.File]::ReadAllBytes(@(Get-ChildItem $cache -Filter "other.tg.memrun-*.img")[0].FullName)
+    $utf = New-Object Text.UTF8Encoding($false)
+    $lines = [IO.File]::ReadAllText($mir, $utf).Split("`n")
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $lines[$lines.Count - 2] = ($sha.ComputeHash($planted) | ForEach-Object { $_.ToString("x2") }) -join ""
+    $signed = (@($lines[0], $lines[1]) -join "`n") + "`n" + (($lines[3..($lines.Count - 1)]) -join "`n")
+    # The control run uses the real secret: it proves the planted entry is otherwise well formed.
+    foreach ($case in @(@{ secret = "0" * 64; want = "benign" }, @{ secret = [IO.File]::ReadAllText($key); want = "planted" })) {
+        $hmac = New-Object Security.Cryptography.HMACSHA256
+        $hmac.Key = $utf.GetBytes($case.secret)
+        $lines[2] = ($hmac.ComputeHash($utf.GetBytes($signed)) | ForEach-Object { $_.ToString("x2") }) -join ""
+        [IO.File]::WriteAllBytes($img, $planted)
+        [IO.File]::WriteAllText($mir, ($lines -join "`n"), $utf)
+        $r = Invoke-Daomai @("run", "--native", "benign.tg") "plant-run"
+        Assert-That "planted cache ($($case.want))" ($r.Code -eq 0 -and $r.Text.Trim() -eq $case.want) "exit $($r.Code) '$($r.Text)' $($r.Err)"
+    }
+}
+
 try {
     Push-Location $work
+    if (Test-Wanted "cache") { Test-PlantedCache }
     if (Test-Wanted "wide") { Test-WideFields }
     if (Test-Wanted "hash") { Test-HashSeed }
 }
