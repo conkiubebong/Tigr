@@ -25,27 +25,35 @@ def mir_class_base_slots(info: TypeInfo, cls_name: str) -> int:
             return mir_class_base_slots(info, base) + info.classes.cls_field_count[bci]
     return 0
 
-def mir_callable_field_mask(info: TypeInfo, drops: DropInfo, fi: int, ci: int) -> int:
+def mir_mask_set(mask: list[int], slot: int) -> None:
+    """Set the bit of `slot` in a reference mask of 64 slots per word, lowest word first."""
+    word: int = slot // 64
+    while len(mask) <= word:
+        mask.append(0)
+    bit: int = slot % 64
+    # `1 << 63` overflows `int`: the sign bit is written as the smallest value.
+    value: int = 1 << bit if bit < 63 else -9223372036854775807 - 1
+    mask[word] = mask[word] | value
+
+def mir_callable_field_mask(info: TypeInfo, drops: DropInfo, fi: int, ci: int, mask: list[int]) -> None:
     """Mark inherited and local callable fields with a known single-base layout."""
     if not drops.m8_on:
-        return 0
+        return
     if len(info.classes.class_mi) > 0:
         family: int = info.family_of(ci)
         for name in info.classes.class_mi:
             member: int = info.find_class(name)
             if member >= 0 and info.family_of(member) == family:
                 # A connected multiple-base layout can move fields of any class in the family.
-                return 0
-    mask: int = 0
+                return
     mro_owners: list[int] = info.mro_of(ci)
     for owner in mro_owners:
         slot: int = mir_class_base_slots(info, info.classes.cls_name[owner])
         for offset in range(info.classes.cls_field_count[owner]):
             field: int = info.classes.cls_field_start[owner] + offset
             bit: int = slot + offset
-            if bit < 63 and mir_m8_callable(info, drops, fi, info.classes.fld_type[field]):
-                mask |= 1 << bit
-    return mask
+            if mir_m8_callable(info, drops, fi, info.classes.fld_type[field]):
+                mir_mask_set(mask, bit)
 
 def mir_wide_field_releasable(info: TypeInfo, drops: DropInfo, ft: int) -> bool:
     """Whether a class with more than CLS_AUDITED_FIELD_BOUND own fields may release a
@@ -58,27 +66,26 @@ def mir_wide_field_releasable(info: TypeInfo, drops: DropInfo, ft: int) -> bool:
     return drops.m8_on and drops.counted_type(info.nonnull(ft))
 
 def mir_class_field_mask(info: TypeInfo, drops: DropInfo, fi: int, cls_name: str, ci: int,
-                         interpreter: bool) -> int:
-    """Combine eligible local and inherited slots for a known single-base layout."""
+                         interpreter: bool, mask: list[int]) -> None:
+    """Add the eligible local and inherited slots of a known single-base layout to `mask`."""
     if ci < 0:
-        return 0
+        return
     base_slots: int = mir_class_base_slots(info, cls_name)
-    mask: int = mir_callable_field_mask(info, drops, fi, ci)
+    mir_callable_field_mask(info, drops, fi, ci, mask)
     if (drops.m8_on or interpreter) and base_slots > 0 and info.exc_is_class(ci):
         # The inherited BaseException message occupies the first slot.
-        mask |= 1
+        mir_mask_set(mask, 0)
     wide: bool = info.classes.cls_field_count[ci] > CLS_AUDITED_FIELD_BOUND
     f: int = info.classes.cls_field_start[ci]
     f_end: int = f + info.classes.cls_field_count[ci]
     bit: int = base_slots
     while f < f_end:
-        # The MIR mask uses a signed 64-bit word and can address slots 0 through 62.
         ft: int = info.classes.fld_type[f]
         is_counted_ref: bool = drops.m8_on and (ft == T_STR or ft == T_BYTES or own_managed_dict(info, drops, ft) or own_counted_array(info, ft))
         exc_message: bool = interpreter and ci == info.exc_root and info.classes.fld_name[f] == "__exc_msg"
-        if bit < 63 and (mir_flat_int_list(info, ft) or mir_type_is_ref(info, ft) or is_counted_ref or exc_message):
+        if mir_flat_int_list(info, ft) or mir_type_is_ref(info, ft) or is_counted_ref or exc_message:
             if not wide or mir_wide_field_releasable(info, drops, ft):
-                mask = mask | (1 << bit)
+                mir_mask_set(mask, bit)
         bit += 1
         f += 1
     # A concrete object's mask replaces, rather than extends, its base's mask.
@@ -94,16 +101,16 @@ def mir_class_field_mask(info: TypeInfo, drops: DropInfo, fi: int, cls_name: str
     if single_base and cls_name in info.classes.class_parent:
         base: str = info.classes.class_parent[cls_name]
         bci: int = info.find_class(base)
-        mask |= mir_class_field_mask(info, drops, fi, base, bci, interpreter)
-    return mask
+        mir_class_field_mask(info, drops, fi, base, bci, interpreter, mask)
 
 
 def mir_emit_class_refs(info: TypeInfo, drops: DropInfo, fi: int, cls_name: str, ci: int,
                         interpreter: bool, out: list[str]) -> None:
     """Mark the fields the runtime releases when destroying an instance."""
-    mask: int = mir_class_field_mask(info, drops, fi, cls_name, ci, interpreter)
-    if mask != 0:
-        out.append("class_refs " + cls_name + " " + mir_to_hex(mask))
+    mask: list[int] = []
+    mir_class_field_mask(info, drops, fi, cls_name, ci, interpreter, mask)
+    if len(mask) > 0:
+        out.append("class_refs " + cls_name + " " + mir_mask_hex(mask))
 
 def mir_emit_class_layout(info: TypeInfo, drops: DropInfo, fi: int, cls_name: str, ci: int,
                           method_parts: list[str], interpreter: bool, out: list[str]) -> None:
@@ -158,9 +165,7 @@ def mir_join(parts: list[str], sep: str) -> str:
     return level[0]
 
 def mir_to_hex(v: int) -> str:
-    """Upper-case hex digits, no prefix (ONO-0504, M6) - the exact format
-    `win_cg_hex_value` (native/win/codegen/core.tg) parses back for `class_refs` / `mark_refs`
-    mask operands (MEMORY.md 5.1)."""
+    """Upper-case hex digits of `v` >= 0, no prefix (ONO-0504, M6): a `mark_refs` mask."""
     if v == 0:
         return "0"
     digits: str = "0123456789ABCDEF"
@@ -170,3 +175,22 @@ def mir_to_hex(v: int) -> str:
         out = digits[n % 16] + out
         n = n // 16
     return out
+def mir_mask_hex(mask: list[int]) -> str:
+    """Upper-case hex digits of a non-empty reference mask (64 slots per word, lowest word
+    first; the last word is not 0), most significant first, no prefix (ONO-0504, M6) - the
+    format `win_cg_hex_words` (native/win/codegen/scan.tg) parses back for `class_refs`."""
+    digits: str = "0123456789ABCDEF"
+    parts: list[str] = []
+    word: int = len(mask) - 1
+    started: bool = False
+    while word >= 0:
+        shift: int = 60
+        while shift >= 0:
+            digit: int = (mask[word] >> shift) & 15
+            if digit != 0:
+                started = True
+            if started:
+                parts.append(digits[digit])
+            shift -= 4
+        word -= 1
+    return mir_join(parts, "")
