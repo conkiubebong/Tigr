@@ -726,6 +726,11 @@ the caller keeps every access inside its buffers. Sizes and strides are not chec
 | `mem.satd4x4_u8_rect(a, astride, b, bstride, width, height)` | `int` | over 4x4 blocks, `(sum of abs(Hadamard(a - b)) + 1) >> 1`; sizes are multiples of 4 |
 | `mem.sixtap_h_u8_rect(dst, dstride, src, sstride, width, height)` | `int` | H.264 half-sample filter `(1, -5, 20, 20, -5, 1)`, `+16 >> 5`, clipped, along x; reads `src[-2 .. width+2]`; `width` is a multiple of 4 |
 | `mem.sixtap_v_u8_rect(...)` | `int` | the same along y; reads rows `-2 .. height+2` |
+| `mem.sixtap_hv_u8_rect(dst, dstride, src, sstride, width, height)` | `int` | H.264 centre half-sample: 6-tap of the unrounded vertical 6-tap, `+512 >> 10`, clipped; `width` is 4..64 by 4 |
+| `mem.chroma_mc_u8_rect(dst, dstride, src, sstride, width, height, dx, dy)` | `int` | H.264 eighth-sample bilinear (`dx`, `dy` 0..7); `width` is even; reads the next column only if `dx != 0`, the next row only if `dy != 0` |
+| `mem.deblock_luma_h(q0, stride, alpha, beta, tc)` | `int` | H.264 filter of one horizontal macroblock edge, 16 columns; `q0` is the first sample below the edge. `tc` packs four `tc0` bytes, low byte first, one per 4 columns (255 = leave that segment); `tc < 0` is bS 4. `alpha`, `beta` are 0..255 |
+| `mem.deblock_luma_v(q0, stride, alpha, beta, tc)` | `int` | the same for a vertical edge, 16 rows; reads and rewrites 4 samples each side |
+| `mem.deblock_chroma_h(...)`, `mem.deblock_chroma_v(...)` | `int` | one chroma plane, 8 samples along the edge, one `tc0` byte per 2 (the filter uses `tc0 + 1`); `_v` reads and rewrites 4 samples each side |
 | `mem.avg_u8_span(dst, a, b, n)` | `int` | `(a[i] + b[i] + 1) >> 1`; `dst` may equal `a` or `b` |
 | `mem.blend_u8_span(dst, src, alpha, n)` | `int` | `t = src*al + dst*(255-al) + 128`, `dst = (t + (t >> 8)) >> 8` |
 | `mem.dct4x4_u8(coef, a, astride, b, bstride)` | `int` | H.264 4x4 forward core transform of `a - b` into 16 row-major signed 16-bit values |
