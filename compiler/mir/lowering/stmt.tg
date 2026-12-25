@@ -1959,7 +1959,16 @@ def mir_stmt_exc_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, kin
             if rv_node >= 0 and ast.nodes[rv_node].kind == N_NAME and str_list_contains(self.functions.tracked_live, ast.nodes[rv_node].text):
                 moved_local = ast.nodes[rv_node].text
             self.trk_drop_listed(info, self.functions.tracked_live, moved_local, out)
-            self.emit_destroy_ret(stmt, out)
+            # The object a handler only borrows is released by the handler.
+            drops: list[str] = []
+            self.emit_destroy_ret(stmt, drops)
+            d: int = 0
+            while d + 1 < len(drops):
+                name: str = drops[d][5:len(drops[d])]
+                if not str_list_contains(self.regions.borrowed, name):
+                    out.append(drops[d])
+                    out.append(drops[d + 1])
+                d += 2
         out.append("return")
         return True
     if kind == N_BREAK or kind == N_CONTINUE:
@@ -2115,6 +2124,24 @@ def mir_stmt_exc_uses_as_borrow[L](self: L, ast: Ast, info: TypeInfo, node: int,
             return False
     return True
 
+def mir_stmt_exc_only_reraises[L](self: L, ast: Ast, info: TypeInfo, handler: int, bound: str) -> bool:
+    """The handler ends in `raise` or `raise <bound>` and otherwise only reads
+    the object, which so goes on still the exception's own, for the next handler
+    to destroy."""
+    count: int = ast.nodes[handler].n2
+    if count == 0 or (self.cur_fi > 0 and self.drops.is_counted(self.cur_fi, bound)):
+        return False
+    last: int = ast.kid2(handler, count - 1)
+    if ast.nodes[last].kind != N_RAISE:
+        return False
+    value: int = ast.nodes[last].a
+    if value >= 0 and (ast.nodes[value].kind != N_NAME or ast.nodes[value].text != bound):
+        return False
+    for i in range(count - 1):
+        if not self.exc_uses_as_borrow(ast, info, ast.kid2(handler, i), bound, True):
+            return False
+    return True
+
 def mir_stmt_exc_keep_bound(out: list[str], start: int, bound: str) -> None:
     """A bare `raise` (and a `finally` passing the exception on) inside
     `except ... as bound` sends the object `bound` names further, so the unwind
@@ -2126,6 +2153,18 @@ def mir_stmt_exc_keep_bound(out: list[str], start: int, bound: str) -> None:
         if line.startswith("@reraise ") or line.startswith("@raise __"):
             out.append("@exc_unwind_forget " + bound)
         out.append(line)
+
+def mir_stmt_exc_forget_borrowed(out: list[str], start: int, bound: str) -> None:
+    """The handler releases the object itself, so no unwind pad of its
+    statements may destroy the name that only borrows it."""
+    body: list[str] = out[start:len(out)]
+    while len(out) > start:
+        out.pop()
+    out.append("@exc_unwind_forget " + bound)
+    for line in body:
+        out.append(line)
+        if line.startswith("@exc_unwind_stmt ") or line.startswith("@exc_unwind_keep "):
+            out.append("@exc_unwind_forget " + bound)
 
 def mir_stmt_exc_lower_borrowing_handler[L](self: L, ast: Ast, info: TypeInfo, handler: int, current: str, done: str,
                                             out: list[str], imports: list[str]) -> None:
@@ -2222,10 +2261,12 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             entry: int = -1
             bound: str = ast.nodes[handler].text
             borrowing: bool = False
+            passes: bool = False
             if bound != "":
                 store: str = self.store_instr(info, bound)
                 borrowing = (self.drops.m8_on or self.interpreter) and store.startswith("store ") and self.exc_uses_as_borrow(ast, info, handler, bound, True)
-                if not borrowing:
+                passes = not borrowing and store.startswith("store ") and mir_stmt_exc_only_reraises(self, ast, info, handler, bound)
+                if not borrowing and not passes:
                     out.append("@exc_escape " + cur)
                 out.append("load " + cur)
                 out.append(store)
@@ -2233,10 +2274,22 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                 entry = len(out)
                 out.append("@exc_drop " + cur)
             if borrowing:
+                self.regions.borrowed.append(bound)
+                handler_start: int = len(out)
                 self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
+                mir_stmt_exc_forget_borrowed(out, handler_start, bound)
+                self.regions.borrowed.pop()
             else:
                 body_start: int = len(out)
                 self.lower_body(ast, info, handler, out, imports)
+                if passes and out[len(out) - 1].startswith("@raise"):
+                    at: int = len(out) - 2
+                    while at > body_start and out[at] != "load " + bound:
+                        at -= 1
+                    # What follows the load (emptying a moved local) stays.
+                    if out[at] == "load " + bound:
+                        out[at] = "load " + cur
+                        out[len(out) - 1] = "@reraise " + cur
                 if bound != "":
                     mir_stmt_exc_keep_bound(out, body_start, bound)
             if entry >= 0:
