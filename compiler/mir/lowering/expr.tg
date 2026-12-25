@@ -478,6 +478,8 @@ def mir_expr_lower_expr[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: li
         self.park(out)
         self.parked[expr] = 1
         return
+    if ast.nodes[expr].kind == N_BINOP:
+        self.borrow_pending(ast, info, ast.nodes[expr].a, ast.nodes[expr].b)
     if self.is_list_binop(ast, info, expr):
         self.lower_list_binop(ast, info, expr, out, imports)
         return
@@ -720,11 +722,17 @@ def mir_expr_lower_expr_plain[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
         k: int = 0
         m8_lt: int = info.syntax.node_type[expr]
         m8_refs: bool = self.m8_refs_list(info, m8_lt)
+        holds: int = 0
         while k < ast.nodes[expr].n1:
             self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
+            start: int = len(out)
             if m8_lt >= T_FIRST_COMPOUND and info.kind(m8_lt) == TK_LIST:
                 self.m8_keep(ast, info, ast.kid1(expr, k), info.elem(m8_lt), out)  # MEM-M8
+            if self.later_calls(ast, expr, k, False) and self.hold_element(ast, info, ast.kid1(expr, k), len(out) > start, out):
+                holds += 1
             k += 1
+        for _h in range(holds):
+            out.append("@arg_drop")
         out.append("list_new " + int_to_str(ast.nodes[expr].n1))
         # ONO-0504 (M6, MEMORY.md 5.1): `mark_refs` right after `list_new`, when the
         # element type is a counted kind, so the destroy loop (win_gc.tg) walks this
@@ -748,12 +756,21 @@ def mir_expr_lower_expr_plain[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
 
     elif kind == N_DICT:
         j: int = 0
+        entry_holds: int = 0
         while j < ast.nodes[expr].n1:
             self.lower_expr(ast, info, ast.kid1(expr, j), out, imports)
+            key_start: int = len(out)
             self.m8_keep(ast, info, ast.kid1(expr, j), -1, out)  # MEM-M8
+            if self.later_calls(ast, expr, j, False) and self.hold_element(ast, info, ast.kid1(expr, j), len(out) > key_start, out):
+                entry_holds += 1
             self.lower_expr(ast, info, ast.kid2(expr, j), out, imports)
+            value_start: int = len(out)
             self.m8_keep(ast, info, ast.kid2(expr, j), -1, out)  # MEM-M8
+            if self.later_calls(ast, expr, j, True) and self.hold_element(ast, info, ast.kid2(expr, j), len(out) > value_start, out):
+                entry_holds += 1
             j += 1
+        for _h in range(entry_holds):
+            out.append("@arg_drop")
         out.append("new_dict " + int_to_str(ast.nodes[expr].n1))
 
     # --- ONO-0418: a replacement field of an f-string ---
@@ -1299,7 +1316,13 @@ def mir_expr_lower_comp[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: li
         if self.m8_refs_list(info, info.syntax.node_type[expr]):
             out.append("mark_refs")  # MEM-M8
     out.append("store " + res)
+    # A raise in a clause or an element abandons the partly built result.
+    held: bool = False
+    if self.releasable_partial(info, self.typed(ast, info, expr)) and has_call(ast, expr):
+        held = self.hold_partial(info, res, out)
     self.lower_comp_clause(ast, info, expr, 0, res, out, imports)
+    if held:
+        out.append("@arg_drop")
     out.append("load " + res)
 
 
@@ -1308,6 +1331,7 @@ def mir_expr_lower_comp_clause[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
     if k == ast.nodes[expr].n1:
         if ast.nodes[expr].kind == N_DICTCOMP:
             key_var: str = self.coll_tmp("comp_key")
+            self.borrow_pending(ast, info, ast.nodes[expr].a, ast.nodes[expr].b)
             self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
             out.append("store " + key_var)
             self.lower_expr(ast, info, ast.nodes[expr].b, out, imports)
@@ -1337,6 +1361,7 @@ def mir_expr_lower_comp_clause[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
         if len(names) > 1:
             var = self.coll_tmp("comp_item")
         loop: CollLoop = self.lower_loop_open(ast, info, ast.nodes[clause].a, var, out, imports)
+        iter_held: bool = loop.m8_iter != "" and self.hold_partial(info, loop.m8_iter, out)
         if len(names) > 1:
             # ONO-0429: `for k, v in pairs`: each element is a tuple (ONO-0417).
             ni: int = 0
@@ -1347,6 +1372,8 @@ def mir_expr_lower_comp_clause[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
                 ni += 1
         self.lower_comp_clause(ast, info, expr, k + 1, res, out, imports)
         self.lower_loop_close(loop, out)
+        if iter_held:
+            out.append("@arg_drop")
     else:
         skip: str = self.fresh_label("compskip")
         self.lower_branch(ast, info, ast.nodes[clause].a, skip, False, out, imports)
@@ -1380,6 +1407,9 @@ def mir_expr_lower_dict_sets[L](self: L, ast: Ast, info: TypeInfo, expr: int, ou
     if unwind:
         self.exc_used = True
         out.append("@arg_hold " + res + " destroy")
+    held: bool = False
+    if not unwind and self.releasable_partial(info, dt) and has_call(ast, expr):
+        held = self.hold_partial(info, res, out)
     j: int = 0
     while j < ast.nodes[expr].n1:
         key: int = ast.kid1(expr, j)
@@ -1397,6 +1427,8 @@ def mir_expr_lower_dict_sets[L](self: L, ast: Ast, info: TypeInfo, expr: int, ou
             drop: str = "release" if self.drops.counted_type(info.syntax.node_type[value]) else "destroy"
             self.temp_free(source, drop, out)
             continue
+        if not unwind:
+            self.borrow_pending(ast, info, key, value)
         self.lower_expr(ast, info, key, out, imports)
         out.append("store " + key_var)
         unwind_key: bool = unwind and self.owned_dict_key(ast, info, key)
@@ -1410,7 +1442,7 @@ def mir_expr_lower_dict_sets[L](self: L, ast: Ast, info: TypeInfo, expr: int, ou
         if unwind_key:
             out.append("@arg_drop")
         self.release_dict_key(ast, info, key, key_var, out)
-    if unwind:
+    if unwind or held:
         out.append("@arg_drop")
     out.append("load " + res)
 
@@ -2050,6 +2082,9 @@ def mir_expr_lower_set_display[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
     et: int = info.elem(self.typed(ast, info, expr))
     out.append("new_dict 0")
     out.append("store " + res)
+    held: bool = False
+    if self.releasable_partial(info, self.typed(ast, info, expr)) and has_call(ast, expr):
+        held = self.hold_partial(info, res, out)
     k: int = 0
     while k < ast.nodes[expr].n1:
         out.append("load " + res)
@@ -2058,6 +2093,8 @@ def mir_expr_lower_set_display[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
         self.set_add_call(et, out)
         out.append("pop")
         k += 1
+    if held:
+        out.append("@arg_drop")
     out.append("load " + res)
 
 
@@ -2281,10 +2318,16 @@ def mir_expr_lower_expr_ext[L](self: L, ast: Ast, info: TypeInfo, expr: int, out
         self.star_lower_tuple(ast, info, expr, out, imports)  # ONO-0484
     elif kind == N_TUPLE:
         k: int = 0
+        holds: int = 0
         while k < ast.nodes[expr].n1:
             self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
+            start: int = len(out)
             self.m8_keep(ast, info, ast.kid1(expr, k), -1, out)  # MEM-M8: a tuple never gives it back
+            if self.later_calls(ast, expr, k, False) and self.hold_element(ast, info, ast.kid1(expr, k), len(out) > start, out):
+                holds += 1
             k += 1
+        for _h in range(holds):
+            out.append("@arg_drop")
         out.append("tuple_new " + int_to_str(ast.nodes[expr].n1))
     elif kind == N_IFEXP:
         tmp: str = self.fresh_temp("__sc")
@@ -2367,6 +2410,7 @@ def mir_expr_lower_print_many[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
     owned: list[str] = []  # the variables that hold the only reference to a text
     sep_var: str = ""
     end_var: str = ""
+    holds: int = 0
     k: int = 0
     while k < ast.nodes[expr].n1:
         arg: int = ast.kid1(expr, k)
@@ -2384,6 +2428,8 @@ def mir_expr_lower_print_many[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
             texts.append(var)
             if self.temp_str(ast, info, arg):
                 owned.append(var)
+        if len(owned) > holds and has_call(ast, expr) and self.hold_partial(info, var, out):
+            holds += 1
         k += 1
     n: int = len(texts)
     if n == 0:
@@ -2419,6 +2465,8 @@ def mir_expr_lower_print_many[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
         out.append("print_raw")
         self.temp_free(ended, "release", out)
     self.temp_free(joined, "release", out)
+    for _held in range(holds):
+        out.append("@arg_drop")
     for var_name in owned:
         out.append("load " + var_name)
         out.append("release")
