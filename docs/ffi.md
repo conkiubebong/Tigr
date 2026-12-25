@@ -713,6 +713,25 @@ Windows build to compare against (the feature does not exist there by design).
 `mem` is a built-in module name: `import mem` always means this module. (A program whose own
 variable is called `mem` and that does not import the module is unaffected.)
 
+## Video kernels
+
+Byte-plane kernels for video codecs and compositing. Native x64 builds (Windows and Linux) use SSE2;
+`run --interpret` runs the same definitions as plain loops. ARM and macOS ARM64 back ends do not have them yet.
+Each returns `-1` for a null address or a size outside its contract. Strides and offsets are in bytes;
+the caller keeps every access inside its buffers. Sizes and strides are not checked for overlap.
+
+| Call | Returns | Meaning |
+| --- | --- | --- |
+| `mem.sad_u8_rect(a, astride, b, bstride, width, height)` | `int` | sum of absolute differences; `width` is 4, 8 or 16 |
+| `mem.satd4x4_u8_rect(a, astride, b, bstride, width, height)` | `int` | over 4x4 blocks, `(sum of abs(Hadamard(a - b)) + 1) >> 1`; sizes are multiples of 4 |
+| `mem.sixtap_h_u8_rect(dst, dstride, src, sstride, width, height)` | `int` | H.264 half-sample filter `(1, -5, 20, 20, -5, 1)`, `+16 >> 5`, clipped, along x; reads `src[-2 .. width+2]`; `width` is a multiple of 4 |
+| `mem.sixtap_v_u8_rect(...)` | `int` | the same along y; reads rows `-2 .. height+2` |
+| `mem.avg_u8_span(dst, a, b, n)` | `int` | `(a[i] + b[i] + 1) >> 1`; `dst` may equal `a` or `b` |
+| `mem.blend_u8_span(dst, src, alpha, n)` | `int` | `t = src*al + dst*(255-al) + 128`, `dst = (t + (t >> 8)) >> 8` |
+| `mem.dct4x4_u8(coef, a, astride, b, bstride)` | `int` | H.264 4x4 forward core transform of `a - b` into 16 row-major signed 16-bit values |
+| `mem.idct4x4_add_u8(dst, dstride, coef)` | `int` | H.264 4x4 inverse transform, `+32 >> 6`, added to `dst` with clipping (conforming coefficient range) |
+| `mem.quant_i16_span(coef, n, mf, bias, shift)` | `int` | in place `sign(c) * min((abs(c)*mf[i%16] + bias) >> shift, 32767)`, `mf` is 16 unsigned 16-bit words, `n` a multiple of 16; 1 if any result is non-zero, else 0 |
+
 ## Calling through a function pointer
 
 An `@extern("C", indirect=True)` function calls C code **at an address you pass**, instead of a

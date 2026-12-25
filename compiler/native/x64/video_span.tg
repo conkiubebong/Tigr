@@ -1,0 +1,659 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SSE2 routines of the mem.* video kernels (docs/ffi.md, "Video kernels").
+# Internal Win64 convention: RCX, RDX, R8, R9, then [RSP+40] and [RSP+48].
+# Only RAX, RCX, RDX, R8-R11 and XMM0-XMM5 are clobbered; RSI and RDI are saved.
+from native.win.x64 import X64Asm
+from native.win.x64 import X64_RAX, X64_RCX, X64_RDX, X64_RSP, X64_RSI, X64_RDI, X64_R8, X64_R9, X64_R10, X64_R11
+from native.win.x64 import X64_ADD, X64_SUB, X64_CMP, X64_TEST, X64_XOR
+from native.win.x64 import X64_I_ADD, X64_I_AND, X64_I_CMP, X64_I_SUB
+from native.win.x64 import X64_CC_E, X64_CC_NE, X64_CC_S, X64_CC_L, X64_CC_GE, X64_CC_LE
+from native.win.x64 import X64_S_SHL, X64_S_SHR
+
+_PUNPCKLBW: int = 0x60
+_PUNPCKLWD: int = 0x61
+_PUNPCKLDQ: int = 0x62
+_PACKUSWB: int = 0x67
+_PACKSSDW: int = 0x6b
+_PUNPCKHWD: int = 0x69
+_PUNPCKHDQ: int = 0x6a
+_PUNPCKLQDQ: int = 0x6c
+_MOVDQA: int = 0x6f
+_SHIFTW: int = 0x71
+_PCMPEQB: int = 0x74
+_PSRLD: int = 0xd2
+_PADDQ: int = 0xd4
+_PMULLW: int = 0xd5
+_PAND: int = 0xdb
+_PAVGB: int = 0xe0
+_PSRAD: int = 0xe2
+_PMULHUW: int = 0xe4
+_POR: int = 0xeb
+_PMAXSW: int = 0xee
+_PXOR: int = 0xef
+_PMADDWD: int = 0xf5
+_PSADBW: int = 0xf6
+_PSUBW: int = 0xf9
+_PADDW: int = 0xfd
+_PADDD: int = 0xfe
+
+_SRLW: int = 2
+_SRAW: int = 4
+_SLLW: int = 6
+
+
+def _vmem(a: X64Asm, prefix: int, op: int, x: int, base: int, disp: int) -> None:
+    a.b(prefix)
+    a.rex(0, x, 0, base)
+    a.b(0x0f)
+    a.b(op)
+    a.mem(x, base, disp)
+
+
+def _load4(a: X64Asm, x: int, base: int, disp: int) -> None:
+    _vmem(a, 0x66, 0x6e, x, base, disp)
+
+
+def _load8(a: X64Asm, x: int, base: int, disp: int) -> None:
+    _vmem(a, 0xf3, 0x7e, x, base, disp)
+
+
+def _store8(a: X64Asm, base: int, disp: int, x: int) -> None:
+    _vmem(a, 0x66, 0xd6, x, base, disp)
+
+
+def _shiftw(a: X64Asm, ext: int, x: int, count: int) -> None:
+    a.packed_rr(_SHIFTW, ext, x)
+    a.imm8(count)
+
+
+def _splat16(a: X64Asm, x: int, value: int) -> None:
+    """XMM x = eight 16-bit copies of `value`; clobbers RAX."""
+    a.mov_ri(X64_RAX, value * 0x0001000100010001)
+    a.movq_xr(x, X64_RAX)
+    a.packed_rr(_PUNPCKLQDQ, x, x)
+
+
+def _require_address(a: X64Asm, r: int, invalid: int) -> None:
+    a.alu_rr(X64_TEST, r, r)
+    a.jcc(X64_CC_LE, invalid)
+
+
+def _require_size(a: X64Asm, r: int, step: int, invalid: int) -> None:
+    """`r` is a non-negative multiple of `step` below 2**31; clobbers RAX."""
+    a.mov_rr(X64_RAX, r)
+    a.shift_ri(X64_S_SHR, X64_RAX, 31)
+    a.jcc(X64_CC_NE, invalid)
+    if step > 1:
+        a.mov_rr(X64_RAX, r)
+        a.alu_ri(X64_I_AND, X64_RAX, step - 1)
+        a.jcc(X64_CC_NE, invalid)
+
+
+def _status(a: X64Asm, done: int, invalid: int) -> None:
+    a.bind(done)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+
+def _rect_args(a: X64Asm, invalid: int) -> None:
+    """R10 = width, R11 = height from the stack; RCX and R8 must be addresses."""
+    a.load(X64_R10, X64_RSP, 40)
+    a.load(X64_R11, X64_RSP, 48)
+    _require_address(a, X64_RCX, invalid)
+    _require_address(a, X64_R8, invalid)
+
+
+def x64_emit_sad_u8_rect(a: X64Asm, label: int) -> None:
+    """(a, astride, b, bstride, width 4|8|16, height) -> sum of |a - b|."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    widths: list[int] = [a.new_label(), a.new_label(), a.new_label()]
+    a.bind(label)
+    _rect_args(a, invalid)
+    _require_size(a, X64_R11, 1, invalid)
+    a.packed_rr(_PXOR, 5, 5)
+    a.alu_rr(X64_TEST, X64_R11, X64_R11)
+    a.jcc(X64_CC_E, done)
+    a.alu_ri(X64_I_CMP, X64_R10, 16)
+    a.jcc(X64_CC_E, widths[2])
+    a.alu_ri(X64_I_CMP, X64_R10, 8)
+    a.jcc(X64_CC_E, widths[1])
+    a.alu_ri(X64_I_CMP, X64_R10, 4)
+    a.jcc(X64_CC_E, widths[0])
+    a.jmp(invalid)
+    for k in range(3):
+        a.bind(widths[k])
+        rows: int = a.new_label()
+        a.bind(rows)
+        if k == 2:
+            a.movdqu_load_at(0, X64_RCX, 0)
+            a.movdqu_load_at(1, X64_R8, 0)
+        elif k == 1:
+            _load8(a, 0, X64_RCX, 0)
+            _load8(a, 1, X64_R8, 0)
+        else:
+            _load4(a, 0, X64_RCX, 0)
+            _load4(a, 1, X64_R8, 0)
+        a.packed_rr(_PSADBW, 0, 1)
+        a.packed_rr(_PADDQ, 5, 0)
+        a.alu_rr(X64_ADD, X64_RCX, X64_RDX)
+        a.alu_rr(X64_ADD, X64_R8, X64_R9)
+        a.alu_ri(X64_I_SUB, X64_R11, 1)
+        a.jcc(X64_CC_NE, rows)
+        a.jmp(done)
+    a.bind(done)
+    a.pshufd(0, 5, 0xee)
+    a.packed_rr(_PADDQ, 5, 0)
+    a.movq_rx(X64_RAX, 5)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+
+def _diff_rows(a: X64Asm) -> None:
+    """XMM0-XMM3 = the four 4-pixel difference rows at RCX (stride RDX) and R8
+    (stride R9) as 16-bit lanes; XMM5 is zero. RAX and RSI walk the rows."""
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.mov_rr(X64_RSI, X64_R8)
+    for row in range(4):
+        _load4(a, row, X64_RAX, 0)
+        _load4(a, 4, X64_RSI, 0)
+        a.packed_rr(_PUNPCKLBW, row, 5)
+        a.packed_rr(_PUNPCKLBW, 4, 5)
+        a.packed_rr(_PSUBW, row, 4)
+        if row < 3:
+            a.alu_rr(X64_ADD, X64_RAX, X64_RDX)
+            a.alu_rr(X64_ADD, X64_RSI, X64_R9)
+
+
+def _butterfly(a: X64Asm, r: list[int], t: int, double: bool) -> list[int]:
+    """One 4-point pass over the registers r[0..3] lane by lane, with `t` as
+    scratch. Returns [o0, o1, o2, o3, free]; `double` is the H.264 core
+    transform (1, 2), else the Hadamard."""
+    d0: int = r[0]
+    d1: int = r[1]
+    d2: int = r[2]
+    d3: int = r[3]
+    a.packed_rr(_MOVDQA, t, d0)
+    a.packed_rr(_PADDW, d0, d3)  # s0 = d0 + d3
+    a.packed_rr(_PSUBW, t, d3)  # s3 = d0 - d3
+    a.packed_rr(_MOVDQA, d3, d1)
+    a.packed_rr(_PADDW, d1, d2)  # s1 = d1 + d2
+    a.packed_rr(_PSUBW, d3, d2)  # s2 = d1 - d2
+    a.packed_rr(_MOVDQA, d2, d0)
+    a.packed_rr(_PADDW, d0, d1)  # o0 = s0 + s1
+    a.packed_rr(_PSUBW, d2, d1)  # o2 = s0 - s1
+    a.packed_rr(_MOVDQA, d1, t)
+    a.packed_rr(_PADDW, d1, d3)  # o1 = s3 + s2
+    if double:
+        a.packed_rr(_PADDW, d1, t)  # 2 * s3 + s2
+    a.packed_rr(_PSUBW, t, d3)  # o3 = s3 - s2
+    if double:
+        a.packed_rr(_PSUBW, t, d3)  # s3 - 2 * s2
+    return [d0, d1, d2, t, d3]
+
+
+def _transpose(a: X64Asm, o: list[int]) -> list[int]:
+    """4x4 transpose of 16-bit lanes held in the low halves of o[0..3], with
+    o[4] as scratch. Returns [c0, c1, c2, c3, free] in the same registers."""
+    r0: int = o[0]
+    r1: int = o[1]
+    r2: int = o[2]
+    r3: int = o[3]
+    f: int = o[4]
+    a.packed_rr(_PUNPCKLWD, r0, r1)
+    a.packed_rr(_PUNPCKLWD, r2, r3)
+    a.packed_rr(_MOVDQA, r1, r0)
+    a.packed_rr(_PUNPCKLDQ, r0, r2)  # c0 | c1
+    a.packed_rr(_PUNPCKHDQ, r1, r2)  # c2 | c3
+    a.pshufd(r2, r0, 0xee)
+    a.pshufd(r3, r1, 0xee)
+    return [r0, r2, r1, r3, f]
+
+
+def x64_emit_satd4x4_u8_rect(a: X64Asm, label: int) -> None:
+    """(a, astride, b, bstride, width, height), both multiples of 4 -> the sum
+    over 4x4 blocks of (sum |Hadamard(a - b)| + 1) >> 1."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    rows: int = a.new_label()
+    blocks: int = a.new_label()
+    a.bind(label)
+    _rect_args(a, invalid)
+    _require_size(a, X64_R10, 4, invalid)
+    _require_size(a, X64_R11, 4, invalid)
+    a.push(X64_RSI)
+    a.push(X64_RDI)
+    a.alu_rr(X64_XOR, X64_RDI, X64_RDI)
+    a.alu_rr(X64_TEST, X64_R10, X64_R10)
+    a.jcc(X64_CC_E, done)
+    a.alu_rr(X64_TEST, X64_R11, X64_R11)
+    a.jcc(X64_CC_E, done)
+    a.bind(rows)
+    a.push(X64_RCX)
+    a.push(X64_R8)
+    a.push(X64_R10)
+    a.bind(blocks)
+    a.packed_rr(_PXOR, 5, 5)
+    _diff_rows(a)
+    o: list[int] = _butterfly(a, [0, 1, 2, 3], 4, False)
+    c: list[int] = _transpose(a, o)
+    w: list[int] = _butterfly(a, c, c[4], False)
+    free: int = w[4]
+    for k in range(4):
+        a.packed_rr(_PXOR, free, free)
+        a.packed_rr(_PSUBW, free, w[k])
+        a.packed_rr(_PMAXSW, w[k], free)
+    for k in range(1, 4):
+        a.packed_rr(_PADDW, w[0], w[k])
+    _splat16(a, free, 1)
+    a.packed_rr(_PMADDWD, w[0], free)
+    a.pshufd(free, w[0], 0x55)
+    a.packed_rr(_PADDD, w[0], free)
+    a.movq_rx(X64_RAX, w[0])
+    a.mov_rr32(X64_RAX, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.shift_ri(X64_S_SHR, X64_RAX, 1)
+    a.alu_rr(X64_ADD, X64_RDI, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_RCX, 4)
+    a.alu_ri(X64_I_ADD, X64_R8, 4)
+    a.alu_ri(X64_I_SUB, X64_R10, 4)
+    a.jcc(X64_CC_NE, blocks)
+    a.pop(X64_R10)
+    a.pop(X64_R8)
+    a.pop(X64_RCX)
+    for _ in range(4):
+        a.alu_rr(X64_ADD, X64_RCX, X64_RDX)
+        a.alu_rr(X64_ADD, X64_R8, X64_R9)
+    a.alu_ri(X64_I_SUB, X64_R11, 4)
+    a.jcc(X64_CC_NE, rows)
+    a.bind(done)
+    a.mov_rr(X64_RAX, X64_RDI)
+    a.pop(X64_RDI)
+    a.pop(X64_RSI)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+
+def _tap(a: X64Asm, x: int, size: int) -> None:
+    if size == 8:
+        _load8(a, x, X64_RAX, 0)
+    else:
+        _load4(a, x, X64_RAX, 0)
+    a.packed_rr(_PUNPCKLBW, x, 5)
+
+
+def _sixtap_pixels(a: X64Asm, size: int) -> None:
+    """`size` results at [RCX + RSI] from the taps around R8 + RSI, RDI apart.
+    XMM4 = sixteens, XMM5 = zero."""
+    a.mov_rr(X64_RAX, X64_R8)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RSI)
+    a.alu_rr(X64_SUB, X64_RAX, X64_RDI)
+    a.alu_rr(X64_SUB, X64_RAX, X64_RDI)
+    _tap(a, 0, size)  # p[-2]
+    a.alu_rr(X64_ADD, X64_RAX, X64_RDI)
+    _tap(a, 2, size)  # p[-1]
+    a.alu_rr(X64_ADD, X64_RAX, X64_RDI)
+    _tap(a, 1, size)  # p[0]
+    a.alu_rr(X64_ADD, X64_RAX, X64_RDI)
+    _tap(a, 3, size)  # p[1]
+    a.packed_rr(_PADDW, 1, 3)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RDI)
+    _tap(a, 3, size)  # p[2]
+    a.packed_rr(_PADDW, 2, 3)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RDI)
+    _tap(a, 3, size)  # p[3]
+    a.packed_rr(_PADDW, 0, 3)
+    # 20 * x1 - 5 * x2 = 5 * (4 * x1 - x2)
+    _shiftw(a, _SLLW, 1, 2)
+    a.packed_rr(_PSUBW, 1, 2)
+    a.packed_rr(_MOVDQA, 2, 1)
+    _shiftw(a, _SLLW, 1, 2)
+    a.packed_rr(_PADDW, 1, 2)
+    a.packed_rr(_PADDW, 0, 1)
+    a.packed_rr(_PADDW, 0, 4)
+    _shiftw(a, _SRAW, 0, 5)
+    a.packed_rr(_PACKUSWB, 0, 0)
+    a.mov_rr(X64_RAX, X64_RCX)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RSI)
+    if size == 8:
+        _store8(a, X64_RAX, 0, 0)
+    else:
+        a.movd_store(X64_RAX, 0)
+
+
+def x64_emit_sixtap_u8_rect(a: X64Asm, label: int, vertical: bool) -> None:
+    """(dst, dstride, src, sstride, width multiple of 4, height): the H.264
+    half-sample filter (1, -5, 20, 20, -5, 1) along x or y."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    finish: int = a.new_label()
+    rows: int = a.new_label()
+    eights: int = a.new_label()
+    four: int = a.new_label()
+    next_row: int = a.new_label()
+    a.bind(label)
+    _rect_args(a, invalid)
+    _require_size(a, X64_R10, 4, invalid)
+    _require_size(a, X64_R11, 1, invalid)
+    a.push(X64_RSI)
+    a.push(X64_RDI)
+    if vertical:
+        a.mov_rr(X64_RDI, X64_R9)
+    else:
+        a.mov_ri(X64_RDI, 1)
+    a.alu_rr(X64_TEST, X64_R11, X64_R11)
+    a.jcc(X64_CC_E, finish)
+    a.packed_rr(_PXOR, 5, 5)
+    _splat16(a, 4, 16)
+    a.bind(rows)
+    a.alu_rr(X64_XOR, X64_RSI, X64_RSI)
+    a.bind(eights)
+    a.mov_rr(X64_RAX, X64_R10)
+    a.alu_rr(X64_SUB, X64_RAX, X64_RSI)
+    a.alu_ri(X64_I_CMP, X64_RAX, 8)
+    a.jcc(X64_CC_L, four)
+    _sixtap_pixels(a, 8)
+    a.alu_ri(X64_I_ADD, X64_RSI, 8)
+    a.jmp(eights)
+    a.bind(four)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, next_row)
+    _sixtap_pixels(a, 4)
+    a.bind(next_row)
+    a.alu_rr(X64_ADD, X64_RCX, X64_RDX)
+    a.alu_rr(X64_ADD, X64_R8, X64_R9)
+    a.alu_ri(X64_I_SUB, X64_R11, 1)
+    a.jcc(X64_CC_NE, rows)
+    a.bind(finish)
+    a.pop(X64_RDI)
+    a.pop(X64_RSI)
+    a.bind(done)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+
+def x64_emit_avg_u8_span(a: X64Asm, label: int) -> None:
+    """(dst, a, b, n): dst[i] = (a[i] + b[i] + 1) >> 1. dst may equal a or b."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    blocks: int = a.new_label()
+    tail: int = a.new_label()
+    a.bind(label)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, done)
+    a.jcc(X64_CC_S, invalid)
+    _require_address(a, X64_RCX, invalid)
+    _require_address(a, X64_RDX, invalid)
+    _require_address(a, X64_R8, invalid)
+    a.bind(blocks)
+    a.alu_ri(X64_I_CMP, X64_R9, 16)
+    a.jcc(X64_CC_L, tail)
+    a.movdqu_load_at(0, X64_RDX, 0)
+    a.movdqu_load_at(1, X64_R8, 0)
+    a.packed_rr(_PAVGB, 0, 1)
+    a.movdqu_store_at(X64_RCX, 0, 0)
+    a.alu_ri(X64_I_ADD, X64_RCX, 16)
+    a.alu_ri(X64_I_ADD, X64_RDX, 16)
+    a.alu_ri(X64_I_ADD, X64_R8, 16)
+    a.alu_ri(X64_I_SUB, X64_R9, 16)
+    a.jmp(blocks)
+    a.bind(tail)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, done)
+    a.load_byte(X64_RAX, X64_RDX, 0)
+    a.load_byte(X64_R10, X64_R8, 0)
+    a.alu_rr(X64_ADD, X64_RAX, X64_R10)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.shift_ri(X64_S_SHR, X64_RAX, 1)
+    a.store_byte(X64_RCX, 0, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_RCX, 1)
+    a.alu_ri(X64_I_ADD, X64_RDX, 1)
+    a.alu_ri(X64_I_ADD, X64_R8, 1)
+    a.alu_ri(X64_I_SUB, X64_R9, 1)
+    a.jmp(tail)
+    _status(a, done, invalid)
+
+
+def x64_emit_blend_u8_span(a: X64Asm, label: int) -> None:
+    """(dst, src, alpha, n): t = src*al + dst*(255-al) + 128,
+    dst = (t + (t >> 8)) >> 8."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    blocks: int = a.new_label()
+    tail: int = a.new_label()
+    a.bind(label)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, done)
+    a.jcc(X64_CC_S, invalid)
+    _require_address(a, X64_RCX, invalid)
+    _require_address(a, X64_RDX, invalid)
+    _require_address(a, X64_R8, invalid)
+    a.packed_rr(_PXOR, 5, 5)
+    _splat16(a, 4, 255)
+    a.bind(blocks)
+    a.alu_ri(X64_I_CMP, X64_R9, 8)
+    a.jcc(X64_CC_L, tail)
+    _load8(a, 0, X64_R8, 0)
+    _load8(a, 1, X64_RDX, 0)
+    _load8(a, 2, X64_RCX, 0)
+    a.packed_rr(_PUNPCKLBW, 0, 5)
+    a.packed_rr(_PUNPCKLBW, 1, 5)
+    a.packed_rr(_PUNPCKLBW, 2, 5)
+    a.packed_rr(_PMULLW, 1, 0)
+    a.packed_rr(_MOVDQA, 3, 4)
+    a.packed_rr(_PSUBW, 3, 0)
+    a.packed_rr(_PMULLW, 2, 3)
+    a.packed_rr(_PADDW, 1, 2)
+    _splat16(a, 3, 128)
+    a.packed_rr(_PADDW, 1, 3)
+    a.packed_rr(_MOVDQA, 2, 1)
+    _shiftw(a, _SRLW, 2, 8)
+    a.packed_rr(_PADDW, 1, 2)
+    _shiftw(a, _SRLW, 1, 8)
+    a.packed_rr(_PACKUSWB, 1, 1)
+    _store8(a, X64_RCX, 0, 1)
+    a.alu_ri(X64_I_ADD, X64_RCX, 8)
+    a.alu_ri(X64_I_ADD, X64_RDX, 8)
+    a.alu_ri(X64_I_ADD, X64_R8, 8)
+    a.alu_ri(X64_I_SUB, X64_R9, 8)
+    a.jmp(blocks)
+    a.bind(tail)
+    a.alu_rr(X64_TEST, X64_R9, X64_R9)
+    a.jcc(X64_CC_E, done)
+    a.load_byte(X64_RAX, X64_R8, 0)
+    a.load_byte(X64_R10, X64_RDX, 0)
+    a.imul_rr(X64_R10, X64_RAX)
+    a.mov_ri(X64_R11, 255)
+    a.alu_rr(X64_SUB, X64_R11, X64_RAX)
+    a.load_byte(X64_RAX, X64_RCX, 0)
+    a.imul_rr(X64_RAX, X64_R11)
+    a.alu_rr(X64_ADD, X64_RAX, X64_R10)
+    a.alu_ri(X64_I_ADD, X64_RAX, 128)
+    a.mov_rr(X64_R10, X64_RAX)
+    a.shift_ri(X64_S_SHR, X64_R10, 8)
+    a.alu_rr(X64_ADD, X64_RAX, X64_R10)
+    a.shift_ri(X64_S_SHR, X64_RAX, 8)
+    a.store_byte(X64_RCX, 0, X64_RAX)
+    a.alu_ri(X64_I_ADD, X64_RCX, 1)
+    a.alu_ri(X64_I_ADD, X64_RDX, 1)
+    a.alu_ri(X64_I_ADD, X64_R8, 1)
+    a.alu_ri(X64_I_SUB, X64_R9, 1)
+    a.jmp(tail)
+    _status(a, done, invalid)
+
+
+def x64_emit_dct4x4_u8(a: X64Asm, label: int) -> None:
+    """(coef, a, astride, b, bstride): the 4x4 H.264 forward core transform of
+    a - b, as 16 row-major i16 at coef."""
+    invalid: int = a.new_label()
+    a.bind(label)
+    a.load(X64_R10, X64_RSP, 40)  # bstride
+    _require_address(a, X64_RCX, invalid)
+    _require_address(a, X64_RDX, invalid)
+    _require_address(a, X64_R9, invalid)
+    a.push(X64_RSI)
+    a.push(X64_RDI)
+    a.mov_rr(X64_RDI, X64_RCX)
+    a.mov_rr(X64_RCX, X64_RDX)
+    a.mov_rr(X64_RDX, X64_R8)
+    a.mov_rr(X64_R8, X64_R9)
+    a.mov_rr(X64_R9, X64_R10)
+    a.packed_rr(_PXOR, 5, 5)
+    _diff_rows(a)
+    o: list[int] = _butterfly(a, [0, 1, 2, 3], 4, True)
+    c: list[int] = _transpose(a, o)
+    w: list[int] = _butterfly(a, c, c[4], True)
+    t: list[int] = _transpose(a, w)
+    a.packed_rr(_PUNPCKLQDQ, t[0], t[1])
+    a.packed_rr(_PUNPCKLQDQ, t[2], t[3])
+    a.movdqu_store_at(X64_RDI, 0, t[0])
+    a.movdqu_store_at(X64_RDI, 16, t[2])
+    a.pop(X64_RDI)
+    a.pop(X64_RSI)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+
+def x64_emit_idct4x4_add_u8(a: X64Asm, label: int) -> None:
+    """(dst, dstride, coef): the H.264 4x4 inverse transform of 16 row-major i16,
+    rounded by (x + 32) >> 6 and added to the pixels at dst with clipping."""
+    invalid: int = a.new_label()
+    a.bind(label)
+    _require_address(a, X64_RCX, invalid)
+    _require_address(a, X64_R8, invalid)
+    for row in range(4):
+        _load8(a, row, X64_R8, row * 8)
+    col: list[int] = _transpose(a, [0, 1, 2, 3, 4])
+    rows: list[int] = _transpose(a, _inverse_pass(a, col))
+    res: list[int] = _inverse_pass(a, rows)
+    free: int = res[4]
+    _splat16(a, free, 32)
+    for k in range(4):
+        a.packed_rr(_PADDW, res[k], free)
+        _shiftw(a, _SRAW, res[k], 6)
+    a.packed_rr(_PXOR, 5, 5)
+    for k in range(4):
+        _load4(a, free, X64_RCX, 0)
+        a.packed_rr(_PUNPCKLBW, free, 5)
+        a.packed_rr(_PADDW, res[k], free)
+        a.packed_rr(_PACKUSWB, res[k], res[k])
+        a.movd_store(X64_RCX, res[k])
+        a.alu_rr(X64_ADD, X64_RCX, X64_RDX)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
+
+
+def _inverse_pass(a: X64Asm, r: list[int]) -> list[int]:
+    """One inverse pass over d0..d3 in r[0..3] with r[4] and XMM5 as scratch.
+    Returns [f0, f1, f2, f3, free]."""
+    d0: int = r[0]
+    d1: int = r[1]
+    d2: int = r[2]
+    d3: int = r[3]
+    t: int = r[4]
+    a.packed_rr(_MOVDQA, t, d0)
+    a.packed_rr(_PADDW, d0, d2)  # e0 = d0 + d2
+    a.packed_rr(_PSUBW, t, d2)  # e1 = d0 - d2
+    a.packed_rr(_MOVDQA, d2, d1)
+    _shiftw(a, _SRAW, d2, 1)
+    a.packed_rr(_PSUBW, d2, d3)  # e2 = (d1 >> 1) - d3
+    _shiftw(a, _SRAW, d3, 1)
+    a.packed_rr(_PADDW, d1, d3)  # e3 = d1 + (d3 >> 1)
+    a.packed_rr(_MOVDQA, d3, d0)
+    a.packed_rr(_PADDW, d0, d1)  # f0 = e0 + e3
+    a.packed_rr(_PSUBW, d3, d1)  # f3 = e0 - e3
+    a.packed_rr(_MOVDQA, d1, t)
+    a.packed_rr(_PADDW, d1, d2)  # f1 = e1 + e2
+    a.packed_rr(_PSUBW, t, d2)  # f2 = e1 - e2
+    return [d0, d1, t, d3, d2]
+
+
+def x64_emit_quant_i16_span(a: X64Asm, label: int) -> None:
+    """(coef, n multiple of 16, mf, bias, shift): in place,
+    c = sign(c) * ((|c| * mf[i % 16] + bias) >> shift) with 16 unsigned 16-bit
+    multipliers at mf. Returns 1 if any result is non-zero, else 0."""
+    invalid: int = a.new_label()
+    done: int = a.new_label()
+    blocks: int = a.new_label()
+    empty: int = a.new_label()
+    a.bind(label)
+    a.load(X64_R10, X64_RSP, 40)  # shift
+    _require_address(a, X64_RCX, invalid)
+    _require_address(a, X64_R8, invalid)
+    _require_size(a, X64_RDX, 16, invalid)
+    _require_size(a, X64_R9, 1, invalid)
+    a.mov_rr(X64_RAX, X64_R10)
+    a.shift_ri(X64_S_SHR, X64_RAX, 5)
+    a.jcc(X64_CC_NE, invalid)
+    a.push(X64_RSI)
+    a.alu_rr(X64_XOR, X64_RSI, X64_RSI)  # byte offset into mf
+    a.alu_rr(X64_XOR, X64_R11, X64_R11)  # non-zero lanes seen
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_E, done)
+    a.bind(blocks)
+    a.movdqu_load_at(0, X64_RCX, 0)
+    a.packed_rr(_MOVDQA, 1, 0)
+    _shiftw(a, _SRAW, 1, 15)  # sign
+    a.packed_rr(_PXOR, 0, 1)
+    a.packed_rr(_PSUBW, 0, 1)  # |c|
+    a.mov_rr(X64_RAX, X64_R8)
+    a.alu_rr(X64_ADD, X64_RAX, X64_RSI)
+    a.movdqu_load_at(2, X64_RAX, 0)
+    a.packed_rr(_MOVDQA, 3, 0)
+    a.packed_rr(_PMULLW, 0, 2)
+    a.packed_rr(_PMULHUW, 3, 2)
+    a.packed_rr(_MOVDQA, 2, 0)
+    a.packed_rr(_PUNPCKLWD, 0, 3)
+    a.packed_rr(_PUNPCKHWD, 2, 3)
+    a.movq_xr(3, X64_R9)
+    a.pshufd(3, 3, 0)
+    a.packed_rr(_PADDD, 0, 3)
+    a.packed_rr(_PADDD, 2, 3)
+    a.movq_xr(3, X64_R10)
+    a.packed_rr(_PSRLD, 0, 3)
+    a.packed_rr(_PSRLD, 2, 3)
+    a.packed_rr(_PACKSSDW, 0, 2)
+    a.packed_rr(_PXOR, 0, 1)
+    a.packed_rr(_PSUBW, 0, 1)
+    a.movdqu_store_at(X64_RCX, 0, 0)
+    a.packed_rr(_PXOR, 2, 2)
+    a.packed_rr(_PCMPEQB, 0, 2)
+    a.pmovmskb(X64_RAX, 0)
+    a.mov_ri(X64_RSI, 0xffff)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RSI)
+    a.alu_rr(0x09, X64_R11, X64_RAX)  # or
+    a.alu_ri(X64_I_ADD, X64_RCX, 16)
+    a.alu_ri(X64_I_SUB, X64_RDX, 8)
+    # RSI was used above: the mf half follows the parity of what is left.
+    a.mov_rr(X64_RSI, X64_RDX)
+    a.alu_ri(X64_I_AND, X64_RSI, 8)
+    a.shift_ri(X64_S_SHL, X64_RSI, 1)
+    a.alu_rr(X64_TEST, X64_RDX, X64_RDX)
+    a.jcc(X64_CC_NE, blocks)
+    a.bind(done)
+    a.pop(X64_RSI)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.alu_rr(X64_TEST, X64_R11, X64_R11)
+    a.jcc(X64_CC_E, empty)
+    a.mov_ri(X64_RAX, 1)
+    a.bind(empty)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
