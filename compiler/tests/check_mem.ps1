@@ -146,8 +146,9 @@ foreach ($n in $names) {
 
 # --- ONO-0504 (M5): win_mem5_*.tg, built through the real front end -------------------
 # MEM-M8: win_mem8_*.tg (shared lists and objects counted) go through the same driver and rule.
-# MEM-M9: win_mem9_*.tg (str / bytes counted, the naive protocol) likewise.
-$names5 = @(@(Get-ChildItem $testsDir -Filter "win_mem5_*.tg") + @(Get-ChildItem $testsDir -Filter "win_mem8_*.tg") + @(Get-ChildItem $testsDir -Filter "win_mem9_*.tg") | Where-Object { $_.BaseName -ne "win_mem5_driver" } | Sort-Object Name | ForEach-Object { $_.BaseName })
+# MEM-M9: win_mem9_*.tg (str / bytes counted, the naive protocol) likewise, and
+# win_mem10..13_*.tg (imported globals, runtime statics, temporary fields, list.clear).
+$names5 = @(@(Get-ChildItem $testsDir -Filter "win_mem5_*.tg") + @(Get-ChildItem $testsDir -Filter "win_mem8_*.tg") + @(Get-ChildItem $testsDir -Filter "win_mem9_*.tg") + @(Get-ChildItem $testsDir -Filter "win_mem1[0-9]_*.tg") | Where-Object { $_.BaseName -ne "win_mem5_driver" } | Sort-Object Name | ForEach-Object { $_.BaseName })
 if ($Only.Count -gt 0) { $names5 = @($names5 | Where-Object { $Only -contains $_ }) }
 $jobs5 = @(foreach ($n in $names5) {
     @{ Name = $n; Source = "$n.tg"; Release = $false }
