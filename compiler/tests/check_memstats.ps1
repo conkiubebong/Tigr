@@ -24,7 +24,7 @@
 #                                                                          [-Compiler <tigrc.exe>] [-RunTimeoutSeconds <n>] [-Workers <n>]
 #
 # -CompilerArgs <a>[,<b>] (ONO-0481): options for every build, e.g. --backend=ssa (with -ScratchName <dir>
-# to keep the default run's output); `tigrc run --native` gets none (it builds with the default back end).
+# to keep the default run's output); `tigrc run --native` gets none (it always uses the SSA back end).
 #
 # Last line: SUMMARY programs=N pass=N fail=N.  Exit code: the number of FAIL verdicts.
 # Scratch output: repos\tigr\.scratch\memstats-check\ (git-ignored).

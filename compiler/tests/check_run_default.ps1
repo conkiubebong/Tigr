@@ -44,7 +44,17 @@ try {
         $flags = @(); if ($mode -ne "") { $flags = @($mode) }
         Test-Command "arguments $mode" (@("run") + $flags + @("args.tg", "--", "a b", "--interpret", "-x")) 4 '^<args\.tg>\|<a b>\|<--interpret>\|<-x>$'
     }
-    Test-Command "ownership error is reported" @("run", "unsafe.tg") 1 'E0403.*--interpret'
+    # `run` uses the optimizing back end: a fault is at the same place as in `build --release`.
+    $fault = Join-Path $PSScriptRoot "win_test_mem_protect_fault.tg"
+    & $Compiler build $fault --release -o fault.exe | Out-Null
+    $built = (& .\fault.exe 2>&1 | ForEach-Object { "$_" } | Select-String 'access violation at 0x[0-9a-f]+').Matches.Value
+    $ran = (& $Compiler run $fault 2>&1 | ForEach-Object { "$_" } | Select-String 'access violation at 0x[0-9a-f]+').Matches.Value
+    $script:checks++
+    if (-not $built -or $built -ne $ran) {
+        $script:failed++
+        Write-Host "FAIL run back end : run '$ran', build --release '$built'"
+    }
+    Test-Command "ownership error is reported"@("run", "unsafe.tg") 1 'E0403.*--interpret'
     Test-Command "ownership error, interpreter" @("run", "--interpret", "unsafe.tg") 0 '^17$'
 }
 finally {
