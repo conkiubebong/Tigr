@@ -48,11 +48,15 @@ function Test-WideFields {
         [void]$sb.Append("`n")
     }
     [void]$sb.Append("class D(C):`n    t: str`n    def __init__(self, k: int) -> None:`n        super().__init__(k)`n        self.t = `"d`" + str(k)`n`n")
-    [void]$sb.Append("def one(k: int) -> int:`n    a: A = A(k)`n    b: B = B(k)`n    d: D = D(k)`n    return len(a.s62) + len(b.s69) + len(d.s129) + len(d.t)`n`n")
+    # 63 list fields: the mask's sign bit and a full word of counted lists.
+    [void]$sb.Append("class L:`n    def __init__(self, k: int) -> None:`n")
+    for ($i = 0; $i -lt 63; $i++) { [void]$sb.Append("        self.f$i = [`"v`" + str(k)]`n") }
+    [void]$sb.Append("`n")
+    [void]$sb.Append("def one(k: int) -> int:`n    a: A = A(k)`n    b: B = B(k)`n    d: D = D(k)`n    l: L = L(k)`n    return len(a.s62) + len(b.s69) + len(d.s129) + len(d.t) + len(l.f62)`n`n")
     [void]$sb.Append("total: int = 0`nfor k in range(200):`n    total += one(k)`nprint(total)`n")
     Write-Program "wide" $sb.ToString()
     $want = 0
-    for ($k = 0; $k -lt 200; $k++) { $want += 4 + "$($k + 62)".Length + "$($k + 69)".Length + "$($k + 129)".Length + "$k".Length }
+    for ($k = 0; $k -lt 200; $k++) { $want += 5 + "$($k + 62)".Length + "$($k + 69)".Length + "$($k + 129)".Length + "$k".Length }
     foreach ($backend in @("debug", "release")) {
         $b = Invoke-Daomai @("build", "wide.tg", "--$backend", "--mem-stats", "--mem-debug", "--no-cache", "-o", "wide-$backend.exe") "wide-build"
         Assert-That "wide fields build $backend" ($b.Code -eq 0) ($b.Text + $b.Err)
