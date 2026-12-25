@@ -132,6 +132,9 @@ $worker = {
         if ($n -eq "win_test_memstats_bytearray_lifetime" -and $line -notmatch '^mem: alloc=[1-9]\d* free=\d+ live=0 ') {
             $problems += "bytearray scopes did not free every allocation: $line"
         }
+        if ($n -eq "win_test_memstats_temp_receiver" -and $line -notmatch '^mem: alloc=[1-9]\d* free=\d+ live=0 ') {
+            $problems += "a method call on a fresh object kept it alive: $line"
+        }
         if ($n -eq "win_test_memstats_file_paths") {
             if ($line -match ' alloc=(\d+) free=\d+ live=(\d+) peak=') {
                 # The repeated Win32 filename conversions must leave only startup allocations live.
