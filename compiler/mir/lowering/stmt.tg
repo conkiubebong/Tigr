@@ -723,24 +723,41 @@ def mir_stmt_lower_assign_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, o
     value: int = ast.nodes[stmt].b
     extra: int = ast.nodes[stmt].n1
     count: int = ast.nodes[target].n1
-    if extra == 0 and ast.nodes[target].kind == N_TUPLE and ast.nodes[value].kind == N_TUPLE and ast.nodes[value].n1 == count and star_count(ast, target) == 0 and star_count(ast, value) == 0:  # ONO-0484: no `*`
+    if extra == 0 and ast.nodes[target].kind == N_TUPLE and mir_stmt_is_parallel(self, ast, info, value) and ast.nodes[value].n1 == count and star_count(ast, target) == 0 and star_count(ast, value) == 0:  # ONO-0484: no `*`
         # `a, b = x, y`: every value first (into temporaries), then the targets
         # from left to right; no tuple is built.
+        # A store releases what its target held, which a later temporary may
+        # still read (`a, b = b, a`): each temporary of a borrowed counted value
+        # keeps a count of its own until every target is stored.
+        counts: bool = self.drops.m8_on and not self.drops.rt_fn(self.cur_fi)
         temps: list[str] = []
+        held: list[str] = []
         k: int = 0
         while k < count:
-            self.lower_expr(ast, info, ast.kid1(value, k), out, imports)
+            element: int = ast.kid1(value, k)
+            self.lower_array_value(ast, info, element, False, out, imports)  # ONO-0472
+            start: int = len(out)
+            if counts:
+                self.m8_keep(ast, info, element, mir_stmt_target_type(self, ast, info, ast.kid1(target, k)), out)
             temps.append(self.fresh_temp("__tup"))
+            if len(out) > start:
+                held.append(temps[k])
             k += 1
         k = count - 1
         while k >= 0:
             out.append("store " + temps[k])
             k -= 1
+        self.emit_destroy_old(stmt, out)  # ONO-0504 (M5): DK_OLD
         k = 0
         while k < count:
             out.append("load " + temps[k])
+            if counts:
+                self.m8_before_store(ast, info, ast.kid1(target, k), ast.kid1(value, k), out)  # MEM-M8
             self.lower_store(ast, info, ast.kid1(target, k), out, imports)
             k += 1
+        for name in held:
+            out.append("load " + name)
+            out.append("release")
         return
     # --- ONO-0472: `a, b, c = arr` reads the elements of an array (count checked at compile time) ---
     if ast.nodes[target].kind == N_TUPLE and info.is_array(self.typed(ast, info, value)) and star_count(ast, target) == 0:  # ONO-0484
@@ -755,7 +772,7 @@ def mir_stmt_lower_assign_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, o
             out.append("load " + arr_tmp)
             out.append("iconst " + int_to_str(ak))
             out.append("list_index")
-            self.lower_unpack(ast, info, ast.kid1(target, ak), out, imports)
+            mir_stmt_unpack_item(self, ast, info, ast.kid1(target, ak), out, imports)
             ak += 1
         return
     # --- end ONO-0472 ---
@@ -763,20 +780,50 @@ def mir_stmt_lower_assign_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, o
         return
     self.lower_array_value(ast, info, value, False, out, imports)  # ONO-0472
     if extra == 0:
+        # A counted list being unpacked is held across the stores: a target may be
+        # what keeps it alive. A list that a call just returned is released here.
+        source: int = info.syntax.node_type[value]
+        counted: bool = self.drops.m8_on and not self.drops.rt_fn(self.cur_fi) and (mir_m8_counted(info, self.drops, self.cur_fi, source) or self.m8_counted_name(ast, info, value))
+        if ast.nodes[target].kind == N_TUPLE and counted and self.m8_refs_list(info, source):
+            self.m8_keep(ast, info, value, -1, out)
+            held_source: str = self.fresh_temp("__tup")
+            out.append("store " + held_source)
+            out.append("load " + held_source)
+            self.lower_store(ast, info, target, out, imports)
+            out.append("load " + held_source)
+            out.append("release")
+            return
         self.lower_store(ast, info, target, out, imports)
         return
+    # `a = b = value`: the temporary holds one count of a counted value (a fresh one
+    # already has it) until every target has taken its own.
+    copies: bool = info.is_array(self.typed(ast, info, value))
+    hold: bool = False
+    if self.drops.m8_on and not self.drops.rt_fn(self.cur_fi) and not copies:
+        start: int = len(out)
+        self.m8_keep(ast, info, value, mir_stmt_target_type(self, ast, info, target), out)
+        hold = len(out) > start or (mir_m8_counted(info, self.drops, self.cur_fi, info.syntax.node_type[value]) and self.m8_owned_expr(ast, info, value))
     tmp: str = self.fresh_temp("__asg")
     out.append("store " + tmp)
     out.append("load " + tmp)
-    self.lower_store(ast, info, target, out, imports)
+    if hold:
+        mir_stmt_unpack_item(self, ast, info, target, out, imports)
+    else:
+        self.lower_store(ast, info, target, out, imports)
     e: int = 0
     while e < extra:
         out.append("load " + tmp)
-        if info.is_array(self.typed(ast, info, value)):
+        if copies:
             out.append("iconst 0")  # ONO-0472: every target holds its own array
             out.append("list_slice_from")
-        self.lower_store(ast, info, ast.kid1(stmt, e), out, imports)
+        if hold:
+            mir_stmt_unpack_item(self, ast, info, ast.kid1(stmt, e), out, imports)
+        else:
+            self.lower_store(ast, info, ast.kid1(stmt, e), out, imports)
         e += 1
+    if hold:
+        out.append("load " + tmp)
+        out.append("release")
 
 def mir_stmt_lower_store_attr[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> bool:
     """Stores the value on the stack into `obj.f`: a field or a property setter."""
@@ -877,7 +924,7 @@ def mir_stmt_lower_unpack[L](self: L, ast: Ast, info: TypeInfo, target: int, out
     while k < ast.nodes[target].n1:
         out.append("load " + tmp)
         out.append("tuple_get " + int_to_str(k))
-        self.lower_unpack(ast, info, ast.kid1(target, k), out, imports)
+        mir_stmt_unpack_item(self, ast, info, ast.kid1(target, k), out, imports)
         k += 1
 
 def mir_stmt_fresh_tuple_parts[L](self: L, ast: Ast, info: TypeInfo, call: int, count: int) -> list[bool]:
@@ -958,10 +1005,12 @@ def mir_stmt_lower_fresh_unpack[L](self: L, ast: Ast, info: TypeInfo, target: in
         item: int = ast.kid1(target, k)
         out.append("load " + tmp)
         out.append("tuple_get " + int_to_str(k))
-        self.lower_unpack(ast, info, item, out, imports)
-        if rel[k]:
+        start: int = len(out)
+        mir_stmt_unpack_item(self, ast, info, item, out, imports)
+        if rel[k] and not (ast.nodes[item].kind != N_NAME and len(out) > start and out[start] == "retain"):
             # Give up the tuple's count only when the target took its own: a
-            # counted variable, whose store m8_rewrite retains.
+            # field or element (retained above) or a counted variable, whose
+            # store m8_rewrite retains.
             rel[k] = ast.nodes[item].kind == N_NAME and self.m8_counted_name(ast, info, item)
             if rel[k]:
                 op: str = mir_op_of(out[len(out) - 1])
@@ -1008,14 +1057,14 @@ def mir_stmt_lower_unpack_ext[L](self: L, ast: Ast, info: TypeInfo, target: int,
                     out.append("tuple_get " + int_to_str(star + e))
                     e += 1
                 out.append("list_new " + int_to_str(rest))
-                self.lower_store(ast, info, ast.nodes[item].a, out, imports)
+                mir_stmt_store_star(self, ast, info, ast.nodes[item].a, vt, out, imports)
             else:
                 idx: int = k
                 if star >= 0 and k > star:
                     idx = tl - (count - k)
                 out.append("load " + tmp)
                 out.append("tuple_get " + int_to_str(idx))
-                self.lower_unpack(ast, info, item, out, imports)
+                mir_stmt_unpack_item(self, ast, info, item, out, imports)
             k += 1
         return
     if not info.is_array(vt) and info.find_fn("rt_unpack_len") >= 0:
@@ -1043,7 +1092,7 @@ def mir_stmt_lower_unpack_ext[L](self: L, ast: Ast, info: TypeInfo, target: int,
                 out.append("iconst " + int_to_str(after))
                 out.append("isub")
                 out.append("list_slice")
-            self.lower_store(ast, info, ast.nodes[item2].a, out, imports)
+            mir_stmt_store_star(self, ast, info, ast.nodes[item2].a, vt, out, imports)
         else:
             idx2: int = k
             if star >= 0 and k > star:
@@ -1051,8 +1100,70 @@ def mir_stmt_lower_unpack_ext[L](self: L, ast: Ast, info: TypeInfo, target: int,
             out.append("load " + tmp)
             out.append("iconst " + int_to_str(idx2))
             out.append("list_index")
-            self.lower_unpack(ast, info, item2, out, imports)
+            mir_stmt_unpack_item(self, ast, info, item2, out, imports)
         k += 1
+
+def mir_stmt_is_parallel[L](self: L, ast: Ast, info: TypeInfo, value: int) -> bool:
+    """Whether unpacking `value` can store its items one by one: a tuple display, or
+    a list display of text or scalars (no list has to be built for it)."""
+    if ast.nodes[value].kind == N_TUPLE:
+        return True
+    if ast.nodes[value].kind != N_LIST:
+        return False
+    t: int = info.syntax.node_type[value]
+    if t < T_FIRST_COMPOUND or info.kind(t) != TK_LIST or info.is_array(t):
+        return False
+    element: int = info.elem(t)
+    return element == T_STR or element == T_BYTES or self.scalar_type(info, element)
+
+
+def mir_stmt_target_type[L](self: L, ast: Ast, info: TypeInfo, target: int) -> int:
+    """The type of the variable, field or element that `target` stores into, or -1
+    when the store runs user code or `target` takes a value apart."""
+    tk: int = ast.nodes[target].kind
+    if tk == N_NAME:
+        r: int = info.resolve_name(self.cur_fi, ast.nodes[target].text)
+        return info.bindings.var_type[r] if r >= 0 else -1
+    if tk != N_ATTR and tk != N_SUBSCRIPT:
+        return -1
+    base: int = self.typed(ast, info, ast.nodes[target].a)
+    if base < T_FIRST_COMPOUND:
+        return -1
+    if tk == N_ATTR and info.kind(base) == TK_CLASS:
+        field: int = info.find_field(info.elem(base), ast.nodes[target].text)
+        return info.classes.fld_type[field] if field >= 0 else -1
+    if tk == N_SUBSCRIPT and info.kind(base) == TK_LIST:
+        return info.elem(base)
+    if tk == N_SUBSCRIPT and info.kind(base) == TK_DICT:
+        return info.value(base)
+    return -1
+
+
+def mir_stmt_unpack_item[L](self: L, ast: Ast, info: TypeInfo, item: int, out: list[str], imports: list[str]) -> None:
+    """Stores one component of a value being unpacked, which the source still owns:
+    a field or an element takes a count of its own first (a variable's store gets
+    one from m8_rewrite)."""
+    kind: int = ast.nodes[item].kind
+    if (kind == N_ATTR or kind == N_SUBSCRIPT) and self.drops.m8_on and not self.drops.rt_fn(self.cur_fi):
+        t: int = mir_stmt_target_type(self, ast, info, item)
+        if t >= 0 and mir_m8_pointer(info, self.drops, t) and mir_m8_counted(info, self.drops, self.cur_fi, t):
+            out.append("retain")
+    self.lower_unpack(ast, info, item, out, imports)
+
+
+def mir_stmt_store_star[L](self: L, ast: Ast, info: TypeInfo, capture: int, source: int, out: list[str], imports: list[str]) -> None:
+    """Stores the new list a starred target collected. It copied borrowed element
+    words, so counted elements are retained; the target takes the list's count."""
+    if self.drops.m8_on and not self.drops.rt_fn(self.cur_fi):
+        t: int = mir_stmt_target_type(self, ast, info, capture)
+        if t < 0:
+            t = source
+        if self.m8_refs_list(info, t):
+            self.m8_fixup(ast, info, capture, out)
+        if ast.nodes[capture].kind == N_NAME and self.m8_counted_name(ast, info, capture):
+            out.append("m8_owned")
+    self.lower_store(ast, info, capture, out, imports)
+
 
 def mir_stmt_store_instr[L](self: L, info: TypeInfo, name: str) -> str:
     """`store NAME`, or `store_global NAME` for a name the current function
