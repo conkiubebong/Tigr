@@ -374,6 +374,7 @@ def mir_stmt_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: li
     """Emit a statement after recording its unwind site and checking protected exits."""
     if stmt < 0:
         return
+    mir_stmt_borrows(self, ast, info, stmt)
     # variant-16 CL_UNIQUE (lot 5): one marker per statement that owns CL_UNIQUE
     # values on entry, naming the AST node so exc_rewrite can look up
     # drops.unwind_at(stmt) - the already-correct, flow-sensitive set OwnershipChecker
@@ -592,6 +593,26 @@ def mir_stmt_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: li
             self.fail(ast, stmt, "`continue` outside a loop")
 
     # N_IMPORT, N_FROM_IMPORT, N_PASS: no code.
+
+def mir_stmt_borrows[L](self: L, ast: Ast, info: TypeInfo, stmt: int) -> None:
+    """The operands a statement only reads: the list deleted from, the elements
+    copied into a list, a popped value nobody takes."""
+    k: int = ast.nodes[stmt].kind
+    if k == N_DEL:
+        target: int = ast.nodes[stmt].a
+        if ast.nodes[target].kind == N_SUBSCRIPT or ast.nodes[target].kind == N_SLICE:
+            self.borrow(ast, info, ast.nodes[target].a)
+    elif k == N_ASSIGN:
+        if ast.nodes[stmt].b >= 0 and ast.nodes[ast.nodes[stmt].a].kind == N_SLICE:
+            self.borrow(ast, info, ast.nodes[stmt].b)
+    elif k == N_AUGASSIGN:
+        t: int = info.syntax.node_type[ast.nodes[stmt].a]
+        if t >= T_FIRST_COMPOUND and info.kind(t) == TK_LIST:
+            self.borrow(ast, info, ast.nodes[stmt].b)
+    elif k == N_EXPR:
+        value: int = ast.nodes[stmt].a
+        if ast.nodes[value].kind == N_CALL and ast.nodes[ast.nodes[value].a].kind == N_ATTR and ast.nodes[ast.nodes[value].a].text == "pop":
+            self.borrow(ast, info, value)
 
 def mir_stmt_lower_stmt_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> bool:
     """lower_stmt for the forms of ONO-0417; False when `stmt` is not one."""
@@ -1341,6 +1362,7 @@ def mir_stmt_lower_loop_open[L](self: L, ast: Ast, info: TypeInfo, iter_node: in
         index_op = "dict_key_at"
     elif info.kind(it) != TK_LIST:
         self.fail(ast, iter_node, "cannot iterate over this value")
+    self.borrow(ast, info, iter_node)
     self.lower_expr(ast, info, iter_node, out, imports)
     idx_var: str = "__for_idx_" + int_to_str(self.label_counter)
     self.label_counter += 1
@@ -1352,7 +1374,8 @@ def mir_stmt_lower_loop_open[L](self: L, ast: Ast, info: TypeInfo, iter_node: in
             # re-binding its source in the body cannot free it; released after the loop.
             if not self.m8_owned_expr(ast, info, iter_node):
                 out.append("retain")
-            loop.m8_iter = iter_var
+            # Held in a counted slot, which an exception or a return releases too.
+            self.park(out)
         elif self.m8_refs_list(info, it) and self.m8_owned_expr(ast, info, iter_node):
             # MEM-M8: a fresh REFS list nobody else holds (`for c in [a, b]`): the loop
             # is its only owner (a unique list bound elsewhere is M5's, not counted).
@@ -1491,6 +1514,13 @@ def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
         if st != T_STR and info.kind(st) != TK_LIST and info.kind(st) != TK_DICT:
             self.fail(ast, sources[k], "cannot iterate over this value")
         self.range_arg = sources[k]  # ONO-0423: range(...), d.keys(), d.values() as a list
+        # A zip / enumerate element that is not stored into its own target ends up
+        # in a tuple, which holds no count.
+        unpacks: bool = src == 0
+        if src != 0 and ast.nodes[stmt].b >= 0 and ast.nodes[ast.nodes[stmt].b].kind == N_TUPLE:
+            unpacks = True
+        if unpacks and not (src == 1 and self.drops.m8_on and mir_enumerate_literal(ast, info, it_node, self.cur_fi) >= 0):
+            self.borrow(ast, info, sources[k])
         self.lower_expr(ast, info, sources[k], out, imports)
         iter_var: str = self.fresh_temp("__for_iter")
         out.append("store " + iter_var)
@@ -1618,6 +1648,17 @@ def mir_stmt_lower_match[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: l
     st: int = self.typed(ast, info, subject)
     tmp: str = "__match_" + int_to_str(self.label_counter)
     self.label_counter += 1
+    # A case that names the whole subject keeps the value itself.
+    keeps: bool = False
+    for k in range(ast.nodes[stmt].n2):
+        pattern: int = ast.nodes[ast.kid2(stmt, k)].a
+        kind: int = ast.nodes[pattern].kind
+        if not (kind == N_PAT_CLASS or (kind == N_NAME and ast.nodes[pattern].text == "_") or (kind != N_NAME and kind != N_PAT_OR)):
+            keeps = True
+    if keeps:
+        self.borrow_kept(ast, info, subject)
+    else:
+        self.borrow(ast, info, subject)
     self.lower_expr(ast, info, subject, out, imports)
     out.append("store " + tmp)
     end_label: str = self.fresh_label("endmatch")

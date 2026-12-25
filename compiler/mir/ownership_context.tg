@@ -18,7 +18,7 @@ from mir.drop import mir_emit_tracked_drop, mir_m8_callable, mir_m8_counted, mir
 from mir.lowering.calls import mir_call_fresh_string, mir_is_bound_method, mir_is_closure_node, mir_is_field_call
 from mir.lowering.expr import mir_dict_projection, mir_list_dict_projection, mir_scalar_print_slice, str_method_copies
 from mir.lowering.stmt import mir_pattern_borrows_sequence
-from ownership.drops import own_counted_array, own_counted_list_dict, own_managed_dict, own_ref_value_dict
+from ownership.drops import own_counted_array, own_counted_list_dict, own_drop_observable, own_managed_dict, own_ref_value_dict
 from parser.core import str_list_contains
 from lexer.text_utils import int_to_str
 from typeck.model import *
@@ -108,6 +108,8 @@ def mir_context_m8_split_owns_elements[L](self: L, ast: Ast, info: TypeInfo, e: 
 def mir_context_m8_fresh_builtin[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
     """A copying expression whose list is certainly new: a slice, `+`, `*`, a starred
     display, `sorted(..)`, `list(..)`, `xs.copy()`."""
+    if e in self.parked:
+        return False
     k: int = ast.nodes[e].kind
     if k == N_SLICE or k == N_BINOP:
         return True
@@ -151,6 +153,8 @@ def mir_context_m8_sorted_scalar_list[L](self: L, ast: Ast, info: TypeInfo, e: i
 
 def mir_context_m8_argv_expr[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
     """Recognize the module attribute that creates a fresh argument list."""
+    if e in self.parked:
+        return False
     if ast.nodes[e].kind != N_ATTR or ast.nodes[e].text != "argv":
         return False
     module_type: int = info.syntax.node_type[ast.nodes[e].a]
@@ -163,6 +167,8 @@ def mir_context_m8_argv_expr[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bo
 
 def mir_context_m8_owned_pop[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
     """Apply m8_owned_pop on borrowed context; preserve existing argument/result ownership."""
+    if e in self.parked:
+        return False
     if ast.nodes[e].kind != N_CALL or ast.nodes[e].n1 > 1:
         return False
     func: int = ast.nodes[e].a
@@ -171,6 +177,8 @@ def mir_context_m8_owned_pop[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bo
 
 def mir_context_m8_owned_dict_lookup[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
     """Apply m8_owned_dict_lookup on borrowed context; preserve existing argument/result ownership."""
+    if e in self.parked:
+        return False
     if ast.nodes[e].kind != N_CALL or not mir_m8_counted(info, self.drops, self.cur_fi, T_STR):
         return False
     fn: int = ast.nodes[e].a
@@ -200,6 +208,8 @@ def mir_context_m8_owned_expr[L](self: L, ast: Ast, info: TypeInfo, e: int) -> b
     variable, a field, an element, a built-in that may give back an existing value
     (`xs.pop()` of a list without REFS, `d.get(k)`, `max(xs)`) - is borrowed, and a
     keeping consumer retains it: an unprovable case leaks, it never frees early."""
+    if e in self.parked:
+        return False
     if e < 0:
         return False
     if self.m8_argv_expr(ast, info, e):
@@ -278,6 +288,10 @@ def mir_context_m8_owned_expr[L](self: L, ast: Ast, info: TypeInfo, e: int) -> b
         return self.temp_index_element(ast, info, e)
     if mir_m8_counted(info, self.drops, self.cur_fi, t) and self.m8_copy_expr(ast, info, e):
         return self.m8_fresh_builtin(ast, info, e)
+    # A new list has one owner whether or not its type is counted: the binding
+    # that takes it must not add another.
+    if t >= T_FIRST_COMPOUND and info.kind(t) == TK_LIST and not info.is_array(t):
+        return self.m8_fresh_builtin(ast, info, e) or mir_context_reversed_call(self, ast, info, e)
     return False
 
 
@@ -303,6 +317,8 @@ def mir_context_m9_str_fresh[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bo
     bytes built-in method (`.upper()`, `str(x)`, f-string pieces via `__rt_concat`,
     ...) that this lowerer does not otherwise prove fresh - MEM-M8 left the same kind
     of gap for `xs.pop()`."""
+    if e in self.parked:
+        return False
     k: int = ast.nodes[e].kind
     if k == N_SUBSCRIPT:
         return info.syntax.node_type[ast.nodes[e].a] == T_STR or self.temp_index_element(ast, info, e)
@@ -414,6 +430,8 @@ def mir_context_release_dict_key[L](self: L, ast: Ast, info: TypeInfo, expr: int
 
 def mir_context_temp_str[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
     """`e` gives a counted str / bytes that nothing else holds."""
+    if e in self.parked:
+        return False
     if e < 0 or info.syntax.node_cast[e] == 1:
         return False
     t: int = info.syntax.node_type[e]
@@ -515,6 +533,8 @@ def mir_context_temp_obj[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
     a class-typed result, so a constructor call used directly as a call
     argument (e.g. draw(w, h, Geometry(cfg))) was never saved/released:
     retained nowhere, released nowhere, leaked every call."""
+    if e in self.parked:
+        return False
     if e < 0:
         return False
     if ast.nodes[e].kind != N_CALL:
@@ -530,6 +550,8 @@ def mir_context_m8_temp_field[L](self: L, ast: Ast, info: TypeInfo, e: int) -> i
     """A scalar or counted field read from an owned temporary receiver."""
     obj: int = ast.nodes[e].a
     receiver_t: int = self.typed(ast, info, obj)
+    if info.kind(receiver_t) == TK_CLASS and info.find_field(info.elem(receiver_t), ast.nodes[e].text) >= 0:
+        self.borrow(ast, info, obj)
     if info.kind(receiver_t) != TK_CLASS or not self.drops.m8_on or self.drops.rt_fn(self.cur_fi):
         return -1
     if not mir_m8_counted(info, self.drops, self.cur_fi, receiver_t) and not self.m8_user_call(ast, info, obj):
@@ -559,6 +581,8 @@ def mir_context_temp_dict[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
     matches a dict-typed result, so a dict or set display/comprehension used
     directly as a call argument (e.g. f({k: v for k in ks}), f({1, 2, 3})) was
     never saved/released: retained nowhere, released nowhere, leaked every call."""
+    if e in self.parked:
+        return False
     if e < 0:
         return False
     k: int = ast.nodes[e].kind
@@ -569,6 +593,8 @@ def mir_context_temp_dict[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
 
 def mir_context_temp_list[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
     """`e` produces a fresh list that only its consumer sees."""
+    if e in self.parked:
+        return False
     if e < 0 or not self.drops.m8_on or self.drops.rt_fn(self.cur_fi) or info.syntax.node_cast[e] == 1:
         return False
     k: int = ast.nodes[e].kind
@@ -627,9 +653,18 @@ def mir_context_temp_list[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
 
 def mir_context_temp_index_element[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
     """Indexing an owned temporary container transfers one count to the result."""
+    if e in self.parked:
+        return False
     if ast.nodes[e].kind != N_SUBSCRIPT:
         return False
     source: int = ast.nodes[e].a
+    # Decide now whether the source is parked, so that every caller gets the
+    # same answer before and after it is lowered.
+    st: int = info.syntax.node_type[source]
+    if st >= T_FIRST_COMPOUND and (info.kind(st) == TK_LIST or info.kind(st) == TK_DICT):
+        self.borrow(ast, info, source)
+    if source in self.parked:
+        return False  # the source keeps its elements until its slot is released
     result: int = info.syntax.node_type[e]
     # The fresh argv list owns counted strings even if the list is unique.
     if self.m8_argv_expr(ast, info, source):
@@ -1442,3 +1477,150 @@ def mir_context_trk_lower_list_set_drop[L](self: L, ast: Ast, info: TypeInfo, ta
     out.append("load " + ltmp)
     out.append("load " + itmp)
     out.append("list_set")
+
+
+# ---------------------------------------------------------------- borrowed temporaries
+#
+# The one place a fresh temporary that a consumer only borrows is released. The
+# consumer marks the child (`borrow`); lower_expr stores its value in a counted
+# slot of the function (`park`). From then on the value is an ordinary borrowed
+# one: whoever keeps it takes a count, and m8_rewrite and the unwind pad release
+# the slot when the site runs again, at return, on an escaping exception and in
+# the module exit walk.
+
+def mir_context_deep_counted[L](self: L, info: TypeInfo, t: int, seen: list[int]) -> bool:
+    """Every reference reachable from a value of type `t` holds its own count, so
+    releasing the value can never free something that is still referred to."""
+    t = info.nonnull(t)
+    if t == T_STR or t == T_BYTES or not mir_m8_pointer(info, self.drops, t):
+        return True
+    if t in seen:
+        return True
+    seen.append(t)
+    k: int = info.kind(t)
+    parts: list[int] = []
+    if k == TK_LIST:
+        if info.is_array(t):
+            return True
+        parts.append(info.elem(t))
+    elif k == TK_SET:
+        parts.append(info.elem(t))
+    elif k == TK_DICT:
+        parts.append(info.elem(t))
+        parts.append(info.value(t))
+    elif k == TK_CLASS:
+        ci: int = info.elem(t)
+        for c in range(len(info.classes.cls_name)):
+            if not info.is_subclass(c, ci):
+                continue
+            start: int = info.classes.cls_field_start[c]
+            for f in range(start, start + info.classes.cls_field_count[c]):
+                parts.append(info.classes.fld_type[f])
+    else:
+        return False
+    for part in parts:
+        p: int = info.nonnull(part)
+        if p == T_STR or p == T_BYTES or not mir_m8_pointer(info, self.drops, p):
+            continue
+        if not self.drops.counted_type(p) or not mir_context_deep_counted(self, info, p, seen):
+            return False
+    return True
+
+
+def mir_context_reversed_call[L](self: L, ast: Ast, info: TypeInfo, e: int) -> bool:
+    """The builtin `reversed(xs)`, which makes a new list."""
+    if ast.nodes[e].kind != N_CALL:
+        return False
+    func: int = ast.nodes[e].a
+    return (ast.nodes[func].kind == N_NAME and ast.nodes[func].text == "reversed" and info.find_fn("reversed") < 0
+            and info.find_class("reversed") < 0 and info.resolve_name(self.cur_fi, "reversed") == -1)
+
+
+def mir_context_borrow[L](self: L, ast: Ast, info: TypeInfo, e: int) -> None:
+    """`e` is about to be only borrowed by its consumer: when it makes a value of
+    its own that is safe to release, mark it for `park`."""
+    if e < 0 or not self.drops.m8_on or self.drops.rt_fn(self.cur_fi) or e in self.parked:
+        return
+    k: int = ast.nodes[e].kind
+    if k == N_STR or k == N_NAME or k == N_LAMBDA or info.syntax.node_cast[e] == 1:
+        return
+    t: int = info.nonnull(info.syntax.node_type[e])
+    if t < 0 or not mir_m8_pointer(info, self.drops, t) or info.is_func(t):
+        return
+    if not (self.m8_owned_expr(ast, info, e) or self.m8_fresh_builtin(ast, info, e) or self.temp_list(ast, info, e)
+            or self.temp_dict(ast, info, e) or self.temp_str(ast, info, e) or mir_context_reversed_call(self, ast, info, e)):
+        return
+    # An instance of a uniquely owned class is certainly new only from its constructor.
+    if info.kind(t) == TK_CLASS and not self.drops.counted_type(t):
+        if k != N_CALL or ast.nodes[ast.nodes[e].a].kind != N_NAME or info.find_class(ast.nodes[ast.nodes[e].a].text) < 0:
+            return
+    observed: list[int] = []
+    if own_drop_observable(info, t, observed, True):
+        return
+    seen: list[int] = []
+    if mir_context_deep_counted(self, info, t, seen):
+        self.parked[e] = 1
+
+
+def mir_context_borrow_kept[L](self: L, ast: Ast, info: TypeInfo, e: int) -> None:
+    """orrow for a position whose consumer may keep the value itself (an argument,
+    a match subject): only a counted value, whose keeper takes its own count."""
+    if e < 0:
+        return
+    t: int = info.nonnull(info.syntax.node_type[e])
+    if t == T_STR or t == T_BYTES or self.drops.counted_type(t):
+        self.borrow(ast, info, e)
+
+
+def mir_context_park[L](self: L, out: list[str]) -> None:
+    """Moves the owned value on top of the stack into a counted slot and leaves it
+    there as a borrowed one."""
+    name: str = "__own_" + int_to_str(self.label_counter)
+    self.label_counter += 1
+    self.drops.add_counted(self.cur_fi, name, False)
+    out.append("m8_owned")
+    out.append("store " + name)
+    out.append("load " + name)
+
+
+def mir_context_borrow_args[L](self: L, ast: Ast, info: TypeInfo, call: int) -> None:
+    """The receiver and arguments of a builtin, or of a method of a str or a
+    container: they are read, or the keeping place takes its own count."""
+    func: int = ast.nodes[call].a
+    text_too: bool = False
+    if ast.nodes[func].kind == N_NAME:
+        name: str = ast.nodes[func].text
+        if info.find_fn(name) >= 0 or info.find_class(name) >= 0 or info.resolve_name(self.cur_fi, name) != -1:
+            return
+        readers: list[str] = ["len", "print", "__print", "__ptext", "str", "repr", "sum", "max", "min", "any", "all", "sorted", "list", "reversed", "int", "float", "bool", "ord", "hash", "set", "isinstance"]
+        if not (name in readers):
+            return
+    elif ast.nodes[func].kind == N_ATTR:
+        obj: int = ast.nodes[func].a
+        ot: int = info.syntax.node_type[obj]
+        if ot < 0 or info.kind(ot) == TK_CLASS or info.kind(ot) == TK_MODULE:
+            return
+        text_too = True
+        self.borrow(ast, info, obj)
+    else:
+        return
+    for i in range(ast.nodes[call].n1):
+        arg: int = ast.kid1(call, i)
+        if ast.nodes[arg].kind == N_KWARG:
+            arg = ast.nodes[arg].a
+        if mir_scalar_print_slice(ast, info, arg):
+            continue  # print builds and releases this slice itself
+        # list() / sorted() / reversed() of a projection or a range may hand that
+        # very list on as their own result.
+        if ast.nodes[func].kind == N_NAME and ast.nodes[func].text in ["list", "sorted", "reversed"]:
+            if mir_dict_projection(ast, info, arg) or mir_list_dict_projection(ast, info, arg, self.cur_fi) >= 0:
+                continue
+            if ast.nodes[arg].kind == N_CALL and ast.nodes[ast.nodes[arg].a].kind == N_NAME and ast.nodes[ast.nodes[arg].a].text == "range":
+                continue
+        at: int = info.syntax.node_type[arg]
+        # A builtin already releases a temporary text argument where it reads it.
+        if text_too or (at != T_STR and at != T_BYTES):
+            if ast.nodes[func].kind == N_ATTR and ast.nodes[func].text in ["append", "insert", "add", "get", "setdefault", "update"]:
+                mir_context_borrow_kept(self, ast, info, arg)
+            else:
+                self.borrow(ast, info, arg)
