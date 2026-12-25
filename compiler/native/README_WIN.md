@@ -1847,10 +1847,10 @@ Rust-hosted interpreter lexes a file in time quadratic in its size, and
 status as the executable. `fadd fsub fmul fdiv itof fcmp_*` are computed in
 `mir_interp.tg` in integer arithmetic on the bits (round to nearest even,
 subnormals, signed zeros, infinities, the NaN bits of SSE2), because the
-compiler's sources use no floats. `fcall` is not interpreted: a program that
-calls `math.sin / cos / exp / log` is refused (`tigrc run: unsupported
-instruction fcall sin`, status 1), and `check_interp.ps1` skips such programs
-(`win_test_float_math`).
+compiler's sources use no floats. `fcall` (`math.sin / cos / log`) is interpreted
+by a build with the feature `interp-libm` (every Windows image of the compiler),
+which calls the host's own function; other hosts refuse such a program
+(`unsupported instruction fcall sin`, status 1).
 
 ### Tests
 

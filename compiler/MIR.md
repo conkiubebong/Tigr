@@ -1150,10 +1150,10 @@ not catch them (a zero divisor of `//` / `%` on ints is the `ZeroDivisionError`
 of ONO-0419).
 
 ### The interpreter (`tigrc run`)
-
-`interp/mir_interp.tg` (opcodes 139..151 after ONO-0429) executes every instruction of this section except
-`fcall` (it cannot call C: a program with `fcall` is refused with
-`tigrc run: unsupported instruction fcall <name>`). The compiler's own
+`interp/mir_interp.tg` (opcodes 139..151 after ONO-0429) executes every instruction of this section.
+`fcall` (opcodes 232..234) needs a build with the feature `interp-libm`, which every Windows image of
+the compiler has; without it a program with `fcall` is refused with
+`tigrc run: unsupported instruction fcall <name>`. The compiler's own
 sources use no floating point, so `fadd` `fsub` `fmul` `fdiv` `itof` and the
 comparisons are computed there on the bits in integer arithmetic; the results
 are the bits the SSE2 instructions give, NaNs included.
@@ -1255,11 +1255,11 @@ they all are now. `float` is not a fixed id: it is the compound type
   fixed-width types and byte buffers (their zero divisor included), every error
   of floats (`/` by zero included), and the errors of collections (an index or
   key that is not there, `pop` / `min` / `max` of an empty collection, a `range`
-  step of 0), as before the merge.
-- **The interpreter** (`tigrc run`) executes every instruction except `fcall`
-  (ONO-0416: `math.sin / cos / exp / log`) and the instructions of the C
-  interface (ONO-0422); it refuses those by name (`unsupported instruction
-  ...`), and `tests/check_interp.ps1` prints SKIP for the programs that have
+- **The interpreter** (`tigrc run`) executes every instruction except, on a host
+  other than Windows, `fcall` (ONO-0416: `math.sin / cos / log`) and the
+  instructions of the C interface (ONO-0422); it refuses those by name
+  (`unsupported instruction ...`). Its trap texts and exit statuses are those of
+  the executable.
   them. Its trap texts and exit statuses are those of the executable.
 
 ## Added by ONO-0437 (2026-12-03): errors of the fixed-width types that are exceptions

@@ -82,15 +82,6 @@ foreach ($s in $ffiOnly) { Write-Host "SKIP      $s  (outside the interpreter FF
 # uses the oracle's own runtime, which may not have them. check_native_win.ps1 runs it.
 $names = @($names | Where-Object { $_ -ne "win_test_dict_hash_probe" })
 if (-not $Only -or $Only -contains "win_test_dict_hash_probe") { Write-Host "SKIP      win_test_dict_hash_probe  (reads this runtime's hash internals)" }
-# --- ONO-0416: floats. A program that calls math.sin / cos / exp / log has the instruction `fcall`
-# (a function of the C run-time library), which the interpreter does not have: `tigrc run` refuses
-# it ("unsupported instruction fcall ..."), and it is not part of this check. (ONO-0429: the rt
-# files are found like rt\str.tg, no --path is given for them.)
-# (ONO-0465: the win_test_floaterr_* programs as well.)
-$libm = @($names | Where-Object { ($_ -like "win_test_float_*" -or $_ -like "win_test_floaterr_*") -and ([IO.File]::ReadAllText((Join-Path $testsDir "$_.tg")) -match 'math\.(sin|cos|exp|log)\(') })
-$names = @($names | Where-Object { $libm -notcontains $_ })
-foreach ($s in $libm) { Write-Host "SKIP      $s  (calls the C run-time library: fcall is not interpreted)" }
-# --- end ONO-0416 ---
 # --- end ONO-0422 ---
 
 $worker = {
