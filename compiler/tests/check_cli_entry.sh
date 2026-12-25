@@ -14,7 +14,8 @@ cleanup() {
   rm -f -- "$scratch/entry.tg" "$scratch/default$suffix" "$scratch/legacy$suffix" \
     "$scratch/Tigr-Graph/"{nodes.bin,edges.bin,strings.bin,graph.md}
   if [[ -d "$scratch/__tgcache__" ]]; then
-    rm -f -- "$scratch/__tgcache__/"*.mir
+    # `run` on Windows x64 also keeps the native image there.
+    rm -f -- "$scratch/__tgcache__/"*.mir "$scratch/__tgcache__/"*.img
     rmdir -- "$scratch/__tgcache__"
   fi
   rmdir -- "$scratch/Tigr-Graph" "$scratch"
