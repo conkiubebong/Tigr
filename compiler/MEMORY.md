@@ -37,8 +37,8 @@ A class with more than eight own fields has a `class_refs` mask like any other c
 `cl_wide_fields` (ownership/classification.tg) shares the types of its list, class and
 dict fields, so destroying the object gives back a count and never destroys a value the
 alias findings missed. `list[int]`, `list[str]` and lists of classes within the bound
-are released without that. A field whose type runs a `__del__` cannot be counted and is
-not released, and no field at slot 63 or above is (the mask is one signed 64-bit word).
+are released without that. A type whose drop runs a `__del__` is counted like any other (`cl_finalized_types`), so
+the destructor runs when the last owner gives the value up. No field at slot 63 or above is (the mask is one signed 64-bit word).
 The paragraphs below record the earlier, per-shape rule.
 
 A focused follow-up keeps the eight-field safety cap for arbitrary nested
