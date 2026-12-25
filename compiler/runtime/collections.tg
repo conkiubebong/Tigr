@@ -872,10 +872,12 @@ def rt_coll_dict_eq(a: int, b: int, kind: int) -> bool:
 # in / del are O(1). The entry `i` of `dict_key_at` / `dict_value_at` (for loops,
 # items()) is the i-th live entry: a dict that holds tombstones is compacted first.
 #
-# Hashes are deterministic (no per-process seed) and lie in 0 .. 2^32 - 1: words (int,
-# bool keys) go through a 32-bit integer finalizer of the two halves, strs through
-# FNV-1a over their bytes and the same finalizer. Products stay below 2^63, so the
-# checked int arithmetic never traps.
+# Hashes lie in 0 .. 2^32 - 1 and are seeded per process (the rt_coll_seed_* globals), so that keys
+# chosen in advance cannot all land in one probe chain: words (int, bool keys) go through
+# a seeded fold of the two halves and a 32-bit integer finalizer, strs through FNV-1a
+# from a seeded basis and the same finalizer. Only the index depends on the hashes: the
+# entries, and so every iteration, stay in insertion order. Products stay below 2^63, so
+# the checked int arithmetic never traps.
 
 class RtCollDict:
     live: int
@@ -908,20 +910,35 @@ def rt_coll_hash_mix(x: int) -> int:
     x = ((x ^ (x >> 16)) * 73244475) & 4294967295
     return x ^ (x >> 16)
 
+def rt_coll_entropy() -> int:
+    """32 bits from the address of a new heap string, which address space randomization
+    moves from run to run (a target without it, such as WebAssembly, keeps one seed)."""
+    n: int = 1000000007
+    probe: str = str(n)
+    address: int = __rt_word(probe)
+    __rt_release(probe)
+    return rt_coll_hash_mix((address ^ ((address >> 32) * 2654435)) & 4294967295)
+
+# The process's hash seed, in scalars so that nothing is left to free at exit: the word
+# mask, the basis of a str hash and the multiplier of a word's high half.
+rt_coll_seed_mask: int = rt_coll_entropy()
+rt_coll_seed_basis: int = 2166136261 ^ rt_coll_hash_mix((rt_coll_seed_mask ^ 2654435769) & 4294967295)
+rt_coll_seed_mul: int = (rt_coll_hash_mix(rt_coll_seed_basis & 4294967295) & 1073741823) | 1
 def rt_coll_hash_w(k: int) -> int:
     """Hash of a word key (int, bool)."""
-    # The high half is folded into the low one (|k >> 32| * 2654435 < 2^53), then the
-    # finalizer, written out (one call fewer on the hot path).
-    x: int = (k ^ ((k >> 32) * 2654435)) & 4294967295
+    # The high half is folded into the low one (|k >> 32| <= 2^31 and the multiplier is
+    # below 2^30), then the finalizer, written out (one call fewer on the hot path).
+    x: int = (k ^ ((k >> 32) * rt_coll_seed_mul) ^ rt_coll_seed_mask) & 4294967295
     x = ((x ^ (x >> 16)) * 73244475) & 4294967295
     x = ((x ^ (x >> 16)) * 73244475) & 4294967295
     return x ^ (x >> 16)
 
-def rt_coll_hash_s(s: str) -> int:
-    """Hash of a str key: FNV-1a over the code points (`__rt_byte` gives code points since
-    ONO-0439; before, the UTF-8 bytes), then the finalizer. A code point is below 2^21,
-    so `h ^ c` stays below 2^32 and the product below 2^57."""
-    h: int = 2166136261
+def rt_coll_hash_s(s: str, basis: int) -> int:
+    """Hash of a str key: FNV-1a from the seeded `basis` over the code points (`__rt_byte`
+    gives code points since ONO-0439; before, the UTF-8 bytes), then the finalizer. A code
+    point is below 2^21, so `h ^ c` stays below 2^32 and the product below 2^57.
+    native/x64/dict_hash.tg repeats it for ASCII text."""
+    h: int = basis
     n: int = len(s)
     i: int = 0
     while i < n:
@@ -1035,7 +1052,7 @@ def rt_coll_hd_look_s(d: RtCollDict, k: str) -> int:
     without hashing `k`)."""
     if d.mask < 0:
         return rt_coll_hd_find_s(d, k, 0)
-    return rt_coll_hd_find_s(d, k, rt_coll_hash_s(k))
+    return rt_coll_hd_find_s(d, k, rt_coll_hash_s(k, rt_coll_seed_basis))
 
 def rt_coll_hd_rebuild(d: RtCollDict) -> None:
     """Drop tombstones and rebuild the index for 3 * live < size."""
@@ -1093,7 +1110,7 @@ def rt_coll_hd_rehash(d: RtCollDict) -> None:
     while e < n:
         if hashes[e] >= 0:
             if d.strk == 1:
-                hashes[e] = rt_coll_hash_s(__rt_as_str(keys[e]))
+                hashes[e] = rt_coll_hash_s(__rt_as_str(keys[e]), rt_coll_seed_basis)
             else:
                 hashes[e] = rt_coll_hash_w(keys[e])
         e += 1
@@ -1111,7 +1128,7 @@ def rt_coll_hd_grow(d: RtCollDict) -> None:
 
 def rt_coll_hd_hash_of(d: RtCollDict, k: int) -> int:
     if d.strk == 1:
-        return rt_coll_hash_s(__rt_as_str(k))
+        return rt_coll_hash_s(__rt_as_str(k), rt_coll_seed_basis)
     return rt_coll_hash_w(k)
 
 def rt_coll_hd_add(d: RtCollDict, k: int, v: int, h: int) -> None:
@@ -1194,7 +1211,7 @@ def rt_coll_hd_set_s(v: int, d: RtCollDict, k: str) -> None:
     """Borrow the lookup key and retain it only if a new entry keeps it."""
     h: int = -1
     if d.mask >= 0:
-        h = rt_coll_hash_s(k)
+        h = rt_coll_hash_s(k, rt_coll_seed_basis)
     e: int = rt_coll_hd_find_s(d, k, h)
     if e >= 0:
         old: int = d.vals[e]
@@ -1383,7 +1400,7 @@ def rt_coll_set_add_s(s: RtCollDict, k: str) -> None:
     itself is destroyed, mirroring the dict side (ONO-0440 M10 D1)."""
     h: int = -1
     if s.mask >= 0:
-        h = rt_coll_hash_s(k)
+        h = rt_coll_hash_s(k, rt_coll_seed_basis)
     if rt_coll_hd_find_s(s, k, h) < 0:
         if s.live == 0:
             __rt_mark_refs(s.keys)

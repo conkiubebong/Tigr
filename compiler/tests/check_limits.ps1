@@ -65,9 +65,65 @@ function Test-WideFields {
     Assert-That "wide fields interpreted" ($r.Code -eq 0 -and $r.Text.Trim() -eq "$want") "exit $($r.Code) '$($r.Text)' wanted $want $($r.Err)"
 }
 
+# Keys built to share one probe chain under an unseeded hash stay as fast as ordinary
+# keys, and iteration stays in insertion order, module-level dicts included.
+function Test-HashSeed {
+    Write-Program "flooddict" @'
+TABLE: dict[str, int] = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6, "g": 7, "h": 8, "i": 9, "j": 10}
+'@
+    Write-Program "flood" @'
+import time
+from flooddict import TABLE
+
+def unxs(x: int) -> int:
+    return x ^ (x >> 16)
+
+def unmix(h: int) -> int:
+    x: int = unxs(h)
+    x = (x * 295559667) & 4294967295
+    x = unxs(x)
+    x = (x * 295559667) & 4294967295
+    return unxs(x)
+
+def fill(keys: list[int]) -> float:
+    d: dict[int, int] = {}
+    t: float = time.monotonic()
+    for k in keys:
+        d[k] = 1
+    return time.monotonic() - t
+
+def main() -> None:
+    good: list[int] = []
+    bad: list[int] = []
+    for i in range(32000):
+        good.append(i)
+        bad.append(unmix(i * 131072))
+    print(fill(bad) < 20.0 * fill(good) + 0.2)
+    d: dict[str, int] = {}
+    for i in range(40):
+        d["k" + str(i)] = i
+    del d["k3"]
+    order: str = ""
+    for k in d:
+        order = order + k + " "
+    print(order[0:14], d["k39"], TABLE["j"])
+
+main()
+'@
+    $want = "True`nk0 k1 k2 k4 k5 39 10"
+    foreach ($mode in @("--native", "--interpret")) {
+        $r = Invoke-Daomai @("run", $mode, "--no-cache", "flood.tg") "flood"
+        Assert-That "hash seed $mode" ($r.Code -eq 0 -and $r.Text.Replace("`r", "").Trim() -eq $want) "exit $($r.Code) '$($r.Text)' $($r.Err)"
+    }
+    $b = Invoke-Daomai @("build", "flood.tg", "--mem-stats", "--mem-debug", "--no-cache", "-o", "flood.exe") "flood-build"
+    $r = Invoke-Captured (Join-Path $work "flood.exe") @() (Join-Path $work "flood-run") $work 60
+    Assert-That "hash seed released" ($b.Code -eq 0 -and $r.Code -eq 0 -and $r.Err -match 'live=0\b') "$($b.Err) $($r.Err)"
+}
+
 try {
     Push-Location $work
     if (Test-Wanted "wide") { Test-WideFields }
+    if (Test-Wanted "hash") { Test-HashSeed }
 }
 finally {
     Pop-Location
