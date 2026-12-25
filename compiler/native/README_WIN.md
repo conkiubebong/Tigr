@@ -1080,6 +1080,10 @@ their expected files are what CPython 3.11 prints for the same file.
 
 ## ONO-0433: `tigrc run --native` (compile into memory and run there)
 
+Since 2026-12-25 this is what `daomai run` does on Windows x64; `--interpret`
+selects the interpreter, and so do `--timings` and `--mem-debug`. The text below
+records the original work, when `run` interpreted.
+
 `tigrc run --native [--path <dir>]... <input.tg> [arguments]` compiles the
 program with the normal pipeline to the very image `tigrc <input.tg> -o x.exe`
 would write (`win_build_image`, byte for byte), loads that image into the

@@ -14,6 +14,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot "check_common.ps1")
 $testsDir = $PSScriptRoot
 $selfHosting = Split-Path $testsDir -Parent
 $repo = Split-Path $selfHosting -Parent
@@ -348,7 +349,7 @@ eprint("line")
 
         # Reference: run the same source with the Windows seed interpreter.
         $refOut = Join-Path $corpusDir "$name.ref.out"
-        $pr = Start-Process -FilePath $Compiler -ArgumentList @("run", "--no-cache", (Quote-ProcessArg $srcFile)) -WorkingDirectory $corpusDir -NoNewWindow -Wait -PassThru -RedirectStandardOutput $refOut -RedirectStandardError "$refOut.err"
+        $pr = Start-Process -FilePath $Compiler -ArgumentList (@("run") + @(Get-InterpreterFlag $Compiler) + @("--no-cache", (Quote-ProcessArg $srcFile))) -WorkingDirectory $corpusDir -NoNewWindow -Wait -PassThru -RedirectStandardOutput $refOut -RedirectStandardError "$refOut.err"
         $refText = ([IO.File]::ReadAllText($refOut) + [IO.File]::ReadAllText("$refOut.err")).TrimEnd("`r", "`n")
         $refCode = $pr.ExitCode
 

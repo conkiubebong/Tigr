@@ -13,7 +13,7 @@ $marker = 'displaced strings: OK'
 $rows = @()
 foreach ($count in 1, 10, 100) {
     $stem = Join-Path $OutputDirectory "source-$count"
-    & $Compiler run --strict $source -- $count all > "$stem.out" 2> "$stem.err"
+    & $Compiler run --interpret --strict $source -- $count all > "$stem.out" 2> "$stem.err"
     if ($LASTEXITCODE -ne 0 -or (Get-Content "$stem.out" -Raw).Trim() -cne $marker) {
         throw "Source semantics failed: count=$count"
     }

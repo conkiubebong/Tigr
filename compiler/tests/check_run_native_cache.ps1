@@ -1,8 +1,8 @@
 # compiler/tests/check_run_native_cache.ps1
 #
-# The __tgcache__ files (docs/caching.md). Every `run --native` here must behave
+# The __tgcache__ files (docs/caching.md). Every native `run` here must behave
 # like a fresh compile: after an edit, after a file appears that takes precedence,
-# and after the image is damaged. `run`, `build` and `run --native` keep one file
+# and after the image is damaged. `run --interpret`, `build` and `run` keep one file
 # each per entry: repeated edits add none, earlier versions' files are removed,
 # and parallel processes leave no temporary files.
 #
@@ -70,9 +70,9 @@ try {
 
     function Test-All([string]$word) {
         foreach ($entry in "main.tg", "other.tg") {
-            foreach ($mode in "run", "native", "build", "build-strict") {
+            foreach ($mode in "interpret", "native", "build", "build-strict") {
                 $script:checks++
-                if ($mode -eq "run") { $out = & $Compiler run $entry a b }
+                if ($mode -eq "interpret") { $out = & $Compiler run --interpret $entry a b }
                 elseif ($mode -eq "native") { $out = & $Compiler run --native $entry a b }
                 else {
                     $extra = @(); if ($mode -eq "build-strict") { $extra = @("--strict") }
@@ -117,7 +117,7 @@ try {
         Set-Word (Join-Path $work "modules\pkg") $round
         $jobs = @()
         foreach ($i in 1..8) {
-            $argline = if ($i % 2) { "run --native main.tg a b" } else { "run main.tg a b" }
+            $argline = if ($i % 2) { "run main.tg a b" } else { "run --interpret main.tg a b" }
             $p = Start-Process $Compiler -ArgumentList $argline -NoNewWindow -PassThru -RedirectStandardOutput "par$i.out" -RedirectStandardError "par$i.err"
             $null = $p.Handle
             $jobs += $p
@@ -155,10 +155,10 @@ try {
             $checks++
             if ((Get-FileHash cached.exe).Hash -ne (Get-FileHash clean.exe).Hash) { $failed++; Write-Host "FAIL build differs from a clean build: $edit, $round" }
             $want = (& .\clean.exe) -join "|"
-            foreach ($mode in "run", "native") {
+            foreach ($mode in "interpret", "default") {
                 $checks++
-                if ($mode -eq "run") { $got = (& $Compiler run app.tg) -join "|" }
-                else { $got = (& $Compiler run --native app.tg) -join "|" }
+                if ($mode -eq "interpret") { $got = (& $Compiler run --interpret app.tg) -join "|" }
+                else { $got = (& $Compiler run app.tg) -join "|" }
                 if ($got -ne $want) { $failed++; Write-Host "FAIL $mode after $edit, $round : '$got' wanted '$want'" }
             }
         }

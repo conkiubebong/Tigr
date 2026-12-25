@@ -12,9 +12,11 @@ front end - the lowered MIR text (`compiler/pipeline/core.tg`'s
 of an unchanged program skips straight to interpretation or native code
 generation.
 
-`daomai run --native` keeps the executable image it built, not the MIR, so a
-second run of an unchanged program compiles nothing. It loads the image into
-the compiler's process as before.
+On Windows x64 `daomai run` compiles the program to an executable image in
+memory and runs it in the compiler's process. It keeps that image, not the MIR,
+so a second run of an unchanged program compiles nothing. Other hosts, and
+`daomai run --interpret` (also `--timings` and `--mem-debug`), interpret the
+MIR and cache that. `--native` asks for the native path explicitly.
 
 ## Storage
 
@@ -23,7 +25,7 @@ A `__tgcache__/` folder next to the entry source file (already in
 `<source file>.<mode>-<config>.mir`, for example `main.tg.interp-<config>.mir`.
 `<config>` is a digest of the mode options and the `--path` folders, not of any
 source or of the compiler, so a later compile replaces the same file. Other
-entries and configurations keep their own files. `run --native` adds the image
+entries and configurations keep their own files. A native `run` adds the image
 under the same name with `.img`, and its `.mir` holds the image's digest in place
 of MIR.
 
@@ -34,8 +36,8 @@ have no directory listing and leave them.
 
 The key stored in the file includes a digest of the compiler executable, the directory
 from its invocation path, the working directory, the source path, the ordered
-`--path` folders, and the mode (`run`, `build` with target, library and strict,
-or `run --native` with its memory statistics options). The front end uses the invocation directory as its first runtime
+`--path` folders, and the mode (interpreted `run`, `build` with target, library and strict,
+or native `run` with its memory statistics options). The front end uses the invocation directory as its first runtime
 search base when the host provides it.
 
 The entry records what the front end depended on, as observed by the module

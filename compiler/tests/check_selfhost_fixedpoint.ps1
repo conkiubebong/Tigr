@@ -35,6 +35,7 @@ param(
     [switch]$ReuseStage1
 )
 
+. (Join-Path $PSScriptRoot "check_common.ps1")
 $ErrorActionPreference = 'Stop'
 # --- ONO-0439: a test program that crashes must not reach Windows Error Reporting (inherited
 # by every process this script starts; without it each crash leaves a WER report) ---
@@ -134,7 +135,7 @@ if ($reuse) {
     Write-Host "stage 1: reusing $exe1 (newer than every source file)"
 } else {
     Write-Host "stage 1: tigr run main.tg -- main.tg -o tigrc1.exe  (the interpreter; this takes minutes) ..."
-    $stage1Prefix = @("run")
+    $stage1Prefix = @("run") + @(Get-InterpreterFlag $Tigr)
     foreach ($modulePath in $modulePaths) { $stage1Prefix += @("--path", (Quote-Arg $modulePath)) }
     $stage1Prefix += @((Quote-Arg $source), "--", (Quote-Arg $source), "-o", (Quote-Arg $exe1))
     foreach ($modulePath in $modulePaths) { $stage1Prefix += @("--path", (Quote-Arg $modulePath)) }

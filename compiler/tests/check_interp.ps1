@@ -4,7 +4,7 @@
 #
 # For every program of check_native_win.ps1 (same list, same win_args_<name>.txt command lines):
 #   native = the executable built by the native tigrc (tigrc.exe <program> -o <program>.exe), run
-#   interp = tigrc.exe run <program> [arguments]
+#   interp = tigrc.exe run --interpret <program> [arguments]
 # and the verdict compares stdout bytes, stderr text (the `trap: ...` message) and the exit status.
 #   PASS  all three equal
 #   FAIL  anything else
@@ -99,7 +99,7 @@ $worker = {
         return @{ Status = "FAIL"; Line = "FAIL      $n  (the native compiler failed: exit=$($build.Code) $(($build.Text -replace "`r?`n", ' | ')))" }
     }
     $runArgs = @()
-    $interpArgs = @("run") + $ctx.PathArgs + @((Quote-Arg $src))
+    $interpArgs = @("run", "--interpret") + $ctx.PathArgs + @((Quote-Arg $src))
     $argsFile = Join-Path $ctx.Tests "win_args_$n.txt"
     if (Test-Path $argsFile) {
         $line = [IO.File]::ReadAllText($argsFile).Trim()

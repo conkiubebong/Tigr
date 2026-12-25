@@ -39,7 +39,7 @@ def fibonacci(n: int) -> int:
 print(fibonacci(10))
 ```
 
-Run the program in the host VM or build a native executable. Both print `55`.
+Run the program or build a native executable. Both print `55`.
 
 ```sh
 daomai run hello.tg
@@ -53,7 +53,8 @@ On Windows use `-o hello.exe`, then run `.\hello.exe`.
 
 | Command | Purpose |
 | --- | --- |
-| `daomai run app.tg` | Run Tigr source in the host VM. |
+| `daomai run app.tg` | Run Tigr source. Windows x64 compiles it natively in memory and caches the image; other hosts interpret it. |
+| `daomai run --interpret app.tg` | Run Tigr source with the interpreter. |
 | `daomai run --strict app.tg` | Check ownership before running. |
 | `daomai build app.tg -o app` | Produce a native executable. Use an `.exe` output on Windows. |
 | `daomai build app.tg --release --target linux-x64 -o app-linux` | Build an optimized native executable for an explicit target. |
@@ -200,7 +201,7 @@ for value in range(10000):
 print(total)
 ```
 
-Both the VM and native executable print `333283335000`.
+Both `daomai run` and the native executable print `333283335000`.
 
 ```sh
 daomai run sum_squares.tg
@@ -208,7 +209,7 @@ daomai build sum_squares.tg --release -o sum-squares
 ./sum-squares
 ```
 
-On Windows use an `.exe` suffix and run `.\sum-squares.exe`. When porting a Python calculation, compare equivalent inputs and outputs before measuring runtime and peak memory. Benchmark native output separately from `daomai run`.
+On Windows use an `.exe` suffix and run `.\sum-squares.exe`. When porting a Python calculation, compare equivalent inputs and outputs before measuring runtime and peak memory. Measure a built executable, not `daomai run`, whose time includes compiling on the first run.
 
 ## Skills
 

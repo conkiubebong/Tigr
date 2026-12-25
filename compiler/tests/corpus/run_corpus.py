@@ -17,6 +17,17 @@ import argparse, base64, collections, concurrent.futures as cf, ctypes, hashlib,
 import subprocess, sys, threading, time
 from ctypes import wintypes as wt
 
+
+def interpret_flag(tigr, cache={}):
+    """["--interpret"] when `tigr run` has it (DaoMai compiles natively by default), else [] (the Rust binary)."""
+    if tigr not in cache:
+        try:
+            got = subprocess.run([tigr, "run", "--help"], capture_output=True, timeout=30)
+            cache[tigr] = ["--interpret"] if b"--interpret" in got.stdout + got.stderr else []
+        except (OSError, subprocess.SubprocessError):
+            cache[tigr] = []
+    return cache[tigr]
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", "..", "..", "..", ".."))       # control-repo / worktree root
 MANIFEST = os.path.join(HERE, "manifest.jsonl")
@@ -404,7 +415,7 @@ def run_one(ctx, m):
         orc = g["oracle"]
     else:
         oenv = dict(env, TIGR_PATH=os.pathsep.join(ctx.libpaths)) if m["corpus"] == "lib" else env
-        orc = oracle_record(run_proc([ctx.tigr, "run", src], wd, oenv, ctx.timeout))
+        orc = oracle_record(run_proc([ctx.tigr, "run"] + interpret_flag(ctx.tigr) + [src], wd, oenv, ctx.timeout))
         clean_dir(wd)
         os.makedirs(os.path.join(wd, "tmp"), exist_ok=True)
     out["oracle"] = dict(orc)

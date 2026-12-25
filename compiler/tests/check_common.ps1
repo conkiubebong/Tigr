@@ -82,6 +82,14 @@ function Get-ModulePaths([hashtable]$paths) {
 
 function Quote-Arg([string]$s) { return '"' + $s + '"' }
 
+function Get-InterpreterFlag([string]$exe) {
+    # `--interpret` when `$exe run` compiles natively by default and takes the flag; nothing for an
+    # older DaoMai or the Rust-hosted tigr.exe, whose `run` always interprets.
+    $ErrorActionPreference = 'Continue'
+    $help = try { (& $exe run --help 2>$null | Out-String) } catch { "" }
+    if ($help -match '--interpret') { return '--interpret' }
+}
+
 function Get-Sha256([string]$file) { return (Get-FileHash $file -Algorithm SHA256).Hash.ToLower() }
 
 function Get-FirstDifference([string]$a, [string]$b) {

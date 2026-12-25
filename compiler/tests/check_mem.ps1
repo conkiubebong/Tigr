@@ -59,7 +59,7 @@ $moduleRoots = Get-ModulePaths $paths
 $env:TIGR_PATH = $moduleRoots -join ";"
 
 function Driver-Args([string]$driverSource) {
-    $args = @("run")
+    $args = @("run") + @(Get-InterpreterFlag $Tigr)
     foreach ($path in $moduleRoots) { $args += @("--path", $path) }
     $args += $driverSource
     return $args

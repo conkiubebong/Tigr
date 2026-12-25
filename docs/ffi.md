@@ -361,7 +361,7 @@ Rules:
 `import mem` gives direct access to memory at an address held in an `int`. It exists for the
 parts of a C API that lists cannot express: memory the API owns, structures reached through
 pointers, vtables, blocks the API keeps after the call. **Native builds only**, except that
-`daomai run` on Windows and Linux hosts executes the reads, writes, block and span calls and the
+The interpreter (`daomai run --interpret` on Windows, `daomai run` on Linux) executes the reads, writes, block and span calls and the
 five `atomic_*` / `fence` calls (as plain loads and stores, indivisible for the one thread an
 interpreted program has, but not locked against threads that native code starts on its own); it
 does not execute

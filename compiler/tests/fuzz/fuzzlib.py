@@ -11,6 +11,17 @@ Classes (see README.md): finding classes are in FINDING; everything else is a no
 import ctypes, hashlib, os, re, shutil, subprocess, threading, time
 from ctypes import wintypes as wt
 
+
+def interpret_flag(tigr, cache={}):
+    """["--interpret"] when `tigr run` has it (DaoMai compiles natively by default), else [] (the Rust binary)."""
+    if tigr not in cache:
+        try:
+            got = subprocess.run([tigr, "run", "--help"], capture_output=True, timeout=30)
+            cache[tigr] = ["--interpret"] if b"--interpret" in got.stdout + got.stderr else []
+        except (OSError, subprocess.SubprocessError):
+            cache[tigr] = []
+    return cache[tigr]
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 TESTS = os.path.dirname(HERE)
 REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))            # repos/tigr
@@ -293,7 +304,7 @@ def _evaluate(ctx, wd, env, src, exe, data, mode, expect, stop_at):
     # ---- compiled: the oracle ----
     orc = None
     if not (mode == "stress" and expect is not None):
-        orc = run_proc([ctx.tigr, "run", "p.tg"], wd, env, ctx.oracle_timeout, 3 << 30)
+        orc = run_proc([ctx.tigr, "run"] + interpret_flag(ctx.tigr) + ["p.tg"], wd, env, ctx.oracle_timeout, 3 << 30)
         clean_files(wd, keep=("p.tg", "tmp"))
     e = run_proc([exe], wd, env, ctx.run_timeout, 2 << 30)
     clean_files(wd, keep=("p.tg", "tmp"))

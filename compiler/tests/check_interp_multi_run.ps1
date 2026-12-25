@@ -35,7 +35,7 @@ $moduleRoots = @(
     (Join-Path $control ".scratch\new-repos\tigr-sha256"),
     (Join-Path $control ".scratch\new-repos\tigr-checksums")
 )
-$args = @("run")
+$args = @("run") + @(Get-InterpreterFlag $Tigr)
 foreach ($root in $moduleRoots) { $args += @("--path", $root) }
 $args += @($driver, $fixture, ('' + $Runs))
 $result = Invoke-Proc $Tigr $args $repo $RunTimeoutSeconds

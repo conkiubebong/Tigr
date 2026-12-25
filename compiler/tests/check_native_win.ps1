@@ -83,7 +83,8 @@ if (-not (Test-Path $shaRepo)) { $shaRepo = Join-Path $repo "compiler\modules\ti
 if (-not (Test-Path $checksumsRepo)) { $checksumsRepo = Join-Path $repo "compiler\modules\tigr_checksums" }
 $modulePaths = @((Join-Path $selfHosting "pipeline"), (Join-Path $selfHosting "native"), $selfHosting, $peRepo, $bytesRepo, $shaRepo, $checksumsRepo)
 $env:TIGR_PATH = $modulePaths -join ";"
-$driverPrefix = @("run")
+$interpreterFlag = @(Get-InterpreterFlag $Tigr)
+$driverPrefix = @("run") + $interpreterFlag
 foreach ($modulePath in $modulePaths) { $driverPrefix += @("--path", $modulePath) }
 # Library folders the test programs may import from (`--path` for the compilers; the
 # interpreter finds them through TIGR_PATH above).
@@ -231,7 +232,7 @@ try {
         $refExe = Join-Path $ctx.OutDir "$n.ref.exe"
         Remove-Stale $refExe
         $runArgs = @()
-        $interpArgs = @("run")
+        $interpArgs = @("run") + @(Get-InterpreterFlag $ctx.Tigr)
         foreach ($modulePath in $ctx.ModulePaths) { $interpArgs += @("--path", (Quote-Arg $modulePath)) }
         $interpArgs += (Quote-Arg $src)
         $argsFile = Join-Path $ctx.Tests "win_args_$n.txt"

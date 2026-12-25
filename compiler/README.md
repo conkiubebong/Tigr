@@ -18,7 +18,7 @@ Build the canonical compiler entrypoint with an existing DaoMai compiler. The [b
 | `ffi/` | Foreign function ABI, types, checks and lowering |
 | `graph/` | Dependency graph extraction and storage |
 | `pipeline/` | Compilation driver, configuration and front-end coordination |
-| `interp/` | VM used by `daomai run` (`interp/ffi/`, `interp/opcode/`) |
+| `interp/` | VM used by `daomai run --interpret`, and by `daomai run` on hosts other than Windows x64 (`interp/ffi/`, `interp/opcode/`) |
 | `native/` | Machine code generation: `x64/`, `arm64/`, `armv7/`, `riscv/`, `win/`, `linux/`, `macos/`, `ssa/`, `build/` |
 | `wasm/` | WebAssembly back end, browser host and demos |
 | `runtime/` | Runtime library: the standard modules that compiled programs import (`fs`, `json`, `time`, ...) |
