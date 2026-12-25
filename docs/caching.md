@@ -19,12 +19,20 @@ the compiler's process as before.
 ## Storage
 
 A `__tgcache__/` folder next to the entry source file (already in
-`.gitignore`), one `<key>.mir` file per way of compiling a program there. A
-later compile of the same kind overwrites it. `run --native` adds `<key>.img`,
-and its `<key>.mir` holds the image's digest in place of MIR.
+`.gitignore`), one file per entry and build configuration, named
+`<source file>.<mode>-<config>.mir`, for example `main.tg.interp-<config>.mir`.
+`<config>` is a digest of the mode options and the `--path` folders, not of any
+source or of the compiler, so a later compile replaces the same file. Other
+entries and configurations keep their own files. `run --native` adds the image
+under the same name with `.img`, and its `.mir` holds the image's digest in place
+of MIR.
+
+Publishing also removes the files that earlier versions named with 32 hex digits
+and staging files a stopped process left behind. Compilers for macOS and Android
+have no directory listing and leave them.
 ## Key and validation
 
-The cache key includes a digest of the compiler executable, the directory
+The key stored in the file includes a digest of the compiler executable, the directory
 from its invocation path, the working directory, the source path, the ordered
 `--path` folders, and the mode (`run`, `build` with target, library and strict,
 or `run --native` with its memory statistics options). The front end uses the invocation directory as its first runtime
@@ -57,7 +65,8 @@ A back-end error after a cache hit runs the front end again to report the line.
 - Each entry has a checksum, verified on the bytes before they are decoded. A
   damaged entry is a miss.
 - A cached image is used only when its digest matches the entry's.
-- Entries are published by an atomic rename. An unwritable cache folder is
+- Entries are published by an atomic rename, and the entry read is checked again
+  in case another process replaced it meanwhile. An unwritable cache folder is
   skipped. A write that fails for another reason, such as a full disk, still
   stops the compiler, as any failed file write does.
 - Every invocation reads and digests the compiler executable, which adds under

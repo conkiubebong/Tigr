@@ -1,8 +1,10 @@
 # compiler/tests/check_run_native_cache.ps1
 #
-# `run --native` keeps its image in __tgcache__ (docs/caching.md). Every run here
-# must behave like a fresh compile: after an edit, after a file appears that takes
-# precedence, and after the image is damaged.
+# The __tgcache__ files (docs/caching.md). Every `run --native` here must behave
+# like a fresh compile: after an edit, after a file appears that takes precedence,
+# and after the image is damaged. `run`, `build` and `run --native` keep one file
+# each per entry: repeated edits add none, earlier versions' files are removed,
+# and parallel processes leave no temporary files.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File check_run_native_cache.ps1 -Compiler <daomai.exe>
 #
@@ -55,6 +57,111 @@ try {
         Test-Run "damaged image" "two"
         [IO.File]::WriteAllBytes($image.FullName, [byte[]](1, 2, 3))
         Test-Run "truncated image" "two"
+    }
+
+    # One stable file per entry and configuration, whatever changed.
+    Remove-Item __tgcache__ -Recurse -Force
+    New-Item -ItemType Directory -Force __tgcache__ | Out-Null
+    $legacy = @("0123456789abcdef0123456789abcdef.mir", "fedcba9876543210fedcba9876543210.img",
+        "0123456789abcdef0123456789abcdef.mir.tmp-1-2")
+    $others = @("notes.txt", "0123456789abcdef.mir", "0123456789abcdef0123456789abcdeg.mir")
+    foreach ($name in $legacy + $others) { [IO.File]::WriteAllText((Join-Path "$work\__tgcache__" $name), "x") }
+    Copy-Item main.tg other.tg
+
+    function Test-All([string]$word) {
+        foreach ($entry in "main.tg", "other.tg") {
+            foreach ($mode in "run", "native", "build", "build-strict") {
+                $script:checks++
+                if ($mode -eq "run") { $out = & $Compiler run $entry a b }
+                elseif ($mode -eq "native") { $out = & $Compiler run --native $entry a b }
+                else {
+                    $extra = @(); if ($mode -eq "build-strict") { $extra = @("--strict") }
+                    & $Compiler build $entry @extra -o out.exe | Out-Null
+                    $out = & .\out.exe a b
+                }
+                if (($out -join "|") -ne "$word 3" -or $LASTEXITCODE -ne 3) {
+                    $script:failed++
+                    Write-Host "FAIL $entry $mode : '$($out -join '|')' exit $LASTEXITCODE, wanted $word"
+                }
+            }
+        }
+    }
+
+    function Get-CacheNames { (Get-ChildItem __tgcache__ -Force | ForEach-Object Name | Sort-Object) -join " " }
+
+    Test-All "two"
+    $names = Get-CacheNames
+    foreach ($word in "three", "four", "three", "five") {
+        Set-Word (Join-Path $work "modules\pkg") $word
+        Test-All $word
+        $checks++
+        if ((Get-CacheNames) -ne $names) { $failed++; Write-Host "FAIL files changed after edit '$word': $(Get-CacheNames)" }
+    }
+    # per entry: interp, build, build-strict, memrun manifests and one image
+    $checks++
+    $mine = @(Get-ChildItem __tgcache__ -Force | Where-Object { $others -notcontains $_.Name })
+    if ($mine.Count -ne 10) { $failed++; Write-Host "FAIL wanted 10 cache files, got $($mine.Count): $(Get-CacheNames)" }
+    $checks++
+    foreach ($name in $legacy) { if (Test-Path "__tgcache__\$name") { $failed++; Write-Host "FAIL kept $name"; break } }
+    $checks++
+    foreach ($name in $others) { if (-not (Test-Path "__tgcache__\$name")) { $failed++; Write-Host "FAIL removed $name"; break } }
+
+    # A second configuration must not evict the first: nothing is rewritten.
+    $stamps = (Get-ChildItem __tgcache__ | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks)" }) -join ";"
+    Test-All "five"
+    $checks++
+    if ((Get-ChildItem __tgcache__ | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks)" }) -join ";" -ne $stamps) { $failed++; Write-Host "FAIL a warm run rewrote the cache" }
+
+    # Parallel processes replacing the same files.
+    foreach ($round in "six", "seven", "eight") {
+        Set-Word (Join-Path $work "modules\pkg") $round
+        $jobs = @()
+        foreach ($i in 1..8) {
+            $argline = if ($i % 2) { "run --native main.tg a b" } else { "run main.tg a b" }
+            $p = Start-Process $Compiler -ArgumentList $argline -NoNewWindow -PassThru -RedirectStandardOutput "par$i.out" -RedirectStandardError "par$i.err"
+            $null = $p.Handle
+            $jobs += $p
+        }
+        foreach ($i in 1..8) {
+            $p = $jobs[$i - 1]
+            $p.WaitForExit()
+            $checks++
+            $text = "$(Get-Content "par$i.out" -Raw)".Trim()
+            if ($text -ne "$round 3" -or $p.ExitCode -ne 3) { $failed++; Write-Host "FAIL parallel $round #$i : '$text' exit $($p.ExitCode) $(Get-Content "par$i.err" -Raw)" }
+        }
+        $checks++
+        if ((Get-CacheNames) -ne $names) { $failed++; Write-Host "FAIL files after parallel runs: $(Get-CacheNames)" }
+    }
+
+    # A cached build is byte for byte the clean build, whatever kind of edit led
+    # to it: a body, a signature, a class layout, a constant, an implicit generic.
+    $library = Join-Path $work "modules\pkg\part.tg"
+    [IO.File]::WriteAllText((Join-Path $work "app.tg"), "from pkg.part import Box, make, show, LIMIT`n`nb: Box = make()`nprint(show(b), LIMIT)`n")
+    $base = "LIMIT: int = 3`n`nclass Box:`n    a: int`n    def __init__(self) -> None:`n        self.a = 1`n`ndef make() -> Box:`n    return Box()`n`ndef twice(v):`n    return v + v`n`ndef show(b: Box) -> str:`n    return str(twice(b.a))`n"
+    $edits = [ordered]@{
+        "start"            = $base
+        "body"             = $base.Replace("self.a = 1", "self.a = 21")
+        "constant"         = $base.Replace("LIMIT: int = 3", "LIMIT: int = 4000000000")
+        "class layout"     = $base.Replace("    a: int`n", "    z: str`n    a: int`n").Replace("self.a = 1", "self.z = `"q`"`n        self.a = 5")
+        "signature"        = $base.Replace("def show(b: Box) -> str:", "def show(b: Box, mark: str = `"!`") -> str:").Replace("return str(twice(b.a))", "return str(twice(b.a)) + mark")
+        "generic argument" = $base.Replace("return str(twice(b.a))", "return twice(str(b.a))")
+        "back to start"    = $base
+    }
+    foreach ($edit in $edits.Keys) {
+        [IO.File]::WriteAllText($library, $edits[$edit])
+        foreach ($round in "cold", "warm") {
+            & $Compiler build app.tg -o cached.exe | Out-Null
+            & $Compiler build app.tg --no-cache -o clean.exe | Out-Null
+            $checks++
+            if ((Get-FileHash cached.exe).Hash -ne (Get-FileHash clean.exe).Hash) { $failed++; Write-Host "FAIL build differs from a clean build: $edit, $round" }
+            $want = (& .\clean.exe) -join "|"
+            foreach ($mode in "run", "native") {
+                $checks++
+                if ($mode -eq "run") { $got = (& $Compiler run app.tg) -join "|" }
+                else { $got = (& $Compiler run --native app.tg) -join "|" }
+                if ($got -ne $want) { $failed++; Write-Host "FAIL $mode after $edit, $round : '$got' wanted '$want'" }
+            }
+        }
     }
 }
 finally {
