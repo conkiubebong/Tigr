@@ -167,8 +167,27 @@ function Test-LongChain {
     }
 }
 
+# A bare DLL name is not taken from a current directory that does not hold the
+# program being run.
+function Test-DllSearch {
+    New-Item -ItemType Directory -Force (Join-Path $work "dllapp"), (Join-Path $work "downloads") | Out-Null
+    $system = Join-Path $env:SystemRoot "System32\version.dll"
+    Copy-Item $system (Join-Path $work "downloads\planted_probe.dll")
+    Write-Program "dllapp\load" "@extern(`"C`", dll=`"planted_probe.dll`", name=`"GetFileVersionInfoSizeA`")`ndef probe(name: int, handle: int) -> u32:`n    pass`n`nprobe(0, 0)`nprint(`"loaded`")`n"
+    foreach ($mode in @("--native", "--interpret")) {
+        $r = Invoke-Captured $Compiler @("run", $mode, "--no-cache", "..\dllapp\load.tg") (Join-Path $work "dll-run") (Join-Path $work "downloads") 120
+        Assert-That "planted dll in the current directory $mode" ($r.Code -ne 0 -and $r.Text -notmatch "loaded") "exit $($r.Code) '$($r.Text)' $($r.Err)"
+    }
+    Copy-Item $system (Join-Path $work "dllapp\planted_probe.dll")
+    foreach ($mode in @("--native", "--interpret")) {
+        $r = Invoke-Captured $Compiler @("run", $mode, "--no-cache", "load.tg") (Join-Path $work "dll-run") (Join-Path $work "dllapp") 120
+        Assert-That "the program's own dll $mode" ($r.Code -eq 0 -and $r.Text.Trim() -eq "loaded") "exit $($r.Code) '$($r.Text)' $($r.Err)"
+    }
+}
+
 try {
     Push-Location $work
+    if (Test-Wanted "dll") { Test-DllSearch }
     if (Test-Wanted "chain") { Test-LongChain }
     if (Test-Wanted "cache") { Test-PlantedCache }
     if (Test-Wanted "wide") { Test-WideFields }
