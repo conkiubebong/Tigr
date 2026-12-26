@@ -4,7 +4,7 @@ from ownership.bridge import DropInfo
 from ownership.ffi import own_ffi_preserve_list_header
 from ownership.model import CLS_AUDITED_FIELD_BOUND, DK_DEL, DK_END, DK_JUMP, DK_OLD, DK_RET, DK_UNWIND, DK_VALUE
 from typeck.core import mir_managed_dict, mir_ref_value_dict
-from typeck.model import T_BOOL, T_BYTES, T_FIRST_COMPOUND, T_INT, T_STR, TK_CLASS, TK_DICT, TK_LIST, TK_NULLABLE, TypeInfo, is_fixed_width
+from typeck.model import T_BOOL, T_BYTES, T_FIRST_COMPOUND, T_INT, T_STR, T_TRACKED, TK_CLASS, TK_DICT, TK_LIST, TK_NULLABLE, TK_SET, TK_TUPLE, TypeInfo, is_fixed_width
 
 
 def own_drop_observable(info: TypeInfo, t: int, seen: list[int], dicts: bool) -> bool:
@@ -155,6 +155,64 @@ def own_counted_array(info: TypeInfo, t: int) -> bool:
     return elem == T_INT or elem == T_BOOL or elem == info.t_float or is_fixed_width(elem)
 
 
+def own_uncounted_tuple_sizes(info: TypeInfo) -> list[int]:
+    """Lengths of the tuple types that a table holds as a key, a value or a set
+    element. Table operations copy those words without counting them, so no tuple
+    type of such a length is counted: a value of one tuple type can reach a table
+    declared with another (a subclass element)."""
+    sizes: list[int] = []
+    for t in range(T_FIRST_COMPOUND, len(info.types.t_kind)):
+        k: int = info.kind(t)
+        if k != TK_DICT and k != TK_SET:
+            continue
+        parts: list[int] = [info.elem(t)]
+        if k == TK_DICT:
+            parts.append(info.value(t))
+        for part in parts:
+            p: int = info.nonnull(part)
+            if p >= T_FIRST_COMPOUND and info.kind(p) == TK_TUPLE and not (info.tuple_len(p) in sizes):
+                sizes.append(info.tuple_len(p))
+    return sizes
+
+
+def own_tuple_plain(info: TypeInfo, t: int) -> bool:
+    """Releasing a value of tuple type `t` runs no user code: no `tracked` value and
+    no `__del__` in any component."""
+    for i in range(info.tuple_len(t)):
+        part: int = info.nonnull(info.tuple_elem(t, i))
+        if part == T_TRACKED:
+            return False
+        if part >= T_FIRST_COMPOUND and info.kind(part) == TK_TUPLE:
+            if not own_tuple_plain(info, part):
+                return False
+        else:
+            seen: list[int] = []
+            if own_drop_observable(info, part, seen, True):
+                return False
+    return True
+
+
+def own_counted_tuple(info: TypeInfo, t: int, uncounted: list[int]) -> bool:
+    """A tuple that follows the counted protocol: it is released by its owners, and
+    releasing the last one releases the components its `tuple_new` mask names."""
+    return (t >= T_FIRST_COMPOUND and info.kind(t) == TK_TUPLE
+            and not (info.tuple_len(t) in uncounted) and own_tuple_plain(info, t))
+
+
+def own_register_tuple_counts(info: TypeInfo, drops: DropInfo) -> None:
+    """Record the counted tuple types, with their nullable forms. This runs before
+    any binding is registered."""
+    uncounted: list[int] = own_uncounted_tuple_sizes(info)
+    for t in range(T_FIRST_COMPOUND, len(info.types.t_kind)):
+        if own_counted_tuple(info, info.nonnull(t), uncounted) and not drops.counted_type(t):
+            drops.counts.m8_types.append(t)
+
+
+def own_counted_tuple_binding(info: TypeInfo, drops: DropInfo, t: int) -> bool:
+    """A binding declared with a counted tuple type."""
+    return t >= T_FIRST_COMPOUND and info.kind(info.nonnull(t)) == TK_TUPLE and drops.counted_type(t)
+
+
 def own_always_counted_binding(info: TypeInfo, t: int) -> bool:
     """Whether a binding of this type uses the counted protocol regardless of classification."""
     base: int = info.nonnull(t)
@@ -172,7 +230,7 @@ def own_register_declared_counts(info: TypeInfo, drops: DropInfo, rt_fn: list[in
             while slot < info.functions.fn_var_count[fi]:
                 vi: int = info.functions.fn_var_start[fi] + slot
                 declared: int = info.bindings.var_type[vi]
-                counted: bool = own_always_counted_binding(info, declared) or own_counted_list_dict(info, drops, declared)
+                counted: bool = own_always_counted_binding(info, declared) or own_counted_list_dict(info, drops, declared) or own_counted_tuple_binding(info, drops, declared)
                 if counted and not own_is_hoisted_temp(info.bindings.var_name[vi]):
                     if not drops.is_counted(fi, info.bindings.var_name[vi]):
                         drops.add_counted(fi, info.bindings.var_name[vi], slot < info.functions.fn_param_count[fi])
@@ -200,7 +258,7 @@ def own_register_m9_counts(info: TypeInfo, drops: DropInfo, rt_fn: list[int],
         bt: int = 0
         if slot >= 0 and slot < info.functions.fn_var_count[fi]:
             bt = info.bindings.var_type[info.functions.fn_var_start[fi] + slot]
-        counted: bool = own_always_counted_binding(info, bt) or own_counted_list_dict(info, drops, bt)
+        counted: bool = own_always_counted_binding(info, bt) or own_counted_list_dict(info, drops, bt) or own_counted_tuple_binding(info, drops, bt)
         if counted and not own_is_hoisted_temp(bind_name[row]):
             is_param: bool = fi > 0 and slot < info.functions.fn_param_count[fi]
             if fi >= len(rt_fn) or rt_fn[fi] == 0:  # rt code counts by hand (5.3)

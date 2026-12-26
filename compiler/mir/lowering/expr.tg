@@ -666,6 +666,7 @@ def mir_expr_lower_expr_plain[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
             out.append("get_attr " + ast.nodes[expr].text)
 
     elif kind == N_SUBSCRIPT and info.kind(self.typed(ast, info, ast.nodes[expr].a)) == TK_TUPLE:
+        self.borrow(ast, info, ast.nodes[expr].a)
         self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
         out.append("tuple_get " + int_literal_text(ast.nodes[ast.nodes[expr].b].text))
 
@@ -2223,6 +2224,8 @@ def mir_expr_star_push[L](self: L, ast: Ast, info: TypeInfo, operand: int, out: 
     """Pushes the elements of the starred tuple or array `operand` (evaluated once);
     returns how many."""
     ot: int = self.typed(ast, info, operand)
+    if info.kind(ot) == TK_TUPLE:
+        self.borrow(ast, info, operand)  # the new tuple takes its own counts
     self.lower_expr(ast, info, operand, out, imports)
     tmp: str = self.fresh_temp("__star")
     out.append("store " + tmp)
@@ -2234,13 +2237,32 @@ def mir_expr_star_push[L](self: L, ast: Ast, info: TypeInfo, operand: int, out: 
     e: int = 0
     while e < n:
         out.append("load " + tmp)
+        part: int = 0
         if info.kind(ot) == TK_TUPLE:
             out.append("tuple_get " + int_to_str(e))
+            part = info.tuple_elem(ot, e)
         else:
             out.append("iconst " + int_to_str(e))
             out.append("list_index")
+            part = info.elem(ot)
+        if mir_m8_counted(info, self.drops, self.cur_fi, part):
+            out.append("retain")  # the new tuple holds its own count
         e += 1
     return n
+
+
+def mir_expr_tuple_new[L](self: L, info: TypeInfo, t: int, parts: list[int], out: list[str]) -> None:
+    """`tuple_new N [MASK]` for a display of type `t` whose component types are
+    `parts`: the mask names the components that a counted tuple releases."""
+    mask: int = 0
+    if self.drops.m8_on and not self.drops.rt_fn(self.cur_fi) and self.drops.counted_type(t):
+        for k in range(min(len(parts), 31)):
+            if mir_m8_counted(info, self.drops, self.cur_fi, parts[k]):
+                mask = mask | (1 << k)
+    if mask == 0:
+        out.append("tuple_new " + int_to_str(len(parts)))
+    else:
+        out.append("tuple_new " + int_to_str(len(parts)) + " " + int_to_str(mask))
 
 
 def mir_expr_star_add[L](self: L, as_set: bool, et: int, out: list[str]) -> None:
@@ -2275,6 +2297,8 @@ def mir_expr_star_lower_list[L](self: L, ast: Ast, info: TypeInfo, expr: int, as
         operand: int = ast.nodes[item].a
         ot: int = self.typed(ast, info, operand)
         src: str = self.fresh_temp("__star")
+        if info.kind(ot) == TK_TUPLE and not as_set:
+            self.borrow(ast, info, operand)  # the list takes its own counts
         self.lower_expr(ast, info, operand, out, imports)
         out.append("store " + src)
         if info.kind(ot) == TK_TUPLE:
@@ -2314,17 +2338,26 @@ def mir_expr_star_lower_list[L](self: L, ast: Ast, info: TypeInfo, expr: int, as
 
 def mir_expr_star_lower_tuple[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
     """`(a, *t)`: the elements of every starred tuple or array, then `tuple_new`."""
-    n: int = 0
+    parts: list[int] = []
     k: int = 0
     while k < ast.nodes[expr].n1:
         item: int = ast.kid1(expr, k)
         if ast.nodes[item].kind == N_STARRED:
-            n += self.star_push(ast, info, ast.nodes[item].a, out, imports)
+            operand: int = ast.nodes[item].a
+            ot: int = self.typed(ast, info, operand)
+            n: int = self.star_push(ast, info, operand, out, imports)
+            for e in range(n):
+                if info.kind(ot) == TK_TUPLE:
+                    parts.append(info.tuple_elem(ot, e))
+                else:
+                    parts.append(info.elem(ot))
         else:
             self.lower_expr(ast, info, item, out, imports)
-            n += 1
+            self.m8_keep(ast, info, item, -1, out)
+            parts.append(info.syntax.node_type[item])
         k += 1
-    out.append("tuple_new " + int_to_str(n))
+    star_type: int = info.syntax.node_type[expr]
+    mir_expr_tuple_new(self, info, star_type, parts, out)
 
 
 def mir_expr_lower_expr_ext[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
@@ -2335,16 +2368,20 @@ def mir_expr_lower_expr_ext[L](self: L, ast: Ast, info: TypeInfo, expr: int, out
     elif kind == N_TUPLE:
         k: int = 0
         holds: int = 0
+        parts: list[int] = []
         while k < ast.nodes[expr].n1:
             self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
             start: int = len(out)
-            self.m8_keep(ast, info, ast.kid1(expr, k), -1, out)  # MEM-M8: a tuple never gives it back
+            part_node: int = ast.kid1(expr, k)
+            parts.append(info.syntax.node_type[part_node])
+            self.m8_keep(ast, info, ast.kid1(expr, k), -1, out)  # MEM-M8: the tuple holds one count
             if self.later_calls(ast, expr, k, False) and self.hold_element(ast, info, ast.kid1(expr, k), len(out) > start, out):
                 holds += 1
             k += 1
         for _h in range(holds):
             out.append("@arg_drop")
-        out.append("tuple_new " + int_to_str(ast.nodes[expr].n1))
+        tuple_type: int = info.syntax.node_type[expr]
+        mir_expr_tuple_new(self, info, tuple_type, parts, out)
     elif kind == N_IFEXP:
         tmp: str = self.fresh_temp("__sc")
         no_label: str = self.fresh_label("ifexpelse")
@@ -2352,7 +2389,7 @@ def mir_expr_lower_expr_ext[L](self: L, ast: Ast, info: TypeInfo, expr: int, out
         yes: int = ast.nodes[expr].a
         no: int = ast.nodes[expr].c
         t: int = info.syntax.node_type[expr]
-        owned: bool = self.temp_str(ast, info, expr) or self.temp_list(ast, info, expr) or mir_m8_callable(info, self.drops, self.cur_fi, t)
+        owned: bool = self.temp_str(ast, info, expr) or self.temp_list(ast, info, expr) or mir_m8_callable(info, self.drops, self.cur_fi, t) or mir_m8_tuple(info, self.drops, self.cur_fi, t)
         self.lower_branch(ast, info, ast.nodes[expr].b, no_label, False, out, imports)
         self.lower_expr(ast, info, yes, out, imports)
         if owned:
