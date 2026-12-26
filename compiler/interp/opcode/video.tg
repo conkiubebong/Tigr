@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Interpreter forms of the mem.* video kernels (docs/ffi.md, "Video kernels").
+
+They are plain loops on purpose: the seed compiler that builds this file may not
+know the native routines, and the loops are the reference semantics.
+"""
+
+import mem
+from interp.machine_state import Machine
+from interp.opcode.video_deblock import video_deblock
+
+
+def _bad_size(value: int, step: int) -> bool:
+    return value < 0 or value >> 31 != 0 or value % step != 0
+
+
+def _sad(a: int, sa: int, b: int, sb: int, w: int, h: int) -> int:
+    if a <= 0 or b <= 0 or _bad_size(h, 1):
+        return -1
+    if h != 0 and w != 4 and w != 8 and w != 16:
+        return -1
+    total: int = 0
+    for y in range(h):
+        for x in range(w):
+            total += abs(mem.read_u8(a + y * sa + x) - mem.read_u8(b + y * sb + x))
+    return total
+
+
+def _diff(a: int, sa: int, b: int, sb: int) -> list[int]:
+    d: list[int] = []
+    for y in range(4):
+        for x in range(4):
+            d.append(mem.read_u8(a + y * sa + x) - mem.read_u8(b + y * sb + x))
+    return d
+
+
+def _forward(v: list[int], base: int, step: int, k: int) -> None:
+    """One 4-point pass in place; k = 2 for the core transform, 1 for Hadamard."""
+    s0: int = v[base] + v[base + 3 * step]
+    s1: int = v[base + step] + v[base + 2 * step]
+    s2: int = v[base + step] - v[base + 2 * step]
+    s3: int = v[base] - v[base + 3 * step]
+    v[base] = s0 + s1
+    v[base + step] = k * s3 + s2
+    v[base + 2 * step] = s0 - s1
+    v[base + 3 * step] = s3 - k * s2
+
+
+def _transform(a: int, sa: int, b: int, sb: int, k: int) -> list[int]:
+    v: list[int] = _diff(a, sa, b, sb)
+    for i in range(4):
+        _forward(v, 4 * i, 1, k)
+    for i in range(4):
+        _forward(v, i, 4, k)
+    return v
+
+
+def _satd(a: int, sa: int, b: int, sb: int, w: int, h: int) -> int:
+    if a <= 0 or b <= 0 or _bad_size(w, 4) or _bad_size(h, 4):
+        return -1
+    total: int = 0
+    for y in range(0, h, 4):
+        for x in range(0, w, 4):
+            v: list[int] = _transform(a + y * sa + x, sa, b + y * sb + x, sb, 1)
+            block: int = 0
+            for c in v:
+                block += abs(c)
+            total += (block + 1) >> 1
+    return total
+
+
+def _clip(v: int) -> int:
+    return min(max(v, 0), 255)
+
+
+def _sixtap(dst: int, sd: int, src: int, ss: int, w: int, h: int, vertical: bool) -> int:
+    if dst <= 0 or src <= 0 or _bad_size(w, 4) or _bad_size(h, 1):
+        return -1
+    step: int = ss if vertical else 1
+    for y in range(h):
+        for x in range(w):
+            p: int = src + y * ss + x
+            v: int = mem.read_u8(p - 2 * step) - 5 * mem.read_u8(p - step) + 20 * mem.read_u8(p) + 20 * mem.read_u8(p + step) - 5 * mem.read_u8(p + 2 * step) + mem.read_u8(p + 3 * step)
+            mem.write_u8(dst + y * sd + x, _clip((v + 16) >> 5))
+    return 0
+
+
+def _avg(dst: int, a: int, b: int, n: int) -> int:
+    if n == 0:
+        return 0
+    if n < 0 or dst <= 0 or a <= 0 or b <= 0:
+        return -1
+    for i in range(n):
+        mem.write_u8(dst + i, (mem.read_u8(a + i) + mem.read_u8(b + i) + 1) >> 1)
+    return 0
+
+
+def _blend(dst: int, src: int, alpha: int, n: int) -> int:
+    if n == 0:
+        return 0
+    if n < 0 or dst <= 0 or src <= 0 or alpha <= 0:
+        return -1
+    for i in range(n):
+        al: int = mem.read_u8(alpha + i)
+        t: int = mem.read_u8(src + i) * al + mem.read_u8(dst + i) * (255 - al) + 128
+        mem.write_u8(dst + i, (t + (t >> 8)) >> 8)
+    return 0
+
+
+def _dct(out: int, a: int, sa: int, b: int, sb: int) -> int:
+    if out <= 0 or a <= 0 or b <= 0:
+        return -1
+    v: list[int] = _transform(a, sa, b, sb, 2)
+    for i in range(16):
+        mem.write_i16(out + i * 2, v[i])
+    return 0
+
+
+def _inverse(v: list[int], base: int, step: int) -> None:
+    e0: int = v[base] + v[base + 2 * step]
+    e1: int = v[base] - v[base + 2 * step]
+    e2: int = (v[base + step] >> 1) - v[base + 3 * step]
+    e3: int = v[base + step] + (v[base + 3 * step] >> 1)
+    v[base] = e0 + e3
+    v[base + step] = e1 + e2
+    v[base + 2 * step] = e1 - e2
+    v[base + 3 * step] = e0 - e3
+
+
+def _idct(dst: int, stride: int, coef: int) -> int:
+    if dst <= 0 or coef <= 0:
+        return -1
+    v: list[int] = []
+    for i in range(16):
+        v.append(mem.read_i16(coef + i * 2))
+    for i in range(4):
+        _inverse(v, 4 * i, 1)
+    for i in range(4):
+        _inverse(v, i, 4)
+    for y in range(4):
+        for x in range(4):
+            p: int = dst + y * stride + x
+            mem.write_u8(p, _clip(mem.read_u8(p) + ((v[4 * y + x] + 32) >> 6)))
+    return 0
+
+
+def _quant(coef: int, n: int, mf: int, bias: int, shift: int) -> int:
+    if coef <= 0 or mf <= 0 or _bad_size(n, 16) or _bad_size(bias, 1) or shift < 0 or shift > 31:
+        return -1
+    seen: int = 0
+    for i in range(n):
+        c: int = mem.read_i16(coef + i * 2)
+        q: int = (abs(c) * mem.read_u16(mf + (i % 16) * 2) + bias) >> shift
+        q = min(q, 32767)
+        if c < 0:
+            q = -q
+        mem.write_i16(coef + i * 2, q)
+        if q != 0:
+            seen = 1
+    return seen
+
+
+def _six(v: list[int], at: int) -> int:
+    return v[at] - 5 * v[at + 1] + 20 * v[at + 2] + 20 * v[at + 3] - 5 * v[at + 4] + v[at + 5]
+
+
+def _sixtap_hv(dst: int, sd: int, src: int, ss: int, w: int, h: int) -> int:
+    if dst <= 0 or src <= 0 or _bad_size(w, 4) or _bad_size(h, 1) or w > 64:
+        return -1
+    for y in range(h):
+        columns: list[int] = []
+        for c in range(w + 5):
+            v: list[int] = []
+            for k in range(6):
+                v.append(mem.read_u8(src + (y + k - 2) * ss + c - 2))
+            columns.append(_six(v, 0))
+        for x in range(w):
+            mem.write_u8(dst + y * sd + x, _clip((_six(columns, x) + 512) >> 10))
+    return 0
+
+
+def _chroma(args: list[int]) -> int:
+    dst: int = args[0]
+    src: int = args[2]
+    ss: int = args[3]
+    w: int = args[4]
+    h: int = args[5]
+    dx: int = args[6]
+    dy: int = args[7]
+    if dst <= 0 or src <= 0 or _bad_size(w, 2) or _bad_size(h, 1) or dx >> 3 != 0 or dy >> 3 != 0:
+        return -1
+    right: int = 1 if dx != 0 else 0
+    below: int = ss if dy != 0 else 0
+    for y in range(h):
+        for x in range(w):
+            p: int = src + y * ss + x
+            v: int = (8 - dx) * (8 - dy) * mem.read_u8(p) + dx * (8 - dy) * mem.read_u8(p + right)
+            v += (8 - dx) * dy * mem.read_u8(p + below) + dx * dy * mem.read_u8(p + below + right)
+            mem.write_u8(dst + y * args[1] + x, (v + 32) >> 6)
+    return 0
+
+
+def op_call_mem_video(m: Machine, op: int) -> None:
+    """Run the video kernel of opcode 235..249; arguments are popped last first."""
+    arity: list[int] = [6, 6, 6, 6, 4, 4, 5, 3, 5, 6, 8, 5, 5, 5, 5]
+    args: list[int] = [0, 0, 0, 0, 0, 0, 0, 0]
+    count: int = arity[op - 235]
+    for i in range(count):
+        args[count - 1 - i] = m.execution.operands.pop()
+    r: int = 0
+    if op == 235:
+        r = _sad(args[0], args[1], args[2], args[3], args[4], args[5])
+    elif op == 236:
+        r = _satd(args[0], args[1], args[2], args[3], args[4], args[5])
+    elif op == 237 or op == 238:
+        r = _sixtap(args[0], args[1], args[2], args[3], args[4], args[5], op == 238)
+    elif op == 239:
+        r = _avg(args[0], args[1], args[2], args[3])
+    elif op == 240:
+        r = _blend(args[0], args[1], args[2], args[3])
+    elif op == 241:
+        r = _dct(args[0], args[1], args[2], args[3], args[4])
+    elif op == 242:
+        r = _idct(args[0], args[1], args[2])
+    elif op == 243:
+        r = _quant(args[0], args[1], args[2], args[3], args[4])
+    elif op == 244:
+        r = _sixtap_hv(args[0], args[1], args[2], args[3], args[4], args[5])
+    elif op == 245:
+        r = _chroma(args)
+    else:
+        r = video_deblock(args[0], args[1], args[2], args[3], args[4], op >= 248, op == 247 or op == 249)
+    m.execution.operands.append(r)

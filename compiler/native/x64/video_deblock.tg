@@ -1,0 +1,341 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# SSE2 H.264 deblocking of one macroblock edge (docs/ffi.md, "Video kernels").
+# Internal Win64 convention: (q0, stride, alpha, beta, tc). RSI, RDI and
+# XMM6-XMM15 are saved. A vertical edge is transposed into a stack buffer,
+# filtered as a horizontal one and transposed back.
+from native.win.x64 import X64Asm
+from native.win.x64 import X64_RAX, X64_RCX, X64_RDX, X64_RSP, X64_RSI, X64_RDI, X64_R8, X64_R9, X64_R10, X64_R11
+from native.win.x64 import X64_ADD, X64_SUB, X64_TEST, X64_XOR
+from native.win.x64 import X64_I_ADD, X64_I_SUB
+from native.win.x64 import X64_CC_S
+from native.x64.video_span import _load8, _store8, _shiftw, _splat16, _require_address
+
+_PUNPCKLBW: int = 0x60
+_PUNPCKLWD: int = 0x61
+_PUNPCKLDQ: int = 0x62
+_PCMPGTW: int = 0x65
+_PACKUSWB: int = 0x67
+_PUNPCKHBW: int = 0x68
+_PUNPCKHWD: int = 0x69
+_PUNPCKHDQ: int = 0x6a
+_MOVDQA: int = 0x6f
+_PCMPEQW: int = 0x75
+_PAND: int = 0xdb
+_PANDN: int = 0xdf
+_POR: int = 0xeb
+_PMINSW: int = 0xea
+_PMAXSW: int = 0xee
+_PXOR: int = 0xef
+_PSUBW: int = 0xf9
+_PADDW: int = 0xfd
+
+_SRAW: int = 4
+_SLLW: int = 6
+
+# Pixel rows of the eight lanes, and the values that live across the filter.
+_P2: int = 0
+_P1: int = 1
+_P0: int = 2
+_Q0: int = 3
+_Q1: int = 4
+_Q2: int = 5
+_P3: int = 6
+_Q3: int = 7
+_ALPHA: int = 8
+_BETA: int = 9
+_MASK: int = 10
+_AP: int = 11
+_AQ: int = 12
+_T: int = 13
+_U: int = 14
+_ZERO: int = 15
+_BUFFER: int = 128
+_FRAME: int = 288
+
+
+def _op(a: X64Asm, op: int, dst: int, src: int) -> None:
+    a.packed_rr(op, dst, src)
+
+
+def _row(a: X64Asm, stride: int, k: int) -> None:
+    """RAX = R10 + k * stride."""
+    a.mov_rr(X64_RAX, X64_R10)
+    for _ in range(abs(k)):
+        a.alu_rr(X64_ADD if k > 0 else X64_SUB, X64_RAX, stride)
+
+
+def _get(a: X64Asm, x: int, stride: int, k: int) -> None:
+    _row(a, stride, k)
+    _load8(a, x, X64_RAX, 0)
+    _op(a, _PUNPCKLBW, x, _ZERO)
+
+
+def _put(a: X64Asm, x: int, stride: int, k: int) -> None:
+    """Clip XMM x to bytes (destroying it) and write row k."""
+    _op(a, _PACKUSWB, x, x)
+    _row(a, stride, k)
+    _store8(a, X64_RAX, 0, x)
+
+
+def _near(a: X64Asm, result: int, x: int, y: int, limit: int) -> None:
+    """result = lanes where |x - y| < limit; uses XMM14."""
+    _op(a, _MOVDQA, _U, x)
+    _op(a, _PSUBW, _U, y)
+    _op(a, _MOVDQA, result, y)
+    _op(a, _PSUBW, result, x)
+    _op(a, _PMAXSW, _U, result)
+    _op(a, _MOVDQA, result, limit)
+    _op(a, _PCMPGTW, result, _U)
+
+
+def _sum(a: X64Asm, dst: int, terms: list[int], round: int, shift: int) -> None:
+    """dst = (sum(terms) + round) >> shift; uses XMM14."""
+    _splat16(a, dst, round)
+    for t in terms:
+        _op(a, _PADDW, dst, t)
+    _shiftw(a, _SRAW, dst, shift)
+
+
+def _select(a: X64Asm, mask: int, value: int, other: int) -> None:
+    """value = mask ? value : other; uses XMM14."""
+    _op(a, _PAND, value, mask)
+    _op(a, _MOVDQA, _U, mask)
+    _op(a, _PANDN, _U, other)
+    _op(a, _POR, value, _U)
+
+
+def _edge_masks(a: X64Asm) -> None:
+    _near(a, _MASK, _P0, _Q0, _ALPHA)
+    _near(a, _T, _P1, _P0, _BETA)
+    _op(a, _PAND, _MASK, _T)
+    _near(a, _T, _Q1, _Q0, _BETA)
+    _op(a, _PAND, _MASK, _T)
+
+
+def _clamp(a: X64Asm, x: int, bound: int) -> None:
+    """x = max(-bound, min(bound, x)); uses XMM14."""
+    _op(a, _PMINSW, x, bound)
+    _op(a, _MOVDQA, _U, _ZERO)
+    _op(a, _PSUBW, _U, bound)
+    _op(a, _PMAXSW, x, _U)
+
+
+def _normal_side(a: X64Asm, stride: int, p2: int, p1: int, ap: int, row: int) -> None:
+    """p1' for bS < 4 (luma): p1 + clip((p2 + ((p0+q0+1)>>1) - 2 p1) >> 1, tc0)
+    where ap. XMM6 = tc0; uses XMM7, XMM13, XMM14."""
+    _sum(a, _T, [_P0, _Q0], 1, 1)
+    _op(a, _PADDW, _T, p2)
+    _op(a, _PSUBW, _T, p1)
+    _op(a, _PSUBW, _T, p1)
+    _shiftw(a, _SRAW, _T, 1)
+    _clamp(a, _T, 6)
+    _op(a, _PAND, _T, ap)
+    _op(a, _PADDW, _T, p1)
+    _put(a, _T, stride, row)
+
+
+def _filter_normal(a: X64Asm, stride: int, chroma: bool) -> None:
+    """bS < 4 (and skipped segments) for eight lanes. XMM6 = tc0 per lane, 255
+    where the segment is not filtered."""
+    _edge_masks(a)
+    _splat16(a, _T, 255)
+    _op(a, _PCMPEQW, _T, 6)
+    _op(a, _PANDN, _T, _MASK)  # T = mask & ~skip
+    _op(a, _MOVDQA, _MASK, _T)
+    if chroma:
+        _splat16(a, 7, 1)
+        _op(a, _PADDW, 7, 6)  # tc = tc0 + 1
+    else:
+        _near(a, _AP, _P2, _P0, _BETA)
+        _op(a, _PAND, _AP, _MASK)
+        _near(a, _AQ, _Q2, _Q0, _BETA)
+        _op(a, _PAND, _AQ, _MASK)
+        _op(a, _MOVDQA, 7, 6)
+        _op(a, _PSUBW, 7, _AP)
+        _op(a, _PSUBW, 7, _AQ)  # tc = tc0 + ap + aq
+        _normal_side(a, stride, _P2, _P1, _AP, -2)
+        _normal_side(a, stride, _Q2, _Q1, _AQ, 1)
+    # delta = clip((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, tc) & mask
+    _op(a, _MOVDQA, _T, _Q0)
+    _op(a, _PSUBW, _T, _P0)
+    _shiftw(a, _SLLW, _T, 2)
+    _op(a, _PADDW, _T, _P1)
+    _op(a, _PSUBW, _T, _Q1)
+    _splat16(a, _U, 4)
+    _op(a, _PADDW, _T, _U)
+    _shiftw(a, _SRAW, _T, 3)
+    _clamp(a, _T, 7)
+    _op(a, _PAND, _T, _MASK)
+    _op(a, _PADDW, _P0, _T)
+    _op(a, _PSUBW, _Q0, _T)
+    _put(a, _P0, stride, -1)
+    _put(a, _Q0, stride, 0)
+
+
+def _strong_side(a: X64Asm, stride: int, p: list[int], q: list[int], ap: int, rows: list[int]) -> None:
+    """One side of luma bS 4. p/q = the registers of p0..p3 and q0..q3, ap =
+    |p2 - p0| < beta mask; XMM8 = |p0 - q0| < (alpha >> 2) + 2. Writes rows
+    p0, p1, p2; XMM9 is scratch, and so are XMM13 and XMM14."""
+    _op(a, _PAND, ap, _ALPHA)
+    _op(a, _PAND, ap, _MASK)  # strong lanes
+    # p0': (p2 + 2 p1 + 2 p0 + 2 q0 + q1 + 4) >> 3 or (2 p1 + p0 + q1 + 2) >> 2
+    _sum(a, _T, [p[2], p[1], p[1], p[0], p[0], q[0], q[0], q[1]], 4, 3)
+    _sum(a, _BETA, [p[1], p[1], p[0], q[1]], 2, 2)
+    _select(a, _MASK, _BETA, p[0])
+    _select(a, ap, _T, _BETA)
+    _put(a, _T, stride, rows[0])
+    # p1': (p2 + p1 + p0 + q0 + 2) >> 2
+    _sum(a, _T, [p[2], p[1], p[0], q[0]], 2, 2)
+    _select(a, ap, _T, p[1])
+    _put(a, _T, stride, rows[1])
+    # p2': (2 p3 + 3 p2 + p1 + p0 + q0 + 4) >> 3
+    _sum(a, _T, [p[3], p[3], p[2], p[2], p[2], p[1], p[0], q[0]], 4, 3)
+    _select(a, ap, _T, p[2])
+    _put(a, _T, stride, rows[2])
+
+
+def _filter_strong(a: X64Asm, stride: int, chroma: bool) -> None:
+    """bS 4 for eight lanes."""
+    _edge_masks(a)
+    if chroma:
+        _sum(a, _T, [_P1, _P1, _P0, _Q1], 2, 2)
+        _select(a, _MASK, _T, _P0)
+        _put(a, _T, stride, -1)
+        _sum(a, _T, [_Q1, _Q1, _Q0, _P1], 2, 2)
+        _select(a, _MASK, _T, _Q0)
+        _put(a, _T, stride, 0)
+        return
+    _near(a, _AP, _P2, _P0, _BETA)
+    _near(a, _AQ, _Q2, _Q0, _BETA)
+    # alpha and beta are spent: XMM8 takes the small-step mask.
+    _op(a, _MOVDQA, _T, _ALPHA)
+    _shiftw(a, _SRAW, _T, 2)
+    _splat16(a, _BETA, 2)
+    _op(a, _PADDW, _T, _BETA)
+    _near(a, _ALPHA, _P0, _Q0, _T)
+    _strong_side(a, stride, [_P0, _P1, _P2, _P3], [_Q0, _Q1, _Q2, _Q3], _AP, [-1, -2, -3])
+    _strong_side(a, stride, [_Q0, _Q1, _Q2, _Q3], [_P0, _P1, _P2, _P3], _AQ, [0, 1, 2])
+
+
+def _broadcast(a: X64Asm, x: int, r: int) -> None:
+    a.movq_xr(x, r)
+    _op(a, _PUNPCKLWD, x, x)
+    a.pshufd(x, x, 0)
+
+
+def _core(a: X64Asm, stride: int, chroma: bool) -> None:
+    """Filter the horizontal edge at R10 (16 luma or 8 chroma columns) with
+    R8/R9 = alpha/beta, R11 = tc (negative: bS 4) and XMM15 = zero."""
+    strong: int = a.new_label()
+    done: int = a.new_label()
+    a.alu_rr(X64_TEST, X64_R11, X64_R11)
+    a.jcc(X64_CC_S, strong)
+    for bs4 in range(2):
+        if bs4 == 1:
+            a.bind(strong)
+        for half in range(1 if chroma else 2):
+            _broadcast(a, _ALPHA, X64_R8)
+            _broadcast(a, _BETA, X64_R9)
+            _get(a, _P1, stride, -2)
+            _get(a, _P0, stride, -1)
+            _get(a, _Q0, stride, 0)
+            _get(a, _Q1, stride, 1)
+            if not chroma:
+                _get(a, _P2, stride, -3)
+                _get(a, _Q2, stride, 2)
+            if bs4 == 0:
+                # one byte per 4 luma or 2 chroma columns
+                a.movq_xr(6, X64_R11)
+                _op(a, _PUNPCKLBW, 6, 6)
+                if not chroma:
+                    _op(a, _PUNPCKLBW, 6, 6)
+                _op(a, _PUNPCKLBW if half == 0 else _PUNPCKHBW, 6, _ZERO)
+                _filter_normal(a, stride, chroma)
+            else:
+                if not chroma:
+                    _get(a, _P3, stride, -4)
+                    _get(a, _Q3, stride, 3)
+                _filter_strong(a, stride, chroma)
+            if not chroma:
+                a.alu_ri(X64_I_ADD if half == 0 else X64_I_SUB, X64_R10, 8)
+        a.jmp(done)
+    a.bind(done)
+
+
+def _transpose8(a: X64Asm, src: int, src_disp: int, src_stride: int, dst: int, dst_disp: int, dst_stride: int) -> None:
+    """Transpose the 8x8 bytes at src + src_disp into dst + dst_disp; uses
+    RAX and XMM0-XMM7."""
+    a.lea(X64_RAX, src, src_disp)
+    for r in range(8):
+        _load8(a, r, X64_RAX, 0)
+        a.alu_rr(X64_ADD, X64_RAX, src_stride)
+    for r in [0, 2, 4, 6]:
+        _op(a, _PUNPCKLBW, r, r + 1)
+    for r in [0, 4]:
+        _op(a, _MOVDQA, r + 1, r)
+        _op(a, _PUNPCKLWD, r, r + 2)
+        _op(a, _PUNPCKHWD, r + 1, r + 2)
+    _op(a, _MOVDQA, 2, 0)
+    _op(a, _PUNPCKLDQ, 0, 4)  # columns 0, 1
+    _op(a, _PUNPCKHDQ, 2, 4)  # columns 2, 3
+    _op(a, _MOVDQA, 3, 1)
+    _op(a, _PUNPCKLDQ, 1, 5)  # columns 4, 5
+    _op(a, _PUNPCKHDQ, 3, 5)  # columns 6, 7
+    a.lea(X64_RAX, dst, dst_disp)
+    for x in [0, 2, 1, 3]:
+        _store8(a, X64_RAX, 0, x)
+        a.alu_rr(X64_ADD, X64_RAX, dst_stride)
+        a.pshufd(7, x, 0xee)
+        _store8(a, X64_RAX, 0, 7)
+        a.alu_rr(X64_ADD, X64_RAX, dst_stride)
+
+
+def x64_emit_deblock(a: X64Asm, label: int, chroma: bool, vertical: bool) -> None:
+    """(q0, stride, alpha, beta, tc) of one macroblock edge. tc holds four tc0
+    bytes, low byte first, 255 = leave the segment; tc < 0 selects bS 4."""
+    invalid: int = a.new_label()
+    a.bind(label)
+    a.load(X64_R11, X64_RSP, 40)
+    _require_address(a, X64_RCX, invalid)
+    for r in [X64_R8, X64_R9]:
+        a.mov_rr(X64_RAX, r)
+        a.shift_ri(5, X64_RAX, 8)
+        a.jcc(5, invalid)  # jne
+    a.push(X64_RSI)
+    a.push(X64_RDI)
+    a.alu_ri(X64_I_SUB, X64_RSP, _FRAME)
+    for r in range(6, 16):
+        a.movdqu_store_at(X64_RSP, _BUFFER + 16 * (r - 6), r)
+    a.mov_ri(X64_RDI, 16)
+    a.mov_rr(X64_RSI, X64_RSP)
+    half_width: int = 4  # samples each side of a vertical edge
+    if vertical:
+        a.lea(X64_R10, X64_RCX, -half_width)
+        _transpose8(a, X64_R10, 0, X64_RDX, X64_RSI, 0, X64_RDI)
+        if not chroma:
+            for _ in range(8):
+                a.alu_rr(X64_ADD, X64_R10, X64_RDX)
+            _transpose8(a, X64_R10, 0, X64_RDX, X64_RSI, 8, X64_RDI)
+    _op(a, _PXOR, _ZERO, _ZERO)
+    if vertical:
+        a.lea(X64_R10, X64_RSP, 64)
+        _core(a, X64_RDI, chroma)
+        a.lea(X64_R10, X64_RCX, -half_width)
+        _transpose8(a, X64_RSI, 0, X64_RDI, X64_R10, 0, X64_RDX)
+        if not chroma:
+            for _ in range(8):
+                a.alu_rr(X64_ADD, X64_R10, X64_RDX)
+            _transpose8(a, X64_RSI, 8, X64_RDI, X64_R10, 0, X64_RDX)
+    else:
+        a.mov_rr(X64_R10, X64_RCX)
+        _core(a, X64_RDX, chroma)
+    for r in range(6, 16):
+        a.movdqu_load_at(r, X64_RSP, _BUFFER + 16 * (r - 6))
+    a.alu_ri(X64_I_ADD, X64_RSP, _FRAME)
+    a.pop(X64_RDI)
+    a.pop(X64_RSI)
+    a.alu_rr(X64_XOR, X64_RAX, X64_RAX)
+    a.ret()
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -1)
+    a.ret()
