@@ -551,6 +551,9 @@ def mir_expr_lower_expr_plain[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
             at: int = self.typed(ast, info, ast.nodes[expr].a)
             self.borrow_operand(ast, info, ast.nodes[expr].a, at, dunder, 0)
             self.borrow_operand(ast, info, ast.nodes[expr].b, at, dunder, 1)
+        if info.kind(bt) == TK_SET:
+            self.borrow(ast, info, ast.nodes[expr].a)  # the result takes its own counts
+            self.borrow(ast, info, ast.nodes[expr].b)
         self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
         if copies:
             left_tmp = self.save_temp_str(ast, info, ast.nodes[expr].a, out)
@@ -1358,9 +1361,11 @@ def mir_expr_lower_comp_clause[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
             # ONO-0440: a set comprehension
             out.append("load " + res)
             self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
-            self.m8_keep(ast, info, ast.nodes[expr].a, -1, out)  # MEM-M8
-            self.set_add_call(self.typed(ast, info, ast.nodes[expr].a), out)
+            et: int = self.typed(ast, info, ast.nodes[expr].a)
+            item_key: str = mir_expr_set_keep(self, ast, info, ast.nodes[expr].a, et, out)
+            self.set_add_call(et, out)
             out.append("pop")
+            self.release_saved_dict_key(item_key, out)
         else:
             out.append("load " + res)
             self.lower_expr(ast, info, ast.nodes[expr].a, out, imports)
@@ -2090,6 +2095,16 @@ def mir_expr_set_add_call[L](self: L, et: int, out: list[str]) -> None:
         out.append(self.rt_call("rt_coll_set_add_w", 2))
 
 
+def mir_expr_set_keep[L](self: L, ast: Ast, info: TypeInfo, e: int, et: int, out: list[str]) -> str:
+    """The value of `e`, on top of the stack, is about to be added to a set of `et`.
+    A set of str takes its own count, so the add only borrows: a temporary is saved
+    and its slot returned, to be released after the add ("" otherwise)."""
+    if et == T_STR:
+        return self.save_dict_key(ast, info, e, out)
+    self.m8_keep(ast, info, e, -1, out)  # MEM-M8
+    return ""
+
+
 def mir_expr_lower_set_display[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> None:
     """Apply lower_set_display on borrowed state; preserve argument and result ownership."""
     if star_count(ast, expr) > 0:
@@ -2106,9 +2121,10 @@ def mir_expr_lower_set_display[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
     while k < ast.nodes[expr].n1:
         out.append("load " + res)
         self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
-        self.m8_keep(ast, info, ast.kid1(expr, k), -1, out)  # MEM-M8
+        key: str = mir_expr_set_keep(self, ast, info, ast.kid1(expr, k), et, out)
         self.set_add_call(et, out)
         out.append("pop")
+        self.release_saved_dict_key(key, out)
         k += 1
     if held:
         out.append("@arg_drop")
@@ -2137,9 +2153,11 @@ def mir_expr_lower_set_method[L](self: L, ast: Ast, info: TypeInfo, expr: int, o
     self.lower_expr(ast, info, obj, out, imports)
     self.lower_args(ast, info, expr, out, imports)
     if mname == "add":
+        added: str = ""
         if ast.nodes[expr].n1 == 1:
-            self.m8_keep(ast, info, ast.kid1(expr, 0), -1, out)  # MEM-M8
+            added = mir_expr_set_keep(self, ast, info, ast.kid1(expr, 0), et, out)
         self.set_add_call(et, out)
+        self.release_saved_dict_key(added, out)
     elif mname == "remove" or mname == "discard":
         lookup_arg: str = self.save_dict_key(ast, info, ast.kid1(expr, 0), out)  # ONO-0440 follow-up
         out.append("bconst " + bool_text(mname == "remove"))
@@ -2181,12 +2199,28 @@ def mir_expr_lower_set_builtin[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
             out.append("new_dict 0")
             return True
         self.lower_args(ast, info, expr, out, imports)
+        # set() of a str, dict or set reads through a list of its own, released once
+        # the set holds its elements.
+        counted: bool = self.drops.m8_on and not self.drops.rt_fn(self.cur_fi)
+        text: str = ""
+        items: str = ""
         if at == T_STR:
+            text = self.save_dict_key(ast, info, ast.kid1(expr, 0), out)
             out.append(self.rt_call("rt_coll_str_list", 1))
         elif ak == TK_DICT or ak == TK_SET:
             out.append(self.rt_call("rt_coll_dict_keys", 1))
+        if counted and (at == T_STR or ak == TK_DICT or ak == TK_SET):
+            items = self.coll_tmp("set_items")
+            out.append("store " + items)
+            out.append("load " + items)
         out.append("iconst " + self.str_flag(info.elem(self.typed(ast, info, expr))))
         out.append(self.rt_call("rt_coll_set_from_list", 2))
+        if items != "":
+            out.append("load " + items)
+            if at == T_STR:
+                out.append("mark_refs")  # the characters belong to the list
+            out.append("release")
+        self.release_saved_dict_key(text, out)
         return True
     if argc != 1:
         return False
@@ -2204,6 +2238,12 @@ def mir_expr_lower_set_builtin[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
     ekind: str = int_to_str(self.kind_code(info, info.elem(at)))
     self.lower_args(ast, info, expr, out, imports)
     out.append(self.rt_call("rt_coll_dict_keys", 1))
+    # list() hands the list of elements on; the others only read it.
+    elements: str = ""
+    if name != "list" and self.drops.m8_on and not self.drops.rt_fn(self.cur_fi):
+        elements = self.coll_tmp("set_items")
+        out.append("store " + elements)
+        out.append("load " + elements)
     if name == "sorted":
         out.append("iconst " + ekind)
         out.append(self.rt_call("rt_coll_sorted", 2))
@@ -2217,6 +2257,9 @@ def mir_expr_lower_set_builtin[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
     elif name == "any" or name == "all":
         out.append("iconst " + ekind)
         out.append(self.rt_call("rt_coll_list_" + name, 2))
+    if elements != "":
+        out.append("load " + elements)
+        out.append("release")
     return True
 
 
@@ -2291,14 +2334,18 @@ def mir_expr_star_lower_list[L](self: L, ast: Ast, info: TypeInfo, expr: int, as
         if ast.nodes[item].kind != N_STARRED:
             out.append("load " + res)
             self.lower_expr(ast, info, item, out, imports)
+            item_key: str = ""
+            if as_set and et == T_STR:
+                item_key = self.save_dict_key(ast, info, item, out)
             self.star_add(as_set, et, out)
+            self.release_saved_dict_key(item_key, out)
             k += 1
             continue
         operand: int = ast.nodes[item].a
         ot: int = self.typed(ast, info, operand)
         src: str = self.fresh_temp("__star")
-        if info.kind(ot) == TK_TUPLE and not as_set:
-            self.borrow(ast, info, operand)  # the list takes its own counts
+        if info.kind(ot) == TK_TUPLE or as_set:
+            self.borrow(ast, info, operand)  # the list or set takes its own counts
         self.lower_expr(ast, info, operand, out, imports)
         out.append("store " + src)
         if info.kind(ot) == TK_TUPLE:
