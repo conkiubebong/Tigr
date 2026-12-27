@@ -88,6 +88,11 @@ result=$("${adb[@]}" shell "cd '$remote' && ./daomai run hello.tg" | tr -d '\r')
 result=$("${adb[@]}" shell "cd '$remote' && ./hello" | tr -d '\r')
 [[ $result == 42 ]] || fail "$target archive build probe returned: $result"
 
+"${adb[@]}" push "$tests/leakmatrix/cases/s_closure_clear_retained.tg" "$remote/clear.tg" >/dev/null
+"${adb[@]}" shell "cd '$remote' && ./daomai build clear.tg --release --no-cache -o clear-probe"
+result=$("${adb[@]}" shell "cd '$remote' && ./clear-probe 1000" | tr -d '\r')
+[[ $result == 12000 ]] || fail "$target counted list clear probe returned: $result"
+
 "${adb[@]}" push "$tests/mir_interp_pop_nested_list.tg" "$remote/nested.tg" >/dev/null
 result=$("${adb[@]}" shell "cd '$remote' && ./daomai run --no-cache --timings --mem-stats --mem-debug nested.tg" 2>"$work/nested.err" | tr -d '\r')
 [[ $result == 'pop ownership: PASS' ]] || fail "$target nested-list interpreter probe returned: $result"

@@ -214,6 +214,7 @@ facade until its target files, importer list and focused tests are verified.
 | `ownership/core.tg` | diagnostics and public entry point | `ownership/diagnostics.tg`, `ownership/core.tg` | facade |
 | `mir/lowering/calls.tg`, `native/win/rtlib/list.tg`, `native/linux/rtlib/collections.tg` | `list.clear()` releases managed slots and keeps the list buffer. `x64_rt_emit_list_clear_refs` shares the emitter across Windows and POSIX x64. ARM uses its existing clear emitters. | `tests/leakmatrix/cases/s_dict_list_closure_batches.tg`, `tests/leakmatrix/cases/s_closure_clear_retained.tg` | Windows allocation balance, Linux RSS and checksum, macOS/Android cross-emission |
 | `mir/ownership_context.tg` | The temporary receiver borrow proof follows stored fields and list indices, then checks all method targets for escapes. | `tests/leakmatrix/cases/s_class_string_tree.tg` | Returned leaf and text survive root release. The same fixture supports a timed single-process run. |
+| `native/arm64/list.tg`, `native/armv7/list.tg` | Counted clear reads length and data from the passed list and sets its length to zero after releasing its slots. | `tests/leakmatrix/cases/s_closure_clear_retained.tg`, `tests/leakmatrix/cases/s_dict_list_closure_batches.tg` | ARM64 and ARMv7 QEMU execution, packaged macOS ARM64 and Android smoke coverage |
 
 ## Interpreter and memory
 
