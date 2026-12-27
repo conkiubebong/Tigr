@@ -716,7 +716,9 @@ variable is called `mem` and that does not import the module is unaffected.)
 ## Video kernels
 
 Byte-plane kernels for video codecs and compositing. Native x64 builds (Windows and Linux) use SSE2;
-`run --interpret` runs the same definitions as plain loops. ARM and macOS ARM64 back ends do not have them yet.
+Native ARM64 (Android,
+macOS and Linux) and ARMv7 builds use Advanced SIMD with the same results, bit for bit; an ARMv7 build
+that calls one needs a CPU with NEON. `run --interpret` runs the same definitions as plain loops.
 Each returns `-1` for a null address or a size outside its contract. Strides and offsets are in bytes;
 the caller keeps every access inside its buffers. Sizes and strides are not checked for overlap.
 
