@@ -213,6 +213,7 @@ facade until its target files, importer list and focused tests are verified.
 | `ownership/core.tg`, `ownership/checker.tg` | FFI list storage and runtime adapter ownership rules | `ownership/ffi.tg` (`own_is_ffi_packed`, `own_manual_names`, `own_manual_kind`, `own_manual_from`); ownership checker; strict self-host, ownership acceptance and runtime contract parity | verified |
 | `ownership/core.tg` | diagnostics and public entry point | `ownership/diagnostics.tg`, `ownership/core.tg` | facade |
 | `mir/lowering/calls.tg`, `native/win/rtlib/list.tg`, `native/linux/rtlib/collections.tg` | `list.clear()` releases managed slots and keeps the list buffer. `x64_rt_emit_list_clear_refs` shares the emitter across Windows and POSIX x64. ARM uses its existing clear emitters. | `tests/leakmatrix/cases/s_dict_list_closure_batches.tg`, `tests/leakmatrix/cases/s_closure_clear_retained.tg` | Windows allocation balance, Linux RSS and checksum, macOS/Android cross-emission |
+| `mir/ownership_context.tg` | The temporary receiver borrow proof follows stored fields and list indices, then checks all method targets for escapes. | `tests/leakmatrix/cases/s_class_string_tree.tg` | Returned leaf and text survive root release. The same fixture supports a timed single-process run. |
 
 ## Interpreter and memory
 
