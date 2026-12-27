@@ -89,7 +89,7 @@ Do not use Tigr `bool` for Win32 `BOOL`: `bool` is one byte, `BOOL` is four. Use
 
 ### Android system libraries
 
-On `android-arm64` and `android-armv7`, `dll=` may name `libc.so` or another public NDK library:
+On the three Android targets, `dll=` may name `libc.so` or another public NDK library:
 `libm.so`, `libdl.so`, `liblog.so`, `libz.so`, `libandroid.so`, `libjnigraphics.so`,
 `libnativewindow.so`, `libsync.so`, `libEGL.so`, `libGLESv1_CM.so`, `libGLESv2.so`, `libGLESv3.so`,
 `libvulkan.so`, `libmediandk.so`, `libcamera2ndk.so`, `libOpenSLES.so`, `libOpenMAXAL.so`,
@@ -99,7 +99,11 @@ is a build error, and one symbol cannot be imported from two libraries.
 
 A library or symbol newer than the device's API level makes Android refuse to load the image, so
 check the NDK reference for the minimum level. A command run from a shell has no activity or Java
-VM; calls that need one fail there. `android-x86_64` still accepts `libc.so` only.
+VM; calls that need one fail there.
+
+`android-x86_64` also supports `indirect=True` calls and callbacks. As on the other x64 targets, a C
+call cannot pass or return `double`. An image with imports always names `libc.so`, so that Bionic
+starts with the program.
 
 ### C types on Android
 
