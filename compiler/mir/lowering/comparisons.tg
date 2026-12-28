@@ -3,7 +3,7 @@
 Inputs and lowerer state are borrowed; out/imports remain caller-owned append
 buffers. Bool results, operand holds/releases, exception markers, evaluation
 order, labels and chain short circuit keep the existing method contracts.
-Collection and user-dispatch ownership policy is unchanged.
+List equality with user dispatch keeps its operands alive across callbacks.
 """
 
 from ast.kind import *
@@ -15,7 +15,7 @@ from typeck.protocols import *
 from typeck.model import *
 
 def mir_cmp_compare_collection_reads[L](self: L, info: TypeInfo, op: str, lt: int, rt: int) -> bool:
-    """Only builtin collection comparisons borrow operands without user dispatch."""
+    """Whether the comparison borrows its collection operands."""
     lk: int = info.kind(lt)
     rk: int = info.kind(rt)
     if op == "is" or op == "is not":
@@ -148,6 +148,8 @@ def mir_cmp_lower_compare_op[L](self: L, ast: Ast, info: TypeInfo, expr: int, ou
     if self.lower_compare_objects(info, op, lt, rt, out):
         return
     # ONO-0423: dicts with int keys, lists and dicts compared by value.
+    if mir_cmp_lower_list_compare(self, info, op, lt, rt, out):
+        return
     if self.lower_coll_compare(info, op, lt, rt, out):
         return
     if op == "in" or op == "not in":
@@ -443,6 +445,127 @@ def mir_cmp_swap_top[L](self: L, out: list[str]) -> None:
     out.append("store " + below)
     out.append("load " + top)
     out.append("load " + below)
+
+
+def mir_cmp_lower_list_compare[L](self: L, info: TypeInfo, op: str, lt: int, rt: int, out: list[str]) -> bool:
+    """Dispatch list equality through MIR when its elements can call `__eq__`."""
+    if (op != "==" and op != "!=") or info.kind(lt) != TK_LIST or info.kind(rt) != TK_LIST:
+        return False
+    t: int = info.unify(lt, rt)
+    if t < 0:
+        return False
+    element: int = t
+    while info.kind(element) == TK_LIST:
+        element = info.elem(element)
+    if info.kind(element) != TK_CLASS or info.find_method(info.elem(element), "__eq__") < 0:
+        return False
+    mir_cmp_emit_list_eq(self, info, t, info.elem(element), out)
+    if op == "!=":
+        out.append("bool_not")
+    return True
+
+
+def mir_cmp_load_eq_operand(info: TypeInfo, name: str, pin: bool, out: list[str]) -> None:
+    """Load a list or element, retaining it when a callback can invalidate its borrow."""
+    out.append("load " + name)
+    if pin:
+        out.append("retain")
+        if info.exc_on:
+            out.append("@arg_hold " + name + " release")
+
+
+def mir_cmp_emit_list_eq[L](self: L, info: TypeInfo, t: int, ci: int, out: list[str]) -> None:
+    """Compare two lists on the stack, using ordinary checked calls for class elements."""
+    xs: str = self.fresh_temp("__eq_list")
+    ys: str = self.fresh_temp("__eq_list")
+    idx: str = self.fresh_temp("__eq_index")
+    left: str = self.fresh_temp("__eq_element")
+    right: str = self.fresh_temp("__eq_element")
+    result: str = self.fresh_temp("__sc")
+    loop: str = self.fresh_label("listeqloop")
+    step: str = self.fresh_label("listeqstep")
+    equal: str = self.fresh_label("listequal")
+    unequal: str = self.fresh_label("listunequal")
+    done: str = self.fresh_label("listeqend")
+    pin_lists: bool = mir_m8_counted(info, self.drops, self.cur_fi, t)
+
+    out.append("store " + ys)
+    out.append("store " + xs)
+    if pin_lists:
+        mir_cmp_load_eq_operand(info, xs, True, out)
+        out.append("pop")
+        mir_cmp_load_eq_operand(info, ys, True, out)
+        out.append("pop")
+    out.append("iconst 0")
+    out.append("store " + idx)
+    out.append("label " + loop)
+    # A callback can change either length. Check both before indexing again.
+    out.append("load " + xs)
+    out.append("list_len")
+    out.append("load " + ys)
+    out.append("list_len")
+    out.append("cmp_ne")
+    out.append("branch_true " + unequal)
+    out.append("load " + idx)
+    out.append("load " + xs)
+    out.append("list_len")
+    out.append("cmp_lt")
+    out.append("branch_false " + equal)
+
+    out.append("load " + xs)
+    out.append("load " + idx)
+    out.append("list_index")
+    out.append("store " + left)
+    out.append("load " + ys)
+    out.append("load " + idx)
+    out.append("list_index")
+    out.append("store " + right)
+    out.append("load " + left)
+    out.append("load " + right)
+    out.append("cmp_eq")
+    out.append("branch_true " + step)
+
+    et: int = info.elem(t)
+    if info.kind(et) == TK_LIST:
+        out.append("load " + left)
+        out.append("load " + right)
+        mir_cmp_emit_list_eq(self, info, et, ci, out)
+    else:
+        out.append("load " + left)
+        out.append("none")
+        out.append("cmp_eq")
+        out.append("branch_true " + unequal)
+        out.append("load " + right)
+        out.append("none")
+        out.append("cmp_eq")
+        out.append("branch_true " + unequal)
+        pin_elements: bool = mir_m8_counted(info, self.drops, self.cur_fi, et)
+        mir_cmp_load_eq_operand(info, left, pin_elements, out)
+        mir_cmp_load_eq_operand(info, right, pin_elements, out)
+        self.call_special(info, ci, "__eq__", 2, out)
+        if pin_elements:
+            self.compare_free(info, right, "release", out)
+            self.compare_free(info, left, "release", out)
+    out.append("branch_false " + unequal)
+    out.append("label " + step)
+    out.append("load " + idx)
+    out.append("iconst 1")
+    out.append("iadd")
+    out.append("store " + idx)
+    out.append("jump " + loop)
+
+    out.append("label " + equal)
+    out.append("bconst true")
+    out.append("store " + result)
+    out.append("jump " + done)
+    out.append("label " + unequal)
+    out.append("bconst false")
+    out.append("store " + result)
+    out.append("label " + done)
+    out.append("load " + result)
+    if pin_lists:
+        self.compare_free(info, ys, "release", out)
+        self.compare_free(info, xs, "release", out)
 
 
 def mir_cmp_lower_compare_objects[L](self: L, info: TypeInfo, op: str, lt: int, rt: int, out: list[str]) -> bool:
