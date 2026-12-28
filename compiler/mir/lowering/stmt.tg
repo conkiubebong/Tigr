@@ -274,13 +274,14 @@ def mir_stmt_open_iterator_unwind[L](self: L, info: TypeInfo, slot: str, out: li
     return pad
 
 
-def mir_emit_iterator_unwind(slot: str, cleanup_pad: str, resume: str, pending: str, out: list[str]) -> None:
+def mir_emit_iterator_unwind(slot: str, cleanup_pad: str, resume: str, pending: str, stmt: int, out: list[str]) -> None:
     """Release the owned loop input and reraise the pending exception."""
     out.append("jump " + resume)
     out.append("exc_label " + cleanup_pad)
     out.append("@exc_take " + pending)
     out.append("load " + slot)
     out.append("release")
+    out.append("@exc_unwind_add " + int_to_str(stmt))
     out.append("load " + pending)
     out.append("@reraise " + pending)
     out.append("label " + resume)
@@ -484,7 +485,8 @@ def mir_stmt_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: li
     if len(exc_unwind_row) > 0:
         self.exc_any_unwind = True
         out.append("@exc_unwind_stmt " + int_to_str(stmt))
-    elif self.exc_any_unwind:
+    elif self.exc_any_unwind and ast.nodes[stmt].kind != N_PASS:
+        # `pass` cannot raise: it keeps the row for a cleanup pad that follows.
         out.append("@exc_unwind_stmt " + int_to_str(stmt))
     kind: int = ast.nodes[stmt].kind
     # ONO-0419: try / raise / assert, and what leaves a `try` that has a `finally`.
@@ -1910,7 +1912,7 @@ def mir_stmt_lower_for_body[L](self: L, ast: Ast, info: TypeInfo, stmt: int, loo
         self.exc_open -= 1
     self.lower_loop_close(loop, out)
     if cleanup_pad != "":
-        mir_emit_iterator_unwind(loop.m8_iter, cleanup_pad, self.fresh_label("for_after_cleanup"), self.fresh_temp("__for_exc"), out)
+        mir_emit_iterator_unwind(loop.m8_iter, cleanup_pad, self.fresh_label("for_after_cleanup"), self.fresh_temp("__for_exc"), stmt, out)
 
 def mir_stmt_lower_range_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int,
                                     out: list[str], imports: list[str]) -> None:
@@ -2094,7 +2096,7 @@ def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
     if cleanup_pad != "":
         resume: str = self.fresh_label("for_after_cleanup")
         pending: str = self.fresh_temp("__for_exc")
-        mir_emit_iterator_unwind(owned_iter, cleanup_pad, resume, pending, out)
+        mir_emit_iterator_unwind(owned_iter, cleanup_pad, resume, pending, stmt, out)
 
 def mir_stmt_lower_for_target[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
     """Stores the element on top of the stack into the target of the `for`."""
@@ -2431,22 +2433,20 @@ def mir_stmt_exc_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, kin
                 out.pop()
                 out.pop()
         out.append("store " + saved)
-        # A counted value in flight is given up when a `finally` raises. Not when
-        # one holds a `try`: its handler would give the value up and go on to
-        # return it.
-        in_flight: bool = False
+        # A counted or new value in flight is given up when an exception leaves a
+        # `finally`; one caught inside it leaves the value held (exc_rewrite).
+        give_up: str = ""
         rv: int = ast.nodes[stmt].a
         if rv >= 0 and kept == "":
-            rv_type: int = info.syntax.node_type[rv]
-            in_flight = mir_m8_counted(info, self.drops, self.cur_fi, rv_type)
-            for r in range(self.exc_fin_base, len(self.regions.finally_node)):
-                if mir_stmt_exc_holds_try(ast, self.regions.finally_node[r]):
-                    in_flight = False
-        if in_flight:
-            out.append("@arg_hold " + saved + " release")
+            if mir_m8_counted(info, self.drops, self.cur_fi, info.syntax.node_type[rv]):
+                give_up = "release"
+            elif mir_stmt_exc_new_value(self, ast, info, rv):
+                give_up = "destroy"
+        if give_up != "":
+            out.append("@arg_hold " + saved + " " + give_up)
         start: int = len(out)
         self.exc_run_finally(ast, info, self.exc_fin_base, out, imports)
-        if in_flight:
+        if give_up != "":
             out.append("@arg_drop")
         if kept != "":
             rebinds: bool = False
@@ -2501,6 +2501,24 @@ def mir_stmt_exc_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, kin
             out.append("jump " + self.loops.continue_labels[loops - 1])
         return True
     return False
+
+def mir_stmt_exc_new_value[L](self: L, ast: Ast, info: TypeInfo, value: int) -> bool:
+    """`value` makes a heap object of a type that is not counted, so that nothing
+    but the `return` holds it. A name, a field or an element is left alone."""
+    if not self.drops.m8_on or self.drops.rt_fn(self.cur_fi):
+        return False
+    t: int = info.nonnull(info.syntax.node_type[value])
+    if t < T_FIRST_COMPOUND:
+        return False
+    shape: int = info.kind(t)
+    if shape != TK_LIST and shape != TK_DICT and shape != TK_SET and shape != TK_CLASS:
+        return False
+    k: int = ast.nodes[value].kind
+    if k == N_LIST or k == N_LISTCOMP or k == N_DICT or k == N_DICTCOMP or k == N_SET:
+        return True
+    if k == N_IFEXP:
+        return mir_stmt_exc_new_value(self, ast, info, ast.nodes[value].a) and mir_stmt_exc_new_value(self, ast, info, ast.nodes[value].c)
+    return (k == N_CALL or k == N_BINOP or k == N_SLICE) and self.m8_owned_expr(ast, info, value)
 
 def mir_stmt_exc_drop_unborrowed[L](self: L, drops: list[str], out: list[str]) -> None:
     """Appends the `load x; destroy` pairs of `drops` to `out`, but for the names a
@@ -2698,22 +2716,6 @@ def mir_stmt_exc_raises_again(ast: Ast, node: int) -> bool:
             return True
     return False
 
-def mir_stmt_exc_holds_try(ast: Ast, node: int) -> bool:
-    """A `try` statement at or under `node`."""
-    if node < 0:
-        return False
-    if ast.nodes[node].kind == N_TRY:
-        return True
-    if mir_stmt_exc_holds_try(ast, ast.nodes[node].a) or mir_stmt_exc_holds_try(ast, ast.nodes[node].b) or mir_stmt_exc_holds_try(ast, ast.nodes[node].c):
-        return True
-    for i in range(ast.nodes[node].n1):
-        if mir_stmt_exc_holds_try(ast, ast.kid1(node, i)):
-            return True
-    for i in range(ast.nodes[node].n2):
-        if mir_stmt_exc_holds_try(ast, ast.kid2(node, i)):
-            return True
-    return False
-
 def mir_stmt_exc_bare_raise(ast: Ast, node: int, inside: bool) -> bool:
     """A bare `raise` under `node`. With `inside`, only one that a `try` under
     `node` may catch again, so that the statements after it still run."""
@@ -2751,6 +2753,15 @@ def mir_stmt_exc_only_reraises[L](self: L, ast: Ast, info: TypeInfo, handler: in
             return False
     return True
 
+def mir_stmt_exc_add_row(out: list[str], stmt: int) -> None:
+    """Puts `@exc_unwind_add` before the closing `load e; @raise e` of the cleanup
+    pad just emitted for a handler of `stmt`."""
+    raised: str = out.pop()
+    loaded: str = out.pop()
+    out.append("@exc_unwind_add " + int_to_str(stmt))
+    out.append(loaded)
+    out.append(raised)
+
 def mir_stmt_exc_keep_bound(out: list[str], start: int, bound: str) -> None:
     """A bare `raise` (and a `finally` passing the exception on) inside
     `except ... as bound` sends the object `bound` names further, so the unwind
@@ -2772,7 +2783,7 @@ def mir_stmt_exc_forget_borrowed(out: list[str], start: int, bound: str) -> None
     out.append("@exc_unwind_forget " + bound)
     for line in body:
         out.append(line)
-        if line.startswith("@exc_unwind_stmt ") or line.startswith("@exc_unwind_keep "):
+        if line.startswith("@exc_unwind_stmt ") or line.startswith("@exc_unwind_keep ") or line.startswith("@exc_unwind_add "):
             out.append("@exc_unwind_forget " + bound)
 
 def mir_stmt_exc_lower_borrowing_handler[L](self: L, ast: Ast, info: TypeInfo, handler: int, current: str, done: str,
@@ -2905,10 +2916,12 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                 self.regions.borrowed.append(bound)
                 handler_start: int = len(out)
                 self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
+                mir_stmt_exc_add_row(out, stmt)
                 mir_stmt_exc_forget_borrowed(out, handler_start, bound)
                 self.regions.borrowed.pop()
             elif shares and not bare_out:
                 self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
+                mir_stmt_exc_add_row(out, stmt)
             else:
                 body_start: int = len(out)
                 # `return` / `break` / `continue` release it on the way out.
@@ -2967,8 +2980,8 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             h += 1
         self.regions.current.pop()
         if not catch_all:
-            # No clause ran: keep only what was already owned when the try began,
-            # not the names the last handler above would have bound.
+            # No clause ran: what was owned when the try began is dropped on the way
+            # out, not the names the last handler above would have bound.
             out.append("@exc_unwind_keep " + int_to_str(stmt))
             out.append("load " + cur)
             out.append("@raise " + cur)
@@ -3019,6 +3032,7 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             out.append("none")
             out.append("store " + gained[d][5:len(gained[d])])
             d += 2
+        out.append("@exc_unwind_add " + int_to_str(stmt))
         out.append("load " + pending)
         out.append("@raise " + pending)
         if replaceable:
@@ -3026,6 +3040,7 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             raised: str = "__" + cleanup
             out.append("@exc_take " + raised)
             out.append("@exc_drop " + pending)
+            out.append("@exc_unwind_add " + int_to_str(stmt))
             out.append("load " + raised)
             out.append("@raise " + raised)
         out.append("label " + tail)

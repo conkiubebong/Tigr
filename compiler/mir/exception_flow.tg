@@ -337,6 +337,12 @@ def mir_exc_rewrite[L](self: L, info: TypeInfo, instrs: list[str], flow: MirExce
     site_pads: list[str] = []
     local_pad: list[str] = []
     arg_drops: list[str] = []
+    # For each hold of `arg_drops`, the number of regions open around it: a raise
+    # caught by a region opened later leaves the value held. `@cut` closes regions
+    # the value outlives, so it lowers these counts until `@uncut`.
+    hold_depths: list[int] = []
+    cut_depths: list[int] = []
+    cut_counts: list[int] = []
     need_unwind: bool = False
     need_top: bool = False
     need_report: bool = False
@@ -353,6 +359,14 @@ def mir_exc_rewrite[L](self: L, info: TypeInfo, instrs: list[str], flow: MirExce
         elif cur != 0:
             target = "exc_unwind_" + int_to_str(cur)
         pending: bool = len(pads) > 0 or flow.under[cur] or len(arg_drops) > 0
+        # The holds that a raise here abandons.
+        lost: list[str] = []
+        held_at: int = 0
+        while held_at < len(hold_depths):
+            if len(pads) <= hold_depths[held_at]:
+                lost.append(arg_drops[2 * held_at])
+                lost.append(arg_drops[2 * held_at + 1])
+            held_at += 1
         # Native pads can be local to the protected instruction. Structured
         # targets need islands at the empty-stack handler boundary instead.
         use_local_redirect: bool = len(pads) > 0 and not structured
@@ -375,19 +389,30 @@ def mir_exc_rewrite[L](self: L, info: TypeInfo, instrs: list[str], flow: MirExce
         elif op == "@exc_unwind_stmt":  # variant-16 CL_UNIQUE (lot 5)
             cur_unwind = self.drops.unwind_at(exc_int(mir_arg_of(line)))
         elif op == "@exc_unwind_keep":
-            entered: list[str] = self.drops.unwind_at(exc_int(mir_arg_of(line)))
-            cur_unwind = [name for name in cur_unwind if name in entered]
+            # A rethrow of a `try` leaves with what was owned on entry to it, not
+            # with the row of whichever statement was lowered last. A local moved
+            # since then is empty (own_build_moves).
+            cur_unwind = self.drops.unwind_at(exc_int(mir_arg_of(line)))
+        elif op == "@exc_unwind_add":
+            # A cleanup pad that rethrows after other code (a handler, a `finally`,
+            # a loop body) also drops what was owned before that code began.
+            owned: list[str] = self.drops.unwind_at(exc_int(mir_arg_of(line)))
+            cur_unwind = [name for name in cur_unwind if not (name in owned)]
+            for name3 in owned:
+                cur_unwind.append(name3)
         elif op == "@exc_unwind_forget":
             cur_unwind = [name for name in cur_unwind if name != mir_arg_of(line)]
         elif op == "@arg_hold":
             arg_drops.append("load " + mir_op_of(mir_arg_of(line)))
             arg_drops.append(mir_arg_of(mir_arg_of(line)))
+            hold_depths.append(len(pads))
         elif op == "@arg_drop":
             if len(arg_drops) < 2:
                 self.error = "internal: argument hold stack underflow in " + cur_name
                 return out
             arg_drops.pop()
             arg_drops.pop()
+            hold_depths.pop()
         elif op == "func_end":
             if len(arg_drops) != 0:
                 self.error = "internal: unbalanced argument holds at function exit " + cur_name
@@ -447,11 +472,22 @@ def mir_exc_rewrite[L](self: L, info: TypeInfo, instrs: list[str], flow: MirExce
                 held.append(pads.pop())
                 moved += 1
             held_counts.append(moved)
+            d: int = 0
+            while d < len(hold_depths):
+                cut_depths.append(hold_depths[d])
+                if hold_depths[d] > keep:
+                    hold_depths[d] = keep
+                d += 1
+            cut_counts.append(len(hold_depths))
         elif op == "@uncut":
             back: int = held_counts.pop()
             while back > 0:
                 pads.append(held.pop())
                 back -= 1
+            r: int = cut_counts.pop() - 1
+            while r >= 0:
+                hold_depths[r] = cut_depths.pop()
+                r -= 1
         elif op == "@exc_take":
             name: str = mir_arg_of(line)
             out.append("exc_take")
@@ -482,7 +518,7 @@ def mir_exc_rewrite[L](self: L, info: TypeInfo, instrs: list[str], flow: MirExce
                 transferred = owner[5:len(owner)]
                 owner = "fresh"
             if pending:
-                mir_exception_emit_throw(owner, self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, arg_drops, transferred), self.exc_discards, out)
+                mir_exception_emit_throw(owner, self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, lost, transferred), self.exc_discards, out)
                 outside = len(pads) == 0
             else:
                 if self.exc_discards:
@@ -513,18 +549,20 @@ def mir_exc_rewrite[L](self: L, info: TypeInfo, instrs: list[str], flow: MirExce
                         out.append("store " + made)
                         arg_drops.append("load " + made)
                         arg_drops.append(drop)
-                    out.append("exc_check " + self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, arg_drops))
+                        lost.append("load " + made)
+                        lost.append(drop)
+                    out.append("exc_check " + self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, lost))
                     if made != "":
                         arg_drops.pop()
                         arg_drops.pop()
                         out.append("load " + made)
                     outside = len(pads) == 0
         elif pending and exc_mir_raises(op):
-            fault_target: str = self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, arg_drops)
+            fault_target: str = self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, lost)
             self.label_counter = mir_emit_guarded_arithmetic(op, line, fault_target, self.library, self.exc_discards, self.label_counter, out)
             outside = len(pads) == 0
         elif pending and self.library and exc_mir_faults(op):
-            library_target: str = self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, arg_drops)
+            library_target: str = self.exc_unwind_redirect_current(cur_unwind, target, local_pad, site_pads, use_local_redirect, pads, lost)
             self.label_counter = mir_emit_guarded_fault(op, line, library_target, self.exc_discards, self.label_counter, out)
             outside = len(pads) == 0
         else:
