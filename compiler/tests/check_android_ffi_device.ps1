@@ -101,6 +101,24 @@ try {
             else { Write-Output "FAIL $probe ${target}:`n$actual"; $failed++ }
         }
     }
+    # Indirect calls, and the C entry thunk of a library export they call.
+    $expected = (Get-Content (Join-Path $PSScriptRoot "android_indirect_probe.expected.txt")) -join "`n"
+    foreach ($target in "android-arm64", "android-armv7") {
+        $abi = $target.Substring(8)
+        $image = Join-Path $OutputDirectory "indirect-$target"
+        $library = Join-Path $OutputDirectory "libindirect-$target.so"
+        $manifest = Join-Path $PSScriptRoot "android_${abi}_shared_callback\tigr.toml"
+        & $Daomai build --manifest-path $manifest --lib --target $target --release --no-cache -o $library --quiet
+        if ($LASTEXITCODE -ne 0) { Write-Output "FAIL indirect $target library build"; $failed++; continue }
+        & $Daomai build (Join-Path $PSScriptRoot "android_indirect_probe.tg") --target $target --release --no-cache -o $image --quiet
+        if ($LASTEXITCODE -ne 0) { Write-Output "FAIL indirect $target build"; $failed++; continue }
+        if ($Serial -eq "") { Write-Output "BUILT indirect $target (not run: no -Serial)"; continue }
+        & $Adb -s $Serial push $image "$remote/indirect-$target" | Out-Null
+        & $Adb -s $Serial push $library "$remote/libindirect-$target.so" | Out-Null
+        $actual = (& $Adb -s $Serial shell "cd $remote && chmod 755 indirect-$target && ./indirect-$target ./libindirect-$target.so 2>&1") -join "`n"
+        if ($actual -ceq $expected) { Write-Output "PASS indirect $target" }
+        else { Write-Output "FAIL indirect ${target}:`n$actual"; $failed++ }
+    }
     # Fields past slot 64 are released: the program keeps 20000 objects' worth of
     # strings (over 600 MB) resident when one is not.
     foreach ($target in "android-arm64", "android-armv7") {

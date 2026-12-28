@@ -30,11 +30,13 @@ class Armv7FfiSnapshot:
     calls: list[Armv7Call]
     range_fail: int
     raw_range_message: int
+    null_messages: list[int]
 
     def __init__(self, source: Armv7Ffi) -> None:
         self.calls = source.calls.copy()
         self.range_fail = source.range_fail
         self.raw_range_message = source.raw_range_message
+        self.null_messages = source.null_messages.copy()
 
 
 class Armv7ContextSnapshot:
@@ -102,8 +104,10 @@ class Armv7Frame(Armv7FrameLists):
                 self.out_bytes = max(self.out_bytes, max(0, f.instr.arg_n[i] - 3) * 8)
             elif f.instr.op[i] == SSA_STACKOP:
                 site: int = f.instr.imm[i]
-                if ctx.stack_ops.kind[site] == SSA_SO_CCALL and ctx.stack_ops.second[site] == 0:
-                    index: int = ctx.stack_ops.first[site]
+                # an indirect call has the code address as one extra operand
+                first: int = 1 if ctx.stack_ops.op[site] == "call_c_indirect" else 0
+                if ctx.stack_ops.kind[site] == SSA_SO_CCALL and ctx.stack_ops.second[site] == first:
+                    index: int = ctx.stack_ops.first[site] - first
                     if index >= 0 and index < len(ffi.calls):
                         self.out_bytes = max(self.out_bytes, ffi.calls[index].stack_bytes)
         self.edge = self.out_bytes + len(f.instr.op) * 8
@@ -411,18 +415,24 @@ def _call_c(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
     site: int = f.instr.imm[i]
     ctx: Armv7ContextSnapshot = frame.ctx
     index: int = ctx.so_n1[site]
-    if ctx.so_kind[site] != SSA_SO_CCALL or ctx.so_n2[site] != 0 or index < 0 or index >= len(frame.ffi.calls):
+    # An indirect call takes the code address as its first operand, and its
+    # descriptor number is counted from 1.
+    first: int = 0
+    if ctx.so_op[site] == "call_c_indirect":
+        first = 1
+        index -= 1
+    if ctx.so_kind[site] != SSA_SO_CCALL or ctx.so_n2[site] != first or index < 0 or index >= len(frame.ffi.calls):
         frame.error = "ARMv7 unsupported SSA foreign operation " + ctx.so_op[site]
         return
     call: Armv7Call = frame.ffi.calls[index]
-    if f.instr.arg_n[i] != len(call.args):
+    if f.instr.arg_n[i] != len(call.args) + first:
         frame.error = "ARMv7 incompatible C argument count in " + call.name
         return
     for k in range(len(call.args)):
         abi: str = call.args[k]
         word: int = call.words[k]
         if word >= 4 or abi == "usize" or abi == "isize":
-            _read(a, f, frame, ssa_arg(f, i, k), 0)
+            _read(a, f, frame, ssa_arg(f, i, first + k), 0)
             if abi == "usize" or abi == "isize":
                 armv7_ffi_check_size(a, abi, frame.ffi.range_fail)
         if word >= 4:
@@ -434,7 +444,7 @@ def _call_c(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
     for k in range(len(call.args)):
         word: int = call.words[k]
         if word < 4:
-            value: int = ssa_arg(f, i, k)
+            value: int = ssa_arg(f, i, first + k)
             if armv7_ffi_wide(call.args[k]):
                 _read(a, f, frame, value, word)
             elif f.instr.op[value] == SSA_UNDEF:
@@ -442,7 +452,26 @@ def _call_c(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int) -> None:
                 return
             else:
                 a.frame_load32(word, frame.out_bytes + value * 8)
-    a.call_slot(frame.code, call.slot)
+    if first == 0:
+        a.call_slot(frame.code, call.slot)
+    else:
+        # A null address fails here instead of faulting inside the branch. The
+        # size checks above use r12, so it is loaded last.
+        callable: int = a.new_label()
+        missing: int = a.new_label()
+        address: int = ssa_arg(f, i, 0)
+        if f.instr.op[address] == SSA_UNDEF:
+            frame.error = "ARMv7 indirect call address is undefined"
+            return
+        a.frame_load32(12, frame.out_bytes + address * 8)
+        a.alu_byte(ARM32_SUB, 12, 12, 0, True)
+        a.branch(missing, ARM32_EQ)
+        a.call_register(12)
+        a.branch(callable)
+        a.bind(missing)
+        a.address(0, frame.code, frame.ffi.null_messages[index])
+        a.branch(frame.fail)
+        a.bind(callable)
     armv7_ffi_result(a, call.result)
     _save(a, frame, i, 0)
 
@@ -469,7 +498,7 @@ def _sized(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int, operation: str, typ
         armv7_sized_conversion(a, target, source, trap)
     else:
         supported: bool = (operation == "fx_rotl" or operation == "fx_rotr" or operation == "fx_wadd" or
-                           operation == "fx_wsub" or operation == "fx_wmul" or (operation == "fx_mul" and types == "u64"))
+                           operation == "fx_wsub" or operation == "fx_wmul" or ((operation == "fx_mul" or operation == "fx_shr") and types == "u64"))
         if not supported or f.instr.arg_n[i] != 2 or win_sx_type_index(types) < 0:
             frame.error = "ARMv7 unsupported fixed-width operation " + operation + " " + types
             return
@@ -477,6 +506,8 @@ def _sized(a: Armv7Asm, f: SsaFn, frame: Armv7Frame, i: int, operation: str, typ
         _read(a, f, frame, ssa_arg(f, i, 1), 2)
         if operation == "fx_mul":
             a.branch(frame.products[1], ARM32_AL, True)
+        elif operation == "fx_shr":
+            a.branch(frame.shifts[3], ARM32_AL, True)
         else:
             armv7_sized_binary(a, operation, types)
     _save(a, frame, i, 0)
