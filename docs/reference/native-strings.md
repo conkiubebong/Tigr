@@ -111,6 +111,11 @@ A `str` result is written as `[ptr, len]` (two `i64`) through an `out` pointer t
 The formatting of `str(int)` and `str(float)` is the code `print` already used
 (`tigr_fmt`), so the text is identical to what `print(x)` writes in both modes.
 
+`int(text)` reads decimal digits. `int(text, 0)` infers base 2, 8 or 16 from
+`0b`, `0o` or `0x`. Without a prefix, it reads decimal and permits leading
+zeros only for zero. Underscores may separate digits and may follow a matching
+base prefix. The result must fit in a signed 64-bit integer.
+
 `ord` and `chr` raise through the uncaught-exception path, as the evaluator does for these two
 built-in exceptions.
 
