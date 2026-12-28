@@ -216,6 +216,7 @@ facade until its target files, importer list and focused tests are verified.
 | `mir/ownership_context.tg` | The temporary receiver borrow proof follows stored fields and list indices, then checks all method targets for escapes. | `tests/leakmatrix/cases/s_class_string_tree.tg` | Returned leaf and text survive root release. The same fixture supports a timed single-process run. |
 | `native/arm64/list.tg`, `native/armv7/list.tg` | Counted clear reads length and data from the passed list and sets its length to zero after releasing its slots. | `tests/leakmatrix/cases/s_closure_clear_retained.tg`, `tests/leakmatrix/cases/s_dict_list_closure_batches.tg` | ARM64 and ARMv7 QEMU execution, packaged macOS ARM64 and Android smoke coverage |
 | `native/arm64/video_kernels.tg`, `native/armv7/video_kernels.tg` | NEON forms of the `mem.*` video kernels, words assembled from `video_kernels.s` beside each. | `tests/win_test_mem_video_kernels.tg`, `tests/win_test_mem_video_filters.tg`, `tests/win_test_mem_video_exact.tg` | Bit for bit with the x64 routines; ARM64 and ARMv7 run under QEMU |
+| `native/x86/asm.tg` | Internal, unregistered i686 target: `X86Asm` implements `Armv7Asm`, so the ARMv7 lowering and runtime emit 32-bit x86. No C callbacks, shared libraries or SIMD/video kernels yet. | `tests/x86_driver.tg`, `tests/check_x86.ps1` | i686 and ARMv7 images of the `win_test_*` and ARM probes compared in WSL; Bionic libc calls against a glibc shim; no Android x86 device or emulator run |
 
 ## Interpreter and memory
 

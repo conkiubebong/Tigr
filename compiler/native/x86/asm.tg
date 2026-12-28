@@ -1,0 +1,645 @@
+"""i686 code for the A32-level operations of the 32-bit runtime (internal, unfinished target).
+
+`X86Asm` implements the `Armv7Asm` interface, so the ARMv7 heap, strings,
+lists, files and SSA lowering run unchanged on 32-bit x86. r0-r12 and lr live in
+a per-thread register file addressed by EBP; sp is ESP with A32 meaning (a call
+keeps the return address in virtual lr). EAX, ECX and EDX are scratch.
+
+Flags: every subtraction and comparison is followed by CMC, so x86 CF equals the
+A32 carry and each A32 condition maps to x86 conditions. Operations that must
+keep the flags use MOV/LEA or PUSHFD/POPFD. Unlike A32, logical operations that
+set flags also clear carry and overflow; only Z and N may be read after them.
+"""
+
+from native.armv7.asm import Armv7Asm, ARM32_AL, ARM32_EQ, ARM32_NE, ARM32_HS, ARM32_LO, ARM32_VS
+from native.armv7.asm import ARM32_HI, ARM32_LS, ARM32_GE, ARM32_LT, ARM32_GT, ARM32_LE
+from native.armv7.asm import ARM32_AND, ARM32_XOR, ARM32_SUB, ARM32_RSB, ARM32_ADD, ARM32_ADC, ARM32_SBC, ARM32_OR
+from native.armv7.asm import ARM32_SHIFT_LSL, ARM32_SHIFT_LSR, ARM32_SHIFT_ASR, ARM32_SHIFT_ROR, ARM32_FRAME_LIMIT
+from native.armv7.asm import ARM32_DOUBLE_ADD, ARM32_DOUBLE_SUB, ARM32_DOUBLE_MUL, ARM32_DOUBLE_DIV
+from native.linux.bootstrap.elf import elf_append
+
+X86_EAX: int = 0
+X86_ECX: int = 1
+X86_EDX: int = 2
+X86_EBX: int = 3
+X86_ESI: int = 6
+X86_EDI: int = 7
+X86_REGISTER_FILE: int = 64
+
+
+class X86Layout:
+    """Where one imported C function takes its cdecl words from."""
+
+    slot: int
+    sources: list[int]
+    double_result: bool
+
+    def __init__(self, slot: int, sources: list[int], double_result: bool) -> None:
+        """Record the A32 argument word index of every cdecl word."""
+        self.slot = slot
+        self.sources = sources.copy()
+        self.double_result = double_result
+
+
+class X86Asm(Armv7Asm):
+    """Assemble i686 bytes from the operations the ARMv7 runtime requests."""
+
+    code: list[int]
+    layouts: list[X86Layout]
+    syscall: int
+
+    def __init__(self) -> None:
+        """Create an empty instruction buffer."""
+        super().__init__()
+        self.code = []
+        self.layouts = []
+        self.syscall = -1
+
+    def position(self) -> int:
+        """Return the number of code bytes emitted."""
+        return len(self.code)
+
+    def startup(self) -> int:
+        """Build the register file at process entry. r12 keeps the entry stack pointer."""
+        elf_append(self.code, [0x89, 0xE0, 0x8D, 0x64, 0x24, 256 - X86_REGISTER_FILE, 0x89, 0xE5])
+        self._store(12, X86_EAX)
+        return 12
+
+    def machine(self) -> int:
+        """Return the ELF machine number, EM_386."""
+        return 3
+
+    def code_estimate(self) -> int:
+        """Return the code bytes to reserve for one MIR line."""
+        return 768
+
+    def has_kernels(self) -> bool:
+        """The SIMD and video kernels are raw A32 words and cannot be translated."""
+        return False
+
+    def foreign_layout(self, slot: int, sources: list[int], double_result: bool) -> None:
+        """Describe the C signature behind an import slot."""
+        self.layouts.append(X86Layout(slot, sources, double_result))
+
+    def mov_bits(self, dst: int, bits: u32) -> None:
+        """Set a virtual register to a 32-bit constant."""
+        self._immediate(dst, int(bits))
+
+    def mov_byte(self, reg: int, value: int, condition: int = ARM32_AL) -> None:
+        """Set a virtual register to a byte under the selected condition."""
+        if value < 0 or value > 255 or condition < 0 or condition > ARM32_AL:
+            self.error = "invalid x86 conditional move"
+            return
+        skips: list[int] = self._skip_unless(condition)
+        self._immediate(reg, value)
+        self._land(skips)
+
+    def alu(self, op: int, dst: int, left: int, right: int, set_flags: bool) -> None:
+        """Arithmetic or logic on two virtual registers."""
+        if not _data(dst) or not _data(left) or not _data(right):
+            self.error = "invalid x86 arithmetic register"
+            return
+        if op == ARM32_RSB:
+            self._load(X86_EAX, right)
+            self._load(X86_ECX, left)
+        else:
+            self._load(X86_EAX, left)
+            self._load(X86_ECX, right)
+        self._combine(op, dst, set_flags)
+
+    def alu_byte(self, op: int, dst: int, left: int, value: int, set_flags: bool = False) -> None:
+        """Arithmetic or logic on a virtual register and a byte."""
+        if not _data(dst) or not _data(left) or value < 0 or value > 255:
+            self.error = "invalid x86 immediate arithmetic"
+            return
+        if op == ARM32_RSB:
+            self._constant(X86_EAX, value)
+            self._load(X86_ECX, left)
+        else:
+            self._load(X86_EAX, left)
+            self._constant(X86_ECX, value)
+        self._combine(op, dst, set_flags)
+
+    def cmp(self, left: int, right: int) -> None:
+        """Compare two virtual registers, leaving A32 carry in CF."""
+        if not _data(left) or not _data(right):
+            self.error = "invalid x86 compare register"
+            return
+        self._load(X86_EAX, left)
+        elf_append(self.code, [0x3B, 0x45, right * 4, 0xF5])
+
+    def mul_long(self, low: int, high: int, left: int, right: int) -> None:
+        """Multiply unsigned words into a 64-bit virtual pair."""
+        if not _data(low) or not _data(high) or not _data(left) or not _data(right) or low == high:
+            self.error = "invalid x86 long multiply registers"
+            return
+        self.code.append(0x9C)
+        self._load(X86_EAX, left)
+        elf_append(self.code, [0xF7, 0x65, right * 4, 0x9D])
+        self._store(low, X86_EAX)
+        self._store(high, X86_EDX)
+
+    def mul_word(self, dst: int, left: int, right: int) -> None:
+        """Multiply two words, keeping the low 32 bits."""
+        if not _data(dst) or not _data(left) or not _data(right):
+            self.error = "invalid x86 word multiply register"
+            return
+        self.code.append(0x9C)
+        self._load(X86_EAX, left)
+        elf_append(self.code, [0x0F, 0xAF, 0x45, right * 4, 0x9D])
+        self._store(dst, X86_EAX)
+
+    def asr(self, dst: int, source: int, bits: int) -> None:
+        """Arithmetic right shift by one to 31 bits."""
+        self._shift_constant(dst, source, bits, 0xF8)
+
+    def lsl(self, dst: int, source: int, bits: int) -> None:
+        """Left shift by one to 31 bits."""
+        self._shift_constant(dst, source, bits, 0xE0)
+
+    def lsr(self, dst: int, source: int, bits: int) -> None:
+        """Logical right shift by one to 31 bits."""
+        self._shift_constant(dst, source, bits, 0xE8)
+
+    def shift_reg(self, dst: int, source: int, amount: int, kind: int) -> None:
+        """Shift by the low byte of a register with A32 results for counts above 31."""
+        if not _data(dst) or not _data(source) or not _data(amount) or kind < ARM32_SHIFT_LSL or kind > ARM32_SHIFT_ROR:
+            self.error = "invalid x86 register-controlled shift"
+            return
+        self.code.append(0x9C)
+        self._load(X86_EAX, source)
+        self._load(X86_ECX, amount)
+        elf_append(self.code, [0x0F, 0xB6, 0xC9])
+        if kind == ARM32_SHIFT_ROR:
+            elf_append(self.code, [0xD3, 0xC8])
+        elif kind == ARM32_SHIFT_ASR:
+            elf_append(self.code, [0x83, 0xF9, 32, 0x72, 5, 0xB9, 31, 0, 0, 0, 0xD3, 0xF8])
+        else:
+            elf_append(self.code, [0x83, 0xF9, 32, 0x72, 2, 0x31, 0xC0, 0xD3, 0xE0 if kind == ARM32_SHIFT_LSL else 0xE8])
+        self.code.append(0x9D)
+        self._store(dst, X86_EAX)
+
+    def stack_words(self, mask: int, pop: bool) -> None:
+        """Push or pop a register mask with the lowest register at the lowest address."""
+        if mask <= 0 or mask >= 65536 or (mask & 8192) != 0 or (not pop and (mask & 32768) != 0):
+            self.error = "invalid x86 stack register mask"
+            return
+        if not pop:
+            for i in range(15):
+                reg: int = 14 - i
+                if (mask >> reg) & 1 != 0:
+                    elf_append(self.code, [0xFF, 0x75, reg * 4])
+            return
+        for reg in range(15):
+            if (mask >> reg) & 1 != 0:
+                elf_append(self.code, [0x8F, 0x45, reg * 4])
+        if (mask & 32768) != 0:
+            elf_append(self.code, [0x58, 0xFF, 0xE0])
+
+    def mem32(self, reg: int, base: int, offset: int, store: bool) -> None:
+        """Load or store a word at a positive displacement."""
+        if not _data(reg) or base < 0 or base > 13 or offset < 0 or offset > ARM32_FRAME_LIMIT + 1024:
+            self.error = "invalid x86 word access"
+            return
+        self._load(X86_EAX, base)
+        if store:
+            self._load(X86_ECX, reg)
+            self.code.append(0x89)
+        else:
+            self.code.append(0x8B)
+        self.code.append(0x88)
+        self._word(offset)
+        if not store:
+            self._store(reg, X86_ECX)
+
+    def mem16(self, reg: int, base: int, store: bool) -> None:
+        """Load or store a halfword at offset zero."""
+        if not _data(reg) or not _data(base):
+            self.error = "invalid x86 halfword access"
+            return
+        self._load(X86_EAX, base)
+        if store:
+            self._load(X86_ECX, reg)
+            elf_append(self.code, [0x66, 0x89, 0x08])
+        else:
+            elf_append(self.code, [0x0F, 0xB7, 0x08])
+            self._store(reg, X86_ECX)
+
+    def store_byte(self, reg: int, base: int, offset: int = 0) -> None:
+        """Store the low byte of a register."""
+        if not _data(reg) or not _data(base) or offset < 0 or offset > 4095:
+            self.error = "invalid x86 byte store"
+            return
+        self._load(X86_EAX, base)
+        self._load(X86_ECX, reg)
+        elf_append(self.code, [0x88, 0x88])
+        self._word(offset)
+
+    def load_byte(self, reg: int, base: int, offset: int = 0) -> None:
+        """Load an unsigned byte."""
+        if not _data(reg) or not _data(base) or offset < 0 or offset > 4095:
+            self.error = "invalid x86 byte load"
+            return
+        self._load(X86_EAX, base)
+        elf_append(self.code, [0x0F, 0xB6, 0x88])
+        self._word(offset)
+        self._store(reg, X86_ECX)
+
+    def stack_address(self, reg: int, offset: int) -> None:
+        """Form an address above the stack pointer."""
+        if not _data(reg) or offset < 0 or offset > 255:
+            self.error = "invalid x86 stack address"
+            return
+        elf_append(self.code, [0x8D, 0x84, 0x24])
+        self._word(offset)
+        self._store(reg, X86_EAX)
+
+    def pair32(self, reg: int, base: int, offset: int, store: bool) -> None:
+        """Transfer a two-word value."""
+        self.mem32(reg, base, offset, store)
+        self.mem32(reg + 1, base, offset + 4, store)
+
+    def frame_load32(self, reg: int, offset: int) -> None:
+        """Load the low word of a stack slot."""
+        self.mem32(reg, 13, offset, False)
+
+    def enter(self, locals: int) -> None:
+        """Push lr and r11, point r11 at them and allocate the frame, probing each page."""
+        if locals < 0 or locals % 8 != 0 or locals > ARM32_FRAME_LIMIT:
+            self.error = "invalid x86 local frame size"
+            return
+        elf_append(self.code, [0xFF, 0x75, 56, 0xFF, 0x75, 44, 0x89, 0x65, 44])
+        remaining: int = locals
+        while remaining >= 4096:
+            self._lower_stack(4096)
+            elf_append(self.code, [0x89, 0x04, 0x24])
+            remaining -= 4096
+        if remaining > 0:
+            self._lower_stack(remaining)
+        if locals > 4096 and locals % 4096 != 0:
+            elf_append(self.code, [0x89, 0x04, 0x24])
+
+    def leave(self) -> None:
+        """Restore r11 and jump to the saved return address."""
+        elf_append(self.code, [0x8B, 0x65, 44, 0x8F, 0x45, 44, 0x58, 0xFF, 0xE0])
+
+    def ret(self) -> None:
+        """Return from a leaf through virtual lr."""
+        elf_append(self.code, [0xFF, 0x65, 56])
+
+    def bind(self, label: int) -> None:
+        """Bind a label at the current byte."""
+        if label < 0 or label >= len(self.labels) or self.labels[label] >= 0:
+            self.error = "invalid or duplicate x86 label"
+            return
+        self.labels[label] = len(self.code)
+
+    def branch(self, label: int, condition: int = ARM32_AL, link: bool = False) -> None:
+        """Jump or call a local label under an A32 condition."""
+        if label < 0 or label >= len(self.labels) or condition < 0 or condition > ARM32_AL:
+            self.error = "invalid x86 branch"
+            return
+        if link:
+            skips: list[int] = self._skip_unless(condition)
+            # call $+5; pop eax; lea eax,[eax+12]; mov lr,eax; jmp label
+            elf_append(self.code, [0xE8, 0, 0, 0, 0, 0x58, 0x8D, 0x40, 12, 0x89, 0x45, 56, 0xE9])
+            self._fixup(label)
+            self._land(skips)
+        elif condition == ARM32_AL:
+            self.code.append(0xE9)
+            self._fixup(label)
+        elif condition == ARM32_HI:
+            elf_append(self.code, [0x73, 6, 0x0F, 0x85])  # not C: stay. Not Z: jump.
+            self._fixup(label)
+        elif condition == ARM32_LS:
+            elf_append(self.code, [0x0F, 0x83])
+            self._fixup(label)
+            elf_append(self.code, [0x0F, 0x84])
+            self._fixup(label)
+        else:
+            elf_append(self.code, [0x0F, 0x80 + _condition(condition)])
+            self._fixup(label)
+
+    def address(self, dst: int, code_base: int, target: int) -> None:
+        """Form the load-bias-relative address of image data."""
+        self._here()
+        delta: int = target - (code_base + len(self.code) - 1)
+        if not _data(dst) or delta < -2147483648 or delta > 2147483647:
+            self.error = "x86 target is outside the PC-relative address range"
+            return
+        elf_append(self.code, [0x8D, 0x80])
+        self._word(delta)
+        self._store(dst, X86_EAX)
+
+    def label_address(self, dst: int, label: int) -> None:
+        """Form the address of a code label."""
+        if not _data(dst) or label < 0 or label >= len(self.labels):
+            self.error = "invalid x86 address label"
+            return
+        self._here()
+        anchor: int = len(self.code) - 1
+        elf_append(self.code, [0x8D, 0x80])
+        self.address_fixups.append(len(self.code))
+        self.address_fixups.append(anchor)
+        self.address_fixups.append(label)
+        self._word(0)
+        self._store(dst, X86_EAX)
+
+    def call_register(self, reg: int) -> None:
+        """Call Tigr code at the address held in a virtual register."""
+        if not _data(reg):
+            self.error = "invalid x86 indirect call register"
+            return
+        self._load(X86_EAX, reg)
+        # call $+5; pop ecx; lea ecx,[ecx+9]; mov lr,ecx; jmp eax
+        elf_append(self.code, [0xE8, 0, 0, 0, 0, 0x59, 0x8D, 0x49, 9, 0x89, 0x4D, 56, 0xFF, 0xE0])
+
+    def call_slot(self, code_base: int, slot: int) -> None:
+        """Call a C import: copy the AAPCS32 words to an aligned cdecl stack."""
+        if slot % 4 != 0:
+            self.error = "unaligned x86 import slot"
+            return
+        sources: list[int] = [0, 1, 2, 3, 4, 5]
+        double_result: bool = False
+        for i in range(len(self.layouts)):
+            if self.layouts[i].slot == slot:
+                sources = self.layouts[i].sources.copy()
+                double_result = self.layouts[i].double_result
+        self._cdecl_arguments(sources)
+        self._here()
+        delta: int = slot - (code_base + len(self.code) - 1)
+        elf_append(self.code, [0x8B, 0x80])
+        self._word(delta)
+        elf_append(self.code, [0xFF, 0xD0])
+        self._cdecl_return(len(sources), double_result)
+
+    def call_foreign(self, reg: int, sources: list[int], double_result: bool) -> None:
+        """Call the C function at the address in a virtual register."""
+        if not _data(reg):
+            self.error = "invalid x86 indirect call register"
+            return
+        self._cdecl_arguments(sources)
+        self._load(X86_EAX, reg)
+        elf_append(self.code, [0xFF, 0xD0])
+        self._cdecl_return(len(sources), double_result)
+
+    def _cdecl_arguments(self, sources: list[int]) -> None:
+        # The old stack pointer is saved just above the aligned argument words.
+        size: int = (len(sources) * 4 + 19) // 16 * 16
+        elf_append(self.code, [0x89, 0xE0, 0x83, 0xE4, 0xF0, 0x81, 0xEC])
+        self._word(size)
+        elf_append(self.code, [0x89, 0x84, 0x24])
+        self._word(size - 4)
+        for i in range(len(sources)):
+            word: int = sources[i]
+            if word < 4:
+                self._load(X86_ECX, word)
+            else:
+                elf_append(self.code, [0x8B, 0x88])
+                self._word((word - 4) * 4)
+            elf_append(self.code, [0x89, 0x8C, 0x24])
+            self._word(i * 4)
+
+    def _cdecl_return(self, words: int, double_result: bool) -> None:
+        if double_result:
+            elf_append(self.code, [0xDD, 0x5D, 0])  # fstp qword r0:r1
+        else:
+            self._store(0, X86_EAX)
+            self._store(1, X86_EDX)
+        elf_append(self.code, [0x8B, 0xA4, 0x24])
+        self._word((words * 4 + 19) // 16 * 16 - 4)
+
+    def svc(self, immediate: int) -> None:
+        """Make the Linux i386 system call for the ARM number last placed in r7."""
+        number: int = _i386_syscall(self.syscall)
+        if immediate != 0 or number < 0:
+            self.error = "x86 has no translation for this ARM system call"
+            return
+        self.syscall = -1
+        self.code.append(0x55)  # push ebp
+        self._load(X86_EBX, 0)
+        self._load(X86_ECX, 1)
+        self._load(X86_EDX, 2)
+        self._load(X86_ESI, 3)
+        self._load(X86_EDI, 4)
+        self._constant(X86_EAX, number)
+        # The sixth argument goes in EBP, the register file pointer.
+        elf_append(self.code, [0x8B, 0x6D, 20, 0xCD, 0x80, 0x5D])
+        self._store(0, X86_EAX)
+
+    def arithmetic_double_pairs(self, opcode: int) -> None:
+        """Compute on the doubles in r0:r1 and r2:r3 with SSE2."""
+        operation: int = -1
+        if opcode == ARM32_DOUBLE_ADD:
+            operation = 0x58
+        elif opcode == ARM32_DOUBLE_SUB:
+            operation = 0x5C
+        elif opcode == ARM32_DOUBLE_MUL:
+            operation = 0x59
+        elif opcode == ARM32_DOUBLE_DIV:
+            operation = 0x5E
+        if operation < 0:
+            self.error = "x86 has no translation for this double operation"
+            return
+        self._load_doubles()
+        elf_append(self.code, [0xF2, 0x0F, operation, 0xC1, 0x66, 0x0F, 0xD6, 0x45, 0])
+
+    def signed_pair_to_double(self) -> None:
+        """Convert signed r0:r1 to binary64 through x87, rounding once."""
+        elf_append(self.code, [0xDF, 0x6D, 0, 0xDD, 0x5D, 0])
+
+    def compare_double_pairs(self) -> None:
+        """Compare the two doubles and set the flags VCMP would leave."""
+        self._load_doubles()
+        elf_append(self.code, [0x66, 0x0F, 0x2E, 0xC1,
+                               0x7A, 19, 0x72, 6, 0x74, 11,
+                               0x6A, 0x03, 0xEB, 16,                 # greater: C
+                               0x68, 0x82, 0, 0, 0, 0xEB, 9,         # less: N
+                               0x6A, 0x43, 0xEB, 5,                  # equal: Z C
+                               0x68, 0x03, 0x08, 0, 0,               # unordered: C V
+                               0x9D])
+
+    def add_double(self, dst: int, left: int, right: int) -> None:
+        """Only the raw A32 kernels use VFP registers."""
+        self.error = "VFP registers are not available on x86"
+
+    def mem_double(self, fp: int, base: int, store: bool) -> None:
+        """Only the raw A32 kernels use VFP registers."""
+        self.error = "VFP registers are not available on x86"
+
+    def move_double_bits(self, fp: int, low: int, high: int, to_float: bool) -> None:
+        """Only the raw A32 kernels use VFP registers."""
+        self.error = "VFP registers are not available on x86"
+
+    def finish(self) -> list[int]:
+        """Resolve labels and return the code padded to a word, or empty on error."""
+        if self.error == "" and len(self.words) != 0:
+            self.error = "raw A32 instruction in an x86 image"
+        if self.error != "":
+            return []
+        out: list[int] = self.code[:]
+        for i in range(0, len(self.address_fixups), 3):
+            target: int = self.labels[self.address_fixups[i + 2]]
+            if target < 0:
+                self.error = "unbound x86 address label"
+                return []
+            _patch(out, self.address_fixups[i], target - self.address_fixups[i + 1])
+        for i in range(len(self.fix_at)):
+            target: int = self.labels[self.fix_to[i]]
+            if target < 0:
+                self.error = "unbound x86 branch label"
+                return []
+            _patch(out, self.fix_at[i], target - self.fix_at[i] - 4)
+        while len(out) % 4 != 0:
+            out.append(0xCC)
+        return out
+
+    def _combine(self, op: int, dst: int, set_flags: bool) -> None:
+        # EAX op= ECX, then store. ADD without flags needs no flag save.
+        subtract: bool = op == ARM32_SUB or op == ARM32_RSB or op == ARM32_SBC
+        opcode: int = -1
+        if op == ARM32_ADD:
+            opcode = 0x01
+        elif op == ARM32_ADC:
+            opcode = 0x11
+        elif op == ARM32_SUB or op == ARM32_RSB:
+            opcode = 0x29
+        elif op == ARM32_SBC:
+            opcode = 0x19
+        elif op == ARM32_AND:
+            opcode = 0x21
+        elif op == ARM32_XOR:
+            opcode = 0x31
+        elif op == ARM32_OR:
+            opcode = 0x09
+        if opcode < 0:
+            self.error = "unsupported x86 arithmetic operation"
+            return
+        if op == ARM32_ADD and not set_flags:
+            elf_append(self.code, [0x8D, 0x04, 0x08])
+        else:
+            if not set_flags:
+                self.code.append(0x9C)
+            if op == ARM32_SBC:
+                self.code.append(0xF5)
+            elf_append(self.code, [opcode, 0xC8])
+            if not set_flags:
+                self.code.append(0x9D)
+            elif subtract:
+                self.code.append(0xF5)
+        self._store(dst, X86_EAX)
+
+    def _shift_constant(self, dst: int, source: int, bits: int, modrm: int) -> None:
+        if not _data(dst) or not _data(source) or bits < 1 or bits > 31:
+            self.error = "invalid x86 shift"
+            return
+        self.code.append(0x9C)
+        self._load(X86_EAX, source)
+        elf_append(self.code, [0xC1, modrm, bits, 0x9D])
+        self._store(dst, X86_EAX)
+
+    def _immediate(self, reg: int, value: int) -> None:
+        if not _data(reg):
+            self.error = "invalid x86 move register"
+            return
+        if reg == 7:
+            self.syscall = value
+        elf_append(self.code, [0xC7, 0x45, reg * 4])
+        self._word(value)
+
+    def _load(self, target: int, reg: int) -> None:
+        if reg == 13:
+            elf_append(self.code, [0x89, 0xE0 + target])  # mov target, esp
+        else:
+            elf_append(self.code, [0x8B, 0x45 + target * 8, reg * 4])
+
+    def _store(self, reg: int, source: int) -> None:
+        elf_append(self.code, [0x89, 0x45 + source * 8, reg * 4])
+
+    def _constant(self, target: int, value: int) -> None:
+        self.code.append(0xB8 + target)
+        self._word(value)
+
+    def _word(self, value: int) -> None:
+        bits: int = value % 4294967296
+        for i in range(4):
+            self.code.append((bits >> (i * 8)) & 255)
+
+    def _here(self) -> None:
+        # call $+5; pop eax. EAX is then the address of the pop instruction.
+        elf_append(self.code, [0xE8, 0, 0, 0, 0, 0x58])
+
+    def _fixup(self, label: int) -> None:
+        self.fix_at.append(len(self.code))
+        self.fix_to.append(label)
+        self._word(0)
+
+    def _lower_stack(self, amount: int) -> None:
+        elf_append(self.code, [0x8D, 0xA4, 0x24])
+        self._word(-amount)
+
+    def _load_doubles(self) -> None:
+        elf_append(self.code, [0xF3, 0x0F, 0x7E, 0x45, 0, 0xF3, 0x0F, 0x7E, 0x4D, 8])
+
+    def _skip_unless(self, condition: int) -> list[int]:
+        # Short jumps over the following instruction when the condition is false.
+        skips: list[int] = []
+        if condition == ARM32_AL:
+            return skips
+        if condition == ARM32_HI:
+            elf_append(self.code, [0x73, 0])
+            skips.append(len(self.code) - 1)
+            elf_append(self.code, [0x74, 0])
+        elif condition == ARM32_LS:
+            elf_append(self.code, [0x73, 2, 0x75, 0])
+        else:
+            elf_append(self.code, [0x70 + (_condition(condition) ^ 1), 0])
+        skips.append(len(self.code) - 1)
+        return skips
+
+    def _land(self, skips: list[int]) -> None:
+        for at in skips:
+            self.code[at] = len(self.code) - at - 1
+
+
+def _data(reg: int) -> bool:
+    return reg >= 0 and reg <= 12
+
+
+def _condition(condition: int) -> int:
+    if condition == ARM32_EQ:
+        return 4
+    if condition == ARM32_NE:
+        return 5
+    if condition == ARM32_HS:
+        return 2
+    if condition == ARM32_LO:
+        return 3
+    if condition == ARM32_VS:
+        return 0
+    if condition == ARM32_GE:
+        return 13
+    if condition == ARM32_LT:
+        return 12
+    if condition == ARM32_GT:
+        return 15
+    assert condition == ARM32_LE
+    return 14
+
+
+def _i386_syscall(arm: int) -> int:
+    """Map the ARM EABI numbers the runtime uses. Return -1 for any other."""
+    same: list[int] = [1, 2, 3, 4, 6, 10, 11, 19, 20, 38, 54, 63, 91, 94, 114, 183, 192]
+    if arm in same:
+        return arm
+    if arm == 263:
+        return 265  # clock_gettime
+    if arm == 322:
+        return 295  # openat
+    return -1
+
+
+def _patch(out: list[int], at: int, value: int) -> None:
+    bits: int = value % 4294967296
+    for i in range(4):
+        out[at + i] = (bits >> (i * 8)) & 255

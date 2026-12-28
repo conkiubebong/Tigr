@@ -35,7 +35,7 @@ from native.armv7.string_index import armv7_emit_string_index, armv7_emit_string
 from native.armv7.string_index import armv7_emit_string_slice, armv7_emit_string_offset
 from native.armv7.string_index import armv7_emit_string_locate, armv7_emit_string_cp_at, armv7_emit_string_decode
 from native.armv7.argv import armv7_capture_argv, armv7_emit_argv
-from native.armv7.ffi import Armv7Ffi, armv7_ffi_emit_exports
+from native.armv7.ffi import Armv7Ffi, armv7_ffi_emit_exports, armv7_ffi_sources
 from native.armv7.video_kernels import armv7_emit_video_kernel
 from native.elf.arm32 import ARM32_RODATA, Elf32Bionic, elf32_bionic_emit, elf32_bionic_shared_emit, elf32_arm_static_emit
 from native.linux.dyn import elf_dyn_name_ok
@@ -71,6 +71,10 @@ class Armv7Build:
         self.host_compiler = False
         self.opt_off = 0
         self.library = False
+
+    def assembler(self) -> Armv7Asm:
+        """Return the instruction writer of the target; other 32-bit targets override it."""
+        return Armv7Asm()
 
 
 def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> list[int]:
@@ -274,8 +278,10 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
         return []
     # The per-MIR-line estimate reserves virtual addresses. Actual emitted
     # code size is validated by the writer after lowering.
-    capacity: int = min(33554432, 16384 + 256 * len(lines))
+    a: Armv7Asm = result.assembler()
+    capacity: int = min(33554432, 16384 + a.code_estimate() * len(lines))
     image: Elf32Bionic = Elf32Bionic(capacity, imports, len(rodata))
+    image.machine = a.machine()
     for soname in ffi.needed:
         image.needed.append(soname)
     if image.error != "":
@@ -287,7 +293,11 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
     save_argv: bool = argv_runtime or worker_spawn
     exception_offset: int = len(p.data.globals) * 8 + (8 if save_argv else 0)
     globals_size: int = exception_offset + (8 if pending_exception else 0)
-    a: Armv7Asm = Armv7Asm()
+    if not a.has_kernels():
+        for name in p.ffi.bulk_names:
+            if win_ffi_bulk_width(name) == "":
+                result.error = "this target has no kernel for " + name
+                return []
     a.new_label()  # TargetEnv uses zero for unavailable runtime services.
     top: int = a.new_label()
     exit: int = a.new_label()
@@ -339,8 +349,9 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
         label: int = a.new_label()
         functions.append(label)
         callees.append(label)
+    stack_register: int = a.startup()
     if save_argv:
-        armv7_capture_argv(a, code, argv_address)
+        armv7_capture_argv(a, code, argv_address, stack_register)
     a.branch(top, ARM32_AL, True)
     a.mov_byte(0, 0)
     a.branch(exit)
@@ -498,6 +509,7 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
             continue  # An indirect call imports nothing.
         ffi.calls[i].slot = image.import_address(ffi.calls[i].import_index)
         ctx.foreign.extern_names.append(ffi.calls[i].name)
+        a.foreign_layout(ffi.calls[i].slot, armv7_ffi_sources(ffi.calls[i]), ffi.calls[i].result == "f64")
         # The descriptor holds both the relocated slot and argument locations.
         ctx.foreign.extern_iat.append(i)
     env: TargetEnv = TargetEnv()
@@ -766,6 +778,9 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
             if write_executable:
                 slots.append(image.import_address(file_imports + 4))
             errno = image.import_address(2)
+            # lseek64(int, off64_t, int): AAPCS32 leaves r1 unused.
+            lseek_words: list[int] = [0, 2, 3, 4]
+            a.foreign_layout(slots[4], lseek_words, False)
         files: Armv7Files = Armv7Files(a, code, slots, errno, file_fail, path_copy)
         armv7_emit_files(a, env, files, heap)
     host.emit(a, env, image, heap, divide, str_build, path_copy)
@@ -821,9 +836,9 @@ def armv7_build_image(lines: list[str], android: bool, result: Armv7Build) -> li
             return []
         init_label: int = a.new_label()
         fini_label: int = a.new_label()
-        init = image.text_address() + len(a.words) * 4
+        init = image.text_address() + a.position()
         _armv7_library_lifecycle(a, init_label, top)
-        fini = image.text_address() + len(a.words) * 4
+        fini = image.text_address() + a.position()
         _armv7_library_lifecycle(a, fini_label, functions[detach])
         result.error = armv7_ffi_emit_exports(a, p, functions, code, export_names, ctx.foreign.callback_labels, export_values, ffi)
         if result.error != "":
