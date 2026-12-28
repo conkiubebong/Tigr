@@ -1,0 +1,594 @@
+"""Lower floats, fixed-width integers, wide integers and their byte buffers to MIR."""
+
+from ast.kind import N_ATTR, N_INT, N_NAME, N_UNARYOP
+from ast.model import Ast
+from lexer.float_literals import float_literal_bits, float_op_instr, math_const_bits
+from lexer.numeric_literals import int_literal_text
+from lexer.text_utils import int_to_str
+from parser.core import call_has_kwargs
+from typeck.core import int_binop_instr
+from typeck.model import T_BYTES, T_INT, T_STR, T_U32, T_U64, T_UNKNOWN, T_USIZE, TK_LIST, TypeInfo
+from typeck.model import buf_accessor_ok, fx_bits, fx_contains, fx_literal_instrs, fx_name, fx_op_instr, fx_sibling, fx_signed, fx_type_named
+from typeck.model import is_fixed_width, is_int_min_literal, is_wide, wide_binop_fn, wide_literal_limbs, wide_name, wide_negate_limbs, wide_s, wide_type_named
+
+
+def mir_float_node(info: TypeInfo, node: int) -> bool:
+    """True when the code of `node` leaves a float: its type, or a conversion."""
+    return info.syntax.node_type[node] == info.t_float or info.syntax.node_cast[node] == 1
+
+
+def mir_float_cast(ast: Ast, node: int, out: list[str]) -> None:
+    """The int just pushed by the code of `node` becomes a float. A literal is
+    converted here, exactly (every int literal fits the 800 digits read)."""
+    if ast.nodes[node].kind == N_INT:
+        digits: str = int_literal_text(ast.nodes[node].text)
+        out.pop()
+        out.append("fconst " + float_literal_bits(digits))
+    else:
+        out.append("itof")
+
+
+def mir_float_binop_instr(op: str, floats: bool) -> str:
+    """The instruction of the binary operator `op`: on two floats when `floats`,
+    else on two ints (`/` and `**` included); "" when there is none."""
+    if floats:
+        return float_op_instr(op)
+    if op == "/":
+        return "call rt_float_idiv 2"
+    if op == "**":
+        return "call rt_float_ipow 2"
+    return int_binop_instr(op)
+
+
+def mir_float_unary(ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> bool:
+    """The unary `+` (no code) and the `-` of a float; False for anything else."""
+    op: str = ast.nodes[expr].text
+    if op == "+":
+        return True
+    if op == "-" and info.syntax.node_type[expr] == info.t_float:
+        out.append("fneg")
+        return True
+    return False
+
+
+def mir_fx_lower_literal(ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> bool:
+    """An integer literal (or a negated one) that took a fixed-width type: its bit
+    pattern as an `iconst`. False for anything else."""
+    t: int = info.syntax.node_type[expr]
+    if not is_fixed_width(t):
+        return False
+    kind: int = ast.nodes[expr].kind
+    if kind == N_INT:
+        fx_literal_instrs(ast.nodes[expr].text, False, out)
+        return True
+    child: int = ast.nodes[expr].a
+    if ast.nodes[expr].text == "-" and ast.nodes[child].kind == N_INT and is_fixed_width(info.syntax.node_type[child]):
+        fx_literal_instrs(ast.nodes[child].text, True, out)
+        return True
+    return False
+
+
+def mir_fx_binop_code(op: str, t: int, out: list[str]) -> None:
+    """The instruction of `op` on two `bytes` or two fixed-width values of type `t`
+    (operands already pushed)."""
+    if t == T_BYTES:
+        out.append("str_concat")
+        return
+    checked: str = fx_op_instr(op)
+    if checked != "":
+        out.append(checked + " " + fx_name(t))
+    else:
+        out.append(int_binop_instr(op))
+
+
+def mir_fx_lower_ctor(name: str, at: int, out: list[str]) -> None:
+    """`W(x)` (operand pushed) and `bytearray(n)`."""
+    if name == "bytearray":
+        out.append("buf_new")
+        return
+    t: int = fx_type_named(name)
+    old_source: bool = at == T_INT or at == T_U32 or at == T_U64
+    if t == T_U32 and old_source:
+        # As ONO-0409 lowered it.
+        if at != T_U32:
+            out.append("u32_from_int")
+        return
+    if t == T_U64 and old_source:
+        if at == T_INT:
+            out.append("u64_from_int")
+        return
+    if fx_contains(t, at):
+        return
+    source: str = "int"
+    if is_fixed_width(at):
+        source = fx_name(at)
+    out.append("fx_from " + name + " " + source)
+
+
+def mir_wide_emit_limbs(limbs: list[int], out: list[str]) -> None:
+    k: int = 0
+    while k < 4:
+        out.append("iconst " + int_to_str(limbs[k]))
+        k += 1
+    out.append("call rt_wide_make 4")
+
+
+def mir_wide_lower_literal(ast: Ast, info: TypeInfo, expr: int, out: list[str]) -> bool:
+    """A literal of u128 / i128 (or its negation): rt_wide_make of its limbs; and the
+    int literal -9223372036854775808. False for anything else."""
+    t: int = info.syntax.node_type[expr]
+    kind: int = ast.nodes[expr].kind
+    if kind == N_UNARYOP and ast.nodes[expr].text == "-" and t == T_INT:
+        child: int = ast.nodes[expr].a
+        if ast.nodes[child].kind == N_INT and is_int_min_literal(ast.nodes[child].text):
+            out.append("iconst -9223372036854775807")
+            out.append("iconst 1")
+            out.append("isub")
+            return True
+        return False
+    if not is_wide(t):
+        return False
+    if kind == N_INT:
+        mir_wide_emit_limbs(wide_literal_limbs(ast.nodes[expr].text), out)
+        return True
+    lit: int = ast.nodes[expr].a
+    if ast.nodes[expr].text == "-" and ast.nodes[lit].kind == N_INT and is_wide(info.syntax.node_type[lit]):
+        mir_wide_emit_limbs(wide_negate_limbs(wide_literal_limbs(ast.nodes[lit].text)), out)
+        return True
+    return False
+
+
+def mir_wide_binop_code(op: str, t: int, out: list[str]) -> None:
+    """`op` on the two operands pushed (a 128-bit left operand)."""
+    fn: str = wide_binop_fn(op)
+    if op == "&" or op == "|" or op == "^":
+        out.append("call " + fn + " 2")
+        return
+    out.append("iconst " + wide_s(t))
+    out.append("call " + fn + " 3")
+
+
+def mir_wide_unary_code(op: str, out: list[str]) -> None:
+    if op == "-":
+        out.append("call rt_wide_neg 1")
+    else:
+        out.append("call rt_wide_not 1")
+
+
+def mir_wide_compare_code(op: str, t: int, out: list[str]) -> None:
+    if op == "==" or op == "!=":
+        out.append("call rt_wide_eq 2")
+        if op == "!=":
+            out.append("bool_not")
+        return
+    out.append("iconst " + wide_s(t))
+    out.append("call rt_wide_cmp 3")
+    out.append("iconst 0")
+    if op == "<":
+        out.append("cmp_lt")
+    elif op == "<=":
+        out.append("cmp_le")
+    elif op == ">":
+        out.append("cmp_gt")
+    else:
+        out.append("cmp_ge")
+
+def mir_expr_float_wants[L](self: L, ast: Ast, info: TypeInfo, expr: int, name: str) -> bool:
+    """TypeChecker.float_wants for the call `expr`."""
+    if call_has_kwargs(ast, expr):
+        return False
+    if name == "float" or name == "round" or name == "__float_bits" or name == "__float_from_bits":
+        return True
+    if name == "f32_bits" or name == "f32_from_bits":
+        return True
+    if name == "int" and ast.nodes[expr].n1 == 0:
+        return True
+    k: int = 0
+    while k < ast.nodes[expr].n1:
+        arg: int = ast.kid1(expr, k)
+        if info.syntax.node_type[arg] == info.t_float:
+            return True
+        k += 1
+    return False
+
+
+def mir_expr_float_module_attr[L](self: L, info: TypeInfo, mt: int, name: str) -> str:
+    """The instruction that pushes the attribute `name` of the module type `mt`."""
+    mi: int = info.elem(mt)
+    if info.types.mod_name[mi] == "math":
+        return "fconst " + math_const_bits(name)
+    return "sys_argv"
+
+
+def mir_expr_float_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, name: str, out: list[str], imports: list[str]) -> bool:
+    """The built-in call `name(...)` when it is one of TypeChecker.float_call's;
+    False (and no code) otherwise."""
+    argc: int = ast.nodes[expr].n1
+    if info.find_class(name) >= 0 or info.find_fn(name) >= 0:
+        return False
+    tf: int = info.t_float
+    if argc == 0:
+        if name == "float":
+            out.append("fconst 0")
+            return True
+        if name == "int":
+            out.append("iconst 0")
+            return True
+        return False
+    first: int = ast.kid1(expr, 0)
+    at: int = info.syntax.node_type[first]
+    if name == "min" or name == "max":
+        if argc < 2:
+            return False
+        # Left to right: the earlier value stays unless a later one is strictly
+        # smaller (greater).
+        fn: str = "call rt_float_i" + name + " 2"
+        if at == tf:
+            fn = "call rt_float_" + name + " 2"
+        self.lower_expr(ast, info, first, out, imports)
+        k: int = 1
+        while k < argc:
+            self.lower_expr(ast, info, ast.kid1(expr, k), out, imports)
+            out.append(fn)
+            k += 1
+        return True
+    if name == "round" and argc == 2:
+        self.lower_args(ast, info, expr, out, imports)
+        out.append("call rt_float_round_n 2")
+        return True
+    if argc != 1:
+        return False
+    if name == "f32_bits" or name == "f32_from_bits":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("call rt_float_" + name + " 1")
+        return True
+    if name == "float":
+        self.lower_expr(ast, info, first, out, imports)
+        if at == T_STR:
+            if self.temp_str(ast, info, first):
+                out.append("call rt_float_from_owned_str 1")
+            else:
+                out.append("call rt_float_from_str 1")
+        elif at != tf:
+            out.append("itof")
+        return True
+    if name == "round":
+        self.lower_expr(ast, info, first, out, imports)
+        if at == tf:
+            out.append("call rt_float_round 1")
+        return True
+    if name == "abs":
+        self.lower_expr(ast, info, first, out, imports)
+        if at == tf:
+            out.append("fabs")
+        elif at == T_INT:
+            out.append("call rt_float_iabs 1")
+        return True
+    if name == "__float_from_bits" or name == "__float_bits":
+        # The bits are the value: no code.
+        self.lower_expr(ast, info, first, out, imports)
+        return True
+    if at != tf:
+        return False
+    if name == "print":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("call rt_float_str 1")
+        temp: str = ""
+        if self.drops.m8_on:
+            temp = self.temp_save(out)
+        out.append("print_str")
+        self.temp_free(temp, "release", out)
+        return True
+    if name == "str":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("call rt_float_str 1")
+        return True
+    if name == "int":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("call rt_float_to_int 1")
+        return True
+    if name == "bool":
+        self.lower_expr(ast, info, first, out, imports)
+        out.append("fconst 0")
+        out.append("fcmp_ne")
+        return True
+    return False
+
+
+def mir_expr_float_math[L](self: L, ast: Ast, info: TypeInfo, expr: int, mod: str, mname: str, out: list[str], imports: list[str]) -> bool:
+    """The call `math.<mname>(...)`; False (and no code) for another module."""
+    if mod != "math":
+        return False
+    argc: int = ast.nodes[expr].n1
+    if mname == "log" and argc == 2:
+        # ln(x) / ln(base); a base of 1 divides by zero.
+        self.lower_expr(ast, info, ast.kid1(expr, 0), out, imports)
+        out.append("call rt_float_log_arg 1")  # ONO-0465
+        out.append("fcall log")
+        self.lower_expr(ast, info, ast.kid1(expr, 1), out, imports)
+        out.append("call rt_float_log_arg 1")  # ONO-0465
+        out.append("fcall log")
+        out.append("fdiv")
+        return True
+    self.lower_args(ast, info, expr, out, imports)
+    # --- ONO-0465: CPython's domain and range errors (runtime/float_pow.tg) ---
+    if mname == "pow":
+        out.append("call rt_float_mpow 2")
+        return True
+    if mname == "log":
+        out.append("call rt_float_log_arg 1")
+    elif mname == "sin" or mname == "cos":
+        out.append("call rt_float_trig_arg 1")
+    elif mname == "exp":
+        out.append("call rt_float_exp_arg 1")
+    # --- end ONO-0465 ---
+    if mname == "sqrt":
+        out.append("call rt_float_sqrt 1")
+    elif mname == "fabs":
+        out.append("fabs")
+    elif mname == "trunc":
+        out.append("call rt_float_to_int 1")
+    elif mname == "floor":
+        out.append("call rt_float_floor 1")
+    elif mname == "ceil":
+        out.append("call rt_float_ceil 1")
+    elif mname == "pow":
+        out.append("call rt_float_pow 2")
+    elif mname == "exp":
+        out.append("call rt_float_exp 1")
+    elif mname == "sin" or mname == "cos" or mname == "log":
+        out.append("fcall " + mname)
+    else:
+        self.fail(ast, expr, "unsupported function `math." + mname + "`")
+    return True
+
+
+def mir_expr_fx_lower_method[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> bool:
+    """Methods of fixed-width values and the byte-buffer methods of lists; False
+    when `expr` is another call."""
+    func: int = ast.nodes[expr].a
+    obj: int = ast.nodes[func].a
+    mname: str = ast.nodes[func].text
+    argc: int = ast.nodes[expr].n1
+    ot: int = self.typed(ast, info, obj)
+    if is_fixed_width(ot):
+        tname: str = fx_name(ot)
+        instr: str = ""
+        if mname == "wrapping_into":
+            instr = "fx_wrap " + fx_name(info.syntax.node_type[expr])
+            self.lower_expr(ast, info, obj, out, imports)
+            out.append(instr)
+            return True
+        if mname == "cast_signed" or mname == "cast_unsigned":
+            instr = "fx_wrap " + fx_name(fx_sibling(ot))
+        elif (mname == "wrapping_shl" or mname == "wrapping_shr") and (ot == T_U32 or ot == T_U64):
+            return False
+        elif mname == "wrapping_shl":
+            instr = "fx_wshl " + tname
+        elif mname == "wrapping_shr":
+            instr = "fx_wshr " + tname
+        elif mname == "wrapping_add":
+            instr = "fx_wadd " + tname
+        elif mname == "wrapping_sub":
+            instr = "fx_wsub " + tname
+        elif mname == "wrapping_mul":
+            instr = "fx_wmul " + tname
+        elif mname == "wrapping_neg":
+            instr = "fx_wneg " + tname
+        elif mname == "saturating_add":
+            instr = "fx_sadd " + tname
+        elif mname == "saturating_sub":
+            instr = "fx_ssub " + tname
+        elif mname == "saturating_mul":
+            instr = "fx_smul " + tname
+        # --- ONO-0482: rotates, bit counts, byte swap, powers of two ---
+        elif mname == "rotate_left":
+            instr = "fx_rotl " + tname
+        elif mname == "rotate_right":
+            instr = "fx_rotr " + tname
+        elif mname == "count_ones":
+            instr = "fx_popcnt " + tname
+        elif mname == "leading_zeros":
+            instr = "fx_clz " + tname
+        elif mname == "trailing_zeros":
+            instr = "fx_ctz " + tname
+        elif mname == "swap_bytes":
+            instr = "fx_bswap " + tname
+        elif mname == "next_power_of_two":
+            instr = "fx_nextpow2 " + tname
+        elif mname == "is_power_of_two":
+            # exactly one bit set
+            self.lower_expr(ast, info, obj, out, imports)
+            out.append("fx_popcnt " + tname)
+            out.append("iconst 1")
+            out.append("cmp_eq")
+            return True
+        # --- end ONO-0482 ---
+        else:
+            self.fail(ast, expr, "unsupported method `" + mname + "` on " + tname)
+            return True
+        self.lower_expr(ast, info, obj, out, imports)
+        self.lower_args(ast, info, expr, out, imports)
+        out.append(instr)
+        return True
+    if info.kind(ot) != TK_LIST:
+        return False
+    if mname == "decode_utf8" or mname == "decode_utf16":
+        # --- ONO-0491: rt_utf_decode8 / rt_utf_decode16 (list, limit; -1: none) ---
+        self.lower_expr(ast, info, obj, out, imports)
+        self.lower_args(ast, info, expr, out, imports)
+        if argc == 0:
+            out.append("iconst -1")
+        out.append("call rt_utf_decode" + mname[10:len(mname)] + " 2")
+        return True
+    buf_instr: str = ""
+    if mname == "resize":
+        buf_instr = "buf_resize"
+    elif mname == "fill":
+        buf_instr = "buf_fill"
+        if argc == 3:
+            buf_instr = "buf_fill_range"
+    elif mname == "copy_from":
+        buf_instr = "buf_copy"
+        if argc == 4:
+            buf_instr = "buf_copy_range"
+    elif buf_accessor_ok(mname):
+        if mname[0:5] == "read_":
+            buf_instr = "buf_read " + mname[5:len(mname)]
+        else:
+            buf_instr = "buf_write " + mname[6:len(mname)]
+    else:
+        return False
+    self.lower_expr(ast, info, obj, out, imports)
+    self.lower_args(ast, info, expr, out, imports)
+    out.append(buf_instr)
+    return True
+
+
+def mir_expr_wide_to_word[L](self: L, t: int, target: int, name: str, out: list[str]) -> None:
+    """int / u8 .. isize of the 128-bit value on the stack (checked)."""
+    bits: int = 64
+    tsigned: str = "1"
+    if target != T_INT:
+        bits = fx_bits(target)
+        if not fx_signed(target):
+            tsigned = "0"
+    out.append("iconst " + wide_s(t))
+    out.append("iconst " + int_to_str(bits))
+    out.append("iconst " + tsigned)
+    out.append("sconst " + name)
+    out.append("call rt_wide_to_word 5")
+
+
+def mir_expr_wide_from_word[L](self: L, at: int, t: int, name: str, out: list[str]) -> None:
+    """u128 / i128 of the int, bool or fixed-width value on the stack."""
+    if at == T_U64 or at == T_USIZE:
+        out.append("call rt_wide_from_u64 1")
+        return
+    out.append("iconst " + wide_s(t))
+    out.append("sconst " + name)
+    out.append("call rt_wide_from_int 3")
+
+
+def mir_expr_wide_lower_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, out: list[str], imports: list[str]) -> bool:
+    """Calls that make, convert or take a u128 / i128 (see TypeChecker.wide_*)."""
+    func: int = ast.nodes[expr].a
+    argc: int = ast.nodes[expr].n1
+    fkind: int = ast.nodes[func].kind
+    if fkind == N_NAME:
+        name: str = ast.nodes[func].text
+        if argc != 1 or info.find_fn(name) >= 0 or info.find_class(name) >= 0:
+            return False
+        arg: int = ast.kid1(expr, 0)
+        at: int = info.syntax.node_type[arg]
+        wt: int = wide_type_named(name)
+        if wt != T_UNKNOWN:
+            self.lower_expr(ast, info, arg, out, imports)
+            if is_wide(at):
+                if at != wt:
+                    out.append("sconst " + name)
+                    out.append("call rt_wide_recast 2")
+            else:
+                self.wide_from_word(at, wt, name, out)
+            return True
+        if not is_wide(at):
+            return False
+        if name == "int" or fx_type_named(name) != T_UNKNOWN:
+            self.lower_expr(ast, info, arg, out, imports)
+            target: int = T_INT
+            if name != "int":
+                target = fx_type_named(name)
+            self.wide_to_word(at, target, name, out)
+            return True
+        if name == "float":
+            self.lower_expr(ast, info, arg, out, imports)
+            out.append("iconst " + wide_s(at))
+            out.append("call rt_wide_float_bits 2")
+            return True
+        return False
+    if fkind != N_ATTR:
+        return False
+    obj: int = ast.nodes[func].a
+    mname: str = ast.nodes[func].text
+    if ast.nodes[obj].kind == N_NAME and wide_type_named(ast.nodes[obj].text) != T_UNKNOWN and info.syntax.node_type[obj] == T_UNKNOWN:
+        # u128.from_le_bytes(b) / from_be_bytes(b)
+        self.lower_args(ast, info, expr, out, imports)
+        if mname == "from_be_bytes":
+            out.append("call rt_wide_from_be 1")
+        else:
+            out.append("call rt_wide_from_le 1")
+        return True
+    ot: int = info.syntax.node_type[obj]
+    rest: int = info.syntax.node_type[expr]
+    if not is_wide(ot):
+        if mname == "wrapping_into" and is_fixed_width(ot) and is_wide(rest):
+            self.lower_expr(ast, info, obj, out, imports)
+            if ot == T_U64 or ot == T_USIZE:
+                out.append("call rt_wide_from_u64 1")
+            else:
+                # sign- or zero-extended as the source type holds it; never out of range
+                out.append("iconst 1")
+                out.append("sconst i128")
+                out.append("call rt_wide_from_int 3")
+            return True
+        return False
+    s: str = wide_s(ot)
+    self.lower_expr(ast, info, obj, out, imports)
+    if mname == "wrapping_into":
+        if not is_wide(rest):
+            bits: str = int_to_str(fx_bits(rest))
+            out.append("iconst " + bits)
+            if fx_signed(rest):
+                out.append("iconst 1")
+            else:
+                out.append("iconst 0")
+            out.append("call rt_wide_wrap 3")
+        return True
+    if mname == "cast_signed" or mname == "cast_unsigned":
+        return True
+    self.lower_args(ast, info, expr, out, imports)
+    if mname == "wrapping_add":
+        out.append("call rt_wide_wadd 2")
+    elif mname == "wrapping_sub":
+        out.append("call rt_wide_wsub 2")
+    elif mname == "wrapping_mul":
+        out.append("call rt_wide_wmul 2")
+    elif mname == "saturating_add":
+        out.append("iconst " + s)
+        out.append("call rt_wide_sadd 3")
+    elif mname == "saturating_sub":
+        out.append("iconst " + s)
+        out.append("call rt_wide_ssub 3")
+    elif mname == "saturating_mul":
+        out.append("iconst " + s)
+        out.append("call rt_wide_smul 3")
+    elif mname == "wrapping_neg":
+        out.append("call rt_wide_negp 1")
+    elif mname == "wrapping_shl":
+        out.append("call rt_wide_wshl 2")
+    elif mname == "wrapping_shr":
+        out.append("iconst " + s)
+        out.append("call rt_wide_wshr 3")
+    elif mname == "rotate_left":
+        out.append("call rt_wide_rotl 2")
+    elif mname == "rotate_right":
+        out.append("call rt_wide_rotr 2")
+    elif mname == "count_ones":
+        out.append("call rt_wide_count_ones 1")
+    elif mname == "leading_zeros":
+        out.append("call rt_wide_lz 1")
+    elif mname == "trailing_zeros":
+        out.append("call rt_wide_tz 1")
+    elif mname == "swap_bytes":
+        out.append("call rt_wide_swap 1")
+    elif mname == "is_power_of_two":
+        out.append("call rt_wide_is_pow2 1")
+    elif mname == "next_power_of_two":
+        out.append("call rt_wide_next_pow2 1")
+    elif mname == "to_le_bytes":
+        out.append("call rt_wide_to_le 1")
+    elif mname == "to_be_bytes":
+        out.append("call rt_wide_to_be 1")
+    else:
+        self.fail(ast, expr, "unsupported method `" + mname + "` on " + wide_name(ot))
+    return True
