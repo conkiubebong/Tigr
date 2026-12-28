@@ -18,7 +18,10 @@ foreach ($dir in @('cli', 'compiler', 'compiler/native',
 foreach ($fixture in @('json_serialization_lifetime', 'armv7_frame_owner', 'arm64_frame_lifetime')) {
     $stem = Join-Path $OutputDirectory $fixture
     & $Compiler build (Join-Path $PSScriptRoot "$fixture.tg") @paths --strict --release --no-cache --mem-stats --mem-debug -o "$stem.exe" *> "$stem.build.log"
-    if ($LASTEXITCODE -ne 0) { throw "Build failed: $fixture" }
+    if ($LASTEXITCODE -ne 0) {
+        Get-Content -LiteralPath "$stem.build.log" | Write-Output
+        throw "Build failed: $fixture"
+    }
     $modes = if ($fixture -eq 'json_serialization_lifetime') { @('encode', 'events') }
         elseif ($fixture -eq 'armv7_frame_owner') { @('ctor', 'populated') }
         else { @('empty', 'populated', 'returned-alias', 'limited') }
