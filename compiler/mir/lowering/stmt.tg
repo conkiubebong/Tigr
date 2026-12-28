@@ -2354,15 +2354,16 @@ def mir_stmt_exc_family[L](self: L, ast: Ast, info: TypeInfo, handler: int) -> s
         c += 1
     return family
 
-def mir_stmt_exc_uses_as_borrow[L](self: L, ast: Ast, info: TypeInfo, node: int, name: str, immediate: bool) -> bool:
-    """Accept unused names and direct built-in string conversion or printing."""
+def mir_stmt_exc_uses_as_borrow[L](self: L, ast: Ast, info: TypeInfo, node: int, name: str, immediate: bool, relays: bool = False) -> bool:
+    """Accept unused names and direct built-in string conversion or printing. With
+    `relays` a bare `raise` is accepted too: it hands the exception on itself."""
     if node < 0:
         return True
     kind: int = ast.nodes[node].kind
     if kind == N_NAME and ast.nodes[node].text == name:
         return False
     if kind == N_RAISE and ast.nodes[node].a < 0:
-        return False
+        return relays
     # A field of the object: a number is copied, a counted value is retained
     # by whatever keeps it.
     if immediate and kind == N_ATTR and ast.nodes[ast.nodes[node].a].kind == N_NAME and ast.nodes[ast.nodes[node].a].text == name:
@@ -2382,17 +2383,17 @@ def mir_stmt_exc_uses_as_borrow[L](self: L, ast: Ast, info: TypeInfo, node: int,
             reads_exception: bool = function == "print" or (function == "str" and self.drops.m8_on)
             if reads_exception and info.resolve_name(self.cur_fi, function) == -1 and info.find_fn(function) < 0 and info.find_class(function) < 0:
                 return True
-    if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].a, name, immediate):
+    if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].a, name, immediate, relays):
         return False
-    if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].b, name, immediate):
+    if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].b, name, immediate, relays):
         return False
-    if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].c, name, immediate):
+    if not self.exc_uses_as_borrow(ast, info, ast.nodes[node].c, name, immediate, relays):
         return False
     for i in range(ast.nodes[node].n1):
-        if not self.exc_uses_as_borrow(ast, info, ast.kid1(node, i), name, immediate):
+        if not self.exc_uses_as_borrow(ast, info, ast.kid1(node, i), name, immediate, relays):
             return False
     for i in range(ast.nodes[node].n2):
-        if not self.exc_uses_as_borrow(ast, info, ast.kid2(node, i), name, immediate):
+        if not self.exc_uses_as_borrow(ast, info, ast.kid2(node, i), name, immediate, relays):
             return False
     return True
 
@@ -2554,6 +2555,11 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             borrowing: bool = False
             passes: bool = False
             shares: bool = False
+            relays: bool = False
+            # A bare `raise` of the clause itself hands the exception on; one that a
+            # `try` of the clause may catch again is left alone.
+            bare_out: bool = mir_stmt_exc_bare_raise(ast, handler, False)
+            bare_caught: bool = mir_stmt_exc_bare_raise(ast, handler, True)
             if bound != "":
                 store: str = self.store_instr(info, bound)
                 borrowing = (self.drops.m8_on or self.interpreter) and store.startswith("store ") and self.exc_uses_as_borrow(ast, info, handler, bound, True)
@@ -2562,7 +2568,12 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                 # gives up the exception's.
                 shares = (not borrowing and not passes and self.drops.m8_on and store.startswith("store ")
                           and self.cur_fi > 0 and self.drops.is_counted(self.cur_fi, bound))
-                if not borrowing and not passes and not shares:
+                # The name only borrows the object, but for the bare `raise`: every
+                # other way out of the clause releases it.
+                relays = (not borrowing and not passes and not shares and bare_out and not bare_caught
+                          and (self.drops.m8_on or self.interpreter) and store.startswith("store ")
+                          and self.exc_uses_as_borrow(ast, info, handler, bound, True, True))
+                if not borrowing and not passes and not shares and not relays:
                     out.append("@exc_escape " + cur)
                 out.append("load " + cur)
                 out.append(store)
@@ -2575,11 +2586,26 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                 self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
                 mir_stmt_exc_forget_borrowed(out, handler_start, bound)
                 self.regions.borrowed.pop()
-            elif shares and not mir_stmt_exc_bare_raise(ast, handler, False):
+            elif shares and not bare_out:
                 self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
             else:
                 body_start: int = len(out)
+                # `return` / `break` / `continue` release it on the way out.
+                leaves: bool = (shares or relays or entry >= 0) and bare_out and not bare_caught
+                if leaves:
+                    self.exc_discards = True
+                    self.regions.finally_node.append(-1)
+                    self.regions.finally_loops.append(len(self.loops.break_labels))
+                    self.regions.finally_open.append(self.exc_open)
+                    self.regions.finally_current.append(len(self.regions.current))
+                if relays:
+                    self.regions.borrowed.append(bound)
                 self.lower_body(ast, info, handler, out, imports)
+                if leaves:
+                    self.regions.finally_node.pop()
+                    self.regions.finally_loops.pop()
+                    self.regions.finally_open.pop()
+                    self.regions.finally_current.pop()
                 if passes and out[len(out) - 1].startswith("@raise"):
                     at: int = len(out) - 2
                     while at > body_start and out[at] != "load " + bound:
@@ -2590,7 +2616,10 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                         out[len(out) - 1] = "@reraise " + cur
                 if bound != "":
                     mir_stmt_exc_keep_bound(out, body_start, bound)
-                if shares and not mir_stmt_exc_bare_raise(ast, handler, True):
+                if relays:
+                    mir_stmt_exc_forget_borrowed(out, body_start, bound)
+                    self.regions.borrowed.pop()
+                if (shares and not bare_caught) or relays:
                     # A bare `raise` hands the count on; falling through ends it.
                     out.append("@exc_drop " + cur)
             if entry >= 0:
@@ -2606,10 +2635,10 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                     out[entry] = "@exc_keep"
                     # Falling through the handler ends the exception. A re-raise
                     # that one of its own `try` statements catches released it.
-                    if not mir_stmt_exc_bare_raise(ast, handler, True):
+                    if not bare_caught:
                         self.exc_discards = True
                         out.append("@exc_drop " + cur)
-            if not borrowing and not (shares and not mir_stmt_exc_bare_raise(ast, handler, False)):
+            if not borrowing and not (shares and not bare_out):
                 out.append("jump " + done)
             if family != "":
                 out.append("label " + skip)
