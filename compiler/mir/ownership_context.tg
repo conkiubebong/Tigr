@@ -15,9 +15,10 @@ from ast.kind import *
 from ast.model import Ast, comp_targets, pattern_capture_names, star_count
 from ffi.abi import ffi_is_extern
 from mir.drop import mir_emit_tracked_drop, mir_m8_callable, mir_m8_counted, mir_m8_pointer, mir_m8_tuple, trk_is
-from mir.lowering.calls import mir_call_fresh_string, mir_is_bound_method, mir_is_closure_node, mir_is_field_call
+from mir.lowering.calls import mir_call_fresh_string, mir_is_bound_method, mir_is_closure_node, mir_is_field_call, mir_static_overrides
 from mir.lowering.expr import mir_dict_projection, mir_list_dict_projection, mir_scalar_print_slice, str_method_copies
 from mir.lowering.stmt import mir_pattern_borrows_sequence
+from ownership.scan import own_scan_code_stmts, own_scan_except_binds, own_scan_names_in_block
 from ownership.drops import own_counted_array, own_counted_list_dict, own_drop_observable, own_managed_dict, own_ref_value_dict
 from parser.core import str_list_contains
 from lexer.text_utils import int_to_str
@@ -1851,30 +1852,58 @@ def mir_context_deep_counted[L](self: L, info: TypeInfo, t: int, seen: list[int]
 def mir_context_fresh_user_exc[L](self: L, ast: Ast, info: TypeInfo, value: int) -> bool:
     """`value` constructs an object of a user exception class that only the
     exception refers to, so the handler that keeps it nowhere may destroy it.
-    It is the constructor itself or a call of a factory function."""
+    It is the constructor itself or a call of a factory function or method."""
     seen: list[int] = []
     return mir_context_fresh_exc_value(self, ast, info, value, seen)
 
 
 def mir_context_fresh_exc_value[L](self: L, ast: Ast, info: TypeInfo, value: int, factories: list[int]) -> bool:
     """fresh_user_exc with the factory functions already being checked."""
-    if not self.drops.m8_on or ast.nodes[value].kind != N_CALL or ast.nodes[ast.nodes[value].a].kind != N_NAME:
+    if not self.drops.m8_on or ast.nodes[value].kind != N_CALL:
         return False
-    name: str = ast.nodes[ast.nodes[value].a].text
+    func: int = ast.nodes[value].a
+    if ast.nodes[func].kind == N_ATTR:
+        return mir_context_fresh_exc_factory(self, ast, info, mir_context_exc_method(self, ast, info, func), factories)
+    if ast.nodes[func].kind != N_NAME:
+        return False
+    name: str = ast.nodes[func].text
     if info.find_class(name) >= 0:
         return mir_context_fresh_exc_ctor(self, ast, info, value)
-    return mir_context_fresh_exc_factory(self, ast, info, info.find_fn(name), factories)
+    fi: int = info.find_fn(name)
+    if fi <= 0 or info.functions.fn_class[fi] >= 0:
+        return False
+    return mir_context_fresh_exc_factory(self, ast, info, fi, factories)
+
+
+def mir_context_exc_method[L](self: L, ast: Ast, info: TypeInfo, func: int) -> int:
+    """The one method `Class.m(...)` or `obj.m(...)` runs, or -1 when the object's
+    class may choose another or `m` is not a method."""
+    obj: int = ast.nodes[func].a
+    mname: str = ast.nodes[func].text
+    ot: int = info.syntax.node_type[obj]
+    if ot == T_UNKNOWN:
+        if ast.nodes[obj].kind != N_NAME or info.find_class(ast.nodes[obj].text) < 0:
+            return -1
+        return info.find_method(info.find_class(ast.nodes[obj].text), mname)
+    if info.kind(ot) != TK_CLASS:
+        return -1
+    ci: int = info.elem(ot)
+    fi: int = info.find_method(ci, mname)
+    if fi < 0 or self.needs_dispatch(info, ci, mname) or len(mir_static_overrides(info, ci, mname)) > 0:
+        return -1
+    kind: int = info.callables.fn_kind[fi]
+    return fi if kind == FK_PLAIN or kind == FK_STATIC or kind == FK_CLASSMETHOD else -1
 
 
 def mir_context_fresh_exc_factory[L](self: L, ast: Ast, info: TypeInfo, fi: int, factories: list[int]) -> bool:
-    """Function `fi` is a plain module function whose every `return` gives a fresh
-    user exception. A function already being checked is taken as fresh: any other
+    """Function or method `fi` gives a fresh user exception at every `return`. A function already being checked is taken as fresh: any other
     `return` anywhere fails the whole query."""
-    if fi <= 0 or info.functions.fn_class[fi] >= 0 or not self.m8_user_fn(info, fi) or self.drops.rt_fn(fi) or ffi_is_extern(info, fi):
+    if fi <= 0 or not self.m8_user_fn(info, fi) or self.drops.rt_fn(fi) or ffi_is_extern(info, fi):
         return False
     node: int = info.functions.fn_node[fi]
     # A decorator may replace the function.
-    if ast.nodes[node].kind != N_FUNCDEF or info.callables.fn_closure[fi] == 1 or ast.nodes[node].c >= 0:
+    kind: int = info.callables.fn_kind[fi]
+    if ast.nodes[node].kind != N_FUNCDEF or info.callables.fn_closure[fi] == 1 or (ast.nodes[node].c >= 0 and kind != FK_STATIC and kind != FK_CLASSMETHOD):
         return False
     for known in factories:
         if known == fi:
@@ -1883,10 +1912,61 @@ def mir_context_fresh_exc_factory[L](self: L, ast: Ast, info: TypeInfo, fi: int,
     returns: int = 0
     for i in range(len(info.syntax.ret_fn)):
         if info.syntax.ret_fn[i] == fi:
-            if not mir_context_fresh_exc_value(self, ast, info, info.syntax.ret_val[i], factories):
+            value: int = info.syntax.ret_val[i]
+            if ast.nodes[value].kind == N_NAME:
+                if not mir_context_fresh_exc_local(self, ast, info, fi, ast.nodes[value].text, factories):
+                    return False
+            elif not mir_context_fresh_exc_value(self, ast, info, value, factories):
                 return False
             returns += 1
     return returns > 0
+
+
+def mir_context_fresh_exc_local[L](self: L, ast: Ast, info: TypeInfo, fi: int, name: str, factories: list[int]) -> bool:
+    """Local `name` of function `fi` only ever holds a fresh user exception that
+    nothing else refers to: it is bound from one, has its fields assigned and is
+    returned. Any other use of the name fails."""
+    vi: int = info.find_var(fi, name)
+    if vi < 0 or info.is_global_in(fi, name) or vi - info.functions.fn_var_start[fi] < info.functions.fn_param_count[fi]:
+        return False
+    for parent in info.callables.fn_parent:
+        if parent == fi:
+            return False  # a nested function may keep it
+    node: int = info.functions.fn_node[fi]
+    if own_scan_except_binds(ast, node, name):
+        return False
+    uses: list[int] = []
+    own_scan_names_in_block(ast, node, uses)
+    total: int = 0
+    for use in uses:
+        if ast.nodes[use].text == name:
+            total += 1
+    stmts: list[int] = []
+    own_scan_code_stmts(ast, node, stmts)
+    allowed: int = 0
+    for stmt in stmts:
+        kind: int = ast.nodes[stmt].kind
+        target: int = ast.nodes[stmt].a
+        if kind == N_MATCH or (kind == N_FOR and ast.nodes[stmt].text == name):
+            return False
+        if kind == N_RETURN:
+            if target >= 0 and ast.nodes[target].kind == N_NAME and ast.nodes[target].text == name:
+                allowed += 1
+            continue
+        if (kind != N_ASSIGN and kind != N_ANNASSIGN) or ast.nodes[stmt].b < 0 or (kind == N_ASSIGN and ast.nodes[stmt].n1 > 0):
+            continue
+        if ast.nodes[target].kind == N_NAME and ast.nodes[target].text == name:
+            if not mir_context_fresh_exc_value(self, ast, info, ast.nodes[stmt].b, factories):
+                return False
+            allowed += 1
+        elif ast.nodes[target].kind == N_ATTR:
+            base: int = ast.nodes[target].a
+            if ast.nodes[base].kind == N_NAME and ast.nodes[base].text == name:
+                t: int = info.nonnull(info.syntax.node_type[base])
+                if t < 0 or info.kind(t) != TK_CLASS or info.find_field(info.elem(t), ast.nodes[target].text) < 0:
+                    return False  # a property setter may keep the object
+                allowed += 1
+    return total == allowed
 
 
 def mir_context_fresh_exc_ctor[L](self: L, ast: Ast, info: TypeInfo, value: int) -> bool:
