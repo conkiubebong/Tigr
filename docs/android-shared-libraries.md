@@ -28,6 +28,7 @@ daomai build --manifest-path compiler/tests/android_shared_lib_probe/tigr.toml \
 
 Declare exported functions with `@callback("C")`. Use `u32` for ARMv7
 `uintptr_t` arguments so addresses with bit 31 set stay positive when widened.
+Export C 32-bit integers as `i32` and declare them as `int32_t` in the caller. DaoMai `int` is 64-bit.
 Use fixed-width types at the C boundary, such as `u8` and `uint8_t` for a
 0/1 value. The [ARMv7 callback fixture](../compiler/tests/android_armv7_shared_callback)
 and [ARM64 callback fixture](../compiler/tests/android_arm64_shared_callback)

@@ -3,11 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(__arm__)
 typedef int32_t tigr_c_int;
-#else
-typedef int64_t tigr_c_int;
-#endif
 
 typedef tigr_c_int (*sum_six_fn)(tigr_c_int, tigr_c_int, tigr_c_int,
                                 tigr_c_int, tigr_c_int, tigr_c_int);

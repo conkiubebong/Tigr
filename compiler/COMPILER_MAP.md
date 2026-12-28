@@ -278,6 +278,7 @@ facade until its target files, importer list and focused tests are verified.
 
 - `packaging/release_stage.tg` stages the current interpreter on macOS and Android through the portable host capability boundary. `check_macos_packaged_interp.sh` exercises each native Mac archive after checksum and provenance validation.
 - `tests/check_selfhost_fixedpoint_linux.ps1` cross-builds the canonical compiler from a Windows DaoMai seed. WSL verifies the Linux fixed point, runs the current stage 3 interpreter with memory diagnostics, and compares the native corpus against the Windows interpreter.
+- `tests/android_shared_lib_probe/lib.tg` and `tests/android_shared_load_probe.c` share an explicit 32-bit C signature for the Android shared-library matrix. On ARM64, ARMv7 and x86_64 the loader checks exports, stack arguments and signed overflow against the exact ELF.
 - `packaging/android_release_gate.sh` checks the selected revision's exact ABI archive, interpreter ownership and reset, and native Bionic FFI. The corresponding archive probes passed under QEMU. Verification on an ADB device is pending.
 - Split `native/win/rtlib/core.tg` by memory, process, FFI, thread and file APIs.
 - Split `native/win/codegen/core.tg`, `native/linux/codegen/core.tg` and register allocation by ABI, emit, calls and spills.
