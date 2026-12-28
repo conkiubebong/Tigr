@@ -120,7 +120,8 @@ targets and conflicting target values fail before code generation.
 Use `--backend-stats` to verify backend coverage. The positional
 driver keeps its existing default target.
 
-The Linux runtime omits the executable name from `sys.argv`. The
+The Linux runtime omits the executable name from `sys.argv` (the
+`android-x86_64` image keeps it, as the other Android targets do). The
 driver normalizes named `build`, `run`, `graph`, and `target` commands at its
 own entry point. The application ABI and the interpreter pipeline
 keep their existing argument layout. A `--` immediately after the
