@@ -45,6 +45,10 @@ On Windows and Linux x64, `--strict` rejects those three fixtures with `E0400` (
 On Windows, `--mem-stats-table` reports cumulative allocations and requested bytes by class name.
 The separate `live` counter covers all allocation kinds.
 
+On Linux x64, build an executable with `--mem-stats` to print total allocations, successful frees and live blocks to stderr when the process leader exits.
+The totals include pooled blocks and dedicated mappings. An arena refill provides storage for subsequent allocations.
+A successful `mremap` continues the same allocation. Join workers before exit to measure their completed allocation and release activity.
+
 ## M7 exit cleanup
 
 On normal return, `sys.exit`, and an uncaught exception, the shared exit walk

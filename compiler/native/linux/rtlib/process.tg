@@ -1,10 +1,18 @@
 """POSIX x64 process exit, argument vector construction and C string length."""
 
+from native.linux.rtlib.abi import LINUX_FD_STDERR, linux_rt_emit_write_loop
 from native.posix.x64 import POSIX_EXIT, posix_x64_call
-from native.win.rtlib.abi import win_rt_enter, win_rt_leave
+from native.win.rtlib.abi import win_rt_enter, win_rt_format_int, win_rt_leave
 from native.win.rtlib.model import TargetEnv, WIN_FLAG_REFS, WIN_TAG_LIST, WIN_TAG_STR
 from native.win.x64 import X64Asm, X64_CC_E, X64_CC_GE, X64_CMP, X64_I_ADD, X64_I_CMP, X64_I_SUB, X64_R12, X64_R13
 from native.win.x64 import X64_R14, X64_RAX, X64_RBX, X64_RCX, X64_RDI, X64_RDX, X64_RSI, X64_TEST
+from native.win.x64 import X64_CC_LE, X64_CC_NE, X64_I_AND, X64_R10, X64_RBP, X64_RSP, X64_SUB
+
+LINUX_SYS_RT_SIGPROCMASK: int = 14
+LINUX_SYS_GETPID: int = 39
+LINUX_SYS_GETTID: int = 186
+LINUX_SIG_BLOCK: int = 0
+LINUX_SIGPIPE_MASK: int = 1 << 12
 
 
 def linux_rt_inline_strlen(a: X64Asm) -> None:
@@ -23,11 +31,84 @@ def linux_rt_inline_strlen(a: X64Asm) -> None:
     a.bind(stop)
 
 
-def linux_rt_emit_sys_exit(a: X64Asm, e: TargetEnv) -> None:
+def linux_rt_stats_append_text(a: X64Asm, text: str) -> None:
+    """Append an ASCII report literal at the stack buffer cursor in rdi."""
+    for i in range(len(text)):
+        a.store_byte_imm(X64_RDI, i, ord(text[i]))
+    a.alu_ri(X64_I_ADD, X64_RDI, len(text))
+
+
+def linux_rt_stats_append_count(a: X64Asm, reg: int) -> None:
+    """Format a counter in the frame's scratch area and copy it to the report."""
+    a.mov_rr(X64_RCX, reg)
+    win_rt_format_int(a)
+    a.lea(X64_RCX, X64_RBP, -64)
+    a.alu_rr(X64_SUB, X64_RCX, X64_RSI)
+    a.rep_movsb()
+
+
+def linux_rt_emit_exit_stats(a: X64Asm, e: TargetEnv, stats: int) -> None:
+    """Emit one best-effort snapshot on the leader's existing exit path."""
+    exiting: int = a.new_label()
+    a.mov_rr(X64_R12, X64_RCX)  # exit status survives formatting and syscalls
+    a.mov_ri(X64_RAX, LINUX_SYS_GETPID)
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_LE, exiting)
+    a.mov_rr(X64_R13, X64_RAX)
+    a.mov_ri(X64_RAX, LINUX_SYS_GETTID)
+    a.syscall()
+    a.alu_rr(X64_CMP, X64_RAX, X64_R13)
+    a.jcc(X64_CC_NE, exiting)
+
+    # The exit entry can be tail-jumped to from runtime traps. This frame
+    # lives until the syscall and keeps the report below the number scratch.
+    a.alu_ri(X64_I_AND, X64_RSP, -16)
+    a.alu_ri(X64_I_SUB, X64_RSP, 192)
+    a.lea(X64_RBP, X64_RSP, 192)
+
+    # A broken stderr pipe must not replace the requested exit with SIGPIPE.
+    # The mask is private to this exiting thread.
+    a.store_imm(X64_RSP, 0, LINUX_SIGPIPE_MASK)
+    a.mov_ri(X64_RDI, LINUX_SIG_BLOCK)
+    a.mov_rr(X64_RSI, X64_RSP)
+    a.mov_ri(X64_RDX, 0)
+    a.mov_ri(X64_R10, 8)  # Linux x64 kernel sigset size
+    a.mov_ri(X64_RAX, LINUX_SYS_RT_SIGPROCMASK)
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_NE, exiting)
+
+    # Read frees first so racing allocations can only increase sampled live.
+    a.load_rip(X64_R13, stats + 8)
+    a.load_rip(X64_R14, stats)
+    a.mov_rr(X64_RDI, X64_RSP)
+    a.b(0xFC)  # cld
+    linux_rt_stats_append_text(a, "mem: alloc=")
+    linux_rt_stats_append_count(a, X64_R14)
+    linux_rt_stats_append_text(a, " free=")
+    linux_rt_stats_append_count(a, X64_R13)
+    linux_rt_stats_append_text(a, " live=")
+    a.alu_rr(X64_SUB, X64_R14, X64_R13)
+    linux_rt_stats_append_count(a, X64_R14)
+    linux_rt_stats_append_text(a, "\n")
+    a.mov_rr(X64_RSI, X64_RSP)
+    a.mov_rr(X64_RDX, X64_RDI)
+    a.alu_rr(X64_SUB, X64_RDX, X64_RSI)
+    linux_rt_emit_write_loop(a, e.posix, LINUX_FD_STDERR, exiting)
+
+    a.bind(exiting)
+    a.mov_rr(X64_RDI, X64_R12)
+
+
+def linux_rt_emit_sys_exit(a: X64Asm, e: TargetEnv, stats: int) -> None:
     """Bind the process exit entry with the target's existing POSIX adapter."""
     # sys_exit(rcx = status): exit(2). Never returns.
     a.bind(e.l_sys_exit)
-    a.mov_rr(X64_RDI, X64_RCX)
+    if stats != 0:
+        linux_rt_emit_exit_stats(a, e, stats)
+    else:
+        a.mov_rr(X64_RDI, X64_RCX)
     posix_x64_call(a, e.posix, POSIX_EXIT)
     a.int3()
 
