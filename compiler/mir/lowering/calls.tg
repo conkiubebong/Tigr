@@ -1352,14 +1352,15 @@ def mir_call_lower_method_call[L](self: L, ast: Ast, info: TypeInfo, expr: int, 
 
 def mir_call_hold_receiver[L](self: L, ast: Ast, info: TypeInfo, obj: int, fi: int, targets: list[int], holds: list[str], ops: list[str], out: list[str]) -> None:
     """A receiver that is a fresh object (`C().m()`, `a.make().m()`) has no
-    other owner: keep it in a slot and release it after the call, on the same proof
-    as an argument (`param_safe`). The result must not be an uncounted value that
-    the receiver could still own."""
+    other owner: keep it in a slot and release it after the call. For an
+    uncounted result, each possible method must return independently owned
+    values in addition to borrowing the receiver safely."""
     if not self.temp_obj(ast, info, obj) or not self.m8_owned_expr(ast, info, obj):
         return
     result: int = info.functions.fn_ret[fi]
     # A property setter hands nothing back, whatever its declaration says.
-    if result != T_NONE and not info.functions.fn_name[fi].endswith(".setter") and not self.scalar_type(info, result) and not mir_m8_counted(info, self.drops, self.cur_fi, result):
+    detached: bool = result != T_NONE and not info.functions.fn_name[fi].endswith(".setter") and not self.scalar_type(info, result) and not mir_m8_counted(info, self.drops, self.cur_fi, result)
+    if detached and len(targets) == 0:
         return
     # `param_safe` per target, each with its own `self` type: an override's `self` is a
     # subclass of the receiver's static type, an inherited method's is a base of it.
@@ -1372,6 +1373,8 @@ def mir_call_hold_receiver[L](self: L, ast: Ast, info: TypeInfo, obj: int, fi: i
             return
         if not self.param_safe(ast, info, target, 0, self_t, seen):
             return
+        if detached and not mir_call_returns_detached(self, ast, info, target, info.functions.fn_node[target]):
+            return
     op: str = "release" if counted else "destroy"
     slot: str = self.temp_save(out)
     holds.append(slot)
@@ -1380,6 +1383,76 @@ def mir_call_hold_receiver[L](self: L, ast: Ast, info: TypeInfo, obj: int, fi: i
         self.exc_used = True
         out.append("@arg_hold " + slot + " " + op)
 
+
+def mir_call_detached_value[L](self: L, ast: Ast, info: TypeInfo, fi: int, value: int) -> bool:
+    """Prove that a returned value does not borrow a receiver-owned object."""
+    if value < 0:
+        return True
+    node_kind: int = ast.nodes[value].kind
+    if node_kind == N_IFEXP:
+        return mir_call_detached_value(self, ast, info, fi, ast.nodes[value].a) and mir_call_detached_value(self, ast, info, fi, ast.nodes[value].c)
+    t: int = info.syntax.node_type[value]
+    if t < T_FIRST_COMPOUND:
+        return t == T_NONE or self.scalar_type(info, t)
+    tk: int = info.kind(t)
+    if tk == TK_LIST:
+        element: int = info.elem(t)
+        text_refs: bool = element == T_STR and self.drops.counted_type(T_STR)
+        if info.is_array(t) or not (self.scalar_type(info, element) or text_refs):
+            return False
+        if node_kind == N_LIST or node_kind == N_LISTCOMP:
+            return True
+        if node_kind == N_SLICE:
+            return info.kind(info.syntax.node_type[ast.nodes[value].a]) == TK_LIST
+        if node_kind == N_BINOP:
+            left: int = info.syntax.node_type[ast.nodes[value].a]
+            right: int = info.syntax.node_type[ast.nodes[value].b]
+            op: str = ast.nodes[value].text
+            if op == "+":
+                return info.kind(left) == TK_LIST and info.kind(right) == TK_LIST
+            return op == "*" and ((info.kind(left) == TK_LIST and right == T_INT) or (left == T_INT and info.kind(right) == TK_LIST))
+    if node_kind != N_CALL or ast.nodes[value].n2 > 0:
+        return False
+    func: int = ast.nodes[value].a
+    if tk == TK_LIST and ast.nodes[func].kind == N_ATTR:
+        return ast.nodes[func].text == "copy" and ast.nodes[value].n1 == 0 and info.kind(info.syntax.node_type[ast.nodes[func].a]) == TK_LIST
+    if ast.nodes[func].kind != N_NAME:
+        return False
+    name: str = ast.nodes[func].text
+    if info.resolve_name(fi, name) != -1 or info.find_fn(name) >= 0:
+        return False
+    ci: int = info.find_class(name)
+    if tk == TK_LIST:
+        return name == "bytearray" and ci < 0
+    if tk != TK_CLASS or ci < 0 or info.elem(t) != ci:
+        return False
+    for k in range(ast.nodes[value].n1):
+        arg: int = ast.kid1(value, k)
+        if ast.nodes[arg].kind == N_STARRED:
+            return False
+        given: int = info.syntax.node_type[arg]
+        if not (self.scalar_type(info, given) or ((given == T_STR or given == T_BYTES) and self.drops.counted_type(given))):
+            return False
+    return True
+
+
+def mir_call_returns_detached[L](self: L, ast: Ast, info: TypeInfo, fi: int, node: int) -> bool:
+    """Check each return on every method path, excluding nested function bodies."""
+    if node < 0:
+        return True
+    if ast.nodes[node].kind == N_RETURN:
+        return mir_call_detached_value(self, ast, info, fi, ast.nodes[node].a)
+    if ast.nodes[node].kind == N_FUNCDEF and node != info.functions.fn_node[fi]:
+        return True
+    if not mir_call_returns_detached(self, ast, info, fi, ast.nodes[node].a) or not mir_call_returns_detached(self, ast, info, fi, ast.nodes[node].b) or not mir_call_returns_detached(self, ast, info, fi, ast.nodes[node].c):
+        return False
+    for k in range(ast.nodes[node].n1):
+        if not mir_call_returns_detached(self, ast, info, fi, ast.kid1(node, k)):
+            return False
+    for k in range(ast.nodes[node].n2):
+        if not mir_call_returns_detached(self, ast, info, fi, ast.kid2(node, k)):
+            return False
+    return True
 
 # --- ONO-0487: super() follows the MRO of the object's class ---
 
