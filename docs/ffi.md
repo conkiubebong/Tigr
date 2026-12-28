@@ -117,10 +117,18 @@ On a 64-bit target (ARM64) a C pointer and `long` are 64 bits wide; on ARMv7 the
 | `int`, `int32_t` | `i32` |
 | `long long`, `int64_t`, `off64_t` | `i64` |
 
-An ARMv7 build **rejects** `int` as a parameter or result of a direct `@extern`: passed as two
+An ARMv7 build **rejects** `int` as a parameter or result of an `@extern`, direct or indirect (the
+code address of an indirect call is the one exception): passed as two
 registers where C expects one, it moves every following argument and reads a result whose upper
 half is undefined. `list[T]` parameters and `str` are not affected. An address held in an `int`
 (from `mem.address_of`) is passed as `usize(address)`; a value that does not fit 32 bits traps.
+An ARM64 Android heap pointer is tagged and negative as an `int`, where `usize(address)` traps
+too: code built for both converts with `i64(address).wrapping_into(usize)` and back with
+`int(result.wrapping_into(i64))`.
+
+ARMv7 builds `@callback("C")` functions as library exports only; an executable cannot pass one to C.
+A callback parameter must be at most 32 bits wide: declare a pointer as `usize` or `isize` and a C
+`int` as `i32`.
 
 ## Buffers and out-parameters: `list[T]`
 
