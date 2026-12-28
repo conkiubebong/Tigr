@@ -81,19 +81,13 @@ def mir_range_step_literal(ast: Ast, node: int) -> str:
     return ""
 
 
-def mir_emit_range_loop(loop: CollLoop, index: str, stop: str, step_var: str, step_text: str,
+def mir_emit_range_loop(loop: CollLoop, index: str, stop: str, step_text: str,
                        target: str, out: list[str]) -> None:
-    """Emit the range test and target binding, then record the counter advance."""
+    """Emit the range test and counter advance for a nonzero literal step."""
     out.append("label " + loop.head)
     out.append("load " + index)
     out.append("load " + stop)
-    if step_var != "":
-        out.append("load " + step_var)
-        out.append("call rt_coll_range_more 3")
-    elif step_text[0] == "-":
-        out.append("cmp_gt")
-    else:
-        out.append("cmp_lt")
+    out.append("cmp_gt" if step_text[0] == "-" else "cmp_lt")
     out.append("branch_false " + loop.end)
     out.append("load " + index)
     out.append("store " + target)
@@ -101,13 +95,40 @@ def mir_emit_range_loop(loop: CollLoop, index: str, stop: str, step_var: str, st
     unit_step: bool = step_text == "1" or step_text == "-1"
     if not unit_step:
         loop.step_instrs.append("load " + stop)
-    if step_var != "":
-        loop.step_instrs.append("load " + step_var)
-    else:
-        loop.step_instrs.append("iconst " + step_text)
+    loop.step_instrs.append("iconst " + step_text)
     # A unit step reaches the exclusive bound without overflowing.
     loop.step_instrs.append("iadd" if unit_step else "call rt_coll_range_advance 3")
     loop.step_instrs.append("store " + index)
+
+
+def mir_stmt_emit_dynamic_range[L](self: L, loop: CollLoop, index: str, stop: str,
+                                   step: str, target: str, out: list[str]) -> None:
+    """Hoist the exclusive advance cutoff for a validated dynamic step."""
+    mask: str = self.coll_tmp("range_mask")
+    cutoff: str = self.coll_tmp("range_cutoff")
+    # XOR with the sign mask makes both directions ascending.
+    mir_stmt_emit_all(["load " + step, "iconst 63", "ishr", "store " + mask,
+                       "load " + index, "load " + mask, "ixor",
+                       "load " + stop, "load " + mask, "ixor",
+                       "cmp_lt", "branch_false " + loop.end], out)
+
+    # In ascending order, a saturated cutoff is MIN and permits no advance.
+    # MIN + step for a positive step and MAX + step for a negative step fit.
+    # Compare with that threshold before subtracting, even for an INT64_MIN step.
+    mir_stmt_emit_all(["iconst 9223372036854775807", "inot", "store " + cutoff,
+                       "load " + stop, "load " + mask, "ixor",
+                       "load " + cutoff, "load " + mask, "ixor", "load " + step,
+                       "iadd", "load " + mask, "ixor",
+                       "cmp_ge", "branch_false " + loop.head,
+                       "load " + stop, "load " + step, "isub",
+                       "load " + mask, "ixor", "store " + cutoff], out)
+    mir_stmt_emit_all(["label " + loop.head, "load " + index, "store " + target], out)
+
+    # Passing the cutoff puts the next value strictly between index and stop.
+    mir_stmt_emit_all(["load " + index, "load " + mask, "ixor",
+                       "load " + cutoff, "cmp_lt", "branch_false " + loop.end,
+                       "load " + index, "load " + step, "iadd", "store " + index],
+                      loop.step_instrs)
 
 
 def mir_emit_loop_close(loop: CollLoop, out: list[str]) -> None:
@@ -185,10 +206,22 @@ def mir_iterable_index_op(info: TypeInfo, t: int) -> str:
     return "list_index"
 
 
-def mir_stmt_capture_key_version[L](self: L, info: TypeInfo, t: int, iter_var: str,
-                                    out: list[str]) -> str:
-    """Snapshot a keyed collection's structural version after evaluation."""
-    if not info.keyed(t):
+def mir_stmt_capture_key_version[L](self: L, ast: Ast, info: TypeInfo, source: int,
+                                    iter_var: str, out: list[str]) -> str:
+    """Check the runtime layout and snapshot the structural version after evaluation."""
+    if not info.keyed(self.typed(ast, info, source)):
+        return ""
+    dict_class: int = info.find_class("RtCollDict")
+    if dict_class < 0:
+        self.fail(ast, source, "keyed iteration requires class RtCollDict in runtime/collections.tg")
+        return ""
+    missing: str = ""
+    if info.find_own_field(dict_class, "key_version") < 0:
+        missing = "RtCollDict.key_version"
+    if info.find_own_field(dict_class, "live") < 0:
+        missing = "RtCollDict.live" if missing == "" else missing + " and RtCollDict.live"
+    if missing != "":
+        self.fail(ast, source, "keyed iteration requires " + missing + " in runtime/collections.tg")
         return ""
     version: str = self.fresh_temp("__keys_version")
     out.append("load " + iter_var)
@@ -197,14 +230,24 @@ def mir_stmt_capture_key_version[L](self: L, info: TypeInfo, t: int, iter_var: s
     return version
 
 
-def mir_emit_iterable_length(iter_var: str, len_op: str, version: str, out: list[str]) -> None:
-    """Read the length, checking keyed collections even on loop exhaustion."""
-    out.append("load " + iter_var)
+def mir_emit_iterable_length[L](self: L, iter_var: str, len_op: str, version: str,
+                                out: list[str]) -> None:
+    """Check the keyed layout's version before reading the length, even on exhaustion."""
     if version == "":
+        out.append("load " + iter_var)
         out.append(len_op)
-    else:
-        out.append("load " + version)
-        out.append("call rt_coll_hd_iter_len 2")
+        return
+    unchanged: str = self.fresh_label("keys_unchanged")
+    out.append("load " + iter_var)
+    out.append("get_attr RtCollDict.key_version")
+    out.append("load " + version)
+    out.append("cmp_eq")
+    out.append("branch_true " + unchanged)
+    out.append("call rt_coll_hd_changed 0")
+    out.append("pop")
+    out.append("label " + unchanged)
+    out.append("load " + iter_var)
+    out.append("get_attr RtCollDict.live")
 
 
 def mir_release_cut_iterators(iterators: list[str], depths: list[int], base: int, open_depth: int, out: list[str]) -> None:
@@ -1702,7 +1745,7 @@ def mir_stmt_lower_loop_open[L](self: L, ast: Ast, info: TypeInfo, iter_node: in
     if loop.m8_iter == "" and info.kind(it) == TK_LIST and not info.is_array(it) and self.scalar_type(info, info.elem(it)) and self.temp_list(ast, info, iter_node):
         loop.m8_iter = iter_var
     out.append("store " + iter_var)
-    version: str = mir_stmt_capture_key_version(self, info, it, iter_var, out)
+    version: str = mir_stmt_capture_key_version(self, ast, info, iter_node, iter_var, out)
     out.append("iconst 0")
     out.append("store " + idx_var)
     loop.head = self.fresh_label("for")
@@ -1710,7 +1753,7 @@ def mir_stmt_lower_loop_open[L](self: L, ast: Ast, info: TypeInfo, iter_node: in
     loop.step = self.fresh_label("forstep")
     out.append("label " + loop.head)
     out.append("load " + idx_var)
-    mir_emit_iterable_length(iter_var, len_op, version, out)
+    mir_emit_iterable_length(self, iter_var, len_op, version, out)
     out.append("cmp_lt")
     out.append("branch_false " + loop.end)
     out.append("load " + iter_var)
@@ -1773,7 +1816,10 @@ def mir_stmt_lower_range_open[L](self: L, ast: Ast, info: TypeInfo, node: int, v
     loop.head = self.fresh_label("for")
     loop.end = self.fresh_label("endfor")
     loop.step = self.fresh_label("forstep")
-    mir_emit_range_loop(loop, idx_var, stop_var, step_var, step_text, var, out)
+    if step_var == "":
+        mir_emit_range_loop(loop, idx_var, stop_var, step_text, var, out)
+    else:
+        mir_stmt_emit_dynamic_range(self, loop, idx_var, stop_var, step_var, var, out)
 
 def mir_stmt_lower_loop_close[L](self: L, loop: CollLoop, out: list[str]) -> None:
     """Emit the advance, back edge and cleanup for this loop."""
@@ -1907,7 +1953,7 @@ def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
         out.append("store " + start_var)
     versions: list[str] = []
     for i in range(len(sources)):
-        versions.append(mir_stmt_capture_key_version(self, info, self.typed(ast, info, sources[i]), iters[i], out))
+        versions.append(mir_stmt_capture_key_version(self, ast, info, sources[i], iters[i], out))
     idx_var: str = self.fresh_temp("__for_idx")
     out.append("iconst 0")
     out.append("store " + idx_var)
@@ -1921,7 +1967,7 @@ def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
     k = 0
     while k < len(sources):
         out.append("load " + idx_var)
-        mir_emit_iterable_length(iters[k], mir_iterable_len_op(info, self.typed(ast, info, sources[k])), versions[k], out)
+        mir_emit_iterable_length(self, iters[k], mir_iterable_len_op(info, self.typed(ast, info, sources[k])), versions[k], out)
         out.append("cmp_lt")
         out.append("branch_false " + for_exit)
         k += 1
