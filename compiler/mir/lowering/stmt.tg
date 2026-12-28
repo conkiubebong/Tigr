@@ -11,7 +11,7 @@ from pipeline.exception_rules import exc_builtin_index, exc_is_stmt
 from ffi.abi import ffi_is_extern
 from ffi.lowering import ffi_lower_def
 from mir.drop import mir_emit_destroy_names, mir_emit_drain_list, mir_m8_counted, mir_m8_pointer, trk_is
-from mir.lowering.calls import mir_is_closure_node
+from mir.lowering.calls import mir_call_hold_receiver, mir_is_closure_node
 from mir.reachability import mir_arg_of, mir_op_of
 from loader.core import decorator_of, ffi_windows_list_storage
 from lexer.numeric_literals import int_literal_text
@@ -412,8 +412,12 @@ def mir_stmt_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: li
             source = self.temp_save(out)
             if not self.drops.counted_type(info.syntax.node_type[ast.nodes[stmt].b]):
                 source_drop = "destroy"
+        holds: list[str] = []
+        ops: list[str] = []
+        mir_stmt_hold_setter_value(self, ast, info, ast.nodes[stmt].a, ast.nodes[stmt].b, holds, ops, out)
         self.lower_store(ast, info, ast.nodes[stmt].a, out, imports)
         self.temp_free(source, source_drop, out)
+        self.free_held(holds, ops, out, info.exc_on)
 
     elif kind == N_ANNASSIGN:
         if ast.nodes[stmt].b >= 0:
@@ -666,7 +670,7 @@ def mir_stmt_lower_stmt_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out
     if kind == N_AUGASSIGN:
         target: int = ast.nodes[stmt].a
         tk: int = ast.nodes[target].kind
-        if tk == N_ATTR and has_call(ast, ast.nodes[target].a):
+        if tk == N_ATTR and (has_call(ast, ast.nodes[target].a) or mir_stmt_aug_property(self, ast, info, target)):
             self.lower_aug_once(ast, info, stmt, out, imports)
             return True
         if tk == N_SUBSCRIPT and (has_call(ast, ast.nodes[target].a) or has_call(ast, ast.nodes[target].b)):
@@ -883,6 +887,51 @@ def mir_stmt_lower_assign_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, o
         out.append("load " + tmp)
         out.append("release")
 
+def mir_stmt_hold_setter_value[L](self: L, ast: Ast, info: TypeInfo, target: int, value: int, holds: list[str], ops: list[str], out: list[str]) -> None:
+    """A temporary given to a property setter (the value is on the stack): the setter
+    only borrows it, so it is released after the call, as any argument is."""
+    if ast.nodes[target].kind != N_ATTR or not self.drops.m8_on or self.drops.rt_fn(self.cur_fi):
+        return
+    ot: int = self.typed(ast, info, ast.nodes[target].a)
+    if info.kind(ot) != TK_CLASS:
+        return
+    ci: int = info.elem(ot)
+    fname: str = ast.nodes[target].text
+    if info.find_field(ci, fname) >= 0 or info.find_method(ci, fname + ".setter") < 0:
+        return
+    if info.is_func(info.syntax.node_type[value]):
+        return
+    op: str = self.held_arg_drop(ast, info, value, self.method_targets(info, ci, fname + ".setter"), 1)
+    if op == "":
+        return
+    slot: str = self.temp_save(out)
+    holds.append(slot)
+    ops.append(op)
+    if info.exc_on:
+        self.exc_used = True
+        out.append("@arg_hold " + slot + " " + op)
+
+
+def mir_stmt_owned_receiver[L](self: L, ast: Ast, info: TypeInfo, obj: int) -> bool:
+    """`obj` is an object made for this statement (`make().f = v`, `a.prop.f = v`):
+    nothing else gives its count back."""
+    if not self.drops.m8_on or self.drops.rt_fn(self.cur_fi):
+        return False
+    t: int = self.typed(ast, info, obj)
+    if info.kind(t) != TK_CLASS:
+        return False
+    if not mir_m8_counted(info, self.drops, self.cur_fi, t) and not self.m8_user_call(ast, info, obj):
+        return False
+    if not self.temp_obj(ast, info, obj) and not self.temp_index_element(ast, info, obj) and ast.nodes[obj].kind != N_ATTR:
+        return False
+    return self.m8_owned_expr(ast, info, obj)
+
+
+def mir_stmt_receiver_drop[L](self: L, ast: Ast, info: TypeInfo, obj: int) -> str:
+    """How a temporary receiver of type `obj` is given up."""
+    return "release" if mir_m8_counted(info, self.drops, self.cur_fi, self.typed(ast, info, obj)) else "destroy"
+
+
 def mir_stmt_lower_store_attr[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> bool:
     """Stores the value on the stack into `obj.f`: a field or a property setter."""
     obj: int = ast.nodes[target].a
@@ -894,6 +943,7 @@ def mir_stmt_lower_store_attr[L](self: L, ast: Ast, info: TypeInfo, target: int,
     fx: int = info.find_field(ci, fname)
     if fx >= 0:
         self.lower_expr(ast, info, obj, out, imports)
+        owner: str = self.temp_save(out) if mir_stmt_owned_receiver(self, ast, info, obj) else ""
         field: str = info.classes.cls_name[info.classes.fld_class[fx]] + "." + fname
         if mir_m8_counted(info, self.drops, self.cur_fi, info.classes.fld_type[fx]):
             # The new value already owns its field count (m8_before_store).
@@ -910,13 +960,21 @@ def mir_stmt_lower_store_attr[L](self: L, ast: Ast, info: TypeInfo, target: int,
             out.append("destroy")
         else:
             out.append("set_attr " + field)
+        if owner != "":
+            self.temp_free(owner, mir_stmt_receiver_drop(self, ast, info, obj), out)
         return True
     value: str = self.fresh_temp("__sc")
     out.append("store " + value)
     self.lower_expr(ast, info, obj, out, imports)
+    holds: list[str] = []
+    ops: list[str] = []
+    setter: int = info.find_method(ci, fname + ".setter")
+    if self.drops.m8_on and not self.drops.rt_fn(self.cur_fi) and setter >= 0:
+        mir_call_hold_receiver(self, ast, info, obj, setter, self.method_targets(info, ci, fname + ".setter"), holds, ops, out)
     out.append("load " + value)
     self.call_special(info, ci, fname + ".setter", 2, out)
     out.append("pop")
+    self.free_held(holds, ops, out, info.exc_on)
     return True
 
 def mir_stmt_lower_store_item[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> bool:
@@ -1338,6 +1396,10 @@ def mir_stmt_lower_aug_inplace[L](self: L, ast: Ast, info: TypeInfo, stmt: int, 
     if again:
         out.append("load " + keep)
         self.lower_store(ast, info, target, out, imports)
+        if ast.nodes[target].kind == N_ATTR and self.m8_owned_expr(ast, info, target):
+            # The getter made a count for this statement; the setter only borrowed.
+            out.append("load " + keep)
+            out.append("release")
 
 def mir_stmt_aug_store_runs_code[L](self: L, ast: Ast, info: TypeInfo, target: int) -> bool:
     """The store into `target` calls a property setter or `__setitem__`."""
@@ -1377,6 +1439,16 @@ def mir_stmt_aug_op[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[s
         else:
             out.append(instr)
 
+def mir_stmt_aug_property[L](self: L, ast: Ast, info: TypeInfo, target: int) -> bool:
+    """`obj.p op= v` through a property whose old and new values carry counts:
+    both have to be kept until they are given back."""
+    if not self.drops.m8_on or self.drops.rt_fn(self.cur_fi) or not self.aug_store_runs_code(ast, info, target):
+        return False
+    t: int = self.typed(ast, info, target)
+    if info.kind(t) == TK_LIST or info.kind(t) == TK_SET:
+        return False  # changed in place
+    return mir_m8_pointer(info, self.drops, t) and mir_m8_counted(info, self.drops, self.cur_fi, t)
+
 def mir_stmt_aug_in_place[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> bool:
     """A list or set target changes in place and is not stored again."""
     aug_type: int = self.typed(ast, info, ast.nodes[stmt].a)
@@ -1401,43 +1473,58 @@ def mir_stmt_lower_aug_once[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out
     target: int = ast.nodes[stmt].a
     obj_var: str = self.fresh_temp("__aug")
     # A temporary object or key is only borrowed here: keep it in a counted slot.
-    self.borrow(ast, info, ast.nodes[target].a)
+    # (The temporary receiver of an attribute target is released after the store.)
     if ast.nodes[target].kind == N_SUBSCRIPT:
+        self.borrow(ast, info, ast.nodes[target].a)
         self.borrow(ast, info, ast.nodes[target].b)
     # A str that a field or element held is given back when the new one replaces it.
     new_str: bool = self.typed(ast, info, ast.nodes[stmt].a) == T_STR and mir_m8_counted(info, self.drops, self.cur_fi, T_STR)
     self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
     out.append("store " + obj_var)
+    receiver_drop: str = ""
+    if ast.nodes[target].kind == N_ATTR and mir_stmt_owned_receiver(self, ast, info, ast.nodes[target].a):
+        receiver_drop = mir_stmt_receiver_drop(self, ast, info, ast.nodes[target].a)
     if ast.nodes[target].kind == N_ATTR:
         # ONO-0427: `Owner.field` (ONO-0420), or the getter and setter of a property.
         aug_ci: int = info.elem(self.typed(ast, info, ast.nodes[target].a))
         aug_name: str = ast.nodes[target].text
         aug_fx: int = info.find_field(aug_ci, aug_name)
         out.append("load " + obj_var)
+        old_value: str = ""
         if aug_fx >= 0:
             out.append("get_attr " + info.classes.cls_name[info.classes.fld_class[aug_fx]] + "." + aug_name)
         else:
             self.call_special(info, aug_ci, aug_name, 1, out)
+            if mir_stmt_aug_property(self, ast, info, target):
+                old_value = self.temp_save(out)  # the getter made this count
         mir_stmt_aug_pin_old(self, ast, info, stmt, out)
         self.lower_expr(ast, info, ast.nodes[stmt].b, out, imports)
-        if mir_stmt_aug_in_place(self, ast, info, stmt, out, imports):
-            return
-        self.aug_op(ast, info, stmt, out)
-        if aug_fx >= 0:
-            out.append("load " + obj_var)
-            aug_field: str = info.classes.cls_name[info.classes.fld_class[aug_fx]] + "." + aug_name
-            if new_str and mir_m8_counted(info, self.drops, self.cur_fi, info.classes.fld_type[aug_fx]):
-                out.append("swap_attr " + aug_field)
-                out.append("release")
+        if not mir_stmt_aug_in_place(self, ast, info, stmt, out, imports):
+            self.aug_op(ast, info, stmt, out)
+            value_type: int = self.typed(ast, info, target)
+            counted_value: bool = self.drops.m8_on and not self.drops.rt_fn(self.cur_fi) and mir_m8_pointer(info, self.drops, value_type) and mir_m8_counted(info, self.drops, self.cur_fi, value_type)
+            if aug_fx >= 0:
+                out.append("load " + obj_var)
+                field: str = info.classes.cls_name[info.classes.fld_class[aug_fx]] + "." + aug_name
+                if mir_m8_counted(info, self.drops, self.cur_fi, info.classes.fld_type[aug_fx]) and counted_value and (value_type == T_STR or value_type == T_BYTES):
+                    out.append("swap_attr " + field)  # the field's old text is given back
+                    out.append("release")
+                else:
+                    out.append("set_attr " + field)
             else:
-                out.append("set_attr " + aug_field)
-        else:
-            aug_value: str = self.fresh_temp("__aug")
-            out.append("store " + aug_value)
-            out.append("load " + obj_var)
-            out.append("load " + aug_value)
-            self.call_special(info, aug_ci, aug_name + ".setter", 2, out)
-            out.append("pop")
+                aug_value: str = self.fresh_temp("__aug")
+                out.append("store " + aug_value)
+                out.append("load " + obj_var)
+                out.append("load " + aug_value)
+                self.call_special(info, aug_ci, aug_name + ".setter", 2, out)
+                out.append("pop")
+                if old_value != "":
+                    # The setter borrowed the result of the operation.
+                    out.append("load " + aug_value)
+                    out.append("release")
+                    self.temp_free(old_value, "release", out)
+        if receiver_drop != "":
+            self.temp_free(obj_var, receiver_drop, out)
         return
     idx_var: str = self.fresh_temp("__aug")
     self.lower_array_index(ast, info, self.typed(ast, info, ast.nodes[target].a), ast.nodes[target].b, out, imports)  # ONO-0463, ONO-0472
