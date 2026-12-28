@@ -820,7 +820,11 @@ def mir_stmt_lower_assign_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, o
             out.append("load " + temps[k])
             if counts:
                 self.m8_before_store(ast, info, ast.kid1(target, k), ast.kid1(value, k), out)  # MEM-M8
+            holds: list[str] = []
+            ops: list[str] = []
+            mir_stmt_hold_setter_value(self, ast, info, ast.kid1(target, k), ast.kid1(value, k), holds, ops, out)
             self.lower_store(ast, info, ast.kid1(target, k), out, imports)
+            self.free_held(holds, ops, out, info.exc_on)
             k += 1
         for name in held:
             out.append("load " + name)
@@ -2392,6 +2396,14 @@ def mir_stmt_exc_uses_as_borrow[L](self: L, ast: Ast, info: TypeInfo, node: int,
                 return True
     if kind == N_FUNCDEF or kind == N_LAMBDA or kind == N_CLASSDEF:
         immediate = False
+    if immediate and kind == N_CALL and mir_stmt_exc_lends(self, ast, info, node, name):
+        for i in range(ast.nodes[node].n1):
+            other: int = ast.kid1(node, i)
+            if ast.nodes[other].kind == N_NAME and ast.nodes[other].text == name:
+                continue
+            if not self.exc_uses_as_borrow(ast, info, other, name, immediate, relays):
+                return False
+        return True
     if immediate and kind == N_CALL and ast.nodes[node].n1 == 1:
         arg: int = ast.kid1(node, 0)
         callee: int = ast.nodes[node].a
@@ -2414,6 +2426,47 @@ def mir_stmt_exc_uses_as_borrow[L](self: L, ast: Ast, info: TypeInfo, node: int,
         if not self.exc_uses_as_borrow(ast, info, ast.kid2(node, i), name, immediate, relays):
             return False
     return True
+
+def mir_stmt_exc_lends[L](self: L, ast: Ast, info: TypeInfo, node: int, name: str) -> bool:
+    """`node` passes `name` to a function of the program which only reads it."""
+    callee: int = ast.nodes[node].a
+    if not self.drops.m8_on or ast.nodes[node].n2 > 0 or ast.nodes[callee].kind != N_NAME:
+        return False
+    function: str = ast.nodes[callee].text
+    if info.resolve_name(self.cur_fi, function) != -1 or info.find_class(function) >= 0:
+        return False
+    fi: int = info.find_fn(function)
+    if fi <= 0 or ast.nodes[node].n1 > info.functions.fn_param_count[fi]:
+        return False
+    given: bool = False
+    for i in range(ast.nodes[node].n1):
+        arg: int = ast.kid1(node, i)
+        if ast.nodes[arg].kind == N_NAME and ast.nodes[arg].text == name:
+            t: int = info.syntax.node_type[arg]
+            seen: list[str] = []
+            if t < 0 or self.drops.counted_type(t) or not self.param_safe(ast, info, fi, i, t, seen):
+                return False
+            given = True
+    return given
+
+def mir_stmt_exc_raises_again(ast: Ast, node: int) -> bool:
+    """A bare `raise`, or `raise name`, under `node`: it may send on an
+    exception that is already in flight."""
+    if node < 0:
+        return False
+    if ast.nodes[node].kind == N_RAISE:
+        value: int = ast.nodes[node].a
+        if value < 0 or ast.nodes[value].kind == N_NAME:
+            return True
+    if mir_stmt_exc_raises_again(ast, ast.nodes[node].a) or mir_stmt_exc_raises_again(ast, ast.nodes[node].b) or mir_stmt_exc_raises_again(ast, ast.nodes[node].c):
+        return True
+    for i in range(ast.nodes[node].n1):
+        if mir_stmt_exc_raises_again(ast, ast.kid1(node, i)):
+            return True
+    for i in range(ast.nodes[node].n2):
+        if mir_stmt_exc_raises_again(ast, ast.kid2(node, i)):
+            return True
+    return False
 
 def mir_stmt_exc_bare_raise(ast: Ast, node: int, inside: bool) -> bool:
     """A bare `raise` under `node`. With `inside`, only one that a `try` under
@@ -2687,7 +2740,28 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
         out.append("exc_label " + fin_pad)
         pending: str = "__exc_sv_" + number
         out.append("@exc_take " + pending)
+        # An exception of the body itself replaces the pending one, which is then
+        # released; so does a `return` or `break` of the body.
+        replaceable: bool = (self.drops.m8_on or self.interpreter) and not mir_stmt_exc_raises_again(ast, fin)
+        cleanup: str = self.fresh_label("exc_release")
+        if replaceable:
+            self.exc_discards = True
+            self.regions.current.append(pending)
+            self.regions.finally_node.append(-1)
+            self.regions.finally_loops.append(len(self.loops.break_labels))
+            self.regions.finally_open.append(self.exc_open)
+            self.regions.finally_current.append(len(self.regions.current))
+            out.append("@try " + cleanup)
+            self.exc_open += 1
         self.lower_body(ast, info, fin, out, imports)
+        if replaceable:
+            self.exc_open -= 1
+            out.append("@endtry")
+            self.regions.finally_node.pop()
+            self.regions.finally_loops.pop()
+            self.regions.finally_open.pop()
+            self.regions.finally_current.pop()
+            self.regions.current.pop()
         # What the body itself bound is dropped here; the name is emptied, as the
         # unwinding drops of the raise below may list it too.
         gained: list[str] = []
@@ -2701,4 +2775,11 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             d += 2
         out.append("load " + pending)
         out.append("@raise " + pending)
+        if replaceable:
+            out.append("exc_label " + cleanup)
+            raised: str = "__" + cleanup
+            out.append("@exc_take " + raised)
+            out.append("@exc_drop " + pending)
+            out.append("load " + raised)
+            out.append("@raise " + raised)
         out.append("label " + tail)
