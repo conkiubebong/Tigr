@@ -42,6 +42,9 @@ two-node cycle and parent-child cycle remain recorded as `LEAK` in
 [known_failures.txt](tests/leakmatrix/known_failures.txt).
 On Windows and Linux x64, `--strict` rejects those three fixtures with `E0400` (use after move).
 
+On Windows, `--mem-stats-table` reports cumulative allocations and requested bytes by class name.
+The separate `live` counter covers all allocation kinds.
+
 ## M7 exit cleanup
 
 On normal return, `sys.exit`, and an uncaught exception, the shared exit walk
