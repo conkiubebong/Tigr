@@ -124,6 +124,12 @@ def own_traverse_run_fn[C](self: C, ast: Ast, info: TypeInfo, fi: int, summary: 
     self.flow.scope.eval_fx = []
     # --- ONO-0442 ---
     self.flow.loops.try_acc = []
+    self.flow.loops.fin_depth = []
+    self.flow.loops.exit_node = []
+    self.flow.loops.exit_kind = []
+    self.flow.loops.exit_line = []
+    self.flow.loops.exit_floor = []
+    self.flow.loops.exit_state = []
     self.flow.scope.comp_names = []
     if not summary:
         self.check_exceptions(ast, info, fi, node)
@@ -629,7 +635,10 @@ def own_traverse_check_stmt_kind[C](self: C, ast: Ast, info: TypeInfo, stmt: int
             self.rhs(ast, info, ast.nodes[stmt].a, state)
         if self.cur_fn != 0:
             rline: int = self.first_line(ast, stmt)
-            self.scope_exit(info, stmt, DK_RET, rline, rline, state)
+            if len(self.flow.loops.fin_depth) > 0 and not self.quiet:
+                own_traverse_defer_exit(self, info, stmt, DK_RET, 0, rline, state)
+            else:
+                self.scope_exit(info, stmt, DK_RET, rline, rline, state)
         return False
     elif kind == N_IF:
         return self.stmt_if(ast, info, stmt, state)
@@ -638,7 +647,12 @@ def own_traverse_check_stmt_kind[C](self: C, ast: Ast, info: TypeInfo, stmt: int
     elif kind == N_BREAK or kind == N_CONTINUE:
         # Leaving the iteration: drop what lives for one iteration of this loop.
         jline: int = self.first_line(ast, stmt)
-        self.end_iteration(stmt, DK_JUMP, jline, jline, state)
+        loops: int = len(self.flow.loops.loop_scoped)
+        fins: int = len(self.flow.loops.fin_depth)
+        if fins > 0 and self.flow.loops.fin_depth[fins - 1] >= loops and not self.quiet:
+            own_traverse_defer_exit(self, info, stmt, DK_JUMP, loops, jline, state)
+        else:
+            self.end_iteration(stmt, DK_JUMP, jline, jline, state)
         self.check_loop_stable(jline, state)
         return False
     # --- ONO-0442 ---
@@ -743,6 +757,9 @@ def own_traverse_stmt_try[C](self: C, ast: Ast, info: TypeInfo, stmt: int, state
     entry: list[int] = own_copy(state)
     line: int = ast.nodes[stmt].line
     frame: list[int] = own_copy(state)
+    mark: int = len(self.flow.loops.exit_node)
+    if ast.nodes[stmt].c >= 0:
+        self.flow.loops.fin_depth.append(len(self.flow.loops.loop_scoped))
     self.flow.loops.try_acc.append(frame)
     body: list[int] = own_copy(state)
     body_flow: bool = self.check_block(ast, info, stmt, body)
@@ -825,11 +842,146 @@ def own_traverse_stmt_try[C](self: C, ast: Ast, info: TypeInfo, stmt: int, state
         hk += 1
     if jump > 0:
         self.note_at(jump, "a jump out of `try` / `finally`", ": the drops of the jump are computed as if `finally` ran after them")
+    self.flow.loops.fin_depth.pop()
+    end: int = len(self.flow.loops.exit_node)
     if any_live:
-        return self.check_block(ast, info, fin, state)
+        before: list[int] = own_copy(state)
+        passed: bool = self.check_block(ast, info, fin, state)
+        own_traverse_after_finally(self, ast, info, fin, mark, end, before, state, passed)
+        return passed
     fin_state: list[int] = own_copy(acc)
-    self.check_block(ast, info, fin, fin_state)
+    fin_passed: bool = self.check_block(ast, info, fin, fin_state)
+    own_traverse_after_finally(self, ast, info, fin, mark, end, acc, fin_state, fin_passed)
     return False
+
+
+def own_traverse_defer_exit[C](self: C, info: TypeInfo, stmt: int, kind: int, floor: int, line: int, state: list[int]) -> None:
+    """`stmt` leaves through a `finally`, which may bind, move or `del` locals: its
+    diagnostics are those of the state here, its drop rows wait until the `finally`
+    bodies have been checked (own_traverse_after_finally)."""
+    mark: int = len(self.result.drops.drop_node)
+    if kind == DK_RET:
+        self.scope_exit(info, stmt, kind, line, line, state)
+    else:
+        self.end_iteration(stmt, kind, line, line, state)
+    while len(self.result.drops.drop_node) > mark:
+        self.result.drops.drop_fn.pop()
+        self.result.drops.drop_node.pop()
+        self.result.drops.drop_kind.pop()
+        self.result.drops.drop_slot.pop()
+        self.result.drops.drop_line.pop()
+        self.result.drops.drop_name.pop()
+        self.result.drops.drop_type.pop()
+    self.flow.loops.exit_node.append(stmt)
+    self.flow.loops.exit_kind.append(kind)
+    self.flow.loops.exit_line.append(line)
+    self.flow.loops.exit_floor.append(floor)
+    self.flow.loops.exit_state.append(own_copy(state))
+
+
+def own_traverse_finally_dels[C](self: C, ast: Ast, info: TypeInfo, owner: int, moved: list[int]) -> None:
+    """Marks the slots named by a `del` in the statements of `owner` (recursively)."""
+    for k in range(ast.nodes[owner].n2):
+        stmt: int = ast.kid2(owner, k)
+        kind: int = ast.nodes[stmt].kind
+        if kind == N_DEL:
+            target: int = ast.nodes[stmt].a
+            if ast.nodes[target].kind == N_NAME:
+                slot: int = self.name_slot(info, ast.nodes[target].text)
+                if slot >= 0:
+                    moved[slot] = 1
+        elif kind != N_FUNCDEF and kind != N_CLASSDEF:
+            subs: list[int] = self.sub_blocks(ast, stmt)
+            for sub in subs:
+                own_traverse_finally_dels(self, ast, info, sub, moved)
+
+
+def own_traverse_after_finally[C](self: C, ast: Ast, info: TypeInfo, fin: int, mark: int, end: int, before: list[int], after: list[int], passed: bool) -> None:
+    """Applies the effect of the `finally` body `fin` to the exits `mark` .. `end`
+    that run it, and gives the exits no other `finally` is left for their drop rows.
+    A local is dropped only when it is owned on that path for certain: one the body
+    may move stays (a leak, never a second drop). Also DK_END at `fin`: the locals
+    the body itself binds, which no unwinding drop knows while an exception that
+    went through the `finally` goes on."""
+    if self.quiet:
+        return
+    n: int = self.nslots
+    assigned: list[int] = own_zeros(n)
+    moved: list[int] = own_zeros(n)
+    bound: list[int] = own_zeros(n)
+    self.collect_split(ast, info, fin, assigned, moved)
+    own_traverse_finally_dels(self, ast, info, fin, moved)
+    # Bound for certain: a plain name assigned by a statement of the body itself.
+    for k in range(ast.nodes[fin].n2):
+        stmt: int = ast.kid2(fin, k)
+        kind: int = ast.nodes[stmt].kind
+        if (kind == N_ASSIGN or kind == N_ANNASSIGN) and ast.nodes[stmt].b >= 0:
+            target: int = ast.nodes[stmt].a
+            if ast.nodes[target].kind == N_NAME:
+                slot: int = self.name_slot(info, ast.nodes[target].text)
+                if slot >= 0:
+                    bound[slot] = 1
+    if passed and self.unwind_on:
+        line: int = ast.nodes[fin].line
+        s: int = n - 1
+        while s >= 0:
+            if bound[s] == 1 and before[s] != OWN_OWNED and after[s] == OWN_OWNED and not self.is_borrow_slot(s):
+                self.add_drop(DK_END, fin, s, line, 0)
+            s -= 1
+    kept_node: list[int] = []
+    kept_kind: list[int] = []
+    kept_line: list[int] = []
+    kept_floor: list[int] = []
+    kept_state: list[list[int]] = []
+    count: int = len(self.flow.loops.exit_node)
+    for i in range(count):
+        node: int = self.flow.loops.exit_node[i]
+        ekind: int = self.flow.loops.exit_kind[i]
+        eline: int = self.flow.loops.exit_line[i]
+        floor: int = self.flow.loops.exit_floor[i]
+        left: list[int] = own_copy(self.flow.loops.exit_state[i])
+        if i >= mark and i < end:
+            # A `finally` that never completes: the exit never completes either.
+            if not passed:
+                continue
+            # The body moves a value the exit has already handed over (`return xs`):
+            # what the body binds may then be that same value.
+            handed: bool = False
+            for h in range(n):
+                if moved[h] == 1 and left[h] == OWN_MOVED:
+                    handed = True
+            for v in range(n):
+                if bound[v] == 1:
+                    left[v] = OWN_MOVED if handed else after[v]
+                elif moved[v] == 1 or (before[v] == OWN_OWNED and after[v] != OWN_OWNED):
+                    left[v] = OWN_MOVED
+                elif assigned[v] == 1 and (left[v] != OWN_OWNED or after[v] != OWN_OWNED):
+                    left[v] = OWN_MOVED
+        fins: int = len(self.flow.loops.fin_depth)
+        if fins > 0 and self.flow.loops.fin_depth[fins - 1] >= floor:
+            kept_node.append(node)
+            kept_kind.append(ekind)
+            kept_line.append(eline)
+            kept_floor.append(floor)
+            kept_state.append(left)
+        elif ekind == DK_RET:
+            r: int = n - 1
+            while r >= 0:
+                if left[r] == OWN_OWNED and not self.is_borrow_slot(r):
+                    self.add_drop(ekind, node, r, eline, 0)
+                r -= 1
+        else:
+            j: int = len(self.flow.loops.loop_scoped[floor - 1]) - 1
+            while j >= 0:
+                t: int = self.flow.loops.loop_scoped[floor - 1][j]
+                if left[t] == OWN_OWNED and not self.is_borrow_slot(t):
+                    self.add_drop(ekind, node, t, eline, 0)
+                j -= 1
+    self.flow.loops.exit_node = kept_node
+    self.flow.loops.exit_kind = kept_kind
+    self.flow.loops.exit_line = kept_line
+    self.flow.loops.exit_floor = kept_floor
+    self.flow.loops.exit_state = kept_state
 
 
 def own_traverse_exc_first[C](self: C, ast: Ast, info: TypeInfo, owner: int) -> int:
