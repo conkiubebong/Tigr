@@ -1,4 +1,5 @@
 #include <dlfcn.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -7,6 +8,7 @@ typedef int32_t tigr_c_int;
 
 typedef tigr_c_int (*sum_six_fn)(tigr_c_int, tigr_c_int, tigr_c_int,
                                 tigr_c_int, tigr_c_int, tigr_c_int);
+typedef int32_t (*checked_add32_fn)(int32_t, int32_t);
 typedef int8_t (*adjust_fn)(int8_t);
 typedef int16_t (*adjust16_fn)(int16_t);
 typedef int32_t (*check_u32_fn)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -20,11 +22,13 @@ int main(int argc, char **argv) {
     }
     dlerror();
     sum_six_fn sum_six = (sum_six_fn)dlsym(handle, "sum_six");
+    checked_add32_fn checked_add32 = (checked_add32_fn)dlsym(handle, "checked_add32");
     adjust_fn adjust = (adjust_fn)dlsym(handle, "adjust");
     adjust16_fn adjust16 = (adjust16_fn)dlsym(handle, "adjust16");
     check_u32_fn check_u32 = (check_u32_fn)dlsym(handle, "check_u32_slots");
     const char *error = dlerror();
-    if (error != NULL || sum_six == NULL || adjust == NULL || adjust16 == NULL || check_u32 == NULL) {
+    if (error != NULL || sum_six == NULL || checked_add32 == NULL || adjust == NULL ||
+        adjust16 == NULL || check_u32 == NULL) {
         fprintf(stderr, "dlsym: %s\n", error == NULL ? "missing symbol" : error);
         dlclose(handle);
         return 4;
@@ -35,6 +39,12 @@ int main(int argc, char **argv) {
             fprintf(stderr, "adjust(126) returned %d instead of trapping\n", adjust(126));
         } else if (strcmp(argv[2], "i16-overflow") == 0) {
             fprintf(stderr, "adjust16(32766) returned %d instead of trapping\n", adjust16(32766));
+        } else if (strcmp(argv[2], "i32-overflow-positive") == 0) {
+            fprintf(stderr, "checked_add32(INT32_MAX, 1) returned %" PRId32 " instead of trapping\n",
+                    checked_add32(INT32_MAX, 1));
+        } else if (strcmp(argv[2], "i32-overflow-negative") == 0) {
+            fprintf(stderr, "checked_add32(INT32_MIN, -1) returned %" PRId32 " instead of trapping\n",
+                    checked_add32(INT32_MIN, -1));
         } else {
             return 2;
         }
@@ -58,7 +68,14 @@ int main(int argc, char **argv) {
         dlclose(handle);
         return 7;
     }
+    if (checked_add32(-17, 9) != -8 || checked_add32(INT32_MIN, 0) != INT32_MIN ||
+        checked_add32(INT32_MAX, 0) != INT32_MAX || checked_add32(INT32_MIN, INT32_MAX) != -1) {
+        fputs("checked i32 addition mismatch\n", stderr);
+        dlclose(handle);
+        return 8;
+    }
     if (dlclose(handle) != 0) return 6;
+    puts("ANDROID-I32-CHECKED-ADD OK");
     puts("ANDROID-U32-SLOTS OK");
     printf("ANDROID-SIGNED-ENDPOINTS OK i8=%d,%d i16=%d,%d\n", low8, high8, low16, high16);
     puts("ANDROID-SHARED-DLOPEN OK sum_six=21 adjust=42");

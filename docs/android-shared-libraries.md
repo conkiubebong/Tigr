@@ -28,7 +28,6 @@ daomai build --manifest-path compiler/tests/android_shared_lib_probe/tigr.toml \
 
 Declare exported functions with `@callback("C")`. Use `u32` for ARMv7
 `uintptr_t` arguments so addresses with bit 31 set stay positive when widened.
-Export C 32-bit integers as `i32` and declare them as `int32_t` in the caller. DaoMai `int` is 64-bit.
 Use fixed-width types at the C boundary, such as `u8` and `uint8_t` for a
 0/1 value. The [ARMv7 callback fixture](../compiler/tests/android_armv7_shared_callback)
 and [ARM64 callback fixture](../compiler/tests/android_arm64_shared_callback)
@@ -62,9 +61,10 @@ to the ADB executable, device serial, loader and exact library.
 .\compiler\tests\check_android_shared_device.ps1 -Adb $adb -Serial $serial -Loader $loader -Library $library
 ```
 
-The loader checks `dlopen`, `dlsym`, signed i8/i16 endpoints, and u32 arguments
-in registers and on the stack. Run its `i8-overflow` and `i16-overflow` modes
-separately to check exit 70.
+The loader checks `dlopen`, `dlsym`, signed i8/i16 endpoints, checked i32 addition,
+and u32 arguments in registers and on the stack. The device script checks exit 70
+and the diagnostic for both signed i32 overflow directions. Run the loader's
+`i8-overflow` and `i16-overflow` modes separately to check their exit status.
 
 On Linux or WSL, use a Bionic root with the matching linker and libraries. Set
 the ABI argument to `arm64-v8a`, `armeabi-v7a`, or `x86_64`. ARMv7 requires
