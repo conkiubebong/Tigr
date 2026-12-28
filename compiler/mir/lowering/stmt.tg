@@ -1960,8 +1960,14 @@ def mir_stmt_exc_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, kin
             out.append("call " + cname + " " + int_to_str(extra))
         else:
             self.lower_expr(ast, info, value, out, imports)
+        # A counted object carries one count of its own to the handler, which
+        # releases it like a fresh one: any other holder has its own count.
+        counted: bool = False
+        if self.drops.m8_on and not self.drops.rt_fn(self.cur_fi):
+            vt: int = info.nonnull(info.syntax.node_type[value])
+            counted = vt >= 0 and info.kind(vt) == TK_CLASS and self.drops.counted_type(vt)
         unwind_names: list[str] = []
-        if self.drops.m8_on and self.exc_open == 0 and ast.nodes[value].kind == N_NAME:
+        if self.drops.m8_on and not counted and self.exc_open == 0 and ast.nodes[value].kind == N_NAME:
             unwind_names = self.drops.unwind_at(stmt)
         if (self.drops.m8_on or self.interpreter) and self.exc_fresh_raise(ast, info, stmt, value):
             self.exc_discards = True
@@ -1976,7 +1982,11 @@ def mir_stmt_exc_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, kin
             # the names holding it are released as the function is left.
             if info.syntax.node_type[stmt] == T_UNKNOWN:
                 self.m8_keep(ast, info, value, -1, out)
-            out.append("@raise")
+            if counted:
+                self.exc_discards = True
+                out.append("@raise fresh")
+            else:
+                out.append("@raise")
         self.exc_used = True
         return True
     if kind == N_ASSERT:
@@ -2186,6 +2196,22 @@ def mir_stmt_exc_uses_as_borrow[L](self: L, ast: Ast, info: TypeInfo, node: int,
             return False
     return True
 
+def mir_stmt_exc_has_bare_raise(ast: Ast, node: int) -> bool:
+    """A bare `raise` somewhere under `node`."""
+    if node < 0:
+        return False
+    if ast.nodes[node].kind == N_RAISE and ast.nodes[node].a < 0:
+        return True
+    if mir_stmt_exc_has_bare_raise(ast, ast.nodes[node].a) or mir_stmt_exc_has_bare_raise(ast, ast.nodes[node].b) or mir_stmt_exc_has_bare_raise(ast, ast.nodes[node].c):
+        return True
+    for i in range(ast.nodes[node].n1):
+        if mir_stmt_exc_has_bare_raise(ast, ast.kid1(node, i)):
+            return True
+    for i in range(ast.nodes[node].n2):
+        if mir_stmt_exc_has_bare_raise(ast, ast.kid2(node, i)):
+            return True
+    return False
+
 def mir_stmt_exc_only_reraises[L](self: L, ast: Ast, info: TypeInfo, handler: int, bound: str) -> bool:
     """The handler ends in `raise` or `raise <bound>` and otherwise only reads
     the object, which so goes on still the exception's own, for the next handler
@@ -2324,11 +2350,16 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             bound: str = ast.nodes[handler].text
             borrowing: bool = False
             passes: bool = False
+            shares: bool = False
             if bound != "":
                 store: str = self.store_instr(info, bound)
                 borrowing = (self.drops.m8_on or self.interpreter) and store.startswith("store ") and self.exc_uses_as_borrow(ast, info, handler, bound, True)
                 passes = not borrowing and store.startswith("store ") and mir_stmt_exc_only_reraises(self, ast, info, handler, bound)
-                if not borrowing and not passes:
+                # A counted name takes a count of its own, so the handler still
+                # gives up the exception's.
+                shares = (not borrowing and not passes and self.drops.m8_on and store.startswith("store ")
+                          and self.cur_fi > 0 and self.drops.is_counted(self.cur_fi, bound))
+                if not borrowing and not passes and not shares:
                     out.append("@exc_escape " + cur)
                 out.append("load " + cur)
                 out.append(store)
@@ -2341,6 +2372,8 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                 self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
                 mir_stmt_exc_forget_borrowed(out, handler_start, bound)
                 self.regions.borrowed.pop()
+            elif shares and not mir_stmt_exc_has_bare_raise(ast, handler):
+                self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
             else:
                 body_start: int = len(out)
                 self.lower_body(ast, info, handler, out, imports)
@@ -2354,6 +2387,9 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                         out[len(out) - 1] = "@reraise " + cur
                 if bound != "":
                     mir_stmt_exc_keep_bound(out, body_start, bound)
+                if shares:
+                    # A bare `raise` hands the count on; falling through ends it.
+                    out.append("@exc_drop " + cur)
             if entry >= 0:
                 # The unnamed handler can observe its current exception only through a bare raise.
                 # Its body (including return, break and continue) can run after an early drop.
@@ -2365,7 +2401,7 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                     self.exc_discards = True
                 else:
                     out[entry] = "@exc_keep"
-            if not borrowing:
+            if not borrowing and not (shares and not mir_stmt_exc_has_bare_raise(ast, handler)):
                 out.append("jump " + done)
             if family != "":
                 out.append("label " + skip)
