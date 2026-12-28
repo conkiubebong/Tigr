@@ -2,10 +2,10 @@
 
 The original design makes ADR-0023 concrete: one object layout with a
 count word, static drops for unique values, counts for shared values, drops where Python drops.
-Paths are relative to `repos/tigr/compiler/`. A fact about today's code has `file:line`
-(main 6f69de0); "measured" means measured for this document on 2026-12-03 with `tigrc2.exe` of that
-commit and CPython 3.11.0 (`python -I -X utf8`); "not verified" means exactly that. The experiment
-programs were kept out of Git (`.scratch/memdesign/`); section 7 turns their shapes into tests.
+The numbered sections include the original design and its baseline observations. Baseline source
+locations refer to main 6f69de0, with paths relative to `compiler/`. The original measurements used
+`tigrc2.exe` of that commit and CPython 3.11.0 (`python -I -X utf8`) on 2026-12-03. Section 7 uses
+the shapes of those experiments as tests.
 
 ## Leak-hypothesis regression gate
 
@@ -19,12 +19,35 @@ stable runtime baseline, while alloc/free grow with the workload. This gate
 therefore detects an N-scaling leak without misclassifying a fixed runtime
 cache as an application leak.
 
+## Owning reference cycles
+
+The shipped native runtime destroys a counted object when its last owner releases it.
+Owning references in fields or containers can keep each object in a cycle alive
+after the application drops its last outside reference. Intact cycles leak, including
+after exit cleanup releases module bindings. Their objects never reach the last-owner
+release that would run `__del__`.
+
+For a parent backlink, store an application-managed scalar ID in the child. To tear
+down an existing cycle through a nullable, writable counted field, set that field to
+`None` while you still have a live handle. The assignment releases the displaced
+reference. Break every owning cycle before dropping the last outside handle. See
+[examples for the shipped runtime](../docs/reference/recursive-classes.md#using-the-current-counted-runtime)
+in the recursive-classes proposal.
+
+The [detach fixture](tests/leakmatrix/cases/k_cycle_detach.tg) clears an owning field
+in a self-cycle, a two-node cycle and a parent-child cycle before scope exit. The native Windows
+[leakmatrix](tests/check_leakmatrix.ps1) checks the output and live-block growth
+between 1,000 and 10,000 iterations in debug and release builds. The self-cycle,
+two-node cycle and parent-child cycle remain recorded as `LEAK` in
+[known_failures.txt](tests/leakmatrix/known_failures.txt).
+On Windows and Linux x64, `--strict` rejects those three fixtures with `E0400` (use after move).
+
 ## M7 exit cleanup
 
 On normal return, `sys.exit`, and an uncaught exception, the shared exit walk
-releases counted module bindings in binding order, runs static module drops,
-then releases the binary64 scratch lists and Unicode case tables. The exception
-reporter formats the diagnostic while the exception is still available.
+releases counted module bindings, runs static module drops, then releases the
+binary64 scratch lists and Unicode case tables. The exception reporter formats
+the diagnostic while the exception is still available.
 
 `compiler/tests/check_exit_cleanup.ps1` checks 30 rounds with float formatting,
 Unicode case conversion and a globally owned exception with a generated message.
@@ -211,12 +234,12 @@ New flag bits in the kind word (bits 8 and 9 stay the `str` flags):
 | 10 | `REFS` | list: the slots hold references (set where the list is made; the static type decides) |
 | 11 | `FWD` | list: destroyed first to last (the columns of a dict); default is last to first |
 | 12 | `FINALIZED` | object: its `__del__` has run, and never runs again |
-| 13 | `VISITED` | mark of the exit walk (3.3) |
+| 13 | `VISITED` | reserved in the original design for an exit traversal mark |
 | 32..63 | mask | tuple, closure: bit i set = component / capture i is a reference. For an object the same information is in the class descriptor (5.2); during destruction these bits of an object hold the cursor |
 
 With `REFS`, the masks and the class id, the header of every object says where its references are. That
-is what lets one run-time routine release any object, lets type-erased rt code (`list[int]` columns that
-hold objects) stay correct, and makes the exit walk possible.
+lets the destruction walk release children and lets type-erased rt code (`list[int]` columns that hold
+objects) manage references.
 
 **Cost.** 8 bytes per object. On the process heap that is 0 or 16 bytes per block (1.4): free when the
 size today is 8 modulo 16 (list header 32 -> 40, tuple of 2, objects with an even number of fields),
@@ -281,12 +304,9 @@ A child with other owners only loses one owner. The order is depth first, so `[A
   outer 20, 1, 3, 2, 4, 7, 6`, and every `__del__` still reads `a` and appends to the module-level list.
   With an imported module (`sem3.py`): the direct values of the main file, then those of the module,
   then the next level.
-  **Tigr rule (exit walk):** queue = the values of the module-level variables, main file first in order of
-  first binding, then each imported module in import order; take values from the front; `None`, immortal
-  and already visited objects are skipped (a static object is never written); an object with a `__del__`
-  that has not run gets it now; its children are appended in the order of 3.2.
-  Nothing is freed and no variable is cleared during the walk, so a destructor may use any global. Then the
-  process ends. A program without any `__del__` skips the walk.
+  **Tigr exit cleanup** clears and releases counted module bindings. A release that
+  removes the last owner enters the ordinary destruction walk. Static module drops
+  and runtime scratch cleanup follow. See [M7 exit cleanup](#m7-exit-cleanup).
 - **`sys.exit(n)`** and an **uncaught exception**: the exit walk runs, then the process ends with the
   status. Values owned only by frames that are still active are not finalized (D4).
 - **Trap** (overflow, index, `None`, stack): nothing runs, no destructor, no report (ADR-0021 decision 5).
@@ -299,10 +319,9 @@ A child with other owners only loses one owner. The order is depth first, so `[A
   inside `__del__` is a trap.
 - **`__del__` resurrects its object** (stores `self` somewhere): the object lives on; when it dies again
   `__del__` does not run again (measured in CPython: one `del R 1`, silence at the second death).
-- **Cycles leak** (ADR-0023 decision 6). Observable: the `__del__` of an object in a cycle never runs, not
-  even at exit, because the exit walk starts from the module variables (CPython printed `del node 1`,
-  `del node 2` at exit for a dropped two-node cycle, `sem2.py`); memory grows; `--mem-stats` reports live
-  objects after the walk.
+- **Intact owning cycles leak** (ADR-0023 decision 6). Releasing exit roots leaves the
+  owning edges within the cycle in place, so Windows native `--mem-stats` still reports
+  their live allocations after cleanup. See [owning reference cycles](#owning-reference-cycles).
 
 ### 3.4 Deliberate differences from CPython
 
@@ -310,10 +329,10 @@ A child with other owners only loses one owner. The order is depth first, so `[A
 |---|---|---|
 | D1 | A parameter is borrowed. An argument lives until the call returns, even if the callee re-binds or `del`s the parameter, and a temporary argument is released after the callee's locals. CPython: `def f(w): w = W(55)` called as `f(W(13))` prints `del 13` inside `f`; `use_local(W(12))` prints `del 12` before the callee's local `del 50` | One calling convention for direct, virtual and function-value calls, and no count traffic at a call: this is what "unique values pay nothing" rests on |
 | D2 | Values of functions an exception unwinds through die during the unwinding. CPython keeps them until the handler ends, because the traceback holds the frames: `caught`, then `del 61`, `del 60`, `del 62` | Tigr has no traceback objects and no frames on the heap (open question 4) |
-| D3 | Cycles are never collected; their destructors never run | ADR-0023 decision 6 |
+| D3 | Intact owning cycles retain their objects and keep their destructors from running, including at exit | ADR-0023 decision 6 |
 | D4 | At `sys.exit` and at an uncaught exception that nobody can catch, values owned by active frames are not finalized. CPython unwinds first (`finally` runs, then `del 1`, `del 2`) | `sys.exit` is not an exception today and such a `raise` ends the program on the spot (`MIR.md:744-746`); open question 5 |
 | D5 | Fields are released in slot order. CPython: in the order the attributes were first assigned (`self.b = b; self.a = a` releases `b` first) | The slot order is the layout; equal whenever `__init__` assigns in declaration order |
-| D6 | The exit walk is a defined order. CPython's is an accident of its collector and changes when a collection ran earlier (expected from its source; not verified on a large program) | A rule that can be tested; worked by hand on the three measured programs (`exit1`, `sem1`, `sem3`) it gives CPython's order, apart from D5 in `sem1` |
+| D6 | Native exit cleanup releases module bindings in the order emitted by the compiler | Each counted binding gives up its own reference and destruction follows the last-owner rule |
 | D7 | A temporary whose unique field is used in place (`make().items.append(1)`) lives until that use ends; CPython releases it right after `.items` | The field value has no count of its own while it is unique |
 | D8 | Existing, unchanged: a closure captures by value (`MIR.md:625-631`), so a captured object lives as long as the function value even if the variable is re-bound; a trap runs nothing, where CPython raises an exception | Not part of this design |
 
@@ -529,7 +548,8 @@ immortal.
 
 | Tool | What it is |
 |---|---|
-| `--mem-stats` (build option; also `tigrc run`) | counters in the image: objects allocated and freed per kind, bytes, peak live bytes, `retain` / `release` / `destroy` executed. At exit, after the exit walk, the run time releases the module variables for real and writes one line to standard error: `mem: alloc=N free=N live=N peak=B retain=N release=N destroy=N`. A build option, not an environment switch: an image without it carries no counter |
+| `--mem-stats` | A native Windows build instruments allocations and frees. After exit cleanup the runtime reports `alloc`, `free`, `live`, and byte counts on standard error. |
+| [Native Windows leakmatrix](tests/check_leakmatrix.ps1) | Checks stdout in debug and release builds. For scaled cases it compares live blocks at the base workload and ten times that workload. Recorded failures, including intact owning cycles, must have their listed status. |
 | Leak gate, new layer `tests/check_mem.ps1` in `check_all.ps1` | every `win_test_*.tg` and every corpus program with verdict SAME is built with `--mem-stats`; the output must be unchanged and `live=0`, except the programs listed in `tests/mem_cycles.txt` (each with the cycle named). While kinds are still uncounted the gate checks `live=0` for the counted kinds only |
 | `--mem-debug` (build option) | `free_obj` fills the block with a pattern that is not a valid address, sets the count word to a poison value and keeps the block in a quarantine (first in, first out, a fixed number of megabytes) instead of freeing it. `retain` / `release` / `destroy` of a poisoned count word: `trap: use after free`; `destroy` of an object whose count word is not 0: `trap: unique value has other owners` (this tests the classifier's promise); a pointer read from freed memory faults and the existing handler (`native/README_WIN.md:2494`) reports it |
 | Differential with CPython | `tests/mem_del_*.tg`, valid Python, expected output produced by CPython 3.11; one program per row of 3.1 - 3.3. A program that shows a difference D1-D8 has a hand-written expected file and a first line `# differs-from-cpython: Dn`. Run on the stack back end, the SSA back end, the interpreter and `run --native`; all four must agree with each other on every program |

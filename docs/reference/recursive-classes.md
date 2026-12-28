@@ -1,8 +1,69 @@
 # Tigr Recursive Classes V1
 
-**Status:** Proposed specification — bootstrap/self-hosting compiler  
-**Scope:** Rust evaluator and Cranelift native backend  
-**Goal:** Recursive class types with finite layout, nullable uniquely owned fields, and safe post-construction mutation.
+**Proposed ownership model for recursive classes**
+
+The proposed implementation targets the Rust evaluator and Cranelift native backend.
+
+It defines recursive class types with finite layout, nullable uniquely owned fields, and safe post-construction mutation.
+
+The numbered sections describe a proposed uniquely owned, acyclic model, including
+the proposed `take()` and consuming `unwrap()` operations. For application code
+using DaoMai today, see [using the current counted runtime](#using-the-current-counted-runtime).
+
+## Using the current counted runtime
+
+In the shipped native runtime, counted fields and container entries hold ownership.
+An intact owning cycle keeps its objects alive after all outside references are gone.
+Exit cleanup releases module bindings and leaves the cycle's own references in place.
+[Compiler memory management](../../compiler/MEMORY.md#owning-reference-cycles)
+describes the behavior and the leakmatrix cases.
+
+Use an application-managed integer ID for a child's parent backlink. The parent
+owns the child through its list. The child's `parent_id` holds a scalar and adds
+no reference to the parent. If you resolve IDs through a table, account for parents
+that have already been removed.
+
+```python
+class Child:
+    def __init__(self, parent_id: int) -> None:
+        self.parent_id = parent_id
+
+class Parent:
+    def __init__(self, parent_id: int) -> None:
+        self.id = parent_id
+        self.children: list[Child] = []
+
+def main() -> None:
+    parent = Parent(1)
+    parent.children.append(Child(parent.id))
+    print(parent.children[0].parent_id)
+
+main()
+```
+
+To break an existing owning cycle, detach a link while you still hold a live
+handle. In this two-node cycle, `a.peer` is a writable nullable field, so assigning
+`None` releases its reference to `b`.
+
+```python
+class Node:
+    peer: Node | None
+
+    def __init__(self) -> None:
+        self.peer = None
+
+def link_then_detach() -> None:
+    a = Node()
+    b = Node()
+    a.peer = b
+    b.peer = a
+    a.peer = None
+
+link_then_detach()
+```
+
+For a graph with several cycles, remove enough owning edges to break every cycle
+before giving up the last outside handle, including on error paths.
 
 ## Table of contents
 
@@ -189,7 +250,7 @@ Generated destruction should be non-throwing and non-reentrant. Defer arbitrary 
 
 ## 5. Cycles and constructor self
 
-Reject owning self-references and ancestor insertion:
+The proposed V1 rejects owning self-references and ancestor insertion:
 
 ```python
 node.left = node                 # ERROR
@@ -225,7 +286,7 @@ class Node:
 
 This includes aliases and derived values of the partially constructed instance. Allowing escape risks reads of uninitialized fields, ownership transfer before construction completes, dangling references on failure and ownership cycles. Nullable initialization makes it unnecessary.
 
-`self` in ordinary methods remains non-owning; mutation requires exclusive receiver access. Do not permit moving or storing it as an owning value. Parent pointers, arbitrary graphs and shared identities require a separate explicit weak-reference, shared-reference or arena-handle model. An arena with IDs is a useful alternative for compiler graphs without shared heap ownership.
+Under this proposal, `self` in ordinary methods is non-owning and mutation requires exclusive receiver access. Moving or storing `self` as an owning value is forbidden. An application-managed scalar ID can represent a parent backlink. Shared object references need a separate ownership model.
 
 ## 6. Compiler front end
 
@@ -500,7 +561,7 @@ Expected output:
 30
 ```
 
-This destructively traverses the list in linear time with constant traversal stack. Each iteration consumes the old head and detaches the remaining list. The example assumes assignment can consume its previous local value on the RHS and reinitialize the same local on success. If the existing checker does not support this, use a separate temporary or add explicit local reinitialization semantics. All code examples are target-language specifications, not executed tests.
+This destructively traverses the list in linear time with constant traversal stack. Each iteration consumes the old head and detaches the remaining list. The example assumes assignment can consume its previous local value on the RHS and reinitialize the same local on success. If the existing checker does not support this, use a separate temporary or add explicit local reinitialization semantics. The examples in the numbered sections specify the proposed model.
 
 ## 14. Release criteria
 
@@ -518,4 +579,4 @@ This destructively traverses the list in linear time with constant traversal sta
 
 **Final recommendation:** adopt explicit nullable uniquely owned class handles, `take()`, consuming `unwrap()`, exclusive slot replacement, nominal type resolution and a conservative acyclic ownership model before adding advanced OOP. This is sufficient for many bootstrap compiler structures without reference counting, GC or a general-purpose borrow checker.
 
-**Verification status:** design proposal only. Current Tigr source, parser grammar, ABI, allocator, borrow checker and exception implementation have not been inspected or tested. Implementation decisions concerning representation, intrinsics and diagnostics are proposed defaults and must be validated against the existing codebase.
+**Verification status:** the uniquely owned V1 model is a design proposal. Its representation, intrinsics and diagnostics require validation against the compiler before implementation.

@@ -65,3 +65,9 @@ as seed, the current sources fail on the builtin `eprint` (used in `interp/mir_i
 - Run the executable with `--soak 600`. One process repeats 256 inputs per batch and prints the completed batch count and checksum at exit.
 - Sample process RSS during the run and compare warm samples with the final minutes. On Windows, record private bytes along with the working set.
 - On Windows, build with `--mem-stats` to verify equal allocation and free counts and zero live allocations. Run a build with default memory settings to measure throughput.
+
+## Ten-minute container callback run
+
+- Build `leakmatrix/cases/s_container_callbacks_soak.tg` in native release mode with `--no-cache` and output under `.scratch/`.
+- Run the executable with `--soak 600`. Each batch checks successful and throwing container callbacks and detaches a two-node cycle on every iteration.
+- Check the batch checksum and sample RSS from the same process. Use `--mem-stats` on Windows to check balance and zero live allocations at exit.
