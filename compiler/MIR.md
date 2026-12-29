@@ -1005,8 +1005,13 @@ join `u32` and `u64`. Every value is one 64-bit word held canonical:
 sign-extended for a signed type, zero-extended for an unsigned one. `bytes`
 (only from a `b"..."` literal or an expression of `bytes`; `bytes` is not an
 annotation, as in `tigr run`) has the run-time shape of `str`. `bytearray` is
-another name of `list[u8]`, an ordinary list of 8-byte slots. Below, `T` is a
-fixed-width type name, written after the instruction.
+another name of `list[u8]`. Below, `T` is a fixed-width type name, written after
+the instruction.
+
+The interpreter stores `bytearray(n)` and typed byte-list displays in packed
+storage. `list_new_byte N` consumes N values and pushes a mutable list. Its
+element loads still produce canonical 64-bit values. The native backends use
+the existing word-sized list slots.
 
 ### New instructions
 

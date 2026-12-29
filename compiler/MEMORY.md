@@ -178,6 +178,13 @@ else is a pointer `p` to a heap block of 8-byte words:
   (`pipeline/core.tg:3089-3090`). `for` walks a list by index (`MIR.md:228-233`); there is no
   iterator object.
 
+An interpreter list uses one arena slot. Packed byte displays and `bytearray`
+keep eight scalar byte lanes in each backing word and store the logical length
+separately. The interpreter uses the same layout for its `fs.read_bytes`
+result, which remains a mutable `list[int]`. A write outside 0–255 or a request
+for a raw word address expands that list in its existing arena slot. Slice and
+resize preserve packed storage, and the counted destroy path clears it when
+the owner is released.
 ### 1.2 Where memory comes from, and what never moves
 
 - One allocator: `alloc(size)` = `HeapAlloc(process heap, HEAP_ZERO_MEMORY, size)`, status 71 when it
