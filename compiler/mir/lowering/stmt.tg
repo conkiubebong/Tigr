@@ -36,7 +36,9 @@ class CollLoop:
     step: str
     end: str
     step_instrs: list[str]
-    m8_iter: str  # The loop's counted iterator, or "" when it owns none.
+    m8_iter: str  # Owned iterator or projection root slot, if any.
+    iter_drop: str
+    cleanup_pad: str
 
     def __init__(self) -> None:
         self.head = ""
@@ -44,6 +46,8 @@ class CollLoop:
         self.end = ""
         self.step_instrs = []
         self.m8_iter = ""
+        self.iter_drop = "release"
+        self.cleanup_pad = ""
 
 
 def coll_range_call(ast: Ast, info: TypeInfo, node: int) -> bool:
@@ -144,8 +148,7 @@ def mir_emit_loop_close(loop: CollLoop, out: list[str]) -> None:
     out.append("jump " + loop.head)
     out.append("label " + loop.end)
     if loop.m8_iter != "":
-        out.append("load " + loop.m8_iter)
-        out.append("release")
+        mir_emit_iterator_drop(loop.m8_iter, loop.iter_drop, out)
 
 
 def mir_emit_loop_jump(drops: DropInfo, stmt: int, labels: list[str], out: list[str]) -> bool:
@@ -158,13 +161,18 @@ def mir_emit_loop_jump(drops: DropInfo, stmt: int, labels: list[str], out: list[
     return True
 
 
-def mir_release_loop_iterators(iterators: list[str], base: int, out: list[str]) -> None:
+def mir_emit_iterator_drop(slot: str, drop: str, out: list[str]) -> None:
+    """Dispose of a counted iterator or the unique root that owns its projection."""
+    out.append("load " + slot)
+    out.append(drop)
+
+
+def mir_release_loop_iterators(iterators: list[str], drops: list[str], base: int, out: list[str]) -> None:
     """Release the iterators of loops whose end labels a return skips."""
     i: int = len(iterators)
     while i > base:
         i -= 1
-        out.append("load " + iterators[i])
-        out.append("release")
+        mir_emit_iterator_drop(iterators[i], drops[i], out)
 
 
 def mir_enumerate_literal(ast: Ast, info: TypeInfo, it: int, fi: int) -> int:
@@ -253,15 +261,14 @@ def mir_emit_iterable_length[L](self: L, iter_var: str, len_op: str, version: st
     out.append("get_attr RtCollDict.live")
 
 
-def mir_release_cut_iterators(iterators: list[str], depths: list[int], base: int, open_depth: int, out: list[str]) -> None:
+def mir_release_cut_iterators(iterators: list[str], drops: list[str], depths: list[int], base: int, open_depth: int, out: list[str]) -> None:
     """Release iterators whose cleanup pads cannot run inside an enclosing finally."""
     i: int = len(iterators)
     while i > base:
         i -= 1
         if depths[i] > open_depth:
             slot: str = iterators[i]
-            out.append("load " + slot)
-            out.append("release")
+            mir_emit_iterator_drop(slot, drops[i], out)
             out.append("none")
             out.append("store " + slot)
 
@@ -277,13 +284,12 @@ def mir_stmt_open_iterator_unwind[L](self: L, info: TypeInfo, slot: str, out: li
     return pad
 
 
-def mir_emit_iterator_unwind(slot: str, cleanup_pad: str, resume: str, pending: str, stmt: int, out: list[str]) -> None:
+def mir_emit_iterator_unwind(slot: str, drop: str, cleanup_pad: str, resume: str, pending: str, stmt: int, out: list[str]) -> None:
     """Release the owned loop input and reraise the pending exception."""
     out.append("jump " + resume)
     out.append("exc_label " + cleanup_pad)
     out.append("@exc_take " + pending)
-    out.append("load " + slot)
-    out.append("release")
+    mir_emit_iterator_drop(slot, drop, out)
     out.append("@exc_unwind_add " + int_to_str(stmt))
     out.append("load " + pending)
     out.append("@reraise " + pending)
@@ -575,7 +581,7 @@ def mir_stmt_lower_stmt[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: li
 
     elif kind == N_FOR:
         # ONO-0423: lists, str, dicts and range(...) share CollLoop.
-        loop: CollLoop = self.lower_loop_open(ast, info, ast.nodes[stmt].a, ast.nodes[stmt].text, out, imports)
+        loop: CollLoop = mir_stmt_lower_loop_open(self, ast, info, ast.nodes[stmt].a, ast.nodes[stmt].text, out, imports, True)
         mir_stmt_lower_for_body(self, ast, info, stmt, loop, loop.end, out, imports)
 
     elif kind == N_BREAK:
@@ -1169,10 +1175,11 @@ def mir_stmt_lower_slice_store[L](self: L, ast: Ast, info: TypeInfo, target: int
 def mir_stmt_lower_del[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
     """Delete a subscript or slice after evaluating its operands."""
     target: int = ast.nodes[stmt].a
-    self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
+    receiver: int = ast.nodes[target].a
     # The list is the only owner of its elements: what is removed is destroyed.
     drains: bool = not self.interpreter and self.drops.is_swap(target)
     if ast.nodes[target].kind == N_SLICE:
+        owner: str = mir_lower_scalar_list_operand(self, ast, info, receiver, out, imports)
         self.lower_bounds(ast, info, target, out, imports)
         if drains:
             out.append(self.rt_call("rt_coll_list_del_slice_take", 4))
@@ -1181,12 +1188,14 @@ def mir_stmt_lower_del[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: lis
             mir_emit_drain_list(gone, self.fresh_label("drain"), self.fresh_label("enddrain"), out)
             out.append("load " + gone)
             out.append("destroy")
-            return
-        out.append(self.rt_call("rt_coll_list_del_slice" + mir_stmt_refs_suffix(self, info, self.typed(ast, info, ast.nodes[target].a)), 4))
-        out.append("pop")
+        else:
+            out.append(self.rt_call("rt_coll_list_del_slice" + mir_stmt_refs_suffix(self, info, self.typed(ast, info, receiver)), 4))
+            out.append("pop")
+        mir_close_unique_list_projection(self, info, owner, out)
         return
+    self.lower_expr(ast, info, receiver, out, imports)
     self.lower_index(ast, info, ast.nodes[target].b, out, imports)  # ONO-0463
-    ct: int = self.typed(ast, info, ast.nodes[target].a)
+    ct: int = self.typed(ast, info, receiver)
     if info.kind(ct) == TK_DICT:
         removed_key: str = self.save_dict_key(ast, info, ast.nodes[target].b, out)
         out.append(self.dict_op("dict_del", info.elem(ct)))
@@ -1823,7 +1832,7 @@ def mir_stmt_borrowed_list_field_iter[L](self: L, ast: Ast, info: TypeInfo, sour
             and not self.m8_owned_expr(ast, info, source))
 
 
-def mir_stmt_lower_loop_open[L](self: L, ast: Ast, info: TypeInfo, iter_node: int, var: str, out: list[str], imports: list[str]) -> CollLoop:
+def mir_stmt_lower_loop_open[L](self: L, ast: Ast, info: TypeInfo, iter_node: int, var: str, out: list[str], imports: list[str], project: bool = False) -> CollLoop:
     """The start of a loop that stores each element of `iter_node` into `var`: the
     `for` statement and every `for` clause of a comprehension. Close it with
     lower_loop_close."""
@@ -1843,14 +1852,22 @@ def mir_stmt_lower_loop_open[L](self: L, ast: Ast, info: TypeInfo, iter_node: in
         index_op = "dict_key_at"
     elif info.kind(it) != TK_LIST:
         self.fail(ast, iter_node, "cannot iterate over this value")
-    borrowed_field: bool = mir_stmt_borrowed_list_field_iter(self, ast, info, iter_node, it)
-    self.borrow(ast, info, iter_node)
-    self.lower_expr(ast, info, iter_node, out, imports)
+    owner: str = ""
+    if project:
+        owner = mir_lower_unique_list_projection(self, ast, info, iter_node, out, imports, True)
+    borrowed_field: bool = False
+    if owner == "":
+        borrowed_field = mir_stmt_borrowed_list_field_iter(self, ast, info, iter_node, it)
+        self.borrow(ast, info, iter_node)
+        self.lower_expr(ast, info, iter_node, out, imports)
     idx_var: str = "__for_idx_" + int_to_str(self.label_counter)
     self.label_counter += 1
     iter_var: str = "__for_iter_" + int_to_str(self.label_counter)
     self.label_counter += 1
-    if borrowed_field:
+    if owner != "":
+        loop.m8_iter = owner
+        loop.iter_drop = "destroy"
+    elif borrowed_field:
         out.append("retain")
         loop.m8_iter = iter_var
     elif self.drops.m8_on and (info.kind(it) == TK_LIST or own_ref_value_dict(info, self.drops, it)) and mir_m8_pointer(info, self.drops, it):
@@ -1869,6 +1886,10 @@ def mir_stmt_lower_loop_open[L](self: L, ast: Ast, info: TypeInfo, iter_node: in
     if loop.m8_iter == "" and info.kind(it) == TK_LIST and not info.is_array(it) and self.scalar_type(info, info.elem(it)) and self.temp_list(ast, info, iter_node):
         loop.m8_iter = iter_var
     out.append("store " + iter_var)
+    if owner != "" and info.exc_on:
+        # Index evaluation uses the projection hold. The loop pad covers every borrowed read.
+        out.append("@arg_drop")
+        loop.cleanup_pad = mir_stmt_open_iterator_unwind(self, info, owner, out)
     version: str = mir_stmt_capture_key_version(self, ast, info, iter_node, iter_var, out)
     out.append("iconst 0")
     out.append("store " + idx_var)
@@ -1951,7 +1972,7 @@ def mir_stmt_lower_loop_close[L](self: L, loop: CollLoop, out: list[str]) -> Non
 
 def mir_stmt_m8_release_loop_iterators[L](self: L, out: list[str]) -> None:
     """A return skips the loop end labels that normally release these slots."""
-    mir_release_loop_iterators(self.loops.iterators, self.m8_iter_base, out)
+    mir_release_loop_iterators(self.loops.iterators, self.loops.iterator_drops, self.m8_iter_base, out)
 
 def mir_stmt_for_is_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int) -> bool:
     """Return whether this for statement needs extended iteration lowering."""
@@ -1964,11 +1985,14 @@ def mir_stmt_for_is_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int) -> bool
 def mir_stmt_lower_for_body[L](self: L, ast: Ast, info: TypeInfo, stmt: int, loop: CollLoop,
                                break_label: str, out: list[str], imports: list[str]) -> None:
     """Lower a loop body and close its iterator and exception scopes."""
-    cleanup_pad: str = mir_stmt_open_iterator_unwind(self, info, loop.m8_iter, out)
+    cleanup_pad: str = loop.cleanup_pad
+    if cleanup_pad == "":
+        cleanup_pad = mir_stmt_open_iterator_unwind(self, info, loop.m8_iter, out)
     self.loops.continue_labels.append(loop.step)
     self.loops.break_labels.append(break_label)
     if loop.m8_iter != "":
         self.loops.iterators.append(loop.m8_iter)
+        self.loops.iterator_drops.append(loop.iter_drop)
         self.loops.unwind_depth.append(self.exc_open if cleanup_pad != "" else 0)
     snap: list[str] = self.trk_snapshot()
     self.lower_body(ast, info, stmt, out, imports)
@@ -1976,6 +2000,7 @@ def mir_stmt_lower_for_body[L](self: L, ast: Ast, info: TypeInfo, stmt: int, loo
     self.emit_destroy_end(stmt, out)
     if loop.m8_iter != "":
         self.loops.iterators.pop()
+        self.loops.iterator_drops.pop()
         self.loops.unwind_depth.pop()
     self.loops.continue_labels.pop()
     self.loops.break_labels.pop()
@@ -1984,7 +2009,7 @@ def mir_stmt_lower_for_body[L](self: L, ast: Ast, info: TypeInfo, stmt: int, loo
         self.exc_open -= 1
     self.lower_loop_close(loop, out)
     if cleanup_pad != "":
-        mir_emit_iterator_unwind(loop.m8_iter, cleanup_pad, self.fresh_label("for_after_cleanup"), self.fresh_temp("__for_exc"), stmt, out)
+        mir_emit_iterator_unwind(loop.m8_iter, loop.iter_drop, cleanup_pad, self.fresh_label("for_after_cleanup"), self.fresh_temp("__for_exc"), stmt, out)
 
 def mir_stmt_lower_range_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int,
                                     out: list[str], imports: list[str]) -> None:
@@ -2045,6 +2070,7 @@ def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             z += 1
     iters: list[str] = []
     owned_iter: str = ""
+    iter_drop: str = "release"
     k: int = 0
     while k < len(sources):
         st: int = self.typed(ast, info, sources[k])
@@ -2056,12 +2082,22 @@ def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
         unpacks: bool = src == 0
         if src != 0 and ast.nodes[stmt].b >= 0 and ast.nodes[ast.nodes[stmt].b].kind == N_TUPLE:
             unpacks = True
-        borrowed_field: bool = src == 0 and mir_stmt_borrowed_list_field_iter(self, ast, info, sources[k], st)
-        if unpacks and not (src == 1 and self.drops.m8_on and mir_enumerate_literal(ast, info, it_node, self.cur_fi) >= 0):
-            self.borrow(ast, info, sources[k])
-        self.lower_expr(ast, info, sources[k], out, imports)
+        owner: str = ""
+        if src == 0:
+            owner = mir_lower_unique_list_projection(self, ast, info, sources[k], out, imports, True)
+        borrowed_field: bool = False
+        if owner == "":
+            borrowed_field = src == 0 and mir_stmt_borrowed_list_field_iter(self, ast, info, sources[k], st)
+            if unpacks and not (src == 1 and self.drops.m8_on and mir_enumerate_literal(ast, info, it_node, self.cur_fi) >= 0):
+                self.borrow(ast, info, sources[k])
+            self.lower_expr(ast, info, sources[k], out, imports)
         iter_var: str = self.fresh_temp("__for_iter")
-        if borrowed_field:
+        if owner != "":
+            owned_iter = owner
+            iter_drop = "destroy"
+            if info.exc_on:
+                out.append("@arg_drop")
+        elif borrowed_field:
             out.append("retain")
             owned_iter = iter_var
         out.append("store " + iter_var)
@@ -2131,10 +2167,12 @@ def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
     trk_snap_fe: list[str] = self.trk_snapshot()  # ONO-0490
     if owned_iter != "":
         self.loops.iterators.append(owned_iter)
+        self.loops.iterator_drops.append(iter_drop)
         self.loops.unwind_depth.append(self.exc_open if cleanup_pad != "" else 0)
     self.lower_body(ast, info, stmt, out, imports)
     if owned_iter != "":
         self.loops.iterators.pop()
+        self.loops.iterator_drops.pop()
         self.loops.unwind_depth.pop()
     self.trk_check_no_growth(ast, stmt, trk_snap_fe)
     self.emit_destroy_end(stmt, out)  # DK_END, end of every iteration
@@ -2151,8 +2189,7 @@ def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
         self.exc_open -= 1
     out.append("label " + for_exit)
     if owned_iter != "":
-        out.append("load " + owned_iter)
-        out.append("release")
+        mir_emit_iterator_drop(owned_iter, iter_drop, out)
     if ast.nodes[stmt].c >= 0:
         self.lower_body(ast, info, ast.nodes[stmt].c, out, imports)
         mir_stmt_end_arm(self, ast.nodes[stmt].c, "", out)
@@ -2162,13 +2199,12 @@ def mir_stmt_lower_for_ext[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             after_else: str = self.fresh_label("for_after_else")
             out.append("jump " + after_else)
             out.append("label " + for_end)
-            out.append("load " + owned_iter)
-            out.append("release")
+            mir_emit_iterator_drop(owned_iter, iter_drop, out)
             out.append("label " + after_else)
     if cleanup_pad != "":
         resume: str = self.fresh_label("for_after_cleanup")
         pending: str = self.fresh_temp("__for_exc")
-        mir_emit_iterator_unwind(owned_iter, cleanup_pad, resume, pending, stmt, out)
+        mir_emit_iterator_unwind(owned_iter, iter_drop, cleanup_pad, resume, pending, stmt, out)
 
 def mir_stmt_lower_for_target[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
     """Stores the element on top of the stack into the target of the `for`."""
@@ -2704,7 +2740,7 @@ def mir_stmt_exc_run_finally[L](self: L, ast: Ast, info: TypeInfo, keep: int, ou
         curs.append(fcur)
         while len(self.regions.current) > fcur:
             held.append(self.regions.current.pop())
-        mir_release_cut_iterators(self.loops.iterators, self.loops.unwind_depth, self.m8_iter_base, fopen, out)
+        mir_release_cut_iterators(self.loops.iterators, self.loops.iterator_drops, self.loops.unwind_depth, self.m8_iter_base, fopen, out)
         out.append("@cut " + int_to_str(fopen))
         self.exc_open = fopen
         if fnode < 0:
