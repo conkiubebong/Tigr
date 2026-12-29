@@ -1,0 +1,191 @@
+"""Linux x64 child launch with inherited process I/O and environment."""
+
+from native.win.rtlib.abi import win_rt_enter, win_rt_leave
+from native.win.rtlib.model import TargetEnv
+from native.win.x64 import *
+
+# Linux bounds a single exec argument vector by three quarters of its
+# 8 MiB kernel stack limit. The kernel applies the actual process limits.
+LINUX_EXEC_BYTES: int = 6291456
+LINUX_RUN_EINTR: int = -4
+
+def linux_rt_run_close(a: X64Asm, slot: int) -> None:
+    """Close a descriptor in the process runner's frame without retrying close."""
+    a.load32(X64_RDI, X64_RBP, slot)
+    a.mov_ri(X64_RAX, 3)  # close
+    a.syscall()
+
+def linux_rt_run_unmap(a: X64Asm) -> None:
+    """Unmap the argv words in r14 using their byte length in rbx."""
+    a.mov_rr(X64_RDI, X64_R14)
+    a.mov_rr(X64_RSI, X64_RBX)
+    a.mov_ri(X64_RAX, 11)  # munmap
+    a.syscall()
+
+def linux_rt_emit_run_native(a: X64Asm, e: TargetEnv) -> None:
+    """Run argv stored as a borrowed NUL-separated string and return its status.
+
+    The first entry is both the executable path and argv[0]. The pipe's
+    write end closes on successful exec. A failed exec writes its errno so
+    the parent can distinguish a launch failure from any real exit status.
+    """
+    a.bind(e.l_run_native)
+    win_rt_enter(a)
+    invalid: int = a.new_label()
+    too_large: int = a.new_label()
+    bad_packet: int = a.new_label()
+    done: int = a.new_label()
+    next_arg: int = a.new_label()
+    scan: int = a.new_label()
+    ended: int = a.new_label()
+    packet_end: int = a.new_label()
+    child: int = a.new_label()
+    child_error: int = a.new_label()
+    parent_read: int = a.new_label()
+    report_read: int = a.new_label()
+    report_done: int = a.new_label()
+    fork_failed: int = a.new_label()
+    cleanup: int = a.new_label()
+
+    # Frame scratch: -56/-52 pipe fds, -64 pid, -72 exec errno, -80 result.
+    a.mov_rr(X64_R12, X64_RCX)
+    a.mov_rr(X64_R13, X64_RDX)
+    a.alu_ri(X64_I_CMP, X64_R12, 0)
+    a.jcc(X64_CC_E, invalid)
+    a.alu_ri(X64_I_CMP, X64_R13, 1)
+    a.jcc(X64_CC_L, invalid)
+    a.alu_ri(X64_I_CMP, X64_R13, LINUX_EXEC_BYTES // 8 - 1)
+    a.jcc(X64_CC_G, too_large)
+    a.load(X64_RDX, X64_R12, 8)
+    a.alu_ri(X64_I_CMP, X64_RDX, 1)
+    a.jcc(X64_CC_L, invalid)
+    a.alu_ri(X64_I_CMP, X64_RDX, LINUX_EXEC_BYTES)
+    a.jcc(X64_CC_G, too_large)
+    a.leax(X64_RBX, X64_RDX, X64_R13, 3, 8)
+    a.alu_ri(X64_I_CMP, X64_RBX, LINUX_EXEC_BYTES)
+    a.jcc(X64_CC_G, too_large)
+
+    a.mov_ri(X64_RDI, 0)
+    a.mov_rr(X64_RBX, X64_R13)
+    a.shift_ri(X64_S_SHL, X64_RBX, 3)
+    a.alu_ri(X64_I_ADD, X64_RBX, 8)  # (argc + 1) pointer words
+    a.mov_rr(X64_RSI, X64_RBX)
+    a.mov_ri(X64_RDX, 3)   # PROT_READ | PROT_WRITE
+    a.mov_ri(X64_R10, 34)  # MAP_PRIVATE | MAP_ANONYMOUS
+    a.mov_ri(X64_R8, -1)
+    a.mov_ri(X64_R9, 0)
+    a.mov_ri(X64_RAX, 9)   # mmap
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, done)
+    a.mov_rr(X64_R14, X64_RAX)
+
+    a.lea(X64_RSI, X64_R12, 16)
+    a.load(X64_RDX, X64_R12, 8)
+    a.alu_rr(X64_ADD, X64_RDX, X64_RSI)
+    a.mov_ri(X64_R8, 0)
+    a.bind(next_arg)
+    a.alu_rr(X64_CMP, X64_R8, X64_R13)
+    a.jcc(X64_CC_E, packet_end)
+    a.storex(X64_R14, X64_R8, 3, 0, X64_RSI)
+    a.bind(scan)
+    a.alu_rr(X64_CMP, X64_RSI, X64_RDX)
+    a.jcc(X64_CC_AE, bad_packet)
+    a.load_byte(X64_RAX, X64_RSI, 0)
+    a.alu_ri(X64_I_ADD, X64_RSI, 1)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_E, ended)
+    a.jmp(scan)
+    a.bind(ended)
+    a.alu_ri(X64_I_ADD, X64_R8, 1)
+    a.jmp(next_arg)
+    a.bind(packet_end)
+    a.alu_rr(X64_CMP, X64_RSI, X64_RDX)
+    a.jcc(X64_CC_NE, bad_packet)
+    a.mov_ri(X64_RAX, 0)
+    a.storex(X64_R14, X64_R13, 3, 0, X64_RAX)
+
+    a.lea(X64_RDI, X64_RBP, -56)
+    a.mov_ri(X64_RSI, 524288)  # O_CLOEXEC
+    a.mov_ri(X64_RAX, 293)  # pipe2
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, cleanup)
+    a.mov_ri(X64_RAX, 57)  # fork
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_E, child)
+    a.store(X64_RBP, -64, X64_RAX)
+    linux_rt_run_close(a, -52)
+    a.load(X64_RAX, X64_RBP, -64)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_L, fork_failed)
+
+    a.bind(parent_read)
+    a.load32(X64_RDI, X64_RBP, -56)
+    a.lea(X64_RSI, X64_RBP, -72)
+    a.mov_ri(X64_RDX, 8)
+    a.mov_ri(X64_RAX, 0)  # read
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, LINUX_RUN_EINTR)
+    a.jcc(X64_CC_E, parent_read)
+    a.alu_ri(X64_I_CMP, X64_RAX, 0)
+    a.jcc(X64_CC_LE, report_done)
+    a.alu_ri(X64_I_CMP, X64_RAX, 8)
+    a.jcc(X64_CC_E, report_read)
+    a.mov_ri(X64_RAX, -5)  # EIO: incomplete error report
+    a.jmp(report_done)
+    a.bind(report_read)
+    a.load(X64_RAX, X64_RBP, -72)
+    a.bind(report_done)
+    a.store(X64_RBP, -72, X64_RAX)
+    linux_rt_run_close(a, -56)
+    a.load(X64_RCX, X64_RBP, -64)
+    a.call(e.l_worker_wait)
+    a.load(X64_RDX, X64_RBP, -72)
+    a.alu_ri(X64_I_CMP, X64_RDX, 0)
+    a.jcc(X64_CC_E, cleanup)
+    a.mov_rr(X64_RAX, X64_RDX)
+    a.jmp(cleanup)
+
+    a.bind(child)
+    linux_rt_run_close(a, -56)
+    a.load(X64_RDI, X64_R14, 0)
+    a.mov_rr(X64_RSI, X64_R14)
+    a.load_rip(X64_RDX, e.g_argv)
+    a.load_rip(X64_RAX, e.g_argc)
+    a.leax(X64_RDX, X64_RDX, X64_RAX, 3, 8)
+    a.mov_ri(X64_RAX, 59)  # execve
+    a.syscall()
+    a.store(X64_RBP, -72, X64_RAX)
+    a.bind(child_error)
+    a.load32(X64_RDI, X64_RBP, -52)
+    a.lea(X64_RSI, X64_RBP, -72)
+    a.mov_ri(X64_RDX, 8)
+    a.mov_ri(X64_RAX, 1)  # write
+    a.syscall()
+    a.alu_ri(X64_I_CMP, X64_RAX, LINUX_RUN_EINTR)
+    a.jcc(X64_CC_E, child_error)
+    a.mov_ri(X64_RDI, 125)
+    a.mov_ri(X64_RAX, 60)  # exit only the child
+    a.syscall()
+    a.int3()
+
+    a.bind(fork_failed)
+    linux_rt_run_close(a, -56)
+    a.load(X64_RAX, X64_RBP, -64)
+    a.jmp(cleanup)
+    a.bind(bad_packet)
+    a.mov_ri(X64_RAX, -22)
+    a.bind(cleanup)
+    a.store(X64_RBP, -80, X64_RAX)
+    linux_rt_run_unmap(a)
+    a.load(X64_RAX, X64_RBP, -80)
+    a.jmp(done)
+    a.bind(invalid)
+    a.mov_ri(X64_RAX, -22)  # EINVAL
+    a.jmp(done)
+    a.bind(too_large)
+    a.mov_ri(X64_RAX, -7)  # E2BIG
+    a.bind(done)
+    win_rt_leave(a)

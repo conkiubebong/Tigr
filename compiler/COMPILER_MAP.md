@@ -167,6 +167,8 @@ remains the user-facing wrapper.
 | Source | Feature boundary | Public entry/symbols | Current importers | Verification | Status |
 | --- | --- | --- | --- | --- | --- |
 | `compiler/main.tg`, `cli/daomai_driver.tg` | compiler entry, native argument normalization and source-first commands | `tigrc_entry` | release bootstrap, canonical self-host gates | `check_cli_entry.sh`, `check_version_provenance.ps1`, fixed-point gate | verified |
+| `cli/linux_native_run.tg` | Explicit Linux x64 native run, flags, child arguments and private image lifetime | `linux_native_run` | `cli/daomai_driver.tg` | `compiler/tests/check_linux_native_run.sh` | verified |
+| `native/__rt_native_run.tg`, `native/linux/rtlib/run_image.tg`, `native/linux/rtlib/run_process.tg` | Exclusive image write, inherited streams and environment, direct exec and normalized wait status | `host_write_run_image`, `host_run_native`, `linux_rt_emit_write_run_image`, `linux_rt_emit_run_native` | native build driver and Linux x64 codegen | Linux native-run gate and Windows/Linux fixed point | verified |
 | `compiler/pipeline/core.tg` | front-end compilation pipeline | `compile_front`, `compile_program`, `compile_lower` | `main.tg`, ownership driver, native/SSA tests | ownership 197/197, Windows native 436/436 | verified |
 | `compiler/ownership/core.tg` | public ownership facade | `own_compile`, `own_build_drops`, `own_build_counts` | DaoMai and native compilation | `check_ownership.ps1` | verified |
 | `compiler/ownership/checker.tg` | pass/summary scheduling, preserved traversal API, state/borrow primitives, effect summaries and findings | `OwnershipChecker`, `own_m8_countable` | ownership compile stage and runner | strict self-host and ownership fixtures | verified |

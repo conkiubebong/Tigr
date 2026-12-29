@@ -9,6 +9,13 @@ unauthenticated API request is rate-limited, a pinned version falls back to the
 tag's raw `update.json` and deterministic release ZIP URL. The ZIP SHA-256,
 module identity and archive layout are still verified before publication.
 
+On Linux x64, use `daomai run --native app.tg -- args` to build and execute a
+temporary native image in the working directory. The program inherits the
+environment and standard streams. DaoMai passes each argument through
+unchanged, returns the program's exit status, and removes the image when
+the program finishes. Use `--mem-stats` to report native allocation counts.
+Plain `daomai run` on Linux uses the interpreter.
+
 The installer derives an empty `modules/<package>/.tigr-installed-<hash>/`
 directory from the verified release version and ZIP digest. On Windows, when
 the hex receipt would exceed the host's path limit, the installer uses
