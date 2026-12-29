@@ -123,6 +123,7 @@ no `idiv`.
 | `str_concat` | `str str -> str` | `a + b` |
 | `str_repeat` | `str int -> str` | `s * n`; `n < 1` gives `""` |
 | `str_len` | `str -> int` | number of code points (ONO-0439; was the byte length) |
+| `str_int_concat_len` | `str, int -> int` | length in code points of a prefix followed by decimal integer text. Emitted by the ordinary interpreter. |
 | `str_index` | `str int -> str` | the one-character string at a code-point index (ONO-0439; was one byte); a negative index counts from the end; out of range is a run-time error |
 | `str_slice` | `str int int -> str` | `s[a:b]` with Python clamping (negative bounds count from the end) |
 | `str_slice_from` | `str int -> str` | `s[a:]` |

@@ -19,6 +19,13 @@ stable runtime baseline, while alloc/free grow with the workload. This gate
 therefore detects an N-scaling leak without misclassifying a fixed runtime
 cache as an application leak.
 
+## Ordinary interpreter string length
+
+A known string prefix plus an unshadowed decimal integer conversion can be
+measured directly when no guest code runs between reading the operands and
+producing the length. The interpreter uses the prefix's code-point length and
+the length of the decimal text. Both guest temporaries are avoided.
+
 ## Owning reference cycles
 
 The shipped native runtime destroys a counted object when its last owner releases it.
