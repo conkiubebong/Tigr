@@ -573,6 +573,14 @@ names only the methods kept. This applies to user functions and rt functions ali
   the function `C.x.setter`). A fourth piece names the base class when there is
   one. Bases are emitted before subclasses.
 
+- Explicit interpreter ownership plans can declare `class_field_kind C F K` for
+  a field `C.F`. The supported arena kinds are `1` for strings, `2` for lists
+  and `4` for class instances. A nullable field uses its present type. The
+  declaration has no stack effect. The interpreter uses it to classify
+  `get_attr` values and values displaced by `swap_attr`, and to find the
+  correct arena during object destruction. Older MIR without this declaration
+  keeps its existing field-kind inference.
+
 ### New instructions
 | Instruction | Stack | Meaning |
 |---|---|---|
@@ -782,6 +790,7 @@ that know what is on it. The copies of a `finally` body made for `return` /
 | `exc_throw L` | `exc ->` | the operand becomes the pending exception; control continues at pad `L` of the same function |
 | `exc_check L` | `->` | when an exception is pending, control continues at pad `L` of the same function; else nothing. Emitted directly after a `call` |
 | `exc_label L` | `->` | the pad `L`. Reached only from `exc_throw L` and `exc_check L`, with any number of values on the operand stack: they are discarded, the stack is empty afterwards. Never reached by falling into it: the instruction before it is a `jump` or a `return` |
+| `exc_take owned` | `-> exc` | takes the pending exception and tags the result as an object arena value for the explicit interpreter ownership plan |
 | `exc_take` | `-> exc` | pushes the pending exception and empties the slot |
 | `exc_match C1,C2,...` | `exc -> bool` | whether the class of the exception is one of the listed classes (exactly: the front end lists every class of the program that derives from a class named in the `except` clause). The reachability pass keeps the listed classes |
 
@@ -1189,6 +1198,24 @@ incoming branch was renumbered. The tables below are the numbering now.
 
 0 `TK_PRIM`, 1 `TK_LIST`, 2 `TK_DICT`, 3 `TK_CLASS`, 4 `TK_MODULE`, 5 `TK_TUPLE`, 6 `TK_FLOAT`, 4211 `TK_FUNC`,
 4212 `TK_PCONS`, 4213 `TK_PNIL`.
+
+### Interpreter ownership operands
+
+Explicit interpreter ownership plans can emit `sys_argv owned`. It produces a
+fresh kind-2 list with one owned kind-1 string slot per argument. The interpreter
+counts all of those slots as guest allocations. Existing release and destroy
+instructions retire the list and its strings when their owners are done.
+
+Within the explicit ownership plan, `retain 1` retains a string arena value
+even when a preceding load did not carry a kind. Runtime calls that retain a
+statically typed string use it to pass ownership into fields and containers.
+The untyped `retain` and `exc_take` instructions keep their legacy decoding.
+
+For a checked `list[str]` subscript, `list_index 1` gives the decoder the
+string result kind. It still reads a borrowed element. A separate `retain`
+gives a binding its own reference when the ownership plan calls for it.
+
+Bare `sys_argv` and `list_index` retain their legacy MIR behavior.
 
 ### Opcodes of the interpreter (`mi_registry` of `interp/mir_interp.tg`)
 

@@ -184,6 +184,10 @@ else is a pointer `p` to a heap block of 8-byte words:
   `tigrc run --native` runs the same image in the compiler's process: its own `.bss`, the same process heap
   (`native/README_WIN.md:1113-1116`).
 
+The interpreter ownership-plan regression measures arena high-water slots, not only the difference between allocation and free counters. It checks field replacement, borrowed string aliases, command-line arguments, and caught exceptions with dynamic messages at 100, 1,000 and 10,000 iterations. Every runtime slot created by the fixture returns to a free list before session teardown.
+
+Ordinary interpreter source runs still lack the complete ownership root plan. The same fixture reports 255,000 live guest blocks at 10,000 iterations in that mode, with 26,608 KiB peak RSS on Linux x64.
+
 ### 1.3 The classifier today
 
 - Classes `CL_UNIQUE`, `CL_SHARED`, `CL_UNCHECKED`, `CL_PLAIN` (`ownership/core.tg:108-111`); queries
