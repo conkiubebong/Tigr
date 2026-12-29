@@ -8,6 +8,7 @@
 #   # EXPECT: <expression>     its output, a PowerShell expression in $n
 #   # EACH: <expression>       its output is the sum over i < n of the expression in $k = i % 10
 #   # ARGV                     n is the program argument (otherwise __N__ is replaced by n)
+#   # linux-feature: <name>     enable one fixture feature on Linux native builds
 #   # expect-out: <line>       fixed case: one line of output, in order; exit status 0
 #   # expect-clean-error: <s>  the build is rejected, or the run stops with a message, naming <s>
 #
@@ -79,6 +80,7 @@ $runCase = {
 
     $name = [IO.Path]::GetFileNameWithoutExtension($Path)
     $source = [IO.File]::ReadAllText($Path)
+    $linuxFeature = if ($IsLinux -and $source -match '(?m)^# linux-feature: ([A-Za-z0-9_-]+)[ \t]*\r?$') { $Matches[1] } else { "" }
     $base = 0
     if ($source -match '(?m)^# N: (\d+)') { $base = [long]$Matches[1] }
     $argv = $source -match '(?m)^# ARGV\b'
@@ -97,6 +99,7 @@ $runCase = {
                 [IO.File]::WriteAllText("$stem.tg", $source.Replace("__N__", "$n"))
                 $exe = "$stem.exe"
                 $arguments = "build `"$stem.tg`" --no-cache --mem-stats"
+                if ($linuxFeature -ne "") { $arguments += " --features $linuxFeature" }
                 if ($RuntimeRoot -ne "") { $arguments += " --path `"$RuntimeRoot`"" }
                 $arguments += " --path `"$Modules`" -o `"$exe`""
                 if ($mode -eq "release") { $arguments += " --release" }

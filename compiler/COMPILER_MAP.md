@@ -65,7 +65,7 @@ remains the user-facing wrapper.
 | `pipeline/core.tg` | ownership decisions consumed during lowering | `ownership/bridge.tg` (`DropInfo`) | ownership checker, MIR | moved |
 | `pipeline/core.tg` | FFI declaration records | `ffi/types.tg` | type model, checker, MIR | moved |
 | `pipeline/core.tg` | C ABI mapping and packing widths | `ffi/abi.tg` | checker, MIR, ownership FFI | moved |
-| `pipeline/core.tg`, `typeck/core.tg` | C declaration syntax, ABI checks and redeclaration matching | `ffi/checker.tg` | type checker owns diagnostics, registration and runtime requirements; Windows/Linux FFI and rejection fixtures | verified |
+| `pipeline/core.tg`, `typeck/core.tg` | C declaration syntax, ABI checks and redeclaration matching | `ffi/checker.tg` | type checker owns diagnostics, registration and runtime requirements; Windows/Linux FFI and rejection fixtures, including `tests/leakmatrix/cases/c_extern_beside_runtime.tg` for a second declaration of the host clock or sleep symbol | verified |
 | `loader/core.tg`, `pipeline/core.tg` | standard-module imports and runtime calls | `loader/stdmod_registry.tg` | loader, checker, MIR | moved |
 | `pipeline/core.tg` | lowered MIR data and text encoding | `mir/model.tg` | compiler CLI, codegen | moved |
 | `pipeline/core.tg` | stateful typed MIR lowering | `mir/lowering/core.tg` (`MirLowerer`) | codegen, interpreter | moved |
