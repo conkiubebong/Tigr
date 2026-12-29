@@ -10,17 +10,16 @@ A statically typed language with Python-like syntax, ownership and native machin
 
 ## Install
 
-Choose the compiler for your host from [GitHub Releases](https://github.com/conkiubebong/Tigr/releases).
+Choose the compiler for your host from the [latest stable release](https://github.com/conkiubebong/Tigr/releases/latest).
 On Windows use the versioned per-user `setup-tigr-<version>.exe` or extract the embeddable ZIP.
 On Linux extract the archive and add its directory to `PATH`, or invoke the
-executable by its absolute path. Keep `rt/` beside the executable and keep the
+executable by its absolute path. Keep `runtime/` beside the executable and keep the
 name `daomai.exe` on Windows or `daomai` on other hosts.
 
 ```sh
 daomai target list
 ```
 
-The current release is [v0.2.56](https://github.com/conkiubebong/Tigr/releases/tag/v0.2.56).
 The Windows setup can optionally register the per-user PATH entry; open a new
 Command Prompt after installation before invoking `daomai`. Every release also
 contains portable Linux, macOS Intel/Apple Silicon and Android ARM archives,
