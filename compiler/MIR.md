@@ -1222,6 +1222,13 @@ The untyped `retain` and `exc_take` instructions keep their legacy decoding.
 concatenation copies the input or unwinds before using it. It operates in
 ordinary interpreter runs and in diagnostics.
 
+`retain caught_exception` and `release caught_exception` consume an owner
+word above an exception object. Retain keeps the object on the stack and
+release consumes it. A proven private built-in exception can be reclaimed
+in ordinary runs. Its owner word records whether to reclaim the message
+with the exception or leave the message with its existing owners. A nested
+catch takes a separate share while the earlier handler can still resume.
+
 For a checked `list[str]` subscript, `list_index 1` gives the decoder the
 string result kind. It still reads a borrowed element. A separate `retain`
 gives a binding its own reference when the ownership plan calls for it.
