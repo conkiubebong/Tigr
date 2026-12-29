@@ -1218,6 +1218,10 @@ even when a preceding load did not carry a kind. Runtime calls that retain a
 statically typed string use it to pass ownership into fields and containers.
 The untyped `retain` and `exc_take` instructions keep their legacy decoding.
 
+`release temporary_string` retires a private string arena slot after scalar
+concatenation copies the input or unwinds before using it. It operates in
+ordinary interpreter runs and in diagnostics.
+
 For a checked `list[str]` subscript, `list_index 1` gives the decoder the
 string result kind. It still reads a borrowed element. A separate `retain`
 gives a binding its own reference when the ownership plan calls for it.
