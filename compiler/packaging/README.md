@@ -4,6 +4,14 @@
 
 Pushing a tag `vX.Y.Z` that matches `DAOMAI_VERSION` runs the [release workflow](../../.github/workflows/release.yml): it resolves the exact tag commit, builds every host from that revision, verifies the complete asset set and source archives, checks version provenance, tests the Windows, Linux and macOS packages, and publishes a pre-release. The workflow never promotes a release to latest automatically.
 
+Before tagging, commit `docs/releases/vX.Y.Z.md` with at least one bullet in each section:
+
+- `## Fixes` names the user-visible behavior that changed.
+- `## Verification` records the checks already run and any checks still pending.
+- `## Known limits` lists outstanding limits or states that none are known for this release.
+
+The release workflow copies these notes to GitHub. Update verification on the release page after the final package checks.
+
 To build the same assets locally on Windows:
 
 ```sh
