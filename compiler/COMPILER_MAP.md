@@ -362,6 +362,7 @@ facade until its target files, importer list and focused tests are verified.
 | --- | --- | --- | --- | --- |
 | `native/linux/codegen/eligibility.tg` | `LINUX_SSA_OPS`, `linux_ssa_op_allowed`, `linux_sized_op`, `linux_sized_scalar_op`, `linux_ssa_call_allowed` | `native/linux/codegen/core.tg` keeps compatibility re-exports and uses the predicates during image preparation | `linux_codegen_driver.tg --eligibility-contract`; exact allow-list/body inventory, source-based Windows/Linux fixed points and native/emission parity | verified |
 | `native/linux/codegen/eligibility.tg` | `linux_ssa_region_ok`, `linux_ssa_program_ok` | `native/linux/codegen/core.tg` preflight; existing test driver through the facade | Borrow program/MIR metadata and retain module-first/function-order first errors and encountered `LinuxFfiCalls.used` marks. Before/after counters at0/1/10/50/100 match; paired source rejections and FFI execution pass. Runtime setup, fallback diagnostics and all prior runtime imports stay in the coordinator. | verified |
+| `native/linux/codegen/ssa_setup.tg` | `posix_x64_ssa_setup` | Linux and macOS x64 codegen coordinator | Attaches program and FFI tables and assigns virtual-call labels in the existing order. Linux ELF and macOS x64 Mach-O byte parity, MIR parity, and native Linux dispatch. | verified |
 
 ## Refactor gates
 
