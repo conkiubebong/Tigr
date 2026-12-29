@@ -19,6 +19,15 @@ stable runtime baseline, while alloc/free grow with the workload. This gate
 therefore detects an N-scaling leak without misclassifying a fixed runtime
 cache as an application leak.
 
+## Ordinary interpreter print assembly
+
+Multi-value print evaluates every argument first. Guest methods still render in
+source order before the outer write. The interpreter joins the resulting host
+strings directly and formats unshadowed decimal values in the same write.
+This keeps concatenation intermediates and decimal renderings out of guest
+storage. Allocations made while evaluating guest arguments or rendering other
+guest values follow their existing lifetimes.
+
 ## Ordinary interpreter string length
 
 A known string prefix plus an unshadowed decimal integer conversion can be

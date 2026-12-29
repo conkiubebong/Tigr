@@ -133,6 +133,7 @@ no `idiv`.
 | `str_ord` | `str -> int` | `ord(s)`: the byte of a one-byte string; any other length is a run-time error |
 | `str_chr` | `int -> str` | `chr(n)` for 0..127; anything else is a run-time error |
 | `print_str` | `str -> None` | write the bytes and a newline to stdout |
+| `print_parts KINDS` | `v0 .. vN sep end -> None` | write values in order, with the string separator and terminator. Each `s` selects a guest string and each `i` selects a decimal integer. Ordinary interpreter only. |
 
 `s[:b]` is lowered with `iconst 0` as the lower bound. `str(x)` of a `str`
 produces no instruction.
