@@ -1,0 +1,189 @@
+"""Lower indexed stores, slice assignment and deletion with the existing drop plan."""
+
+from ast.kind import N_SLICE
+from ast.model import Ast
+from mir.drop import mir_emit_drain_list, mir_m8_counted, trk_is
+from mir.lowering.calls import mir_call_hold_receiver
+from mir.lowering.unique_field import mir_close_unique_list_projection, mir_lower_scalar_list_operand, mir_lower_unique_list_projection
+from pipeline.runtime_config import PIPELINE_RUNTIME_CONFIG, ffi_windows_list_storage
+from typeck.model import TK_CLASS, TK_DICT, TK_LIST, TypeInfo
+
+
+def mir_store_collection_item[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> None:
+    """Store the stack value through a class protocol, dictionary key or list index."""
+    # A container made for this statement (`make()[i] = v`) is only borrowed:
+    # park it, so that the store and every raise on the way give it back.
+    self.borrow(ast, info, ast.nodes[target].a)
+    # ONO-0420: obj[i] = v is obj.__setitem__(i, v).
+    if mir_store_class_item(self, ast, info, target, out, imports):
+        return
+    store_ct_0: int = self.typed(ast, info, ast.nodes[target].a)
+    if info.kind(store_ct_0) == TK_LIST and trk_is(info, info.elem(store_ct_0)):
+        # ONO-0490: the displaced element is dropped (list_set_drop).
+        self.trk_lower_list_set_drop(ast, info, target, info.elem(store_ct_0), out, imports)
+        return
+    store_ct: int = self.typed(ast, info, ast.nodes[target].a)
+    ck: int = info.kind(store_ct)
+    if ck == TK_DICT:
+        # The table borrows the supplied key and retains it on insertion.
+        key_expr: int = ast.nodes[target].b
+        self.lower_expr(ast, info, ast.nodes[target].a, out, imports)
+        self.lower_array_index(ast, info, store_ct, key_expr, out, imports)
+        key_tmp: str = self.save_dict_key(ast, info, key_expr, out)
+        self.emit_dict_set(info, store_ct, out)
+        self.release_saved_dict_key(key_tmp, out)
+    elif ck == TK_LIST:
+        source: int = ast.nodes[target].a
+        projection_owner: str = ""
+        if self.scalar_type(info, info.elem(store_ct)):
+            projection_owner = mir_lower_unique_list_projection(self, ast, info, source, out, imports)
+        if projection_owner == "":
+            self.lower_expr(ast, info, source, out, imports)
+        # A new list that no slot can keep (its type is not counted) is destroyed
+        # once stored into, or by what the index or the value's move raises.
+        unkept: str = ""
+        holding: bool = False
+        if projection_owner == "" and not info.is_array(store_ct) and self.temp_list(ast, info, source) and not mir_m8_counted(info, self.drops, self.cur_fi, store_ct):
+            unkept = self.temp_save(out)
+            if info.exc_on:
+                self.exc_used = True
+                out.append("@arg_hold " + unkept + " destroy")
+                holding = True
+        self.lower_array_index(ast, info, store_ct, ast.nodes[target].b, out, imports)  # ONO-0463, ONO-0472
+        if self.m8_refs_list(info, store_ct):
+            # m8_before_store gave the incoming value its slot owner.
+            # Publish it before releasing the displaced slot owner.
+            out.append("list_swap")
+            out.append("release")
+        elif self.drops.is_swap(target):
+            # ONO-0504 (M6, MEMORY.md 5.1): the element's static type is
+            # CL_UNIQUE - `list_swap` instead of `list_set`, then `destroy`.
+            out.append("list_swap")
+            out.append("destroy")
+        else:
+            out.append("list_set")
+        if holding:
+            out.append("@arg_drop")
+        self.temp_free(unkept, "destroy", out)
+        mir_close_unique_list_projection(self, info, projection_owner, out)
+    else:
+        self.fail(ast, target, "cannot assign to an element of this value")
+
+
+def mir_store_class_item[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> bool:
+    """`obj[i] = v` (v on the stack) is obj.__setitem__(i, v)."""
+    obj: int = ast.nodes[target].a
+    ot: int = self.typed(ast, info, obj)
+    if info.kind(ot) != TK_CLASS:
+        return False
+    value: str = self.fresh_temp("__sc")
+    out.append("store " + value)
+    self.lower_expr(ast, info, obj, out, imports)
+    # A temporary object or key is only borrowed by the method.
+    ci: int = info.elem(ot)
+    holds: list[str] = []
+    ops: list[str] = []
+    fi: int = info.find_method(ci, "__setitem__")
+    counts: bool = self.drops.m8_on and not self.drops.rt_fn(self.cur_fi) and fi >= 0
+    if counts:
+        mir_call_hold_receiver(self, ast, info, obj, fi, self.method_targets(info, ci, "__setitem__"), holds, ops, out)
+    key: int = ast.nodes[target].b
+    self.lower_expr(ast, info, key, out, imports)
+    if counts and not info.is_func(info.syntax.node_type[key]):
+        op: str = self.held_arg_drop(ast, info, key, self.method_targets(info, ci, "__setitem__"), 1)
+        if op != "":
+            slot: str = self.temp_save(out)
+            holds.append(slot)
+            ops.append(op)
+            if info.exc_on:
+                self.exc_used = True
+                out.append("@arg_hold " + slot + " " + op)
+    out.append("load " + value)
+    self.call_special(info, ci, "__setitem__", 3, out)
+    out.append("pop")
+    self.free_held(holds, ops, out, info.exc_on)
+    return True
+
+def mir_collection_refs_suffix[L](self: L, info: TypeInfo, t: int, deleting: bool = False) -> str:
+    """"_refs" when the run time helper must give back the counts of the elements a
+    list of type `t` loses. Linux index deletion shares the counted helper."""
+    counted_delete: bool = deleting and PIPELINE_RUNTIME_CONFIG.target == "linux"
+    if not self.interpreter and (ffi_windows_list_storage() or counted_delete) and self.m8_refs_list(info, t):
+        return "_refs"
+    return ""
+
+def mir_store_collection_slice[L](self: L, ast: Ast, info: TypeInfo, target: int, out: list[str], imports: list[str]) -> None:
+    """`xs[a:b] = <the list on the stack>`."""
+    m8_src: str = ""
+    if self.m8_refs_list(info, info.syntax.node_type[ast.nodes[target].a]):
+        m8_src = self.coll_tmp("m8_ss")
+        out.append("store " + m8_src)
+    owner: str = mir_lower_scalar_list_operand(self, ast, info, ast.nodes[target].a, out, imports)
+    self.lower_bounds(ast, info, target, out, imports)
+    if m8_src != "":
+        # MEM-M8: the stored elements get their own counts in the REFS target. Taken
+        # once the target and the bounds are made: either may raise. The operands
+        # (list, lower, upper, step if any, flags) wait in slots across the loop.
+        operands: list[str] = []
+        for i in range(5 if ast.nodes[target].n1 > 0 else 4):
+            slot: str = self.coll_tmp("m8_ss_op")
+            out.append("store " + slot)
+            operands.append(slot)
+        self.m8_retain_elems_of(m8_src, out)
+        out.append("load " + m8_src)
+        i: int = len(operands) - 1
+        while i >= 0:
+            out.append("load " + operands[i])
+            i -= 1
+    suffix: str = mir_collection_refs_suffix(self, info, info.syntax.node_type[ast.nodes[target].a])
+    if m8_src != "" and not self.interpreter and (PIPELINE_RUNTIME_CONFIG.target == "linux" or PIPELINE_RUNTIME_CONFIG.target == "macos"):
+        # The native splice moves raw words. Release the displaced slot counts
+        # after the new contents are visible, including when the source aliases xs.
+        suffix = "_refs"
+    out.append(self.rt_call("rt_coll_list_set_slice" + suffix, 5))
+    out.append("pop")
+    mir_close_unique_list_projection(self, info, owner, out)
+
+def mir_delete_collection_item[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out: list[str], imports: list[str]) -> None:
+    """Delete a subscript or slice after evaluating its operands."""
+    target: int = ast.nodes[stmt].a
+    receiver: int = ast.nodes[target].a
+    # The list is the only owner of its elements: what is removed is destroyed.
+    drains: bool = not self.interpreter and self.drops.is_swap(target)
+    if ast.nodes[target].kind == N_SLICE:
+        owner: str = mir_lower_scalar_list_operand(self, ast, info, receiver, out, imports)
+        self.lower_bounds(ast, info, target, out, imports)
+        receiver_type: int = self.typed(ast, info, receiver)
+        native_refs: bool = not self.interpreter and (ffi_windows_list_storage() or PIPELINE_RUNTIME_CONFIG.target == "linux") and self.m8_refs_list(info, receiver_type)
+        if drains or native_refs:
+            out.append(self.rt_call("rt_coll_list_del_slice_take", 4))
+            gone: str = self.coll_tmp("gone")
+            out.append("store " + gone)
+            if drains:
+                mir_emit_drain_list(gone, self.fresh_label("drain"), self.fresh_label("enddrain"), out)
+            else:
+                # The take helper has already updated the receiver. Release its
+                # displaced counts in order, then dispose of the private staging list.
+                out.append("load " + gone)
+                out.append("list_clear refs")
+                out.append("pop")
+            out.append("load " + gone)
+            out.append("destroy")
+        else:
+            out.append(self.rt_call("rt_coll_list_del_slice" + mir_collection_refs_suffix(self, info, receiver_type), 4))
+            out.append("pop")
+        mir_close_unique_list_projection(self, info, owner, out)
+        return
+    self.lower_expr(ast, info, receiver, out, imports)
+    self.lower_index(ast, info, ast.nodes[target].b, out, imports)  # ONO-0463
+    ct: int = self.typed(ast, info, receiver)
+    if info.kind(ct) == TK_DICT:
+        removed_key: str = self.save_dict_key(ast, info, ast.nodes[target].b, out)
+        out.append(self.dict_op("dict_del", info.elem(ct)))
+        self.release_saved_dict_key(removed_key, out)
+    elif drains:
+        out.append(self.rt_call("rt_coll_list_del_take", 2))
+        out.append("destroy")
+    else:
+        out.append(self.rt_call("rt_coll_list_del" + mir_collection_refs_suffix(self, info, ct, True), 2))
+        out.append("pop")
