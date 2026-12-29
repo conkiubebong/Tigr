@@ -2605,7 +2605,35 @@ def mir_stmt_exc_fresh_raise[L](self: L, ast: Ast, info: TypeInfo, stmt: int, va
         if fi >= 0:
             return name == "rt_float_parse_error" and self.drops.rt_fn(fi)
     ci: int = info.find_class(name)
-    return info.exc_is_class(ci) and exc_builtin_index(name) >= 0
+    if not info.exc_is_class(ci) or exc_builtin_index(name) < 0:
+        return False
+    if self.interpreter and not self.drops.m8_on and ast.nodes[value].kind == N_CALL and ast.nodes[value].n1 > 0:
+        message: int = ast.kid1(value, 0)
+        if ast.nodes[message].kind == N_KWARG:
+            message = ast.nodes[message].a
+        # Ordinary interpreter arguments carry no counted share into the constructor.
+        return mir_stmt_exc_owns_message(self, ast, info, message)
+    return True
+
+
+def mir_stmt_exc_owns_message[L](self: L, ast: Ast, info: TypeInfo, message: int) -> bool:
+    """Recognize a built-in exception message with no borrowed string owner."""
+    kind: int = ast.nodes[message].kind
+    if kind == N_STR:
+        return True
+    if kind == N_BINOP and ast.nodes[message].text == "+":
+        return (info.syntax.node_type[ast.nodes[message].a] == T_STR
+                and info.syntax.node_type[ast.nodes[message].b] == T_STR)
+    if kind != N_CALL or ast.nodes[message].n1 != 1:
+        return False
+    callee: int = ast.nodes[message].a
+    if ast.nodes[callee].kind != N_NAME or ast.nodes[callee].text != "str":
+        return False
+    if info.resolve_name(self.cur_fi, "str") != -1 or info.find_fn("str") >= 0 or info.find_class("str") >= 0:
+        return False
+    argument_node: int = ast.kid1(message, 0)
+    argument: int = info.syntax.node_type[argument_node]
+    return argument == T_INT or argument == info.t_float
 
 def mir_stmt_exc_run_finally[L](self: L, ast: Ast, info: TypeInfo, keep: int, out: list[str], imports: list[str]) -> None:
     """Code for the `finally` bodies of the enclosing `try` statements from the
@@ -2696,8 +2724,9 @@ def mir_stmt_exc_uses_as_borrow[L](self: L, ast: Ast, info: TypeInfo, node: int,
         owner: int = info.syntax.node_type[ast.nodes[node].a]
         if owner >= T_FIRST_COMPOUND and info.kind(owner) == TK_CLASS and info.find_field(info.elem(owner), ast.nodes[node].text) >= 0:
             ft: int = info.nonnull(info.syntax.node_type[node])
-            if ft == T_STR or ft == T_BYTES or not mir_m8_pointer(info, self.drops, ft) or self.drops.counted_type(ft):
-                return True
+            if ft == T_STR or ft == T_BYTES:
+                return self.drops.m8_on
+            return not mir_m8_pointer(info, self.drops, ft) or self.drops.counted_type(ft)
     if kind == N_FUNCDEF or kind == N_LAMBDA or kind == N_CLASSDEF:
         immediate = False
     if immediate and kind == N_CALL and mir_stmt_exc_lends(self, ast, info, node, name):
@@ -2842,9 +2871,20 @@ def mir_stmt_exc_forget_borrowed(out: list[str], start: int, bound: str) -> None
         if line.startswith("@exc_unwind_stmt ") or line.startswith("@exc_unwind_keep ") or line.startswith("@exc_unwind_add "):
             out.append("@exc_unwind_forget " + bound)
 
+def mir_stmt_exc_copy_reraises(out: list[str], start: int, current: str) -> None:
+    """Give propagation a separate owner while the originating handler can resume."""
+    body: list[str] = out[start:len(out)]
+    while len(out) > start:
+        out.pop()
+    for line in body:
+        if line == "@reraise " + current:
+            out.append("@exc_retain " + current)
+        out.append(line)
+
+
 def mir_stmt_exc_lower_borrowing_handler[L](self: L, ast: Ast, info: TypeInfo, handler: int, current: str, done: str,
                                             out: list[str], imports: list[str]) -> None:
-    """Release an unescaped fresh exception on every exit from the handler."""
+    """Release the handler's exception owner on every exit from the handler."""
     cleanup: str = self.fresh_label("exc_release")
     self.exc_discards = True
     self.regions.finally_node.append(-1)
@@ -2853,8 +2893,11 @@ def mir_stmt_exc_lower_borrowing_handler[L](self: L, ast: Ast, info: TypeInfo, h
     self.regions.finally_current.append(len(self.regions.current))
     out.append("@try " + cleanup)
     self.exc_open += 1
+    body_start: int = len(out)
     self.lower_body(ast, info, handler, out, imports)
     mir_stmt_end_arm(self, handler, ast.nodes[handler].text, out)
+    if mir_stmt_exc_bare_raise(ast, handler, True):
+        mir_stmt_exc_copy_reraises(out, body_start, current)
     self.exc_open -= 1
     out.append("@endtry")
     self.regions.finally_node.pop()
@@ -2948,9 +2991,10 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
             # `try` of the clause may catch again is left alone.
             bare_out: bool = mir_stmt_exc_bare_raise(ast, handler, False)
             bare_caught: bool = mir_stmt_exc_bare_raise(ast, handler, True)
+            nested_owner: bool = False
             if bound != "":
                 store: str = self.store_instr(info, bound)
-                borrowing = (self.drops.m8_on or self.interpreter) and store.startswith("store ") and self.exc_uses_as_borrow(ast, info, handler, bound, True)
+                borrowing = (self.drops.m8_on or self.interpreter) and store.startswith("store ") and self.exc_uses_as_borrow(ast, info, handler, bound, True, bare_caught)
                 passes = not borrowing and store.startswith("store ") and mir_stmt_exc_only_reraises(self, ast, info, handler, bound)
                 # A counted name takes a count of its own, so the handler still
                 # gives up the exception's.
@@ -2966,8 +3010,11 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                 out.append("load " + cur)
                 out.append(store)
             elif self.drops.m8_on or self.interpreter:
-                entry = len(out)
-                out.append("@exc_drop " + cur)
+                if bare_caught:
+                    nested_owner = True
+                else:
+                    entry = len(out)
+                    out.append("@exc_drop " + cur)
             if borrowing:
                 self.regions.borrowed.append(bound)
                 handler_start: int = len(out)
@@ -2975,7 +3022,7 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                 mir_stmt_exc_add_row(out, stmt)
                 mir_stmt_exc_forget_borrowed(out, handler_start, bound)
                 self.regions.borrowed.pop()
-            elif shares and not bare_out:
+            elif nested_owner or (shares and (bare_caught or not bare_out)):
                 self.exc_lower_borrowing_handler(ast, info, handler, cur, done, out, imports)
                 mir_stmt_exc_add_row(out, stmt)
             else:
@@ -3024,11 +3071,10 @@ def mir_stmt_exc_lower_try[L](self: L, ast: Ast, info: TypeInfo, stmt: int, out:
                     self.exc_discards = True
                 else:
                     out[entry] = "@exc_keep"
-                    # Falling through the handler ends the exception. A re-raise
-                    # that one of its own `try` statements catches released it.
-                    if not bare_caught:
-                        self.exc_discards = True
-                        out.append("@exc_drop " + cur)
+                    # Falling through ends the handler's exception. A re-raise
+                    # that exits the handler hands that owner to its caller.
+                    self.exc_discards = True
+                    out.append("@exc_drop " + cur)
             if not borrowing and not (shares and not bare_out):
                 out.append("jump " + done)
             if family != "":
