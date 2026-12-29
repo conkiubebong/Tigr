@@ -27,6 +27,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Compiler = (Resolve-Path -LiteralPath $Compiler).Path
+$compilerDir = Split-Path -Parent $Compiler
+# Linux source builds can omit the executable path from sys.argv.
+# Supply the compiler's adjacent runtime before searching the work directory's parents.
+$runtimeRoot = if (Test-Path -LiteralPath (Join-Path $compilerDir "runtime/str.tg") -PathType Leaf) { $compilerDir } else { "" }
 $suite = Join-Path $PSScriptRoot "leakmatrix"
 $work = Join-Path ([IO.Path]::GetTempPath()) ("tigr-leak-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force $work | Out-Null
@@ -41,7 +45,7 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $suite "known_failures.txt
 }
 
 $runCase = {
-    param([string]$Path, [string]$Compiler, [string]$Work, [string]$Modules)
+    param([string]$Path, [string]$Compiler, [string]$Work, [string]$Modules, [string]$RuntimeRoot)
     $ErrorActionPreference = 'Stop'
 
     function Invoke-Limited([string]$exe, [string]$arguments, [int]$seconds) {
@@ -92,7 +96,9 @@ $runCase = {
                 $stem = Join-Path $Work "$name.$mode.$n"
                 [IO.File]::WriteAllText("$stem.tg", $source.Replace("__N__", "$n"))
                 $exe = "$stem.exe"
-                $arguments = "build `"$stem.tg`" --no-cache --mem-stats --path `"$Modules`" -o `"$exe`""
+                $arguments = "build `"$stem.tg`" --no-cache --mem-stats"
+                if ($RuntimeRoot -ne "") { $arguments += " --path `"$RuntimeRoot`"" }
+                $arguments += " --path `"$Modules`" -o `"$exe`""
                 if ($mode -eq "release") { $arguments += " --release" }
                 $built = Invoke-Limited $Compiler $arguments 300
                 if ($built.Hung) { return @{ Name = $name; Status = "HANG"; Note = "$mode build did not finish" } }
@@ -148,7 +154,7 @@ $pool.Open()
 $pending = @(foreach ($case in $cases) {
     $shell = [PowerShell]::Create()
     $shell.RunspacePool = $pool
-    [void]$shell.AddScript($runCase).AddArgument($case.FullName).AddArgument($Compiler).AddArgument($work).AddArgument((Join-Path $suite "modules"))
+    [void]$shell.AddScript($runCase).AddArgument($case.FullName).AddArgument($Compiler).AddArgument($work).AddArgument((Join-Path $suite "modules")).AddArgument($runtimeRoot)
     @{ Name = $case.BaseName; Shell = $shell; Handle = $shell.BeginInvoke() }
 })
 
