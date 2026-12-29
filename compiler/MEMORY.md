@@ -593,7 +593,8 @@ immortal.
 
 | Tool | What it is |
 |---|---|
-| `--mem-stats` | A native Windows build instruments allocations and frees. After exit cleanup the runtime reports `alloc`, `free`, `live`, and byte counts on standard error. |
+| `--mem-stats` | Native Windows and Linux x64 builds report `alloc`, `free`, and `live` on standard error after exit cleanup. Windows also reports peak and byte counts. |
+| Interpreter ownership | Use `daomai run --interpret --mem-stats` to count guest slots. In default mode, explicit cleanup reclaims unpublished list comprehensions abandoned by exceptions. Ordinary arena behavior still applies to unclassified values. |
 | [Native Windows leakmatrix](tests/check_leakmatrix.ps1) | Checks stdout in debug and release builds. For scaled cases it compares live blocks at the base workload and ten times that workload. Recorded failures, including intact owning cycles, must have their listed status. |
 | Leak gate, new layer `tests/check_mem.ps1` in `check_all.ps1` | every `win_test_*.tg` and every corpus program with verdict SAME is built with `--mem-stats`; the output must be unchanged and `live=0`, except the programs listed in `tests/mem_cycles.txt` (each with the cycle named). While kinds are still uncounted the gate checks `live=0` for the counted kinds only |
 | `--mem-debug` (build option) | `free_obj` fills the block with a pattern that is not a valid address, sets the count word to a poison value and keeps the block in a quarantine (first in, first out, a fixed number of megabytes) instead of freeing it. `retain` / `release` / `destroy` of a poisoned count word: `trap: use after free`; `destroy` of an object whose count word is not 0: `trap: unique value has other owners` (this tests the classifier's promise); a pointer read from freed memory faults and the existing handler (`native/README_WIN.md:2494`) reports it |
@@ -616,21 +617,11 @@ point and `SSA-SELFCOMPILE-OK`; only what is added is named.
 
 ## 11. Linux native mapping trace
 
-The Linux native backend currently does not emit the Windows `--mem-stats`
-counter block. For a real Linux image, use the external diagnostic
-`tests/check_linux_allocator_trace.py`:
-
-```bash
-python3 compiler/tests/check_linux_allocator_trace.py ./daomai-agent -- --probe
-```
-
-It runs the image under `strace -f -e trace=mmap,munmap`, then reports mapping
-size classes, mapped/unmapped bytes, and mappings still outstanding at exit.
-Outstanding 1 MiB arenas are expected because the Linux allocator deliberately
-keeps its small-block arenas for the process lifetime; this tool is evidence
-for arena high-water/fragmentation, not by itself a leak verdict. The parser
-is covered by `tests/test_linux_allocator_trace.py` and does not modify the
-runtime binary.
+Use native x64 `--mem-stats` for live allocations and measure process RSS
+after warmup. The [allocator pool gate](tests/check_linux_allocator_pool.sh)
+uses a Tigr trace validator to inspect `mmap` and `munmap`. Linux keeps its
+small-block arenas for the process lifetime, so persistent mappings can
+represent allocator reuse.
 
 | Step | Goal | Files | Gate added; measurement | After |
 |---|---|---|---|---|
