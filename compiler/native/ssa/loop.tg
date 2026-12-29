@@ -51,19 +51,21 @@ from native.ssa.ir import SsaFn
 from native.ssa.ir import SSA_NOP, SSA_CONST, SSA_GLOAD, SSA_PARAM
 from native.ssa.ir import SSA_ADD, SSA_SUB, SSA_MUL, SSA_AND, SSA_OR, SSA_XOR, SSA_DIV, SSA_MOD, SSA_SHL, SSA_SHR
 from native.ssa.ir import SSA_NEG, SSA_NOT, SSA_BNOT, SSA_EQ, SSA_NE, SSA_LT, SSA_LE, SSA_GT, SSA_GE
-from native.ssa.ir import SSA_LOAD, SSA_LOADB, SSA_INSTOF, SSA_NULLCHK, SSA_LISTGET, SSA_LISTSET
+from native.ssa.ir import SSA_LOAD, SSA_LOADB, SSA_INSTOF, SSA_NULLCHK, SSA_CALL, SSA_LISTGET, SSA_LISTSET
 from native.ssa.ir import SSA_CHKU32, SSA_CHKSIGN, SSA_FNADDR, SSA_JUMP, SSA_BR, SSA_RET
 from native.ssa.ir import SSA_MULHI, SSA_BOUNDCHK, SSA_LOADX, SSA_STOREX, SSA_IDXFIX
 from native.ssa.ir import SSA_T_NONE, SSA_T_I64, SSA_T_BOOL, SSA_T_PTR
 from native.ssa.ir import SSA_B_LABEL, SSA_B_CONT, SSA_B_EDGE, ssa_new_block
-from native.ssa.cfg import SsaCfg, ssa_cfg_build, ssa_cfg_in_loop, ssa_new_ins, ssa_link_after, ssa_before_tail
+from native.ssa.cfg import SsaCfg, ssa_cfg_build, ssa_cfg_in_loop, ssa_cfg_dom, ssa_new_ins, ssa_link_after, ssa_before_tail
 from native.ssa.cfg import ssa_clone_blocks, ssa_new_jump
 from native.ssa.opt import SsaOpt, ssa_opt_new, ssa_opt_rewrite, ssa_opt_pure
 from native.ssa.gvn import ssa_writes, SSA_W_NONE, SSA_W_ALL
+from native.win.rtlib.model import WIN_FLAG_LIST_U8
 
 # ------------------------------------------------------------ list lowering
 
 SSA_LISTGET_PACKED_BYTE: int = 1
+SSA_LISTGET_WORD_LAYOUT: int = 2
 
 def ssa_packed_file_lengths(f: SsaFn) -> list[int]:
     """Reuse the length of a nonescaping byte payload from its defining
@@ -96,7 +98,7 @@ def ssa_packed_file_lengths(f: SsaFn) -> list[int]:
     ssa_opt_rewrite(f, rewrite)
     return lengths
 
-def ssa_lower_lists(f: SsaFn, has_packed_reads: bool) -> bool:
+def ssa_lower_lists(f: SsaFn, has_packed_reads: bool, word_allocator: int = -1) -> bool:
     """Lowers list accesses, sharing immutable lengths for packed file reads."""
     did: bool = False
     lengths: list[int] = []
@@ -113,8 +115,16 @@ def ssa_lower_lists(f: SsaFn, has_packed_reads: bool) -> bool:
                 at: int = f.instr.arg_at[i]
                 xs: int = f.pool[at]
                 idx: int = f.pool[at + 1]
+                packed_file: bool = op == SSA_LISTGET and f.instr.imm[i] == SSA_LISTGET_PACKED_BYTE
+                if not packed_file and word_allocator != -1:
+                    known_word: bool = f.instr.op[xs] == SSA_CALL and f.instr.imm[xs] == word_allocator
+                    if not known_word and (op != SSA_LISTGET or f.instr.imm[i] != SSA_LISTGET_WORD_LAYOUT):
+                        # Preserve the owner for the tag check in machine emission.
+                        prev = i
+                        i = f.instr.next_instruction[i]
+                        continue
                 length: int = -1
-                if op == SSA_LISTGET and f.instr.imm[i] == SSA_LISTGET_PACKED_BYTE:
+                if packed_file:
                     length = lengths[xs]
                 else:
                     length = ssa_new_ins(f, b, SSA_LOAD, SSA_T_I64, 8, xs, -1)
@@ -129,7 +139,7 @@ def ssa_lower_lists(f: SsaFn, has_packed_reads: bool) -> bool:
                 ssa_link_after(f, b, prev, chk)
                 prev = chk
                 f.pool[at + 1] = ix
-                if op == SSA_LISTGET and f.instr.imm[i] == SSA_LISTGET_PACKED_BYTE:
+                if packed_file:
                     # Only the local file-read pass marks a checked byte load.
                     f.instr.op[i] = SSA_LOADB
                     f.instr.imm[i] = 16
@@ -141,6 +151,7 @@ def ssa_lower_lists(f: SsaFn, has_packed_reads: bool) -> bool:
                     f.pool[at] = data
                     if op == SSA_LISTGET:
                         f.instr.op[i] = SSA_LOADX
+                        f.instr.imm[i] = 0
                     else:
                         f.instr.op[i] = SSA_STOREX
                 did = True
@@ -408,13 +419,18 @@ def ssa_ver_limit(f: SsaFn, c: SsaCfg, st: SsaLicm, h: int, var: int) -> int:
     (a parameter of the first block `h`) is below n in every iteration, as far
     as the branches show, else -1."""
     slot: int = f.instr.imm[var]
+    if slot < 0 or slot >= f.blocks.param_count[h] or f.bparams[f.blocks.param_at[h] + slot] != var:
+        return -1
     n: int = -1
     ok: bool = True
     j: int = 0
     while j < c.pr_n[h]:
         p: int = c.prs[c.pr_at[h] + j]
         if st.inloop[p] == st.stamp:
-            a: int = f.pool[f.instr.arg_at[f.blocks.tail[p]] + slot]
+            jump: int = f.blocks.tail[p]
+            if f.instr.op[jump] != SSA_JUMP or f.instr.imm[jump] != h or f.instr.arg_n[jump] != f.blocks.param_count[h]:
+                return -1
+            a: int = f.pool[f.instr.arg_at[jump] + slot]
             m: int = ssa_ver_bound(f, c, p, a)
             if m < 0 or (n >= 0 and m != n):
                 ok = False
@@ -599,12 +615,49 @@ def ssa_ver_test(f: SsaFn, ch: SsaVerChain, pre_jump: int, h: int, op: int, x: i
         ssa_link_after(f, b, cmp, br)
     ch.cur = yes
 
-def ssa_version_loop(f: SsaFn, c: SsaCfg, st: SsaLicm, vs: SsaVer, h: int, pre: int, cold: list[int]) -> bool:
-    """Makes the guarded copy of the loop `h` (see above). False when the loop
-    is left alone."""
-    ssa_ver_candidates(f, c, st, vs, h)
-    if len(vs.g_var) == 0:
-        return False
+def ssa_word_loop_read(f: SsaFn, c: SsaCfg, st: SsaLicm, h: int, pre: int, word_allocator: int) -> int:
+    """Find a leading checked read in a read-only loop bounded by its list length."""
+    read: int = f.blocks.head[h]
+    while read >= 0 and f.instr.op[read] == SSA_NOP:
+        read = f.instr.next_instruction[read]
+    if read < 0 or f.instr.op[read] != SSA_LISTGET or f.instr.imm[read] != 0:
+        return -1
+    args: int = f.instr.arg_at[read]
+    owner: int = f.pool[args]
+    if f.instr.op[owner] == SSA_CALL and f.instr.imm[owner] == word_allocator:
+        return -1
+    entry: int = f.blocks.tail[pre]
+    if f.instr.arg_n[entry] != f.blocks.param_count[h]:
+        return -1
+    index: int = f.pool[args + 1]
+    if f.instr.op[index] != SSA_PARAM or f.instr.block[index] != h:
+        return -1
+    length: int = ssa_ver_limit(f, c, st, h, index)
+    if length < 0 or f.instr.op[length] != SSA_LOAD or f.instr.imm[length] != 8:
+        return -1
+    if f.pool[f.instr.arg_at[length]] != owner or not ssa_cfg_dom(c, f.instr.block[length], pre):
+        return -1
+    for block in st.blocks:
+        i: int = f.blocks.head[block]
+        while i >= 0:
+            if ssa_writes(f, i) != SSA_W_NONE:
+                return -1
+            i = f.instr.next_instruction[i]
+    return read
+
+
+def ssa_version_loop(f: SsaFn, c: SsaCfg, st: SsaLicm, vs: SsaVer, h: int, pre: int, cold: list[int],
+                     word_allocator: int) -> bool:
+    """Make a guarded copy of the loop for bounds or layout."""
+    word_read: int = -1
+    if word_allocator != -1:
+        word_read = ssa_word_loop_read(f, c, st, h, pre, word_allocator)
+        if word_read < 0:
+            return False
+    else:
+        ssa_ver_candidates(f, c, st, vs, h)
+        if len(vs.g_var) == 0:
+            return False
     if not ssa_ver_set(f, c, st, vs):
         return False
     pre_jump: int = f.blocks.tail[pre]
@@ -645,6 +698,18 @@ def ssa_version_loop(f: SsaFn, c: SsaCfg, st: SsaLicm, vs: SsaVer, h: int, pre: 
     ch: SsaVerChain = SsaVerChain()
     ch.cur = pre
     ch.jump = pre_jump
+    if word_read >= 0:
+        f.instr.imm[vmap[word_read]] = SSA_LISTGET_WORD_LAYOUT
+        owner: int = f.pool[f.instr.arg_at[word_read]]
+        tag: int = ssa_new_ins(f, pre, SSA_LOAD, SSA_T_I64, 0, owner, -1)
+        mask: int = ssa_new_ins(f, pre, SSA_CONST, SSA_T_I64, WIN_FLAG_LIST_U8, -1, -1)
+        masked: int = ssa_new_ins(f, pre, SSA_AND, SSA_T_I64, 0, tag, mask)
+        zero: int = ssa_new_ins(f, pre, SSA_CONST, SSA_T_I64, 0, -1, -1)
+        ssa_ver_put(f, ch, tag)
+        ssa_ver_put(f, ch, mask)
+        ssa_ver_put(f, ch, masked)
+        ssa_ver_put(f, ch, zero)
+        ssa_ver_test(f, ch, entry_args, h, SSA_EQ, masked, zero)
     g: int = 0
     while g < len(vs.g_var):
         var: int = vs.g_var[g]
@@ -711,7 +776,7 @@ def ssa_version_loop(f: SsaFn, c: SsaCfg, st: SsaLicm, vs: SsaVer, h: int, pre: 
         k += 1
     return True
 
-def ssa_version(f: SsaFn, cold: list[int]) -> int:
+def ssa_version(f: SsaFn, cold: list[int], word_allocator: int = -1) -> int:
     """Runs the pass; returns the number of loops that were given a copy. The
     block graph is rebuilt after every copy. `cold` receives the blocks of the
     originals (entered only when a guard fails)."""
@@ -748,7 +813,7 @@ def ssa_version(f: SsaFn, cold: list[int]) -> int:
                 k += 1
             if not skipped:
                 pre: int = ssa_loop_collect(f, c, st, h)
-                if pre >= 0 and ssa_version_loop(f, c, st, vs, h, pre, cold):
+                if pre >= 0 and ssa_version_loop(f, c, st, vs, h, pre, cold, word_allocator):
                     done += 1
                     again = True
                 else:

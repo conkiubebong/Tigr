@@ -1,7 +1,7 @@
 """Emit x64 list operations for the Windows-layout runtime.
 
 The caller supplies predeclared labels and a mutable assembler. Linux also
-uses the capacity fast path and managed-string pop with its native list emitter.
+uses the shared scalar operations and its own growth allocator.
 """
 
 from native.win.x64 import X64Asm
@@ -12,7 +12,41 @@ from native.win.x64 import X64_I_ADD, X64_I_SUB, X64_I_AND, X64_S_SHL
 from native.win.x64 import X64_CC_AE, X64_CC_E, X64_CC_GE, X64_CC_NE
 from native.win.rtlib.abi import win_rt_clamp, win_rt_enter, win_rt_fail_with, win_rt_index_check, win_rt_leave
 from native.win.rtlib.memory import win_rt_collection_new, win_rt_grow
-from native.win.rtlib.model import TargetEnv, WIN_FLAG_REFS
+from native.win.rtlib.model import TargetEnv, WIN_FLAG_LIST_U8, WIN_FLAG_REFS, WIN_TAG_LIST
+
+
+def x64_rt_emit_list_allocators(a: X64Asm, e: TargetEnv) -> None:
+    """Bind word and byte allocators with the same list header and ARC kind."""
+    a.bind(e.l_list_new)
+    win_rt_collection_new(a, e, WIN_TAG_LIST, 3)
+    a.bind(e.l_list_new_u8)
+    win_rt_collection_new(a, e, WIN_TAG_LIST, 0, WIN_FLAG_LIST_U8)
+
+
+def _store_scalar(a: X64Asm, owner: int, slots: int, index: int, value: int) -> None:
+    """Store a canonical value at a checked index using the owner's slot width."""
+    byte_slot: int = a.new_label()
+    done: int = a.new_label()
+    a.test_mem32(owner, 0, WIN_FLAG_LIST_U8)
+    a.jcc(X64_CC_NE, byte_slot)
+    a.storex(slots, index, 3, 0, value)
+    a.jmp(done)
+    a.bind(byte_slot)
+    a.store_bytex(slots, index, 0, value)
+    a.bind(done)
+
+
+def _return_scalar(a: X64Asm, owner: int, slots: int, index: int) -> None:
+    """Return a scalar at a checked index in rax, widening byte slots."""
+    byte_slot: int = a.new_label()
+    a.test_mem32(owner, 0, WIN_FLAG_LIST_U8)
+    a.jcc(X64_CC_NE, byte_slot)
+    a.loadx(X64_RAX, slots, index, 3, 0)
+    a.ret()
+    a.bind(byte_slot)
+    a.load_bytex(X64_RAX, slots, index, 0)
+    a.ret()
+
 
 def win_rt_emit_append_in_capacity(a: X64Asm) -> None:
     """Append to a list with available capacity using only volatile registers.
@@ -25,12 +59,148 @@ def win_rt_emit_append_in_capacity(a: X64Asm) -> None:
     a.op_rm(X64_CMP_RM, X64_RAX, X64_RCX, 16)
     a.jcc(X64_CC_GE, full)
     a.load(X64_R8, X64_RCX, 24)
-    a.storex(X64_R8, X64_RAX, 3, 0, X64_RDX)
+    _store_scalar(a, X64_RCX, X64_R8, X64_RAX, X64_RDX)
     a.alu_ri(X64_I_ADD, X64_RAX, 1)
     a.store(X64_RCX, 8, X64_RAX)
     a.mov_ri(X64_RAX, 0)
     a.ret()
     a.bind(full)
+
+
+def x64_rt_emit_list_grown_append(a: X64Asm) -> None:
+    """Append through the current backing block after framed growth."""
+    a.load(X64_RAX, X64_RBX, 8)
+    a.load(X64_RCX, X64_RBX, 24)
+    _store_scalar(a, X64_RBX, X64_RCX, X64_RAX, X64_R12)
+    a.alu_ri(X64_I_ADD, X64_RAX, 1)
+    a.store(X64_RBX, 8, X64_RAX)
+    a.mov_ri(X64_RAX, 0)
+    win_rt_leave(a)
+
+
+def x64_rt_emit_list_scalar_access(a: X64Asm, e: TargetEnv, bad: int) -> None:
+    """Bind checked get, set and last-pop with runtime slot-width dispatch."""
+    a.bind(e.l_list_get)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    _return_scalar(a, X64_RCX, X64_RAX, X64_RDX)
+
+    a.bind(e.l_list_set)
+    win_rt_index_check(a, bad)
+    a.load(X64_RAX, X64_RCX, 24)
+    _store_scalar(a, X64_RCX, X64_RAX, X64_RDX, X64_R8)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
+
+    a.bind(e.l_list_pop)
+    a.load(X64_RAX, X64_RCX, 8)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, bad)
+    a.alu_ri(X64_I_SUB, X64_RAX, 1)
+    a.store(X64_RCX, 8, X64_RAX)
+    a.load(X64_RDX, X64_RCX, 24)
+    _return_scalar(a, X64_RCX, X64_RDX, X64_RAX)
+
+
+def x64_rt_emit_list_swap(a: X64Asm, label: int, bad: int) -> None:
+    """Bind checked replacement returning the old value with its ownership.
+
+    The caller transfers the new value in r8 to the list in rcx and receives
+    the displaced value in rax. As with list_set, rdx is the logical index.
+    """
+    byte_slot: int = a.new_label()
+    a.bind(label)
+    win_rt_index_check(a, bad)
+    a.load(X64_R9, X64_RCX, 24)
+    a.test_mem32(X64_RCX, 0, WIN_FLAG_LIST_U8)
+    a.jcc(X64_CC_NE, byte_slot)
+    a.loadx(X64_RAX, X64_R9, X64_RDX, 3, 0)
+    a.storex(X64_R9, X64_RDX, 3, 0, X64_R8)
+    a.ret()
+    a.bind(byte_slot)
+    a.load_bytex(X64_RAX, X64_R9, X64_RDX, 0)
+    a.store_bytex(X64_R9, X64_RDX, 0, X64_R8)
+    a.ret()
+
+
+def x64_rt_emit_list_slice(a: X64Asm, e: TargetEnv) -> None:
+    """Copy the clamped range into an independent list with the same slot width.
+
+    list_slice_from also calls this entry with a high bound above the length.
+    Reference ownership of word-list slices remains with the caller.
+    """
+    ordered: int = a.new_label()
+    byte_copy: int = a.new_label()
+    copy: int = a.new_label()
+    a.bind(e.l_list_slice)
+    win_rt_enter(a)
+    a.mov_rr(X64_RBX, X64_RCX)
+    a.mov_rr(X64_R12, X64_RDX)
+    a.mov_rr(X64_R13, X64_R8)
+    a.load(X64_R14, X64_RBX, 8)
+    win_rt_clamp(a, X64_R12)
+    win_rt_clamp(a, X64_R13)
+    a.alu_rr(X64_CMP, X64_R13, X64_R12)
+    a.jcc(X64_CC_GE, ordered)
+    a.mov_rr(X64_R13, X64_R12)
+    a.bind(ordered)
+    a.alu_rr(X64_SUB, X64_R13, X64_R12)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.test_mem32(X64_RBX, 0, WIN_FLAG_LIST_U8)
+    a.jcc(X64_CC_NE, byte_copy)
+    a.call(e.l_list_new)
+    a.load(X64_RSI, X64_RBX, 24)
+    a.leax(X64_RSI, X64_RSI, X64_R12, 3, 0)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.shift_ri(X64_S_SHL, X64_RCX, 3)
+    a.jmp(copy)
+    a.bind(byte_copy)
+    a.call(e.l_list_new_u8)
+    a.load(X64_RSI, X64_RBX, 24)
+    a.leax(X64_RSI, X64_RSI, X64_R12, 0, 0)
+    a.mov_rr(X64_RCX, X64_R13)
+    a.bind(copy)
+    a.load(X64_RDI, X64_RAX, 24)
+    a.rep_movsb()
+    win_rt_leave(a)
+
+
+def _emit_contains_scalar_scan(a: X64Asm, packed: bool, yes: int, no: int) -> None:
+    """Scan one layout, comparing widened elements against the full needle."""
+    loop: int = a.new_label()
+    a.bind(loop)
+    a.alu_rr(X64_CMP, X64_R10, X64_R8)
+    a.jcc(X64_CC_AE, no)
+    if packed:
+        a.load_bytex(X64_RAX, X64_R9, X64_R10, 0)
+    else:
+        a.loadx(X64_RAX, X64_R9, X64_R10, 3, 0)
+    a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
+    a.jcc(X64_CC_E, yes)
+    a.alu_ri(X64_I_ADD, X64_R10, 1)
+    a.jmp(loop)
+
+
+def x64_rt_emit_list_contains(a: X64Asm, e: TargetEnv) -> None:
+    """Bind scalar membership with one layout selection per call."""
+    byte_scan: int = a.new_label()
+    yes: int = a.new_label()
+    no: int = a.new_label()
+    a.bind(e.l_list_contains)
+    a.load(X64_R8, X64_RDX, 8)
+    a.load(X64_R9, X64_RDX, 24)
+    a.mov_ri(X64_R10, 0)
+    a.test_mem32(X64_RDX, 0, WIN_FLAG_LIST_U8)
+    a.jcc(X64_CC_NE, byte_scan)
+    _emit_contains_scalar_scan(a, False, yes, no)
+    a.bind(byte_scan)
+    _emit_contains_scalar_scan(a, True, yes, no)
+    a.bind(yes)
+    a.mov_ri(X64_RAX, 1)
+    a.ret()
+    a.bind(no)
+    a.mov_ri(X64_RAX, 0)
+    a.ret()
 
 
 def win_rt_emit_list_pop_string(a: X64Asm, e: TargetEnv) -> None:
@@ -84,104 +254,34 @@ def win_rt_emit_list(a: X64Asm, e: TargetEnv) -> None:
     """Append list creation, mutation and access routines to the image."""
     x64_rt_emit_list_clear_refs(a, e)
 
-    # list_new(rcx = count) -> list whose `count` slots the caller fills.
-    a.bind(e.l_list_new)
-    win_rt_collection_new(a, e, 2, 3)
+    x64_rt_emit_list_allocators(a, e)
 
     # list_append(rcx = list, rdx = value). Returns None.
+    byte_growth: int = a.new_label()
+    grown: int = a.new_label()
     a.bind(e.l_list_append)
     win_rt_emit_append_in_capacity(a)
     win_rt_enter(a)
     a.mov_rr(X64_RBX, X64_RCX)
     a.mov_rr(X64_R12, X64_RDX)
+    a.test_mem32(X64_RBX, 0, WIN_FLAG_LIST_U8)
+    a.jcc(X64_CC_NE, byte_growth)
     win_rt_grow(a, e, 3)
-    a.load(X64_RAX, X64_RBX, 8)
-    a.load(X64_RCX, X64_RBX, 24)
-    a.storex(X64_RCX, X64_RAX, 3, 0, X64_R12)
-    a.alu_ri(X64_I_ADD, X64_RAX, 1)
-    a.store(X64_RBX, 8, X64_RAX)
-    a.mov_ri(X64_RAX, 0)
-    win_rt_leave(a)
+    a.jmp(grown)
+    a.bind(byte_growth)
+    win_rt_grow(a, e, 0)
+    a.bind(grown)
+    x64_rt_emit_list_grown_append(a)
 
-    # list_get(rcx = list, rdx = index) -> element. Leaf.
     bad: int = a.new_label()
-    a.bind(e.l_list_get)
-    win_rt_index_check(a, bad)
-    a.load(X64_RAX, X64_RCX, 24)
-    a.loadx(X64_RAX, X64_RAX, X64_RDX, 3, 0)
-    a.ret()
-
-    # list_set(rcx = list, rdx = index, r8 = value). Leaf.
-    a.bind(e.l_list_set)
-    win_rt_index_check(a, bad)
-    a.load(X64_RAX, X64_RCX, 24)
-    a.storex(X64_RAX, X64_RDX, 3, 0, X64_R8)
-    a.mov_ri(X64_RAX, 0)
-    a.ret()
-
-    # list_pop(rcx = list) -> the removed last element. Leaf.
     win_rt_emit_list_pop_string(a, e)
-    a.bind(e.l_list_pop)
-    a.load(X64_RAX, X64_RCX, 8)
-    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
-    a.jcc(X64_CC_E, bad)
-    a.alu_ri(X64_I_SUB, X64_RAX, 1)
-    a.store(X64_RCX, 8, X64_RAX)
-    a.load(X64_RDX, X64_RCX, 24)
-    a.loadx(X64_RAX, X64_RDX, X64_RAX, 3, 0)
-    a.ret()
+    x64_rt_emit_list_scalar_access(a, e, bad)
 
     a.bind(bad)
     win_rt_fail_with(a, e, e.msg_index)
 
-    # list_slice(rcx = list, rdx = low, r8 = high) -> new list (Python clamping).
-    l_ordered: int = a.new_label()
-    a.bind(e.l_list_slice)
-    win_rt_enter(a)
-    a.mov_rr(X64_RBX, X64_RCX)
-    a.mov_rr(X64_R12, X64_RDX)
-    a.mov_rr(X64_R13, X64_R8)
-    a.load(X64_R14, X64_RBX, 8)
-    win_rt_clamp(a, X64_R12)
-    win_rt_clamp(a, X64_R13)
-    a.alu_rr(X64_CMP, X64_R13, X64_R12)
-    a.jcc(X64_CC_GE, l_ordered)
-    a.mov_rr(X64_R13, X64_R12)
-    a.bind(l_ordered)
-    a.alu_rr(X64_SUB, X64_R13, X64_R12)
-    a.mov_rr(X64_RCX, X64_R13)
-    a.call(e.l_list_new)
-    a.load(X64_RDI, X64_RAX, 24)
-    a.load(X64_RSI, X64_RBX, 24)
-    a.leax(X64_RSI, X64_RSI, X64_R12, 3, 0)
-    a.mov_rr(X64_RCX, X64_R13)
-    a.shift_ri(X64_S_SHL, X64_RCX, 3)
-    a.rep_movsb()
-    win_rt_leave(a)
-
-    # list_contains(rcx = value, rdx = list) -> 1 when an element is the
-    # same word (ints, bools). Leaf.
-    k_loop: int = a.new_label()
-    k_yes: int = a.new_label()
-    k_no: int = a.new_label()
-    a.bind(e.l_list_contains)
-    a.load(X64_R8, X64_RDX, 8)
-    a.load(X64_R9, X64_RDX, 24)
-    a.mov_ri(X64_R10, 0)
-    a.bind(k_loop)
-    a.alu_rr(X64_CMP, X64_R10, X64_R8)
-    a.jcc(X64_CC_AE, k_no)
-    a.loadx(X64_RAX, X64_R9, X64_R10, 3, 0)
-    a.alu_rr(X64_CMP, X64_RAX, X64_RCX)
-    a.jcc(X64_CC_E, k_yes)
-    a.alu_ri(X64_I_ADD, X64_R10, 1)
-    a.jmp(k_loop)
-    a.bind(k_yes)
-    a.mov_ri(X64_RAX, 1)
-    a.ret()
-    a.bind(k_no)
-    a.mov_ri(X64_RAX, 0)
-    a.ret()
+    x64_rt_emit_list_slice(a, e)
+    x64_rt_emit_list_contains(a, e)
 
     # list_contains_str(rcx = str, rdx = list of str) -> 1 when an element
     # has the same bytes.
