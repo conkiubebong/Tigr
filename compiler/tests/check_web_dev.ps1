@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'web_gate_paths.ps1')
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $seed = if ($Runner -ne '') { (Resolve-Path -LiteralPath $Runner).Path } else { Join-Path $env:LOCALAPPDATA 'Programs\Tigr\SelfHost\daomai.exe' }
@@ -17,7 +18,8 @@ $server = Join-Path $out 'web-dev.exe'
 Set-Content -LiteralPath (Join-Path $site 'index.html') -Encoding UTF8 -Value '<!doctype html><html><body><main>dev</main></body></html>'
 Set-Content -LiteralPath (Join-Path $site 'app.css') -Encoding UTF8 -Value 'main{color:#fff}'
 
-& $seed build (Join-Path $module 'daomaiui\web\dev.tg') -o $server --path $module --path (Join-Path (Split-Path -Parent $module) 'tigr_net') --no-cache
+$serverArgs = @(Get-WebModuleArgs @($module, (Join-Path (Split-Path -Parent $module) 'tigr_net')))
+& $seed build (Join-Path $module 'daomaiui\web\dev.tg') -o $server @serverArgs --no-cache
 if ($LASTEXITCODE -ne 0) { throw 'web dev server build failed' }
 
 $port = 18785

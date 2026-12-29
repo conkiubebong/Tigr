@@ -368,10 +368,10 @@ facade until its target files, importer list and focused tests are verified.
 - `native/x64/emit.tg`: `xe_emit` owns the ordinary entry rank until the borrowed `xe_emit_body` call completes. `x64_ordinary_rank_lifetime.tg` verifies empty-body teardown; recursion, early-return and depth fixtures preserve native output.
 - `native/x64/emit.tg` → `native/x64/emit_frame.tg`: shared SSA frame sizing, stack probing, register save/restore and depth-guard entry/exit; Windows PE and WSL ELF parity.
 - `native/x64/emit.tg` → `native/x64/emit_float.tg`: SSE2 scalar binary64 slot and register encodings, arithmetic and comparisons (`xe_float_arith`, `xe_float_compare`). The emitter borrows allocated MIR operands and receives the division trap label from the caller. Verified with Windows and WSL Linux float fixture parity and strict self-host.
-- The Web capability workflow builds DaoMai from checkout, then runs `daomai install` for the pinned `tigr_daomaiui` release before Web tests.
+- The Web capability workflow installs the locked DaoMaiUI release and its dependencies with `daomai install --locked`. It uses test fixtures from the matching DaoMaiUI source revision recorded by the submodule.
 - The Windows release runs `daomai install` in its source export and builds the Web MCP bridge from the installed DaoMaiUI example.
 - `native/arm64/codegen.tg` shares the AAPCS64 export entry between native callback addresses and ELF export values. The ARM64 shared-library callback fixture passed with API 21 and API 33 loaders on physical Android API 33.
-- `tigr.modules.lock` records the DaoMaiUI version, asset URL and SHA-256. Release packaging checks that installation preserves the lock bytes.
+- `tigr.modules.lock` records versions, asset URLs and SHA-256 digests for DaoMaiUI and its Web dependencies. Release packaging checks that installation preserves the lock bytes.
 
 ### POSIX x64 eligibility registry
 

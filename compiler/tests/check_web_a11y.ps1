@@ -5,8 +5,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'web_gate_paths.ps1')
 $Runner = (Resolve-Path -LiteralPath $Runner).Path
 $ModuleRoot = (Resolve-Path -LiteralPath $ModuleRoot).Path
+$moduleArgs = @(Get-WebModuleArgs @($ModuleRoot))
 $Output = [IO.Path]::GetFullPath($Output)
 $FixtureRoot = Join-Path $PSScriptRoot 'fixtures'
 $ContractHtmlPath = Join-Path $FixtureRoot 'web_a11y_contract.html'
@@ -80,8 +82,8 @@ if ($ratio -lt [double]$contract.contrast.minimum_ratio) {
 }
 
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
-$fixture = Join-Path $ModuleRoot 'test_web_assets.tg'
-& $Runner run --features ui-debug --path $ModuleRoot $fixture $Output
+$fixture = Get-WebFixturePath $ModuleRoot 'test_web_assets.tg'
+& $Runner run --features ui-debug @moduleArgs $fixture $Output
 if ($LASTEXITCODE -ne 0) { throw "accessibility fixture failed ($LASTEXITCODE)" }
 $server = Get-Content -Raw -LiteralPath (Join-Path $Output 'fixture.html')
 $serverCss = Get-Content -Raw -LiteralPath (Join-Path $Output 'fixture.css')

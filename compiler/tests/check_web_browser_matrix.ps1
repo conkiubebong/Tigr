@@ -7,19 +7,21 @@ param(
     [string]$WebKit = ''
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'web_gate_paths.ps1')
 $Runner = (Resolve-Path -LiteralPath $Runner).Path
 $ModuleRoot = (Resolve-Path -LiteralPath $ModuleRoot).Path
+$moduleArgs = @(Get-WebModuleArgs @($ModuleRoot))
 $Output = [IO.Path]::GetFullPath($Output)
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 
 # Build one identical fixture directory for every browser adapter.  The matrix
 # runner is intentionally capability-detecting: a host without Firefox/WebKit
 # reports a skip instead of pretending Chromium coverage proves those engines.
-$fixture = Join-Path $ModuleRoot 'test_web_assets.tg'
-& $Runner run --features ui-debug --path $ModuleRoot $fixture $Output
+$fixture = Get-WebFixturePath $ModuleRoot 'test_web_assets.tg'
+& $Runner run --features ui-debug @moduleArgs $fixture $Output
 if ($LASTEXITCODE -ne 0) { throw "browser matrix fixture failed ($LASTEXITCODE)" }
-$a11yFixture = Join-Path $ModuleRoot 'test_web_a11y_browser.tg'
-& $Runner run --path $ModuleRoot $a11yFixture $Output
+$a11yFixture = Get-WebFixturePath $ModuleRoot 'test_web_a11y_browser.tg'
+& $Runner run @moduleArgs $a11yFixture $Output
 if ($LASTEXITCODE -ne 0) { throw "browser accessibility fixture failed ($LASTEXITCODE)" }
 
 function Resolve-Optional([string]$Value, [string[]]$Names) {

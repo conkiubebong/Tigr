@@ -9,6 +9,7 @@ param(
     [switch]$ReducedMotion
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'web_gate_paths.ps1')
 $Chrome = (Resolve-Path -LiteralPath $Chrome).Path
 $Output = (Resolve-Path -LiteralPath $Output).Path
 $port = 18765
@@ -17,7 +18,8 @@ $Runner = (Resolve-Path -LiteralPath $Runner).Path
 $ModuleRoot = (Resolve-Path -LiteralPath $ModuleRoot).Path
 $serverBinary = Join-Path $Output 'tigr-web-dev-gate.exe'
 $netRoot = Join-Path (Split-Path -Parent $ModuleRoot) 'tigr_net'
-& $Runner build (Join-Path $ModuleRoot 'daomaiui\web\dev.tg') -o $serverBinary --path $ModuleRoot --path $netRoot --no-cache
+$serverArgs = @(Get-WebModuleArgs @($ModuleRoot, $netRoot))
+& $Runner build (Join-Path $ModuleRoot 'daomaiui\web\dev.tg') -o $serverBinary @serverArgs --no-cache
 if ($LASTEXITCODE -ne 0) { throw 'Tigr-native Web dev server build failed' }
 $server = Start-Process -WindowStyle Hidden -FilePath $serverBinary -ArgumentList @($Output, ([string]$port), '--no-reload') -PassThru
 $profile = Join-Path ([IO.Path]::GetTempPath()) ('tigr-web-smoke-' + [Guid]::NewGuid().ToString('N'))

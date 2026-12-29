@@ -6,16 +6,18 @@ param(
     [int]$MaxWorkingSetMB = 512
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'web_gate_paths.ps1')
 $Runner = (Resolve-Path -LiteralPath $Runner).Path
 $ModuleRoot = (Resolve-Path -LiteralPath $ModuleRoot).Path
+$moduleArgs = @(Get-WebModuleArgs @($ModuleRoot))
 $Output = [IO.Path]::GetFullPath($Output)
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
-$source = Join-Path $ModuleRoot 'test_web_stress.tg'
+$source = Get-WebFixturePath $ModuleRoot 'test_web_stress.tg'
 $binary = Join-Path $Output 'web-runtime-stress.exe'
-& $Runner build $source -o $binary --path $ModuleRoot --no-cache
+& $Runner build $source -o $binary @moduleArgs --no-cache
 if ($LASTEXITCODE -ne 0) { throw "web runtime stress build failed ($LASTEXITCODE)" }
 $watch = [Diagnostics.Stopwatch]::StartNew()
-$process = Start-Process -FilePath $binary -PassThru -Wait:$false
+$process = Start-Process -FilePath $binary -PassThru -Wait:$false -WindowStyle Hidden
 $peakBytes = 0
 try {
     while (-not $process.HasExited) {

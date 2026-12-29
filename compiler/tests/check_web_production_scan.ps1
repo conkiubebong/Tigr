@@ -4,14 +4,16 @@ param(
     [Parameter(Mandatory)][string]$Output
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'web_gate_paths.ps1')
 $Runner = (Resolve-Path -LiteralPath $Runner).Path
 $ModuleRoot = (Resolve-Path -LiteralPath $ModuleRoot).Path
+$moduleArgs = @(Get-WebModuleArgs @($ModuleRoot))
 $Output = [IO.Path]::GetFullPath($Output)
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
 
 $app = Join-Path $Output 'web-production-app.exe'
 $fixtureApp = Join-Path (Split-Path -Parent $PSScriptRoot) 'tests\fixtures\web_production_app.tg'
-& $Runner build $fixtureApp -o $app --path $ModuleRoot
+& $Runner build $fixtureApp -o $app @moduleArgs
 if ($LASTEXITCODE -ne 0) { throw "web production app build failed ($LASTEXITCODE)" }
 
 $binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($app))
@@ -28,8 +30,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $appAssets 'production.html'))) { th
 $appHtml = [IO.File]::ReadAllText((Join-Path $appAssets 'production.html'))
 if ($appHtml -match '<script\b') { throw 'production app emitted JavaScript' }
 
-$fixture = Join-Path $ModuleRoot 'test_web_assets.tg'
-& $Runner run --path $ModuleRoot $fixture $Output
+$fixture = Get-WebFixturePath $ModuleRoot 'test_web_assets.tg'
+& $Runner run @moduleArgs $fixture $Output
 if ($LASTEXITCODE -ne 0) { throw "web production fixture failed ($LASTEXITCODE)" }
 
 $files = @(

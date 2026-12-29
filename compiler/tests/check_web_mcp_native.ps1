@@ -5,6 +5,7 @@ param(
     [int]$Count = 20
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'web_gate_paths.ps1')
 if ($Count -lt 1 -or $Count -gt 1000) { throw 'Count must be between 1 and 1000' }
 $Runner = (Resolve-Path -LiteralPath $Runner).Path
 $ModuleRoot = (Resolve-Path -LiteralPath $ModuleRoot).Path
@@ -16,7 +17,8 @@ if ($LASTEXITCODE -ne 0 -or $help -notmatch 'WebSocket-to-MCP' -or $help -notmat
 }
 $clientSource = Join-Path (Split-Path -Parent $PSScriptRoot) 'tests\web_mcp_native_client.tg'
 $client = Join-Path $Output 'web-mcp-native-client.exe'
-& $Runner build $clientSource -o $client --path (Join-Path (Split-Path -Parent $ModuleRoot) 'tigr_net')
+$clientArgs = @(Get-WebModuleArgs @((Join-Path (Split-Path -Parent $ModuleRoot) 'tigr_net')))
+& $Runner build $clientSource -o $client @clientArgs
 if ($LASTEXITCODE -ne 0) { throw "native MCP client build failed ($LASTEXITCODE)" }
 
 $port = '18811'

@@ -9,13 +9,15 @@ param(
     [ValidateRange(240,4096)][int]$ViewportHeight = 768
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'web_gate_paths.ps1')
 $Runner = (Resolve-Path -LiteralPath $Runner).Path
 $ModuleRoot = (Resolve-Path -LiteralPath $ModuleRoot).Path
+$moduleArgs = @(Get-WebModuleArgs @($ModuleRoot))
 $Chrome = (Resolve-Path -LiteralPath $Chrome).Path
 $Output = [IO.Path]::GetFullPath($Output)
 New-Item -ItemType Directory -Force -Path $Output | Out-Null
-$fixture = Join-Path $ModuleRoot 'test_web_assets.tg'
-& $Runner run --features ui-debug --path $ModuleRoot $fixture $Output
+$fixture = Get-WebFixturePath $ModuleRoot 'test_web_assets.tg'
+& $Runner run --features ui-debug @moduleArgs $fixture $Output
 if ($LASTEXITCODE -ne 0) { throw "debug asset fixture failed ($LASTEXITCODE)" }
 $debugHtml = Join-Path $Output 'debug.html'
 if (-not (Test-Path -LiteralPath $debugHtml)) { throw 'debug.html was not generated' }
@@ -24,9 +26,10 @@ $httpPort = 18795
 $bridgePort = 18765
 $origin = "http://127.0.0.1:$httpPort"
 $netRoot = Join-Path (Split-Path -Parent $ModuleRoot) 'tigr_net'
+$serverArgs = @(Get-WebModuleArgs @($ModuleRoot, $netRoot))
 $httpBinary = Join-Path $Output 'web-dev-browser-host.exe'
 $devSource = Join-Path $ModuleRoot 'daomaiui/web/dev.tg'
-& $Runner build $devSource -o $httpBinary --path $ModuleRoot --path $netRoot --no-cache
+& $Runner build $devSource -o $httpBinary @serverArgs --no-cache
 if ($LASTEXITCODE -ne 0) { throw "browser Web host build failed ($LASTEXITCODE)" }
 $http = Start-Process -WindowStyle Hidden -FilePath $httpBinary -ArgumentList @($Output, ([string]$httpPort), '--no-reload') -PassThru
 $bridgeInfo = New-Object Diagnostics.ProcessStartInfo
@@ -40,8 +43,9 @@ $bridgeMcpRoot = Join-Path $ModuleRoot 'daomaiui/debug/mcp'
 $shaRoot = Join-Path (Split-Path -Parent $ModuleRoot) 'tigr_sha256'
 $base64Root = Join-Path (Split-Path -Parent $ModuleRoot) 'tigr_base64'
 $jsonRoot = Join-Path (Split-Path -Parent $ModuleRoot) 'tigr_json'
+$bridgeArgs = @(Get-WebModuleArgs @($ModuleRoot, $netRoot, $shaRoot, $base64Root, $jsonRoot))
 $bridgeBinary = Join-Path $Output 'web-mcp-bridge.exe'
-& $Runner build $bridgeSource -o $bridgeBinary --path $ModuleRoot --path $netRoot --path $shaRoot --path $base64Root --path $jsonRoot --path $bridgeMcpRoot --no-cache
+& $Runner build $bridgeSource -o $bridgeBinary @bridgeArgs --path $bridgeMcpRoot --no-cache
 if ($LASTEXITCODE -ne 0) { throw "browser bridge build failed ($LASTEXITCODE)" }
 $bridgeInfo.FileName = $bridgeBinary
 $bridgeInfo.Arguments = [string]$bridgePort
