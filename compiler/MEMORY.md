@@ -35,12 +35,12 @@ measured directly when no guest code runs between reading the operands and
 producing the length. The interpreter uses the prefix's code-point length and
 the length of the decimal text. Both guest temporaries are avoided.
 
-## Conditional dictionary results
+## Conditional dictionary and set results
 
-A counted dictionary supplied by either arm makes the native conditional
-result carry one owner. A fresh arm transfers its existing owner. A borrowed
-arm retains the dictionary before leaving that arm, so the enclosing class
-and its fields can be dropped when the function returns.
+A counted dictionary or set supplied by either arm makes the native
+conditional result carry one owner. A fresh arm transfers its existing owner.
+A borrowed arm retains the collection before leaving that arm, so the
+enclosing class and its fields can be dropped when the function returns.
 
 ## Owning reference cycles
 
