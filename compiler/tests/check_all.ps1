@@ -59,7 +59,7 @@ $layers += @{ Id = "L0"; Name = "fixedpoint"; Script = "check_selfhost_fixedpoin
 $layers += @{ Id = "L1"; Name = "native"; Script = "check_native_win.ps1"; Needs = @("L0"); Gates = "merge round full"
               Args = @("-Tigr", $Tigr, "-Compiler", $compiler) }
 $layers += @{ Id = "L2i"; Name = "interp"; Script = "check_interp.ps1"; Needs = @("L0"); Gates = "merge round full"
-              Args = @("-Tigr", $Tigr, "-Compiler", $compiler) }
+              Args = @("-Compiler", $compiler, "-Scratch", (Join-Path $logDir "interp")) }
 # ONO-0457: L4 also checks the classifier and that the compiler's own sources are strict-clean (ADR-0023
 # decision 8) with the native compiler of L0.
 $layers += @{ Id = "L4"; Name = "ownership"; Script = "check_ownership.ps1"; Needs = @("L0"); Gates = "merge round full"
