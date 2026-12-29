@@ -129,7 +129,7 @@ $runCase = {
             }
             if ($got -cne $want) { return @{ Name = $name; Status = "WRONG"; Note = "$mode n=$n output '$got' want '$want'" } }
             if ($base -gt 0) {
-                if ($run.Err -notmatch 'mem: alloc=\d+ free=\d+ live=(\d+) ') { return @{ Name = $name; Status = "CRASH"; Note = "$message (no mem line)" } }
+                if ($run.Err -notmatch '(?m)^mem: alloc=\d+ free=\d+ live=(\d+)(?=\s|$)') { return @{ Name = $name; Status = "CRASH"; Note = "$message (no mem line)" } }
                 $live += [long]$Matches[1]
             }
         }
