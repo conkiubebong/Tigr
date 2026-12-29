@@ -133,6 +133,19 @@ with the first supplied argument. Keep input through stdin separate
 from argv. The current self-hosted frontend rejects `input()` and
 `sys.stdin.read()`.
 
+For an unpackaged native Linux x64 compiler, runtime support is resolved
+from explicit roots first, including repeated `--path DIR` and the
+configured `build.path` or `run.path`. The runtime beside the compiler
+image is preferred over inferred project and module roots. A source
+checkout remains a fallback when the adjacent runtime is absent. The
+runtime beside a configured release image keeps its existing priority.
+
+Parallel builds give each worker a temporary request and log. The driver
+removes both after collecting the worker. The current request carries the
+explicit-root count. The worker also accepts v3 requests with their
+original search order. The incremental cache records the runtime search
+mode so different modes cannot reuse each other's MIR.
+
 The internal macOS writer emits position-independent Mach-O images with
 embedded ad-hoc signatures. `macos_macho_probe.tg` uses the Intel entry bridge
 and a minimal ARM64 instruction fixture. Build it with `--path` for the
