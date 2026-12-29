@@ -1215,6 +1215,10 @@ For a checked `list[str]` subscript, `list_index 1` gives the decoder the
 string result kind. It still reads a borrowed element. A separate `retain`
 gives a binding its own reference when the ownership plan calls for it.
 
+The ordinary interpreter emits `sys_argv index` for `sys.argv[i]` and `sys_argv length` for `len(sys.argv)`. These instructions read the session arguments without making a list. The index instruction consumes the index and keeps list indexing semantics, including bounds and negative indexes.
+
+`sys_argv snapshot` produces a new mutable list. Its immutable strings reuse session-owned slots, so changes to one list do not change another snapshot. Bare legacy MIR and explicit ownership-plan MIR keep their existing behavior.
+
 Bare `sys_argv` and `list_index` retain their legacy MIR behavior.
 
 ### Opcodes of the interpreter (`mi_registry` of `interp/mir_interp.tg`)

@@ -186,7 +186,9 @@ else is a pointer `p` to a heap block of 8-byte words:
 
 The interpreter ownership-plan regression measures arena high-water slots, not only the difference between allocation and free counters. It checks field replacement, borrowed string aliases, command-line arguments, and caught exceptions with dynamic messages at 100, 1,000 and 10,000 iterations. Every runtime slot created by the fixture returns to a free list before session teardown.
 
-Ordinary interpreter source runs still lack the complete ownership root plan. The same fixture reports 255,000 live guest blocks at 10,000 iterations in that mode, with 26,608 KiB peak RSS on Linux x64.
+Ordinary interpreter source runs still lack the complete ownership root plan. At d9949af7 the mixed owned-values fixture reported 255,000 tracked live guest blocks at 10,000 iterations, with 26,608 KiB peak RSS on Linux x64.
+
+Direct indexed and length reads of `sys.argv` avoid temporary list allocation in ordinary interpreter source runs. A mutable snapshot allocates a separate list and shares only its immutable argument strings for the lifetime of the session. The regression compares actual arena slots at 100 and 10,000 iterations because legacy argument snapshots were absent from the allocation counter.
 
 ### 1.3 The classifier today
 
