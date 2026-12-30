@@ -1,0 +1,189 @@
+"""Ordinary interpreter ownership proof for private string locals."""
+
+from ast.kind import *
+from ast.model import Ast
+from ownership.exception_borrows import own_unshadowed_builtin, own_runtime_exception_text
+from typeck.model import TypeInfo, T_STR, T_INT
+
+
+ORDINARY_STRING_LITERAL: int = -1
+ORDINARY_STRING_FRESH: int = -2
+_UNPROVEN: int = -3
+
+
+def _string_compare(op: str) -> bool:
+    return op in ["==", "!=", "<", "<=", ">", ">="]
+
+
+def _string_concat(ast: Ast, info: TypeInfo, node: int) -> bool:
+    return (ast.nodes[node].kind == N_BINOP and ast.nodes[node].text == "+"
+            and info.syntax.node_type[ast.nodes[node].a] == T_STR and info.syntax.node_type[ast.nodes[node].b] == T_STR)
+
+
+class OrdinaryStringLocals:
+    """Function-local assignment facts, indexed by statement and binding name."""
+
+    stores: dict[int, int]  # Literal, fresh value, or the source exception handler.
+    targets: dict[int, str]
+    owners: list[str]
+    handlers: dict[int, str]  # Matched handlers that keep the original message owner.
+    candidates: dict[str, bool]
+    rejected: dict[str, bool]
+    publications: dict[int, list[str]]
+    suspended: bool
+    fi: int
+    accessor: int
+
+    def __init__(self) -> None:
+        self.stores = {}
+        self.targets = {}
+        self.owners = []
+        self.handlers = {}
+        self.candidates = {}
+        self.rejected = {}
+        self.publications = {}
+        self.suspended = False
+        self.fi = -1
+        self.accessor = -1
+
+    def origin(self, ast: Ast, info: TypeInfo, value: int, handler: int) -> int:
+        """Classify only proven producers. A projection's ownership is runtime-dependent."""
+        kind: int = ast.nodes[value].kind
+        if kind == N_STR:
+            return ORDINARY_STRING_LITERAL
+        if _string_concat(ast, info, value):
+            return ORDINARY_STRING_FRESH
+        if kind == N_IFEXP:
+            yes: int = self.origin(ast, info, ast.nodes[value].a, handler)
+            no: int = self.origin(ast, info, ast.nodes[value].c, handler)
+            if (yes == ORDINARY_STRING_FRESH or yes == ORDINARY_STRING_LITERAL) and (no == ORDINARY_STRING_FRESH or no == ORDINARY_STRING_LITERAL):
+                return ORDINARY_STRING_LITERAL if yes == no and yes == ORDINARY_STRING_LITERAL else ORDINARY_STRING_FRESH
+        if (info.syntax.node_type[value] != T_STR or kind != N_CALL
+                or ast.nodes[value].n1 != 1 or not own_unshadowed_builtin(ast, info, self.fi, value, "str")):
+            return _UNPROVEN
+        arg: int = ast.kid1(value, 0)
+        t: int = info.syntax.node_type[arg]
+        if t == T_INT or t == info.t_float:
+            return ORDINARY_STRING_FRESH
+        if (handler >= 0 and self.accessor >= 0 and ast.nodes[arg].kind == N_NAME
+                and ast.nodes[arg].text == ast.nodes[handler].text and own_runtime_exception_text(info, t, self.accessor)):
+            return handler
+        return _UNPROVEN
+
+    def scan(self, ast: Ast, info: TypeInfo, node: int, handler: int, nested: bool, read: bool, sink: int = -1) -> None:
+        """Record scalar-only reads and all writes. Unknown parents consume no borrow."""
+        if node < 0:
+            return
+        kind: int = ast.nodes[node].kind
+        a: int = ast.nodes[node].a
+        b: int = ast.nodes[node].b
+        text: str = ast.nodes[node].text
+        if kind == N_NAME:
+            if nested or (not read and sink < 0):
+                self.rejected[text] = True
+            elif not read:
+                if not (sink in self.publications):
+                    self.publications[sink] = []
+                self.publications[sink].append(text)
+            return
+        if kind == N_FUNCDEF or kind == N_CLASSDEF or kind == N_LAMBDA or kind == N_LISTCOMP or kind == N_DICTCOMP:
+            nested = True
+        if kind == N_SUSPEND or kind == N_GENERATOR:
+            self.suspended = True
+        if kind == N_FOR or kind == N_EXCEPT or kind == N_COMPFOR or kind == N_PARAM or kind == N_FUNCDEF or kind == N_CLASSDEF:
+            self.rejected[text] = True
+        if kind == N_WITH:
+            # The one-target assignment path must account for every write.
+            self.suspended = True
+        if kind == N_EXCEPT:
+            handler = node
+        if not nested and (kind == N_EXPR or kind == N_RETURN):
+            self.scan(ast, info, a, handler, nested, False, node)
+            return
+        if not nested and (kind == N_ASSIGN or kind == N_ANNASSIGN) and ast.nodes[a].kind == N_NAME and ast.nodes[node].n1 == 0:
+            name: str = ast.nodes[a].text
+            slot: int = info.resolve_name(self.fi, name)
+            if (slot >= 0 and info.bindings.var_fn[slot] == self.fi and info.bindings.var_type[slot] == T_STR
+                    and not info.is_global_in(self.fi, name)):
+                if b >= 0:
+                    source: int = self.origin(ast, info, b, handler)
+                    if source == _UNPROVEN:
+                        self.rejected[name] = True
+                    else:
+                        self.targets[node] = name
+                        self.stores[node] = source
+                        if source != ORDINARY_STRING_LITERAL:
+                            self.candidates[name] = True
+                self.scan(ast, info, b, handler, nested, False, node)
+                return
+        if not nested and kind == N_CALL and ast.nodes[node].n1 == 1 and own_unshadowed_builtin(ast, info, self.fi, node, "len"):
+            arg: int = ast.kid1(node, 0)
+            self.scan(ast, info, arg, handler, nested, info.syntax.node_type[arg] == T_STR, sink)
+            return
+        compare: bool = not nested and kind == N_COMPARE and _string_compare(text) and info.syntax.node_type[a] == T_STR and info.syntax.node_type[b] == T_STR
+        reads: bool = compare or (not nested and _string_concat(ast, info, node))
+        self.scan(ast, info, a, handler, nested, reads, sink)
+        self.scan(ast, info, b, handler, nested, reads, sink)
+        self.scan(ast, info, ast.nodes[node].c, handler, nested, False, sink)
+        for k in range(ast.nodes[node].n1):
+            self.scan(ast, info, ast.kid1(node, k), handler, nested, False, sink)
+        for k in range(ast.nodes[node].n2):
+            self.scan(ast, info, ast.kid2(node, k), handler, nested, False, sink)
+
+    def analyze(self, ast: Ast, info: TypeInfo, body: int, fi: int, accessor: int) -> None:
+        """Keep only private, uncaptured frame bindings with known writes."""
+        self.fi = fi
+        self.accessor = accessor
+        for p in range(ast.nodes[body].n1):
+            param: int = ast.kid1(body, p)
+            name: str = ast.nodes[param].text
+            self.rejected[name] = True
+        for k in range(ast.nodes[body].n2):
+            self.scan(ast, info, ast.kid2(body, k), -1, False, False)
+        if self.suspended:
+            self.stores.clear()
+            self.publications.clear()
+            return
+        for name in self.candidates:
+            if not (name in self.rejected):
+                owner_slot: str = ordinary_string_owner_slot(name)
+                self.owners.append(owner_slot)
+        for stmt in self.targets:
+            name2: str = self.targets[stmt]
+            if name2 in self.rejected or not (name2 in self.candidates):
+                del self.stores[stmt]
+
+
+    def emit_publication(self, stmt: int, out: list[str]) -> None:
+        """Disown a value before it can escape through this statement."""
+        if stmt not in self.publications:
+            return
+        count: int = len(self.publications[stmt])
+        for i in range(count):
+            name: str = self.publications[stmt][i]
+            if name in self.candidates and not (name in self.rejected):
+                owner: str = ordinary_string_owner_slot(name)
+                out.append("none")
+                out.append("store " + owner)
+
+    def remember_handler(self, handler: int, current: str) -> None:
+        """Remember a handler that keeps the original message owner."""
+        self.handlers[handler] = current
+
+    def message_owner(self, origin: int) -> str:
+        """Hidden incoming exception owner, or empty for an untracked projection."""
+        if origin in self.handlers:
+            return self.handlers[origin]
+        return ""
+
+
+def ordinary_string_owner_slot(name: str) -> str:
+    """The private MIR slot holds a string owner or the zero sentinel."""
+    return name + "#interp_str"
+
+
+def ordinary_string_drop_slots(slots: list[str], out: list[str]) -> None:
+    """Retire the current owners before popping this frame."""
+    for slot in slots:
+        out.append("load " + slot)
+        out.append("release temporary_string")

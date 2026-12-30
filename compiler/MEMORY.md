@@ -246,6 +246,18 @@ exception or a built-in arithmetic fault when the handler keeps no reference
 to it. The owner saved on a throw distinguishes private text from a borrowed
 message. Rethrows in nested handlers carry their own share until they unwind.
 
+Ordinary interpreter string locals can acquire an owner from a fresh numeric
+conversion, a typed concatenation, or a private caught message. The current
+owner occupies a hidden frame slot. Lowering evaluates and stores the
+replacement, acquires its owner if needed, then retires the displaced owner.
+Normal returns and propagated exceptions retire the remaining frame owners.
+An immutable string that may escape through a supported statement is
+published before that statement runs. A capture or an unproven binding
+stays on the conservative path. When an exception object stays private and
+only its verified runtime message may escape, the object row can still be
+recycled independently. Re-raises and dynamic text overrides keep the
+existing ownership path.
+
 For public `daomai run --interpret`, a linked program with a supported instance
 destructor uses checked drops when it passes strict ownership analysis. The
 route works with or without `--strict`. The flag also reports ownership findings
