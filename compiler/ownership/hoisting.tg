@@ -1,0 +1,325 @@
+"""Plan statement-local temporaries in source evaluation order.
+
+The generic receiver borrows the calling checker. The pass records temporaries
+and hoist ranges in its existing tables and delegates classification, effects,
+and borrow checks to the checker.
+"""
+
+from ast.kind import N_ANNASSIGN, N_ASSERT, N_ASSIGN, N_AUGASSIGN, N_EXPR, N_FOR, N_IF, N_MATCH, N_NAME, N_RAISE, N_RETURN, N_SUBSCRIPT
+from ast.model import Ast
+from mir.lowering.expr import mir_scalar_print_slice
+from ownership.ffi import MC_RET_ELEM
+from ownership.model import EK_BINARY, EK_BUILTIN, EK_CALL, EK_COMPARE, EK_DICT_NEW, EK_FIELD, EK_HOSTCALL, EK_HOST_LIST
+from ownership.model import EK_LEAF, EK_LEN_OTHER, EK_LIST_APPEND, EK_LIST_INDEX, EK_LIST_LEN, EK_LIST_NEW, EK_LIST_SLICE, EK_LOAD
+from ownership.model import EK_NEW, EK_PRINT, EK_SHORT, EK_UNARY, HOIST_MAX_DEPTH
+from ownership.paths import STEP_ELEMS, STEP_FIELD, STEP_GLOBAL, STEP_ORDER, STEP_SCALE, fx_hits, global_step
+from ownership.scan import own_scan_call_args, own_scan_call_ops
+from typeck.model import TK_DICT, TypeInfo
+
+def own_traverse_hoist_block[C](self: C, ast: Ast, info: TypeInfo, owner: int) -> None:
+    k: int = 0
+    while k < ast.nodes[owner].n2:
+        stmt: int = ast.kid2(owner, k)
+        # ONO-0442: every nested statement list.
+        subs: list[int] = self.sub_blocks(ast, stmt)
+        for sub in subs:
+            self.hoist_block(ast, info, sub)
+        self.hoist_stmt(ast, info, stmt)
+        k += 1
+
+
+def own_traverse_hoist_stmt[C](self: C, ast: Ast, info: TypeInfo, stmt: int) -> None:
+    """Hoists out of the expressions `stmt` evaluates first, unconditionally."""
+    out: list[int] = []
+    kind: int = ast.nodes[stmt].kind
+    a: int = ast.nodes[stmt].a
+    b: int = ast.nodes[stmt].b
+    if kind == N_EXPR:
+        self.hoist_in(ast, info, a, out, 0)
+    elif kind == N_RETURN:
+        if a >= 0:
+            self.hoist_in(ast, info, a, out, 0)
+    elif kind == N_ASSIGN:
+        dict_store: bool = False
+        if ast.nodes[a].kind == N_SUBSCRIPT:
+            dict_store = info.kind(info.syntax.node_type[ast.nodes[a].a]) == TK_DICT
+        if not dict_store:
+            self.hoist_in(ast, info, b, out, 0)
+    elif kind == N_ANNASSIGN:
+        if b >= 0:
+            self.hoist_in(ast, info, b, out, 0)
+    elif kind == N_AUGASSIGN:
+        # `x += v` is `x = x + v`: the old value of `x` is read before `v` runs. Only
+        # a local `x` cannot be changed by `v`.
+        # SPEC-QUESTION(ONO-0415): the reference also binds the old value of a global,
+        # field or element target to a temporary; here such a statement keeps E0406.
+        if ast.nodes[a].kind == N_NAME:
+            if self.is_local_name(info, ast.nodes[a].text):
+                self.hoist_child(ast, info, b, out, 0)
+    elif kind == N_IF:
+        self.hoist_in(ast, info, a, out, 0)
+    elif kind == N_FOR:
+        fek: int = self.classify(ast, info, a)
+        if fek == EK_HOST_LIST or (fek == EK_HOSTCALL and self.temp_producer(ast, info, a)):  # ONO-0468
+            self.hoist_one(info, a, out)
+    elif kind == N_RAISE or kind == N_ASSERT or kind == N_MATCH:
+        # ONO-0442: evaluated once, first thing of the statement.
+        if a >= 0:
+            self.hoist_in(ast, info, a, out, 0)
+    if len(out) > 0:
+        self.result.hoists.hoist_first[stmt] = len(self.result.hoists.rec_node)
+        self.result.hoists.hoist_count[stmt] = len(out)
+        for node in out:
+            self.result.hoists.rec_stmt.append(stmt)
+            self.result.hoists.rec_node.append(node)
+
+
+def own_traverse_hoist_in[C](self: C, ast: Ast, info: TypeInfo, node: int, out: list[int], depth: int) -> None:
+    """Searches the operands of `node` that are evaluated unconditionally."""
+    if depth >= HOIST_MAX_DEPTH:
+        return
+    ek: int = self.classify(ast, info, node)
+    if ek == EK_CALL:
+        ops: list[int] = own_scan_call_ops(ast, node)
+        self.hoist_operands(ast, info, ops, out, depth)
+    elif ek == EK_HOSTCALL or ek == EK_PRINT:
+        args: list[int] = own_scan_call_args(ast, node)
+        self.hoist_operands(ast, info, args, out, depth)
+        if ek == EK_PRINT and len(args) == 1:
+            name: str = ast.nodes[ast.nodes[node].a].text
+            if name != "__print" and info.resolve_name(self.cur_fn, name) == -1 and mir_scalar_print_slice(ast, info, args[0]):
+                self.hoist_one(info, args[0], out)
+    elif ek == EK_BINARY or ek == EK_COMPARE:
+        both: list[int] = [ast.nodes[node].a, ast.nodes[node].b]
+        self.hoist_operands(ast, info, both, out, depth)
+    elif ek == EK_UNARY or ek == EK_SHORT:
+        # The right operand of `and` / `or` runs only on some paths: never hoisted.
+        one: list[int] = [ast.nodes[node].a]
+        self.hoist_operands(ast, info, one, out, depth)
+    elif ek == EK_FIELD:
+        self.hoist_child(ast, info, ast.nodes[node].a, out, depth)
+    elif ek == EK_LIST_APPEND:
+        func: int = ast.nodes[node].a
+        value: int = ast.kid1(node, 0)
+        self.hoist_child(ast, info, ast.nodes[func].a, out, depth)
+        self.hoist_in(ast, info, value, out, depth + 1)
+        # A plain value computed by a call is bound first too, so that the call does
+        # not run while the list is borrowed in place.
+        if not self.node_owned(info, value) and not self.effect_free(ast, info, value):
+            self.hoist_one(info, value, out)
+    elif ek == EK_LIST_LEN or ek == EK_LEN_OTHER:
+        operand: int = ast.kid1(node, 0)
+        if not self.is_argv_expr(ast, info, operand):
+            self.hoist_child(ast, info, operand, out, depth)
+    elif ek == EK_BUILTIN and ast.nodes[node].n1 == 1 and ast.nodes[ast.nodes[node].a].kind == N_NAME:
+        # ONO-0442: `sum(xs)`, `min(xs)`, `max(xs)`, `repr(xs)`, `hash(x)` read their one
+        # operand in place, as `len` (the reference's ListSum / ListMin / ...).
+        bname: str = ast.nodes[ast.nodes[node].a].text
+        if bname == "sum" or bname == "min" or bname == "max" or bname == "repr" or bname == "hash":
+            barg: int = ast.kid1(node, 0)
+            if self.classify(ast, info, barg) == EK_BUILTIN:
+                # `sum(sorted(xs))`: the reference does not bind this one (E0406).
+                self.hoist_in(ast, info, barg, out, depth + 1)
+            else:
+                self.hoist_child(ast, info, barg, out, depth)
+    elif ek == EK_LIST_INDEX:
+        source: int = ast.nodes[node].a
+        if self.classify(ast, info, source) == EK_HOST_LIST:
+            index: int = ast.nodes[node].b
+            if self.is_argv_expr(ast, info, source):
+                # MIR can consume argv here. If the index itself needs hoists,
+                # materialize argv before those bindings to keep evaluation order.
+                index_hoists: list[int] = []
+                self.hoist_in(ast, info, index, index_hoists, depth + 1)
+                if len(index_hoists) > 0:
+                    self.hoist_one(info, source, out)
+                    for item in index_hoists:
+                        out.append(item)
+            else:
+                self.hoist_child(ast, info, source, out, depth)
+                self.hoist_in(ast, info, index, out, depth + 1)
+    elif ek == EK_LIST_SLICE:
+        if self.classify(ast, info, ast.nodes[node].a) == EK_HOST_LIST:
+            self.hoist_child(ast, info, ast.nodes[node].a, out, depth)
+            if ast.nodes[node].b >= 0:
+                self.hoist_in(ast, info, ast.nodes[node].b, out, depth + 1)
+            if ast.nodes[node].c >= 0:
+                self.hoist_in(ast, info, ast.nodes[node].c, out, depth + 1)
+
+
+def own_traverse_hoist_operands[C](self: C, ast: Ast, info: TypeInfo, ops: list[int], out: list[int], depth: int) -> None:
+    """Hoists out of the operands `ops` (in evaluation order) and keeps that order:
+    when a later operand has something hoisted, every earlier operand that could
+    observe it is bound first too. An owned operand read in place (a field, an
+    element, a global) cannot be bound. ONO-0432 (the reference's ONO-0411): such an
+    operand whose value is stable (`stable_borrow_path`) does not stop the search; a
+    later operand stops it only when it may cut or reorder one of the links the read
+    goes through (the effect summaries say so). A plain operand computed by code with
+    effects after a borrowed field or element is bound first, so that nothing runs
+    between the read of the borrow and its use."""
+    n: int = len(ops)
+    borrowed: list[int] = []
+    first_borrow: int = -1
+    searched: int = 0
+    j: int = 0
+    going: bool = True
+    while j < n and going:
+        op0: int = ops[j]
+        if len(borrowed) > 0 and (not self.effect_free(ast, info, op0) or self.has_global_origin(borrowed)):
+            effects: list[int] = self.fx_of_expr(ast, info, op0, False)
+            self.global_conflict(borrowed, self.first_line(ast, op0), effects)
+            # The guard is non-promoting. Preserve historical hoist decisions
+            # for other links; rejected unique programs never reach lowering.
+            ordinary: list[int] = []
+            for step in borrowed:
+                if not global_step(step):
+                    ordinary.append(step)
+            if fx_hits(effects, ordinary):
+                going = False
+        if going:
+            searched = j + 1
+            if not self.order_insensitive(ast, info, op0):
+                if self.node_owned(info, op0) and not self.temp_producer(ast, info, op0):
+                    steps: list[int] = []
+                    if self.stable_borrow_path(ast, info, op0, steps):
+                        if len(steps) > 0 and first_borrow < 0:
+                            first_borrow = j
+                        for st in steps:
+                            borrowed.append(st)
+                    else:
+                        going = False
+        j += 1
+    prefixes: list[list[int]] = []
+    last: int = -1
+    j = 0
+    while j < searched:
+        prefix: list[int] = []
+        self.hoist_child(ast, info, ops[j], prefix, depth)
+        if first_borrow >= 0 and j > first_borrow:
+            if not self.node_owned(info, ops[j]) and not self.effect_free(ast, info, ops[j]):
+                self.hoist_one(info, ops[j], prefix)
+        if len(prefix) > 0:
+            last = j
+        prefixes.append(prefix)
+        j += 1
+    j = 0
+    while j < last:
+        op: int = ops[j]
+        if not self.order_insensitive(ast, info, op) and not self.node_owned(info, op):
+            self.alloc_tmp(info, op)
+            prefixes[j].append(op)
+        j += 1
+    j = 0
+    while j < searched:
+        m: int = 0
+        while m < len(prefixes[j]):
+            out.append(prefixes[j][m])
+            m += 1
+        j += 1
+
+
+def own_traverse_hoist_child[C](self: C, ast: Ast, info: TypeInfo, node: int, out: list[int], depth: int) -> None:
+    self.hoist_in(ast, info, node, out, depth + 1)
+    if self.temp_producer(ast, info, node):
+        self.hoist_one(info, node, out)
+
+
+def own_traverse_hoist_one[C](self: C, info: TypeInfo, node: int, out: list[int]) -> None:
+    self.alloc_tmp(info, node)
+    out.append(node)
+
+
+def own_traverse_alloc_tmp[C](self: C, info: TypeInfo, node: int) -> None:
+    self.result.hoists.hoist_tmp[node] = len(self.result.hoists.tmp_type)
+    self.result.hoists.tmp_type.append(info.syntax.node_type[node])
+    self.result.hoists.tmp_fn.append(self.cur_fn)
+    self.result.hoists.tmp_node.append(node)
+
+
+def own_traverse_temp_producer[C](self: C, ast: Ast, info: TypeInfo, node: int) -> bool:
+    """True for an expression that builds an owned value when evaluated in place: a
+    call returning one, a list display, a constructor call, a dict display that
+    takes ownership of a value, `sys.argv`."""
+    ek: int = self.classify(ast, info, node)
+    if ek == EK_CALL:
+        return self.node_owned(info, node)
+    if ek == EK_LIST_NEW or ek == EK_NEW or ek == EK_HOST_LIST:
+        return True
+    if ek == EK_DICT_NEW:
+        return self.owning_display(ast, info, node)
+    if ek == EK_HOSTCALL:
+        # ONO-0442 (the reference's ONO-0393 `is_host_call_temp`): `fs.read_bytes(p)`.
+        # ONO-0468: not an element its list still owns (`random.choice(xs)`): binding it
+        # to a temporary would drop it.
+        return self.node_owned(info, node) and self.hostcall_contract(ast, info, node) != MC_RET_ELEM
+    if ek == EK_BUILTIN and self.node_owned(info, node):
+        # ONO-0442: `sorted(xs)` / `reversed(xs)` are calls of prelude functions in the
+        # reference, so `f(sorted(xs))` and `len(reversed(xs))` bind them first like any
+        # call result.
+        func: int = ast.nodes[node].a
+        if ast.nodes[func].kind != N_NAME:
+            return False
+        return ast.nodes[func].text == "sorted" or ast.nodes[func].text == "reversed"
+    return False
+
+
+def own_traverse_order_insensitive[C](self: C, ast: Ast, info: TypeInfo, node: int) -> bool:
+    """True for an operand whose evaluation has no effect and whose value no code of
+    the same statement can change: a literal, a local variable, a temporary, a
+    display of such parts."""
+    if self.result.hoists.hoist_tmp[node] >= 0:
+        return True
+    ek: int = self.classify(ast, info, node)
+    if ek == EK_LEAF:
+        return True
+    if ek == EK_LOAD:
+        return self.is_local_name(info, ast.nodes[node].text)
+    if ek == EK_LIST_NEW or ek == EK_NEW:
+        k: int = 0
+        while k < ast.nodes[node].n1:
+            if not self.order_insensitive(ast, info, ast.kid1(node, k)):
+                return False
+            k += 1
+        return True
+    return False
+
+
+def own_traverse_stable_borrow_path[C](self: C, ast: Ast, info: TypeInfo, node: int, steps: list[int]) -> bool:
+    """ONO-0432 (the reference's `stable_borrow_path`): True when `node` is a chain of
+    owned field reads and owned element reads with an order-insensitive index, down to
+    a variable - a read whose value cannot change between two evaluations as long as
+    none of its links (appended to `steps`) is cut or reordered. At module level a
+    module-level variable is not a stable root (module code can rebind it); in a
+    function it is (a function never stores one)."""
+    cur: int = node
+    depth: int = 0
+    while depth < HOIST_MAX_DEPTH:
+        if not self.node_owned(info, cur):
+            return False
+        if self.result.hoists.hoist_tmp[cur] >= 0:
+            return not self.module
+        ek: int = self.classify(ast, info, cur)
+        if ek == EK_LOAD:
+            if self.is_local_name(info, ast.nodes[cur].text):
+                return True
+            g: int = self.global_var(info, self.cur_fn, ast.nodes[cur].text)
+            if self.checked_global_link(g):
+                steps.append(STEP_GLOBAL * STEP_SCALE + g)
+            return not self.module
+        if ek == EK_FIELD:
+            fld: int = self.field_index(ast, info, cur)
+            if fld < 0:
+                return False
+            steps.append(STEP_FIELD * STEP_SCALE + fld)
+            cur = ast.nodes[cur].a
+        elif ek == EK_LIST_INDEX:
+            if not self.order_insensitive(ast, info, ast.nodes[cur].b):
+                return False
+            lt: int = info.syntax.node_type[ast.nodes[cur].a]
+            steps.append(STEP_ELEMS * STEP_SCALE + lt)
+            steps.append(STEP_ORDER * STEP_SCALE + lt)
+            cur = ast.nodes[cur].a
+        else:
+            return False
+        depth += 1
+    return False
