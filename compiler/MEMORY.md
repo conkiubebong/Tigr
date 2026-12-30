@@ -585,7 +585,7 @@ time catches what it raises.
 | `rt.exit_walk()` | 3.3; called by the entry point after the module-level code and by `sys.exit` |
 | `rt.mem_report()` | section 7; only in images built with `--mem-stats` |
 
-Primitives for rt files (resolved by `rt_primitive`, `pipeline/core.tg:10299`): `__rt_retain(w)`,
+Primitives for rt files (resolved by `TypeChecker.rt_primitive` in [typeck/core.tg](typeck/core.tg)): `__rt_retain(w)`,
 `__rt_release(w)`, `__rt_refs(xs) -> bool` (the `REFS` flag), `__rt_mark_refs(xs)`.
 
 ### 5.3 The run-time library in Tigr is type-erased
