@@ -87,6 +87,7 @@ in a self-cycle, a two-node cycle and a parent-child cycle before scope exit. Th
 between 1,000 and 10,000 iterations in debug and release builds. The self-cycle,
 two-node cycle and parent-child cycle remain recorded as `LEAK` in
 [known_failures.txt](tests/leakmatrix/known_failures.txt).
+The [exception-path fixture](tests/leakmatrix/cases/k_cycle_detach_unwind.tg) breaks a two-node cycle in `finally` and checks both destructors after each successful or raising call.
 On Windows and Linux x64, `--strict` rejects those three fixtures with `E0400` (use after move).
 
 On Windows, `--mem-stats-table` reports cumulative allocations and requested bytes by class name.
