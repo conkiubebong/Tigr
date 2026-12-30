@@ -37,11 +37,37 @@ for($i = 0; $i -lt $sectionCount; $i++) {
 Require $dynamicSection "missing ELF64 .dynamic section header"
 
 $phoff = [int](U64 32); $phentsize = U16 54; $phnum = U16 56
+Require ($phentsize -eq 56 -and $phoff -ge 64 -and $phoff + $phnum * $phentsize -le $bytes.Length) "invalid ELF64 program header table"
+$pageSize = 16384
+$previousMemoryEnd = 0
+$previousFileEnd = 0
+$loadPermissions = 0
 $dynamicOffset = -1; $dynamicSize = 0
 for($i = 0; $i -lt $phnum; $i++) {
     $at = $phoff + $i * $phentsize
-    if((U32 $at) -eq 2) { $dynamicOffset = [int](U64 ($at + 8)); $dynamicSize = [int](U64 ($at + 32)); break }
+    $type = U32 $at
+    if($type -eq 1) {
+        $flags = U32 ($at + 4)
+        $offset = U64 ($at + 8)
+        $address = U64 ($at + 16)
+        $fileSize = U64 ($at + 32)
+        $memorySize = U64 ($at + 40)
+        $alignment = U64 ($at + 48)
+        Require ($alignment -ge $pageSize -and ($alignment -band ($alignment - 1)) -eq 0) "PT_LOAD $i needs a power-of-two alignment of at least 16 KiB"
+        Require (($offset % $alignment) -eq ($address % $alignment)) "PT_LOAD $i file offset and virtual address are incongruent"
+        Require ($fileSize -le $memorySize -and $offset -le $bytes.Length -and $fileSize -le $bytes.Length - $offset) "PT_LOAD $i has an invalid file range"
+        Require (($flags -band 3) -ne 3) "PT_LOAD $i is both writable and executable"
+        Require ($address - ($address % $pageSize) -ge $previousMemoryEnd) "PT_LOAD $i shares a 16 KiB virtual page with an earlier segment"
+        Require ($offset - ($offset % $pageSize) -ge $previousFileEnd) "PT_LOAD $i shares a 16 KiB file page with an earlier segment"
+        $previousMemoryEnd = $address + $memorySize
+        $previousFileEnd = $offset + $fileSize
+        $loadPermissions = $loadPermissions -bor ($flags -band 3)
+    } elseif($type -eq 2) {
+        $dynamicOffset = [int](U64 ($at + 8))
+        $dynamicSize = [int](U64 ($at + 32))
+    }
 }
+Require ($loadPermissions -eq 3) "expected separate executable and writable PT_LOAD segments"
 Require ($dynamicOffset -ge 0) "missing PT_DYNAMIC"
 
 $tags = @{}

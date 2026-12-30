@@ -50,7 +50,12 @@ Get-FileHash -Algorithm SHA256 -Path .\work\android-libs\*.so
 Both the verifier and packager accept `-Release` to build with `--strict --release`.
 
 The matrix checks ELF class, machine, `ET_DYN`, dynamic tables, lifecycle hooks
-and the expected exports. For packaged libraries, use the
+and the expected exports. For ARM64 and x86_64 shared libraries it also checks
+16 KiB `PT_LOAD` alignment, offset and virtual-address congruence, and separate
+file and virtual pages for the executable and writable segments.
+See [Android's ELF page-size guidance](https://developer.android.com/guide/practices/page-sizes).
+
+For packaged libraries, use the
 [shared-library packager](../compiler/tests/package_android_shared_libraries.ps1).
 Verify `sha256sum -c SHA256SUMS` from the extracted root before running the loader
 against the exact extracted `.so`.
@@ -102,8 +107,12 @@ For Bionic under QEMU pass that marker as the fifth argument to
 | Booted Android | Physical device, API 36 | Physical device, API 36 | Android emulator, API 35 |
 | QEMU user mode | Bionic loader | Bionic loader | Bionic loader |
 
-Record the ABI, Android API or Bionic image, and exact artifact hashes for
-each run. Minimum SDK support requires runtime evidence at that API level.
+Record the ABI, Android API or Bionic image, page size, and exact artifact
+hashes for each run. Read the device page size with
+`adb -s SERIAL shell getconf PAGE_SIZE` or from the loader with
+`sysconf(_SC_PAGESIZE)`. ELF structure checks verify 16 KiB layout.
+Runtime coverage applies to the page size and Android API observed during
+the loader run.
 
 For the packaged DaoMai CLI, run the
 [Android release gate](../compiler/packaging/android_release_gate.sh) separately
