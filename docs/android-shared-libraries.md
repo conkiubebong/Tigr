@@ -43,9 +43,11 @@ $daomai = '.\work\daomai.exe'
 git rev-parse HEAD
 & $daomai --version
 Get-FileHash -Algorithm SHA256 -Path $daomai
-.\compiler\tests\check_android_shared_libraries.ps1 -Daomai $daomai -Root . -OutputDirectory .\work\android-libs
+.\compiler\tests\check_android_shared_libraries.ps1 -Daomai $daomai -Root . -OutputDirectory .\work\android-libs -Release
 Get-FileHash -Algorithm SHA256 -Path .\work\android-libs\*.so
 ```
+
+Both the verifier and packager accept `-Release` to build with `--strict --release`.
 
 The matrix checks ELF class, machine, `ET_DYN`, dynamic tables, lifecycle hooks
 and the expected exports. For packaged libraries, use the

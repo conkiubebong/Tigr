@@ -2,10 +2,13 @@ param(
     [Parameter(Mandatory = $true)][string]$Daomai,
     [Parameter(Mandatory = $true)][string]$ManifestPath,
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
-    [string]$ArchivePath = ""
+    [string]$ArchivePath = "",
+    [switch]$Release
 )
 
 $ErrorActionPreference = "Stop"
+$buildFlags = @()
+if ($Release) { $buildFlags = @("--strict", "--release") }
 $targets = @(
     @{ Name = "android-arm64"; Abi = "arm64-v8a" },
     @{ Name = "android-armv7"; Abi = "armeabi-v7a" },
@@ -17,7 +20,7 @@ foreach($entry in $targets) {
     $abiDirectory = Join-Path $OutputDirectory $entry.Abi
     New-Item -ItemType Directory -Force -Path $abiDirectory | Out-Null
     $artifact = Join-Path $abiDirectory "libtigr_probe.so"
-    & $Daomai build --manifest-path $ManifestPath --lib --target $entry.Name -o $artifact --quiet
+    & $Daomai build --manifest-path $ManifestPath --lib --target $entry.Name @buildFlags -o $artifact --quiet
     if($LASTEXITCODE -ne 0) { throw "Android shared-library build failed for $($entry.Name)" }
     $artifacts += $artifact
 }
