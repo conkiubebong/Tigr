@@ -1,8 +1,8 @@
-"""Summarize unescaped scalar-list results for the ordinary interpreter."""
+"""Summarize unescaped results for direct calls in the ordinary interpreter."""
 
 from ast.kind import *
 from ast.model import Ast, star_count
-from typeck.model import TypeInfo, TK_LIST, TK_TUPLE, T_INT, T_BOOL, is_fixed_width
+from typeck.model import TypeInfo, TK_LIST, TK_TUPLE, T_INT, T_BOOL, T_STR, is_fixed_width
 
 
 def own_plain_scalar(info: TypeInfo, t: int) -> bool:
@@ -54,19 +54,27 @@ def _plain_read(ast: Ast, expr: int) -> bool:
 class FreshReturns:
     """Memoize all-normal-path return facts over verified direct call edges.
 
-    A true local fact means the list's aliases are confined to this frame.
+    A true local fact means the result's aliases are confined to this frame.
     Unknown effects forget existing facts. A new producer may establish facts
-    again, even after an effect that could have published an older list.
+    again, even after an effect that could have published an older value.
     """
     calls: dict[int, int]
     summaries: dict[int, bool]
+    strings: bool
 
-    def __init__(self, calls: dict[int, int]) -> None:
+    def __init__(self, calls: dict[int, int], strings: bool = False) -> None:
         self.calls = calls
         self.summaries = {}
+        self.strings = strings
 
     def proves(self, ast: Ast, info: TypeInfo, fi: int, depth: int = 0) -> bool:
-        """True when every normal exit transfers a fresh unpublished list."""
+        """True when every normal exit transfers a fresh unpublished result."""
+        result_type: int = info.functions.fn_ret[fi]
+        if self.strings:
+            if result_type != T_STR:
+                return False
+        elif not own_plain_scalar_list(info, result_type):
+            return False
         if fi in self.summaries:
             return self.summaries[fi]
         # Pending summaries read false, including recursive cycles.
@@ -85,13 +93,32 @@ class FreshReturns:
 
     def value(self, ast: Ast, info: TypeInfo, fi: int, expr: int, fresh: list[bool], depth: int) -> bool:
         """Prove a display, local alias, or statically lowered wrapper result."""
-        if expr < 0:
+        if expr < 0 or (self.strings and (info.syntax.node_type[expr] != T_STR or info.syntax.node_cast[expr] == 1)):
             return False
         kind: int = ast.nodes[expr].kind
         if kind == N_NAME:
             slot: int = _local(ast, info, fi, expr)
             return slot >= 0 and fresh[slot]
-        if kind == N_LIST:
+        if self.strings:
+            if kind == N_IFEXP:
+                after_test: list[bool] = fresh.copy()
+                if not self.plain_read(ast, ast.nodes[expr].b):
+                    _forget(after_test)
+                return (self.value(ast, info, fi, ast.nodes[expr].a, after_test, depth)
+                        and self.value(ast, info, fi, ast.nodes[expr].c, after_test, depth))
+            if kind == N_BINOP and ast.nodes[expr].text == "+":
+                return (info.syntax.node_type[ast.nodes[expr].a] == T_STR
+                        and info.syntax.node_type[ast.nodes[expr].b] == T_STR)
+            if kind == N_CALL and ast.nodes[expr].n1 == 1:
+                callee: int = ast.nodes[expr].a
+                arg: int = ast.kid1(expr, 0)
+                if (ast.nodes[callee].kind == N_NAME and ast.nodes[callee].text == "str"
+                        and info.resolve_name(fi, "str") == -1 and info.find_fn("str") < 0
+                        and info.find_class("str") < 0 and info.syntax.node_type[arg] == T_INT
+                        and ast.nodes[arg].kind != N_KWARG and ast.nodes[arg].kind != N_STARRED
+                        and info.syntax.node_cast[arg] != 1):
+                    return True
+        elif kind == N_LIST:
             t: int = info.syntax.node_type[expr]
             return info.kind(t) == TK_LIST and not info.is_array(t) and star_count(ast, expr) == 0 and (
                 ast.nodes[expr].n1 == 0 or own_plain_scalar(info, info.elem(t)))
@@ -119,6 +146,11 @@ class FreshReturns:
                 return
             fresh[slot] = star and _scalar_list_binding(info, fi, slot)
 
+    def plain_read(self, ast: Ast, expr: int) -> bool:
+        # A display can keep a string alias in another arena.
+        kind: int = ast.nodes[expr].kind
+        return not (self.strings and (kind == N_LIST or kind == N_TUPLE)) and _plain_read(ast, expr)
+
     def assign(self, ast: Ast, info: TypeInfo, fi: int, stmt: int, fresh: list[bool], depth: int) -> None:
         """Transfer local aliases and discard facts at a possible publication."""
         target: int = ast.nodes[stmt].a
@@ -126,12 +158,20 @@ class FreshReturns:
         if expr < 0:
             return
         slot: int = _local(ast, info, fi, target)
-        if slot >= 0:
+        if self.strings and slot >= 0 and info.is_global_in(fi, ast.nodes[target].text):
+            slot = -1
+        if self.strings and ast.nodes[stmt].n1 != 0:
+            _forget(fresh)
+        elif slot >= 0:
             owned: bool = self.value(ast, info, fi, expr, fresh, depth)
-            if not _plain_read(ast, expr):
+            if not self.plain_read(ast, expr):
                 _forget(fresh)
-            fresh[slot] = owned and _scalar_list_binding(info, fi, slot)
-        elif ast.nodes[target].kind == N_TUPLE:
+            if self.strings:
+                var: int = info.functions.fn_var_start[fi] + slot
+                fresh[slot] = owned and info.bindings.var_type[var] == T_STR
+            else:
+                fresh[slot] = owned and _scalar_list_binding(info, fi, slot)
+        elif not self.strings and ast.nodes[target].kind == N_TUPLE:
             if not _plain_read(ast, expr):
                 _forget(fresh)
             self.unpack(ast, info, fi, target, fresh)
@@ -150,7 +190,7 @@ class FreshReturns:
                 arm = ast.nodes[stmt].c
             if k <= ast.nodes[stmt].n1:
                 test: int = ast.nodes[arm].a
-                if not own_plain_scalar(info, info.syntax.node_type[test]) or not _plain_read(ast, test):
+                if not own_plain_scalar(info, info.syntax.node_type[test]) or not self.plain_read(ast, test):
                     _forget(remaining)
             path: list[bool] = remaining.copy()
             outcome: int = _FALL
@@ -186,7 +226,7 @@ class FreshReturns:
             elif kind == N_ASSIGN or kind == N_ANNASSIGN:
                 self.assign(ast, info, fi, stmt, fresh, depth)
             elif kind == N_EXPR:
-                if not _plain_read(ast, ast.nodes[stmt].a):
+                if not self.plain_read(ast, ast.nodes[stmt].a):
                     _forget(fresh)
             elif kind != N_PASS and kind != N_GLOBAL:
                 return _UNKNOWN
