@@ -1,0 +1,146 @@
+"""Prove owned results transferred out of ordinary exception handlers."""
+
+from ast.kind import *
+from ast.model import Ast
+from lexer.numeric_literals import int_literal_text
+from ownership.exception_borrows import own_ordinary_exception_borrows, own_runtime_exception_constructor, own_unshadowed_builtin
+from ownership.ordinary_strings import OrdinaryStringLocals
+from ownership.scan import own_scan_code_stmts
+from typeck.model import TypeInfo, T_BOOL, T_INT, T_STR, T_UNKNOWN
+
+
+def _scalar(ast: Ast, info: TypeInfo, node: int) -> bool:
+    """Accept immediate integer expressions that cannot raise another exception."""
+    if node < 0 or info.syntax.node_type[node] != T_INT or info.syntax.node_cast[node] == 1:
+        return False
+    kind: int = ast.nodes[node].kind
+    if kind == N_NAME or kind == N_INT:
+        return True
+    if kind != N_BINOP:
+        return False
+    a: int = ast.nodes[node].a
+    b: int = ast.nodes[node].b
+    op: str = ast.nodes[node].text
+    if op == "+" or op == "-" or op == "*":
+        return _scalar(ast, info, a) and _scalar(ast, info, b)
+    if op == "%" and ast.nodes[b].kind == N_INT:
+        divisor: str = int_literal_text(ast.nodes[b].text)
+        return divisor != "" and len(divisor) <= 18 and divisor[0] != "0" and divisor[0] != "-" and _scalar(ast, info, a)
+    return False
+
+
+def _condition(ast: Ast, info: TypeInfo, node: int) -> bool:
+    if node < 0 or info.syntax.node_type[node] != T_BOOL or info.syntax.node_cast[node] == 1:
+        return False
+    kind: int = ast.nodes[node].kind
+    if kind == N_NAME or kind == N_BOOL:
+        return True
+    return kind == N_COMPARE and _scalar(ast, info, ast.nodes[node].a) and _scalar(ast, info, ast.nodes[node].b)
+
+
+def _message(ast: Ast, info: TypeInfo, fi: int, node: int) -> bool:
+    if info.syntax.node_type[node] != T_STR or info.syntax.node_cast[node] == 1:
+        return False
+    kind: int = ast.nodes[node].kind
+    if kind == N_STR:
+        return True
+    if kind == N_BINOP and ast.nodes[node].text == "+":
+        return _message(ast, info, fi, ast.nodes[node].a) and _message(ast, info, fi, ast.nodes[node].b)
+    return (kind == N_CALL and ast.nodes[node].n1 == 1
+            and own_unshadowed_builtin(ast, info, fi, node, "str") and _scalar(ast, info, ast.kid1(node, 0)))
+
+
+def _private_throws(ast: Ast, info: TypeInfo, fi: int, block: int, initializer: int) -> bool:
+    """Every arm raises through the verified constructor, with no other throw site."""
+    if block < 0 or ast.nodes[block].n2 != 1:
+        return False
+    stmt: int = ast.kid2(block, 0)
+    if ast.nodes[stmt].kind == N_IF:
+        if not _condition(ast, info, ast.nodes[stmt].a) or not _private_throws(ast, info, fi, stmt, initializer):
+            return False
+        for k in range(ast.nodes[stmt].n1):
+            arm: int = ast.kid1(stmt, k)
+            if not _condition(ast, info, ast.nodes[arm].a) or not _private_throws(ast, info, fi, arm, initializer):
+                return False
+        return _private_throws(ast, info, fi, ast.nodes[stmt].c, initializer)
+    if ast.nodes[stmt].kind != N_RAISE:
+        return False
+    value: int = ast.nodes[stmt].a
+    if (value < 0 or ast.nodes[value].kind != N_CALL or ast.nodes[value].n1 != 1
+            or info.syntax.node_type[stmt] != T_UNKNOWN):
+        return False
+    return (own_runtime_exception_constructor(ast, info, fi, ast.nodes[value].a, initializer)
+            and _message(ast, info, fi, ast.kid1(value, 0)))
+
+
+def _local_catch(ast: Ast, info: TypeInfo, fi: int, handler: int, accessor: int, stores: dict[int, int]) -> bool:
+    name: str = ast.nodes[handler].text
+    slot: int = info.resolve_name(fi, name)
+    if name == "" or slot < 0 or info.bindings.var_fn[slot] != fi or info.is_global_in(fi, name):
+        return False
+    body: list[int] = []
+    own_scan_code_stmts(ast, handler, body)
+    for stmt in body:
+        if ast.nodes[stmt].kind == N_RAISE and ast.nodes[stmt].a < 0:
+            return False
+    return own_ordinary_exception_borrows(ast, info, fi, handler, accessor, stores)
+
+
+def own_private_caught_string_return(ast: Ast, info: TypeInfo, fi: int, initializer: int, accessor: int) -> bool:
+    """Every return transfers a string slot whose writes and borrows are proven."""
+    body: int = info.functions.fn_node[fi]
+    if (body < 0 or ast.nodes[body].kind != N_FUNCDEF or ast.nodes[body].c >= 0 or ast.nodes[body].n2 == 0
+            or info.functions.fn_ret[fi] != T_STR or info.functions.fn_class[fi] >= 0
+            or info.callables.fn_closure[fi] != 0):
+        return False
+    last: int = ast.kid2(body, ast.nodes[body].n2 - 1)
+    if ast.nodes[last].kind != N_RETURN:
+        return False
+    statements: list[int] = []
+    own_scan_code_stmts(ast, body, statements)
+    handlers: list[int] = []
+    for stmt in statements:
+        if ast.nodes[stmt].kind != N_TRY:
+            continue
+        if ast.nodes[stmt].c >= 0:
+            return False
+        if _private_throws(ast, info, fi, stmt, initializer):
+            for k in range(ast.nodes[stmt].n1):
+                handlers.append(ast.kid1(stmt, k))
+    if len(handlers) == 0:
+        return False
+
+    plan: OrdinaryStringLocals = OrdinaryStringLocals()
+    plan.analyze(ast, info, body, fi, accessor)
+    returned: dict[str, bool] = {}
+    for site in statements:
+        if ast.nodes[site].kind != N_RETURN:
+            continue
+        value: int = ast.nodes[site].a
+        if value < 0 or info.syntax.node_type[value] != T_STR or info.syntax.node_cast[value] == 1:
+            return False
+        if ast.nodes[value].kind == N_STR:
+            continue
+        if ast.nodes[value].kind != N_NAME:
+            return False
+        name: str = ast.nodes[value].text
+        if name in plan.rejected or not (name in plan.candidates):
+            return False
+        returned[name] = True
+
+    for publication in plan.publications:
+        if ast.nodes[publication].kind == N_RETURN:
+            # Return sites above are a literal or a direct local transfer.
+            continue
+        for k2 in range(len(plan.publications[publication])):
+            escaped: str = plan.publications[publication][k2]
+            if escaped in returned:
+                return False
+    caught: bool = False
+    for write in plan.stores:
+        origin: int = plan.stores[write]
+        if origin >= 0 and plan.targets[write] in returned:
+            if not (origin in handlers) or not _local_catch(ast, info, fi, origin, accessor, plan.stores):
+                return False
+            caught = True
+    return caught
