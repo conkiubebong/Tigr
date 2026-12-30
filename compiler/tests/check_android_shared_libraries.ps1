@@ -11,7 +11,7 @@ if ($Release) { $buildFlags = @("--strict", "--release") }
 $manifest = Join-Path $Root "compiler\tests\android_shared_lib_probe\tigr.toml"
 $checker64 = Join-Path $Root "compiler\tests\check_android_shared_elf.ps1"
 $checker32 = Join-Path $Root "compiler\tests\check_android_shared_elf32.ps1"
-$exports = @("sum_six", "checked_add32", "adjust", "adjust16", "check_u32_slots")
+$exports = @("sum_six", "checked_add32", "adjust", "adjust16", "check_u32_slots", "packed_writeback")
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
 function Build-Probe([string]$target) {
