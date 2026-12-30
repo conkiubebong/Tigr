@@ -70,12 +70,25 @@ read -r magic1 magic2 magic3 magic4 class byte_order <<<"$(od -An -t u1 -N 6 "$h
 read -r machine_low machine_high <<<"$(od -An -t u1 -j 18 -N 2 "$home/daomai")"
 [[ "$magic1 $magic2 $magic3 $magic4 $class $byte_order" == "127 69 76 70 $elf_class 1" &&
    "$machine_low $machine_high" == "$machine 0" ]] || fail "$target archive contains an executable for the wrong ELF architecture"
+source_runtime="tigr-v${version}/compiler/runtime"
+tar -xzf "$dist/tigr-v${version}-source.tar.gz" -C "$work" "$source_runtime"
+(cd "$work/$source_runtime" && "${sha256[@]}" ./*.tg) | LC_ALL=C sort >"$work/source-runtime.sha256"
+(cd "$home/runtime" && find . -type f -exec "${sha256[@]}" {} +) | LC_ALL=C sort >"$work/package-runtime.sha256"
+diff -u "$work/source-runtime.sha256" "$work/package-runtime.sha256" ||
+  fail "$target packaged runtime differs from its source archive"
 daomai_sha256=$("${sha256[@]}" < "$home/daomai")
 remote=/data/local/tmp/tigr-release-${RANDOM}-${RANDOM}
 "${adb[@]}" shell mkdir -p "$remote"
 "${adb[@]}" push "$home/daomai" "$remote/daomai" >/dev/null
 "${adb[@]}" shell mkdir -p "$remote/runtime"
 "${adb[@]}" push "$home/runtime/." "$remote/runtime/" >/dev/null
+# Compare the installed payload before using the transferred compiler for smoke.
+(cd "$home" && find ./daomai ./runtime -type f -exec "${sha256[@]}" {} +) |
+  LC_ALL=C sort >"$work/archive-payload.sha256"
+"${adb[@]}" shell "cd '$remote' && find ./daomai ./runtime -type f -exec sha256sum {} +" |
+  tr -d '\r' | LC_ALL=C sort >"$work/device-payload.sha256"
+diff -u "$work/archive-payload.sha256" "$work/device-payload.sha256" ||
+  fail "$target device compiler or runtime differs from the archive"
 "${adb[@]}" shell chmod 700 "$remote/daomai"
 version_text=$("${adb[@]}" shell "$remote/daomai --version" | tr -d '\r')
 grep -Fxq "DaoMai $version" <<<"$version_text" || fail "$target archive reports wrong version: $version_text"
