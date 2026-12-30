@@ -479,3 +479,4 @@ Build `compiler/tests/projected_finalizer_soak.tg` with the same flags. Run the 
 - `interp/mir_literals.tg` decodes fixed-width MIR type names, typed buffer operands and byte literals. `interp/mir_decoder.tg` calls and re-exports its eight helpers.
 - `tests/leakmatrix/cases/c_tuple_dict_alias_unwind.tg` checks a dictionary value alias after deleting its entry and tuple owner, then raising during a second tuple projection.
 - `ownership/fresh_returns.tg` proves when an ignored direct call transfers a private scalar list to the ordinary interpreter. `tests/mir_interp_fresh_returns.tg` checks reuse and surviving aliases.
+- `tests/mir_interp_fresh_returns.tg --soak SECONDS FIXTURE COMPILER_ROOT` exercises returning interpreter sessions with diagnostics off and checks arena bounds and teardown.

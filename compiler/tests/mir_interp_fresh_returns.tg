@@ -1,6 +1,8 @@
-"""Pass FIXTURE COMPILER_ROOT to verify ordinary interpreter result lifetimes."""
+"""Pass [--soak SECONDS] FIXTURE COMPILER_ROOT to verify ordinary result lifetimes."""
 
 import sys
+from __rt_host_clock import host_monotonic_ms
+from __rt_host_environment import host_process_id
 from interp.arena_lifetime import mi_release_returning_session_arenas
 from interp.compile_session import interp_prepare_mir
 from interp.machine_state import Machine
@@ -8,19 +10,107 @@ from interp.opcode.dispatch import mi_loop
 from pipeline.core import Compilation, compile_program
 
 
+def run_session(machine: Machine, instructions: list[str], source: str, mode: str, rounds: int) -> int:
+    """Run an ordinary session with diagnostics off and return its literal count."""
+    argv: list[str] = [source, mode, str(rounds)]
+    assert interp_prepare_mir(machine, instructions, argv, False, False) == 0
+    assert not machine.mem_stats and not machine.mem_debug
+    literals: int = len(machine.string_arena.strs)
+    mi_loop(machine)
+    return literals
+
+
+def retire_session(machine: Machine) -> None:
+    """Release host backing and check that the returning session detached it."""
+    mi_release_returning_session_arenas(machine)
+    assert machine.string_arena is None and machine.list_arena is None and machine.tuple_arena is None
+    assert machine.object_arena is None and machine.closure_arena is None and machine.dict_arena is None
+    assert machine.execution is None and machine.instructions is None
+
+
 def measure(instructions: list[str], source: str, mode: str, rounds: int) -> tuple[int, int, int]:
     """Count physical list slots and recycled indices before session teardown."""
     machine: Machine = Machine([])
-    argv: list[str] = [source, mode, str(rounds)]
-    assert interp_prepare_mir(machine, instructions, argv, False, False) == 0
-    mi_loop(machine)
+    run_session(machine, instructions, source, mode, rounds)
     slots: int = len(machine.list_arena.lists) - 1
     recycled: int = len(machine.list_arena.free)
     tuples: int = len(machine.tuple_arena.payloads) - 1
     print("slots", mode, rounds, slots, recycled, tuples)
-    mi_release_returning_session_arenas(machine)
-    assert machine.list_arena is None and machine.object_arena is None
+    retire_session(machine)
     return (slots, recycled, tuples)
+
+
+class SoakTotals:
+    """Accumulate counters across independently returning guest sessions."""
+    allocations: int
+    frees: int
+    maximum_live: int
+
+    def __init__(self) -> None:
+        self.allocations = 0
+        self.frees = 0
+        self.maximum_live = 0
+
+
+def soak_batch(instructions: list[str], source: str, mode: str, rounds: int, totals: SoakTotals, report: bool) -> None:
+    """Check backing slots and return-edge accounting for one guest session."""
+    machine: Machine = Machine([])
+    literals: int = run_session(machine, instructions, source, mode, rounds)
+    strings: int = len(machine.string_arena.strs) - literals
+    lists: int = len(machine.list_arena.lists) - 1
+    recycled: int = len(machine.list_arena.free)
+    tuples: int = len(machine.tuple_arena.payloads) - 1
+    objects: int = len(machine.object_arena.objs) - 1
+    closures: int = len(machine.closure_arena.payloads) - 1
+    dictionaries: int = len(machine.dict_arena.keys)
+    live: int = machine.mem_alloc - machine.mem_free
+    wanted_free: int = rounds
+    wanted_objects: int = 1
+    if mode == "branches":
+        wanted_free = 2 * rounds
+    elif mode == "exceptions":
+        wanted_free = rounds - 1
+        wanted_objects = 2
+    assert machine.exc == 0
+    assert strings == 3 and lists == 3 and recycled == 1 and tuples == 1
+    assert objects == wanted_objects and closures == 0 and dictionaries == 0
+    assert machine.mem_free == wanted_free and live == objects + 3
+
+    totals.allocations += machine.mem_alloc
+    totals.frees += machine.mem_free
+    if live > totals.maximum_live:
+        totals.maximum_live = live
+    if report:
+        print("ARENAS", mode, rounds, strings, lists, recycled, tuples, objects, closures, dictionaries,
+              machine.mem_alloc, machine.mem_free, live)
+    retire_session(machine)
+
+
+def soak(comp: Compilation, source: str, seconds: int) -> None:
+    """Rotate through every mode and lap count in one native process."""
+    assert seconds > 0
+    totals: SoakTotals = SoakTotals()
+    modes: list[str] = ["straight", "rest", "wrapped", "branches", "exceptions"]
+    sizes: list[int] = [100, 511, 1000, 4096, 10000]
+    sessions: int = 0
+    laps: int = 0
+    last_report: int = -10000
+    start: int = host_monotonic_ms()
+    print("START", host_process_id(), seconds)
+    while host_monotonic_ms() - start < seconds * 1000:
+        elapsed: int = host_monotonic_ms() - start
+        mode: str = modes[sessions % len(modes)]
+        rounds: int = sizes[(sessions // len(modes) + sessions % len(modes)) % len(sizes)]
+        report: bool = elapsed - last_report >= 10000
+        if report:
+            print("PROGRESS", elapsed, sessions, laps, totals.allocations, totals.frees, totals.maximum_live)
+            last_report = elapsed
+        soak_batch(comp.mir.instrs, source, mode, rounds, totals, report)
+        sessions += 1
+        laps += rounds
+    elapsed_ms: int = host_monotonic_ms() - start
+    comp.retire_mir()
+    print("PASS", host_process_id(), elapsed_ms, sessions, laps, totals.allocations, totals.frees, totals.maximum_live)
 
 
 def main() -> None:
@@ -31,6 +121,9 @@ def main() -> None:
         eprint(error)
     assert len(comp.errors) == 0
     comp.retire_ast()
+    if len(sys.argv) >= 4 and sys.argv[-4] == "--soak":
+        soak(comp, source, int(sys.argv[-3]))
+        return
     bounded: list[str] = ["straight", "rest", "wrapped", "branches", "exceptions", "borrowed"]
     aliases: list[str] = ["wrapper", "mixed", "publish-list", "publish-call", "publish-box", "recursive"]
     sizes: list[int] = [100, 1000]

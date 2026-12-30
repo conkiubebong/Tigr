@@ -51,6 +51,14 @@ their existing behavior. This is ordinary interpreter lowering and uses the
 existing forced list-arena release with diagnostics off. Native and checked
 ownership lowering use their existing paths.
 
+Build `tests/mir_interp_fresh_returns.tg` as a strict release executable using
+the compiler's normal self-host module paths. Run the executable from the
+repository root with `compiler/tests/fixtures/interp_fresh_returns.tg compiler`
+for the fast check. Prefix those arguments with `--soak 600` for ten minutes
+of ordinary interpreter sessions in one process. Unset `TIGR_MEM_QUARANTINE`
+when comparing RSS. The test records guest counters before releasing each
+session's arenas and checks the arena fields again after teardown.
+
 ## Conditional dictionary and set results
 
 A counted dictionary or set supplied by either arm makes the native
