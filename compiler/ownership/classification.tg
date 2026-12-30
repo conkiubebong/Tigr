@@ -5,9 +5,10 @@ from pipeline.core import TK_CLASS, TK_LIST, TK_DICT, TK_MODULE, TK_PRIM, TK_NUL
 from pipeline.core import N_INT, N_STR, N_BOOL, N_NONE, N_NAME, N_BINOP, N_BOOLOP, N_COMPARE, N_UNARYOP
 from pipeline.core import N_CALL, N_ATTR, N_SUBSCRIPT, N_SLICE, N_LIST, N_DICT, N_TUPLE, N_LAMBDA
 from pipeline.core import N_LISTCOMP, N_DICTCOMP, N_FOR, N_COMPFOR, N_ASSIGN, N_ANNASSIGN, N_IFEXP
-from pipeline.core import N_FUNCDEF, N_RETURN, N_KWARG, T_FIRST_COMPOUND, T_INT, T_STR
+from pipeline.core import N_FUNCDEF, N_RETURN, N_KWARG, T_FIRST_COMPOUND, T_INT, T_STR, T_UNKNOWN
 from typeck.model import FK_CLASSMETHOD, FK_GETTER
-from typeck.calls import dflt_const
+from typeck.calls import call_value_list_arg_type, call_value_type, dflt_const
+from typeck.statements import for_countable_tuple_binding, for_direct_unpack, for_source
 from ffi.abi import ffi_is_extern
 from ownership.model import *
 from ownership.tables import OwnCheckerScalars, OwnCheckerResults, OwnCheckerFlow
@@ -362,8 +363,8 @@ class OwnershipClassification(OwnCheckerScalars):
                 self.result.diagnostics.file = where
                 self.cl_pend_type(info.nonnull(t), self.first_line(ast, node), "a conditional expression may alias the value of either arm")
 
-    def cl_escaping_projections(self, ast: Ast, info: TypeInfo) -> None:
-        """Count proven fresh projection owners for values that must outlive the projection."""
+    def cl_escaping_values(self, ast: Ast, info: TypeInfo) -> None:
+        """Count escaping projections and owned lists lent to indirect callees."""
         for fi in range(len(info.functions.fn_node)):
             owner: int = info.functions.fn_node[fi]
             if fi != 0 and (ast.nodes[owner].kind != N_FUNCDEF or own_runtime_file(self.file_of(owner))):
@@ -375,8 +376,26 @@ class OwnershipClassification(OwnCheckerScalars):
                 if fi == 0 and own_runtime_file(self.file_of(stmt)):
                     continue
                 kind: int = ast.nodes[stmt].kind
-                if kind == N_RETURN or kind == N_FOR:
+                if kind == N_RETURN:
                     self.cl_keep_projection(ast, info, ast.nodes[stmt].a)
+                elif kind == N_FOR:
+                    iterable: int = ast.nodes[stmt].a
+                    source: int = for_source(ast, info, stmt, fi)
+                    if source == 0:
+                        self.cl_keep_projection(ast, info, iterable)
+                    else:
+                        argc: int = ast.nodes[iterable].n1
+                        count: int = 2 if source == 1 else argc
+                        owns_components: bool = for_direct_unpack(ast, stmt, count)
+                        if not owns_components:
+                            boxed: int = for_countable_tuple_binding(ast, info, stmt, fi, count)
+                            if boxed != T_UNKNOWN:
+                                uncounted: list[int] = own_uncounted_tuple_sizes(info)
+                                owns_components = own_counted_tuple(info, boxed, uncounted)
+                        if owns_components:
+                            # The optional enumerate start is not an iterable.
+                            for j in range(min(argc, 1) if source == 1 else argc):
+                                self.cl_keep_projection(ast, info, ast.kid1(iterable, j))
                 elif (kind == N_ASSIGN or kind == N_ANNASSIGN) and ast.nodes[ast.nodes[stmt].a].kind == N_NAME:
                     self.cl_keep_projection(ast, info, ast.nodes[stmt].b)
                 nodes: list[int] = []
@@ -400,6 +419,10 @@ class OwnershipClassification(OwnCheckerScalars):
                         if ast.nodes[arg].kind == N_KWARG:
                             arg = ast.nodes[arg].a
                         arg_kind: int = ast.nodes[arg].kind
+                        if info.value_callee(node) < 0:
+                            t_arg: int = call_value_list_arg_type(ast, info, node, fi, k)
+                            if t_arg != T_UNKNOWN:
+                                self.cl_indirect_list_arg(ast, info, arg, t_arg)
                         if (arg_kind == N_ATTR or arg_kind == N_SUBSCRIPT) and self.node_owned(info, arg) and self.cl_projection_user_call(ast, info, node, fi):
                             self.cl_keep_projection(ast, info, arg)
 
@@ -427,6 +450,24 @@ class OwnershipClassification(OwnCheckerScalars):
         else:
             return
         self.cl_keep_projection(ast, info, receiver, "a method uses a projection of a fresh temporary")
+
+    def cl_indirect_list_arg(self, ast: Ast, info: TypeInfo, arg: int, t: int) -> None:
+        """Share only list owners that an indirect call can borrow and retain."""
+        kind: int = ast.nodes[arg].kind
+        producer: int = ast.nodes[arg].a if kind == N_SUBSCRIPT else arg
+        if kind == N_SUBSCRIPT:
+            container: int = info.syntax.node_type[producer]
+            if info.kind(container) != TK_LIST or info.is_array(container) or info.elem(container) != t:
+                return
+        if kind != N_LIST:
+            if ast.nodes[producer].kind != N_CALL:
+                return
+            if (self.cl_projection_named_fn(ast, info, producer, self.cur_fn) < 0
+                    and call_value_type(ast, info, producer, self.cur_fn) == T_UNKNOWN):
+                return
+        self.result.diagnostics.file = self.file_of(arg)
+        self.cl_pend_type(info.syntax.node_type[producer] if kind == N_SUBSCRIPT else t,
+                          self.first_line(ast, arg), "an owned list argument lent to an indirect call")
 
     def cl_projection_user_call(self, ast: Ast, info: TypeInfo, call: int, scope: int) -> bool:
         """Recognize a direct user function or an ordinary, unoverridden method."""
