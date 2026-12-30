@@ -133,7 +133,7 @@ from native.win.ffi.core import win_ffi_width
 from native.arm.system_libraries import arm_android_system_library
 from native.linux.ffi.callback import linux_ffi_emit_thunk
 from native.linux.ffi.calls import LinuxFfiCalls, linux_ffi_declarations, linux_ffi_call_index, linux_native_ffi_functions
-from native.linux.ffi.import_layout import linux_ffi_register_imports, linux_ffi_bind_import_slots
+from native.linux.ffi.import_layout import linux_ffi_register_imports, linux_ffi_bind_import_slots, linux_ffi_import_pthread
 from native.win.sized import win_sx_messages, win_sx_is_exception, win_sx_arity, win_sx_emit_read_write, win_sx_emit_fill_copy, win_sx_emit_resize, WIN_SX_L_COPY
 from native.win.gc import WinGc, win_gc_bss_size, win_gc_del_offset, win_gc_declare, win_gc_emit, win_gc_emit_class_table  # LINUX-GC (ONO-0495, ONO-0504 M6)
 from native.ssa.ir import SsaBackend
@@ -146,7 +146,7 @@ from native.linux.tcp import linux_socket_emit_poll_read, linux_emit_monotonic_m
 from native.linux.tcp import linux_emit_lock_io
 from native.host.platform import HOST_LINUX_X64, HOST_MACOS_X64
 from pipeline.config import pipeline_uses_packed_byte_lists
-from native.linux.entry import linux_rt_emit_entry, linux_rt_emit_depth_context
+from native.linux.entry import linux_rt_emit_entry, linux_rt_emit_depth_context, linux_rt_emit_pthread_depth_context
 from native.linux.codegen.rodata import linux_add_bytes, linux_add_str
 from native.linux.codegen.ssa_setup import posix_x64_ssa_setup
 from native.linux.elf import ElfImage, elf_new, elf_add_rdata, elf_add_bss, elf_layout
@@ -158,7 +158,7 @@ from native.linux.rtlib.run_image import linux_rt_emit_write_run_image
 from native.linux.rtlib.run_process import linux_rt_emit_run_native
 from native.host.environment import linux_host_environment_emit
 from native.win.ffi.core import win_ffi_find, win_ffi_split, win_ffi_has_double, win_ffi_declare, win_ffi_bulk_arity
-from native.linux.mem import linux_mem_emit, linux_mem_emit_atomic, linux_mem_map_emit  # DAOMAIVM-PREREQ-1/2
+from native.linux.mem import linux_mem_emit, linux_mem_emit_atomic, linux_mem_map_emit, linux_mem_emit_thread
 from native.linux.mem import linux_mem_syscall_emit  # DAOMAIVM-PREREQ-5
 from native.linux.mem import linux_mem_emit_dense_copy_hint
 from native.macos.macho import MACHO_X64, MachoLayout, macho_emit
@@ -380,7 +380,8 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
             if native_ffi[i] and not (result.host_compiler and p.functions.names[i].startswith("native::win::memrun::")):
                 result.error = "macOS: unimplemented C call in " + p.functions.names[i]
                 return []
-    program_bad: str = linux_ssa_program_ok(p, lines, native_ffi, calls)
+    threads: bool = p.ffi.uses_thread and not macos and not result.android and not result.library
+    program_bad: str = linux_ssa_program_ok(p, lines, native_ffi, calls, threads)
     if program_bad != "":
         return linux_not_eligible(result, program_bad)
 
@@ -481,6 +482,11 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
     if macos:
         ffi_failure = "trap: Windows in-memory execution is unavailable on macOS\n"
     msg_native_ffi_off: int = linux_add_str(elf, ffi_failure)
+    msg_create_fail: int = -1
+    msg_join_fail: int = -1
+    if threads:
+        msg_create_fail = linux_add_str(elf, "trap: mem.thread_create: pthread_create failed\n")
+        msg_join_fail = linux_add_str(elf, "trap: mem.thread_join: pthread_join failed\n")
     msg_true_off: int = linux_add_str(elf, "True")
     msg_false_off: int = linux_add_str(elf, "False")
     globals_off: int = elf_add_bss(elf, 8 * len(p.data.globals), 8)
@@ -536,6 +542,20 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
     imported_names: list[str] = []
     imported_indices: list[int] = []
     linux_ffi_register_imports(calls, macos, elf, imports, macho_imports, imported_names, imported_indices)
+    pthread_create: int = -1
+    pthread_join: int = -1
+    pthread_self: int = -1
+    pthread_getattr: int = -1
+    pthread_getstack: int = -1
+    pthread_destroy_attr: int = -1
+    if threads:
+        pthread_create = linux_ffi_import_pthread(elf, imports, "pthread_create")
+        pthread_join = linux_ffi_import_pthread(elf, imports, "pthread_join")
+        pthread_self = linux_ffi_import_pthread(elf, imports, "pthread_self")
+        pthread_getattr = linux_ffi_import_pthread(elf, imports, "pthread_getattr_np")
+        pthread_getstack = linux_ffi_import_pthread(elf, imports, "pthread_attr_getstack")
+        pthread_destroy_attr = linux_ffi_import_pthread(elf, imports, "pthread_attr_destroy")
+    dynamic_elf: bool = not macos and (len(imported_names) > 0 or elf.shared or threads)
     if elf.shared:
         result.error = linux_library_exports(p, imports)
         if result.error != "":
@@ -550,10 +570,9 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
                 return image
     linux_depth: bool = not macos and not result.android
     depth_resolver: int = -1
-    if linux_depth and (len(imported_names) > 0 or elf.shared):
-        # Keep the resolver's module offset zero for depth (R15). Only the
-        # main executable has a fixed displacement from the thread pointer.
-        # Its 8-aligned template is depth at FS:-24, pending at -16, fresh at -8.
+    if linux_depth and dynamic_elf:
+        # R15 addresses the depth word. elf_dyn_prepare inserts the executable
+        # stack floor before the fixed exception words at FS:-16 and FS:-8.
         elf.tls_size = 8
         if not elf.shared:
             elf.tls_size -= X64_EXCEPTION_TLS_POINTER
@@ -563,7 +582,7 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
     # cannot dlopen libc.so later (its TLS uses the initial-exec model).
     if result.android and len(imported_names) > 0 and "libc.so" not in imports.libraries:
         imports.libraries.append("libc.so")
-    if not macos and (len(imported_names) > 0 or elf.shared):
+    if dynamic_elf:
         elf_dyn_prepare(elf, imports, "/system/bin/linker64" if result.android else "/lib64/ld-linux-x86-64.so.2")
     capacity: int = 16384 + 256 * len(lines)  # same formula as win_build_image's, win_pe.tg:338
     macho: MachoLayout = MachoLayout(MACHO_X64, capacity, macho_imports)
@@ -579,7 +598,7 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
         elf.data_rva = macho.data_address()
     else:
         elf_layout(elf, capacity)
-    if not macos and len(imported_names) > 0 and not elf.shared:
+    if dynamic_elf and not elf.shared:
         elf_dyn_finish(elf, imports)
     if elf.error != "":
         result.error = elf.error
@@ -633,6 +652,7 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
     e.gc.g_class_del = elf_bss_rva(elf, gc_del_off)
     e.rf.g_cache = elf_bss_rva(elf, cache_bss_off)
     e.g_exc = elf_bss_rva(elf, gexc_bss_off)
+    e.posix.exit_group = threads
     # --- end LINUX-GC (wiring) ---
 
     a: X64Asm = X64Asm(elf_text_rva(elf))
@@ -686,6 +706,7 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
         e.depth.enable_thread_context(a)
         if depth_resolver >= 0:
             depth_context = a.new_label()
+    worker_depth: int = a.new_label() if threads else depth_context
     if elf.shared:
         detach: int = win_ffi_find(p.functions.names, "__library_detach")
         if detach < 0:
@@ -767,7 +788,7 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
         widths: list[str] = []
         if p.ffi.callbacks.parameters[cb] != "":
             win_ffi_split(p.ffi.callbacks.parameters[cb], ",", widths)
-        linux_ffi_emit_thunk(a, p.ffi.callbacks.labels[cb], p.functions.labels[target], widths, depth_context)
+        linux_ffi_emit_thunk(a, p.ffi.callbacks.labels[cb], p.functions.labels[target], widths, worker_depth)
         cb += 1
 
     stub_error: str = win_emit_stubs(a, p)  # LINUX-GAP-VIRTUAL: dispatch stubs of call_virtual
@@ -799,6 +820,10 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
         linux_mem_emit(a, e, p.ffi, p.data.strings, p.data.string_rvas)  # LINUX-GAP-MEM
     if p.ffi.uses_atomic:
         linux_mem_emit_atomic(a, e, p.ffi, p.data.strings, p.data.string_rvas)
+    if threads:
+        linux_mem_emit_thread(a, p.ffi, p.data.strings, p.data.string_rvas, e.l_fail,
+                              elf_dyn_slot(elf, imports, pthread_create), elf_dyn_slot(elf, imports, pthread_join),
+                              elf_rdata_rva(elf, msg_create_fail), elf_rdata_rva(elf, msg_join_fail))
     if p.ffi.uses_map:
         linux_mem_map_emit(a, e, p.ffi, p.data.strings, p.data.string_rvas)  # DAOMAIVM-PREREQ-1
     if p.ffi.uses_syscall and not macos:  # DAOMAIVM-PREREQ-5
@@ -873,6 +898,12 @@ def _posix_x64_build_image(input_lines: list[str], result: LinuxBuild, macos: bo
     if depth_context != 0:
         linux_rt_emit_depth_context(a, depth_context, elf_dyn_tls_index(elf, imports),
                                     elf_dyn_slot(elf, imports, depth_resolver))
+    if threads:
+        linux_rt_emit_pthread_depth_context(a, worker_depth, depth_context,
+                                           elf_dyn_slot(elf, imports, pthread_self),
+                                           elf_dyn_slot(elf, imports, pthread_getattr),
+                                           elf_dyn_slot(elf, imports, pthread_getstack),
+                                           elf_dyn_slot(elf, imports, pthread_destroy_attr))
     a.resolve()
     if a.error != "":
         result.error = a.error
