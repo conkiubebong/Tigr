@@ -913,7 +913,7 @@ below for comparison). That shape needs two things this compiler does not have: 
 usable as values (`WAVEHDR.at(...)`, `WAVEHDR.size`) and a second, non-counted runtime
 representation for a class instance. Building either is its own compiler project; this
 decision record trades the zero-copy property for landing on what exists today
-(`compiler/pipeline/core.tg`'s `struct_c_*` functions, next to `cp_dataclass_*`,
+(`struct_c_*` in `compiler/typeck/core.tg` and `compiler/typeck/protocols.tg`, next to `cp_dataclass_*`,
 which they follow for precedent: AST synthesis before `size_nodes`, not a second pass).
 
 ```python

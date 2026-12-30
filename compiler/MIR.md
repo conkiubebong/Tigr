@@ -1,7 +1,7 @@
 # The typed MIR of the self-hosted pipeline (ONO-0391)
 
 This is the contract between the front end written in Tigr
-(`pipeline/core.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
+(`pipeline/pipeline.tg`: `Lexer` -> `Parser` -> `TypeChecker` ->
 `MirLowerer`) and its consumers:
 
 - `native/win/codegen/core.tg`, the Windows x64 back end written in Tigr. It

@@ -17,7 +17,7 @@ Build the canonical compiler entrypoint with an existing DaoMai compiler. The [b
 | `mir/` | MIR model, passes and `mir/lowering/` |
 | `ffi/` | Foreign function ABI, types, checks and lowering |
 | `graph/` | Dependency graph extraction and storage |
-| `pipeline/` | Compilation driver, configuration and front-end coordination |
+| `pipeline/` | Compilation driver, configuration and the `pipeline/pipeline.tg` front-end facade |
 | `interp/` | VM used by `daomai run --interpret`, and by `daomai run` on hosts other than Windows x64 (`interp/ffi/`, `interp/opcode/`) |
 | `native/` | Machine code generation: `x64/`, `arm64/`, `armv7/`, `riscv/`, `win/`, `linux/`, `macos/`, `ssa/`, `build/` |
 | `wasm/` | WebAssembly back end, browser host and demos |
@@ -28,3 +28,5 @@ Build the canonical compiler entrypoint with an existing DaoMai compiler. The [b
 | `tests/` | Compiler, package import and platform regression checks |
 
 Search paths for a self-build: `cli`, `compiler`, `compiler/native`, `compiler/runtime`, and `compiler/modules/tigr_pe`, `tigr_bytesutil`, `tigr_sha256`, `tigr_checksums`. `native/` stays on the path for the `__rt_*` host files that `cli/` imports by name.
+
+Compiler source consumers import the facade with `from pipeline.pipeline import ...`. Update imports and direct file references that still use `pipeline.core` or `compiler/pipeline/core.tg`.

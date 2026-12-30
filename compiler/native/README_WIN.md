@@ -1,7 +1,7 @@
 # Windows x64 back end in Tigr (ONO-0389, ONO-0391, ONO-0409)
 
-**Pipeline naming:** `compiler/pipeline/core.tg` is the canonical
-entry. Older notes below use `pipeline_v2.tg`, the name of the front end when it
+**Pipeline naming:** `compiler/pipeline/pipeline.tg` is the compiler
+facade. Older notes below use `pipeline_v2.tg`, the name of the front end when it
 was one file; it is now split across `lexer/`, `parser/`, `loader/`, `typeck/`,
 `ownership/`, `mir/` and `pipeline/`.
 
@@ -10,7 +10,7 @@ runnable PE32+ `.exe` using only code written in Tigr.
 
 ```
 source.tg and the modules it imports (from M import a, b)
-  -> front end in Tigr      compiler/pipeline/core.tg
+  -> front end in Tigr      compiler/pipeline/pipeline.tg
                             ModuleLoader -> Lexer -> Parser -> TypeChecker -> MirLowerer
   -> typed MIR              one text line per stack-machine instruction (compiler/MIR.md)
   -> win_codegen.tg         x86-64 code, Windows x64 ABI          (this directory)
@@ -94,7 +94,7 @@ interpreted and native.
 |---|---|
 | `../MIR.md` | the instruction set, its types and the rules a consumer may rely on: the contract between the front end and the back ends |
 | `tigrc.tg` | the compiler's entry program: command line, `compile_program`, `win_build_image`, `fs.write_bytes` |
-| `pipeline/core.tg` | the canonical front end. `compile_program(path, paths) -> Compilation` (MIR, errors, number of files), in `pipeline/driver.tg`, is the entry for programs in files; `ModuleLoader` (`loader/core.tg`) loads and merges the modules |
+| `pipeline/pipeline.tg` | the canonical front end. `compile_program(path, paths) -> Compilation` (MIR, errors, number of files), in `pipeline/driver.tg`, is the entry for programs in files; `ModuleLoader` (`loader/core.tg`) loads and merges the modules |
 | `native/win/x64.tg` | `X64Asm`: encoder methods for the ~40 instruction forms used, integer labels, rel32 fixups, RIP-relative operands |
 | `native/win/rtlib/core.tg` | `TargetEnv` (RVAs + routine labels, renamed from `WinEnv` in LINUXSSA-02 so a Linux instance can share the same class/signatures) and the runtime: fail, write, print_int, print_str, print_bool, int_to_str, alloc, free; str concat/index/slice/eq/cmp/repeat/ord/chr/contains; list new/append/get/set/pop/slice/contains; dict new/find/get/set/contains; files (open, read_text, read_bytes, write_text, write_bytes, exists), `sys.exit`, the command line; the process entry point |
 | `native/win/codegen/core.tg` | `win_scan` (first pass over the MIR) and `win_cg_program` (code for the module level and every function) |
@@ -530,8 +530,8 @@ integers.
 | A default value on a method parameter is rejected (E0390 "planned for G2"); functions and `__init__` accept defaults | `tests/repro_win_method_default.tg` | the self-hosted compiler accepts it; the compiler's own sources do not use it |
 | `print` / `str` of a fixed-width value is rejected (E0390 "planned for G2") | (message only) | `print(int(x))` |
 | The ownership checker only looks at functions that the program reaches, so `tigr dev eval file.tg` passing does not show that every function of the file is accepted: an E0390 in `module_defines` appeared only once `tigrc.tg` imported and called it | (pattern) | run the real entry program, not only `dev eval` of the module |
-| `__name__` is `"__main__"` in every module, also in an imported one | (observed) | `pipeline/core.tg`'s `main()` looks at `sys.argv[0]` to tell whether the file is the program |
-| Importing a module runs its module-level code, and `pipeline/core.tg` ends with `main()` | (by design) | `main()` checks the path of the program and returns when the module is only imported |
+| `__name__` is `"__main__"` in every module, also in an imported one | (observed) | `pipeline/pipeline.tg`'s `main()` looks at `sys.argv[0]` to tell whether the file is the program |
+| Importing a module runs its module-level code, and `pipeline/pipeline.tg` ends with `main()` | (by design) | `main()` checks the path of the program and returns when the module is only imported |
 | No byte-exact file write in the interpreter this was developed with (`fs.write_bytes`: E0390 "not supported yet") | `.scratch/new-repos/tigr-pe/repro/gap_no_binary_write.tg` | was: hex text and `certutil -decodehex`. The stage-0 interpreter used now has `fs.write_bytes`, and the driver uses it |
 | Internal compiler error on a store through two field accesses whose middle object comes from a list element | `tests/repro_win_nested_field_store.tg` | bind the inner object to a local first (not possible for class-typed list elements, see next row) |
 | Ownership rules reject forms the native path handles: binding or moving a class-typed list element (E0650), `for` over a list of objects (E0390), a list slice used as a temporary (E0406), `str * int` (E0390) | `tests/win_test_beyond.tg` (the whole file; expected output in `win_expected_win_test_beyond.txt`) | index-based access (`xs[i].field`) in code that must also run under `tigr run`, e.g. `pipeline.tg` itself |
@@ -2361,7 +2361,7 @@ the imports in loading order and rewrites the trees in place (names,
 `m.x` on a module alias, type names, bases, patterns, `global`), with the
 scopes of functions, lambdas, comprehensions and `except ... as`. A
 single-file program whose only imports are plain built-in ones skips it.
-The compiler's own imports (`from pipeline import ...`) go through the
+The compiler's own imports (`from pipeline.pipeline import ...`) go through the
 same pass.
 
 ### Strict lexer and parser

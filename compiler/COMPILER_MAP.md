@@ -6,7 +6,7 @@ module move with a semantic or memory-management fix.
 
 ## Package layout
 
-The compiler is a set of Python-style packages under `compiler/`, imported by dotted path with `compiler` on the search path (`from mir.lowering.expr import *`). Rows name the current paths. The former flat files carried the package as a name prefix: `pipeline/mir_lower_expr.tg` is now `mir/lowering/expr.tg` and `native/win_codegen_calls.tg` is `native/win/codegen/calls.tg`. See [README.md](README.md) for the package list.
+The compiler is a set of Python-style packages under `compiler/`, imported by dotted path with `compiler` on the search path (`from mir.lowering.expr import *`). The extraction table records old source paths alongside the current files. The former flat files carried the package as a name prefix: `pipeline/mir_lower_expr.tg` is now `mir/lowering/expr.tg` and `native/win_codegen_calls.tg` is `native/win/codegen/calls.tg`. See [README.md](README.md) for the package list.
 
 `runtime/` is the standard library of compiled programs. The compiler recognises its files by the folder name `runtime` (`own_runtime_file` in `ownership/paths.tg`), so no other source folder may use that name; the backend emitters are `native/win/rtlib` and `native/linux/rtlib`.
 
@@ -17,7 +17,7 @@ The compiler is a set of Python-style packages under `compiler/`, imported by do
 | `compiler/main.tg` | canonical compiler coordinator | self-host and release bootstrap | verified |
 | `cli/daomai.tg` | user-facing DaoMai wrapper | remains compatible with the compiler entry | verified |
 
-The historical embedded demo at `compiler/pipeline/main.tg` was removed in `57f9b6ac`. The current pipeline source-evaluation entry is `compiler/pipeline/core.tg`.
+The historical embedded demo at `compiler/pipeline/main.tg` was removed in `57f9b6ac`. The compiler facade `compiler/pipeline/pipeline.tg` re-exports the pipeline API and can evaluate literal source text when run directly.
 
 ## Pipeline
 
@@ -32,7 +32,7 @@ flowchart LR
 `compiler/main.tg` is the canonical coordinator and the only entry; `cli/daomai.tg`
 remains the user-facing wrapper.
 
-| Current source | Target responsibility | Planned file(s) | Main consumers | Status |
+| Source before extraction | Target responsibility | Current file(s) | Main consumers | Status |
 | --- | --- | --- | --- | --- |
 | `pipeline/core.tg` | feature flags and conditional source | `pipeline/config.tg` | CLI, pipeline driver | moved |
 | `pipeline/core.tg` | source feature directives | `source/features.tg` | lexer, parser, driver | moved |
@@ -113,39 +113,39 @@ remains the user-facing wrapper.
 | `pipeline/core.tg`, `mir/lowering/core.tg` | FFI declarations, argument conversion, call emission and packed-list cleanup | `ffi/lowering.tg` | MIR, native | emission moved, expression evaluation stays in the lowerer |
 | `pipeline/core.tg` | Cranelift IR JSON emission | `pipeline/codegen_ir.tg` | pipeline source evaluation | moved |
 | `pipeline/core.tg` | compilation session and orchestration | `pipeline/compilation.tg`, `pipeline/driver.tg` | CLI, build worker | moved |
-| `pipeline/core.tg` | canonical implementation | `pipeline/core.tg` | all compiler importers | verified |
+| `pipeline/core.tg` | compiler facade | `pipeline/pipeline.tg` | all compiler importers | verified |
 
 ### Pipeline metadata registry
 
 | Target file | Public symbols | Importers | Tests | Status |
 | --- | --- | --- | --- | --- |
-| `pipeline/config.tg` | `PIPELINE_FEATURES`, `pipeline_set_features`, `pipeline_feature_enabled`, `pipeline_features_key`; gates the Linux x64 image query during compilation | `pipeline/core.tg`, CLI and source preprocessing | `check_feature_conditionals.ps1`, Linux source bootstrap | moved |
-| `source/features.tg` | `pipeline_conditional_source` | `pipeline/core.tg` | `check_feature_conditionals.ps1` | moved |
-| `lexer/text_utils.tg` | `int_to_str`, character predicates, string prefix helpers | `pipeline/core.tg` | lexer/golden tests | moved |
-| `lexer/numeric_literals.tg` | `int_literal_text` | `pipeline/core.tg` | numeric literal tests | moved |
-| `lexer/float_literals.tg` | `float_literal_end`, `float_literal_bits`, `math_const_bits`, `float_op_instr`, `float_cmp_code`, `flit_*` | `pipeline/core.tg` | `compiler/tests/float_literals_split.tg`, float golden/native tests | verified |
-| `lexer/keywords.tg` | `lexer_keywords` | `pipeline/core.tg` | lexer tests | moved |
-| `lexer/token.tg` | `Token` | `pipeline/core.tg` | lexer/parser tests | moved |
-| `lexer/token_kind.tg` | `TK_*`, `token_kind_is_error`, `token_kind_is_layout`, `token_kind_is_literal`, `token_kind_is_name`, `token_kind_is_delimiter` | `lexer/core.tg`, `pipeline/core.tg` parser facade | `lexer_contract_probe.tg`, lexer/golden tests | verified |
-| `lexer/core.tg` | `Lexer`, `lex_errors`, `lex_strip`, pure `lex_*` scanners | `pipeline/core.tg`, module loader, parser facade, tests | `lexer_contract_probe.tg`, invalid-input tests, strict compiler build | verified |
-| `ast/kind.tg` | `N_*`/`PARAM_*`/`IMPORT_SUBMODULE` constants, `kind_name`, `kind_name_ext`, `coll_kind_name` | `pipeline/core.tg`, parser, sema, MIR | `compiler/tests/ast_contract_probe.tg` | verified |
-| `ast/model.tg` | `Node`, `Ast`, `AST_NODE_LIMIT`, `ast_limit_text`, `seqpat_star`, `star_count`, `pattern_capture_names`, `comp_targets` | `pipeline/core.tg`, parser, module resolution, type checker, ownership, MIR | `compiler/tests/ast_contract_probe.tg`, compiler strict build | verified |
-| `parser/core.tg` | `Parser`, `call_has_kwargs`, `str_list_contains` | `pipeline/core.tg`, parser tests, module loader | `parser_contract_probe.tg`, strict/self-built compiler build | verified |
-| `typeck/literals.tg` | `bytes_literal_hex`, `hex_byte_text` | `pipeline/core.tg` (type checker and MIR lowering) | Windows strict release build, `win_test_bytes_lit.tg`, `win_test_bytes_high.tg` | moved |
+| `pipeline/config.tg` | `PIPELINE_FEATURES`, `pipeline_set_features`, `pipeline_feature_enabled`, `pipeline_features_key`; gates the Linux x64 image query during compilation | `pipeline/pipeline.tg`, CLI and source preprocessing | `check_feature_conditionals.ps1`, Linux source bootstrap | moved |
+| `source/features.tg` | `pipeline_conditional_source` | `pipeline/pipeline.tg` | `check_feature_conditionals.ps1` | moved |
+| `lexer/text_utils.tg` | `int_to_str`, character predicates, string prefix helpers | `pipeline/pipeline.tg` | lexer/golden tests | moved |
+| `lexer/numeric_literals.tg` | `int_literal_text` | `pipeline/pipeline.tg` | numeric literal tests | moved |
+| `lexer/float_literals.tg` | `float_literal_end`, `float_literal_bits`, `math_const_bits`, `float_op_instr`, `float_cmp_code`, `flit_*` | `pipeline/pipeline.tg` | `compiler/tests/float_literals_split.tg`, float golden/native tests | verified |
+| `lexer/keywords.tg` | `lexer_keywords` | `pipeline/pipeline.tg` | lexer tests | moved |
+| `lexer/token.tg` | `Token` | `pipeline/pipeline.tg` | lexer/parser tests | moved |
+| `lexer/token_kind.tg` | `TK_*`, `token_kind_is_error`, `token_kind_is_layout`, `token_kind_is_literal`, `token_kind_is_name`, `token_kind_is_delimiter` | `lexer/core.tg`, `pipeline/pipeline.tg` parser facade | `lexer_contract_probe.tg`, lexer/golden tests | verified |
+| `lexer/core.tg` | `Lexer`, `lex_errors`, `lex_strip`, pure `lex_*` scanners | `pipeline/pipeline.tg`, module loader, parser facade, tests | `lexer_contract_probe.tg`, invalid-input tests, strict compiler build | verified |
+| `ast/kind.tg` | `N_*`/`PARAM_*`/`IMPORT_SUBMODULE` constants, `kind_name`, `kind_name_ext`, `coll_kind_name` | `pipeline/pipeline.tg`, parser, sema, MIR | `compiler/tests/ast_contract_probe.tg` | verified |
+| `ast/model.tg` | `Node`, `Ast`, `AST_NODE_LIMIT`, `ast_limit_text`, `seqpat_star`, `star_count`, `pattern_capture_names`, `comp_targets` | `pipeline/pipeline.tg`, parser, module resolution, type checker, ownership, MIR | `compiler/tests/ast_contract_probe.tg`, compiler strict build | verified |
+| `parser/core.tg` | `Parser`, `call_has_kwargs`, `str_list_contains` | `pipeline/pipeline.tg`, parser tests, module loader | `parser_contract_probe.tg`, strict/self-built compiler build | verified |
+| `typeck/literals.tg` | `bytes_literal_hex`, `hex_byte_text` | `pipeline/pipeline.tg` (type checker and MIR lowering) | Windows strict release build, `win_test_bytes_lit.tg`, `win_test_bytes_high.tg` | moved |
 | `lexer/format_spec.tg` | `FormatSpec`, `parse_format_spec`, `format_spec_problem` | `typeck/core.tg`, MIR expression lowering | strict Windows and Linux self-build, f-string golden output and malformed format parity | moved |
 | `ast/dump.tg`, `source/diagnostics.tg` | `dump_ast`, `dump_stmts`, `compile_locate`, `locate_in` | pipeline facade and native build driver | exact AST/diagnostic output parity, native/WASM retirement fixture and Windows/Linux strict self-build | moved |
 | `mir/list_storage.tg` | `mir_close_scalar_list_fields`, `mir_closed_list_use`, `mir_empty_list_store`, `mir_reuse_loop_body`, `mir_reuse_scalar_loops` | `pipeline/driver.tg` and facade exports | strict Windows and Linux self-build, loop lifetime and field storage parity | moved |
-| `pipeline/source_ir.tg` | `CompileResult`, `Pipeline`, `escape_str`, `format_result` | `pipeline/driver.tg` and `pipeline/core.tg` | exact JSON parity and strict Windows/Linux self-build | moved |
+| `pipeline/source_ir.tg` | `CompileResult`, `Pipeline`, `escape_str`, `format_result` | `pipeline/driver.tg` and `pipeline/pipeline.tg` | exact JSON parity and strict Windows/Linux self-build | moved |
 | `pipeline/frontend.tg` | `compile_front`, `compile_front_failure`, `front_too_large`, `check_program` | `pipeline/driver.tg` and pipeline facade | `compilation_session_probe.tg` through both facades, strict Windows/Linux stage2/stage3, native parity and front-end rejects | verified |
-| `typeck/model.tg` | `TypeInfo`, `ClassHierarchy`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline/core.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
+| `typeck/model.tg` | `TypeInfo`, `ClassHierarchy`, `T_*`, `TK_*`, `FK_*`, numeric type helpers | `pipeline/pipeline.tg` (type checker, ownership and MIR lowering) | Windows strict self-build, ownership classifier comparison, Linux bytes fixture | moved |
 | `typeck/model.tg` | `ClassDeclarationTables` owns AST-backed class metadata | `TypeChecker`, `MirLowerer`, and front-end cleanup | MRO, reflection, inference, compilation session and Windows/Linux strict self-host | verified |
 | `typeck/model.tg` | `TypeIndexes`, `TypeInfo.retire_ast`, `TypeInfo.prepare_indexes` | compile-session cleanup and late signature/hierarchy consumers | declaration and runtime probes, MRO rebuild, strict Windows/Linux self-host | verified |
 | `typeck/model_tables.tg` | `InternedTypes`, `TypedSyntax`, `ClassSignatures`, `FunctionSignatures`, `TypeBindings`, `CallableTypes` | `TypeInfo` owns the tables for checker, ownership and MIR lowering | type model lifetime probe, compilation session, MRO rebuild, strict Windows/Linux self-host | verified |
-| `ffi/types.tg` | `FfiInfo`, `FFI_*` | `typeck/model.tg`, `pipeline/core.tg` | Windows strict self-build and ownership classifier comparison | moved |
+| `ffi/types.tg` | `FfiInfo`, `FFI_*` | `typeck/model.tg`, `pipeline/pipeline.tg` | Windows strict self-build and ownership classifier comparison | moved |
 | `loader/core.tg` → `pipeline/runtime_contract.tg` | `RT_CONTRACT`, `rt_folder_matches`; inspect `str.tg` in a candidate runtime directory | module loader and both pipeline facades | `win_test_rt_contract.tg`; direct imports and compatibility exports on Windows/Linux | verified |
-| `pipeline/runtime_config.tg` | `PipelineRuntimeConfig`, runtime target and image selection, `pipeline_source_runtime_base`, explicit-root prefix and legacy worker mode | native and CLI drivers, loader and MIR cache; `pipeline/core.tg` re-exports the runtime path API | `pipeline_runtime_config_api.tg`; strict self-host, source and packaged lookup | verified |
+| `pipeline/runtime_config.tg` | `PipelineRuntimeConfig`, runtime target and image selection, `pipeline_source_runtime_base`, explicit-root prefix and legacy worker mode | native and CLI drivers, loader and MIR cache; `pipeline/pipeline.tg` re-exports the runtime path API | `pipeline_runtime_config_api.tg`; strict self-host, source and packaged lookup | verified |
 | `native/__rt_host_environment.tg` | `host_current_directory`, `host_self_exe`, `host_process_id`, `host_stdout_accepts_ansi` | CLI and runtime configuration; `host_self_exe` uses Linux x64 `readlink` and returns empty on other targets | native runtime discovery and older-seed bootstrap | verified |
-| `loader/core.tg` | `ModuleLoader`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline/core.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
+| `loader/core.tg` | `ModuleLoader`, `mod_resolve_names`, `rt_folder_matches`; owns source search and module ASTs | `pipeline/pipeline.tg`, compiler driver through the facade | strict Windows self-build, module/stdlib imports, nested syntax and FFI module fixtures | moved |
 | `loader/state.tg` | `LoadedModules`, `ModuleImports`, `ModuleInputs`; tables owned by one `ModuleLoader` | module resolution, compilation, MIR cache and graph extraction | loader lifetime, cache format and dependency validation, graph output parity and strict Windows/Linux self-host | verified |
 | `loader/name_state.tg` | `ModNameModules`, `ModNameBindings`, `ModNameScopes`; bounded resolution tables | module name resolution | `module_names_lifetime.tg`, duplicate bindings, shadow restoration, import diagnostics and escaping resolved names | verified |
 | `loader/core.tg` → `loader/name_resolution.tg` | `ModNames` collects definitions, binds imports and rewrites AST references | `loader.core` re-exports `ModNames` and orchestrates resolution through `mod_resolve_names` | `module_names_lifetime.tg`, `loader_token_lifetime_probe.tg` and strict self-host | moved |
@@ -161,7 +161,7 @@ remains the user-facing wrapper.
 | `typeck/calls.tg` | Call resolution, argument binding, defaults, callable values, constructors, class protocols, built-ins and FFI checks | Private checks borrow the same `TypeChecker`, AST and argument types. Lowering shares the public binding helpers including `bind_call_args` and `calls_next_keyword_candidate`. | Windows/Linux strict self-host, call and keyword diagnostics, native images, MIR, drops and allocation counters | verified |
 | `pipeline/exception_rules.tg`, `typeck/protocols.tg` | `exc_builtin_names`, `exc_builtin_index`, `exc_has_mark`, `exc_is_stmt`, `exc_int`, `exc_mir_raises`, `exc_mir_faults`, `exc_is_super_call`, `exc_is_super_init`, `is_init_delegate` | `typeck/core.tg`, ownership and MIR through the pipeline facade | Windows/Linux strict self-host, exception and inheritance native parity | verified |
 | `ownership/bridge.tg` | `DropInfo` | ownership checker, MIR lowerer | strict Windows self-build, kwargs and module fixtures | moved |
-| `loader/stdmod_registry.tg` | `mod_is_builtin`, `mod_is_reserved`, `mod_from_ok`, `mod_builtin_provides`, `stdmod_pick` | `loader/core.tg`, `pipeline/core.tg` | `win_test_stdmods_import.tg`, Windows strict self-build | moved |
+| `loader/stdmod_registry.tg` | `mod_is_builtin`, `mod_is_reserved`, `mod_from_ok`, `mod_builtin_provides`, `stdmod_pick` | `loader/core.tg`, `pipeline/pipeline.tg` | `win_test_stdmods_import.tg`, Windows strict self-build | moved |
 | `mir/model.tg` | `Mir`, `mir_text_line` | lowering, pipeline, compiler driver | byte literal and FFI module fixtures, Windows strict self-build | moved |
 | `mir/lowering/numeric.tg` | `mir_float_*`, `mir_fx_*`, `mir_wide_*` and the stateful numeric call helpers | `mir/lowering/expr.tg` re-exports and `mir/lowering/core.tg` facade | strict Windows and Linux self-build, native numeric MIR and executable parity, and export regression | verified |
 | `mir/lowering/expr.tg` | `mir_collection_kind_code`, `mir_collection_repr_code`, `mir_emit_collection_compare`, `mir_emit_collection_truth`, `mir_collection_minmax_helper`, `mir_dict_key_op`, `mir_collection_str_flag`, `mir_rt_call` | `mir/lowering/core.tg` | Windows and Linux strict self-host, list/dict/set MIR and executable parity | verified |
@@ -182,7 +182,7 @@ remains the user-facing wrapper.
 | `cli/linux_native_run.tg` | Explicit Linux x64 native run, flags, child arguments and private image lifetime | `linux_native_run` | `cli/daomai_driver.tg` | `compiler/tests/check_linux_native_run.sh` | verified |
 | `cli/build_worker.tg`, `cli/daomai_driver.tg` | `worker_pack`, `worker_unpack`, `BuildWorker`, worker request dispatch and cleanup | v4 carries explicit runtime-root count; v3 preserves legacy runtime lookup | native parallel build and old-request replay | verified |
 | `native/__rt_native_run.tg`, `native/linux/rtlib/run_image.tg`, `native/linux/rtlib/run_process.tg` | Exclusive image write, inherited streams and environment, direct exec and normalized wait status | `host_write_run_image`, `host_run_native`, `linux_rt_emit_write_run_image`, `linux_rt_emit_run_native` | native build driver and Linux x64 codegen | Linux native-run gate and Windows/Linux fixed point | verified |
-| `compiler/pipeline/core.tg` | front-end compilation pipeline | `compile_front`, `compile_program`, `compile_lower` | `main.tg`, ownership driver, native/SSA tests | ownership 197/197, Windows native 436/436 | verified |
+| `compiler/pipeline/pipeline.tg` | front-end compilation pipeline | `compile_front`, `compile_program`, `compile_lower` | `main.tg`, ownership driver, native/SSA tests | Windows and Linux strict self-host, CLI entry, compilation-session probe and source evaluation | verified |
 | `compiler/ownership/core.tg` | public ownership facade | `own_compile`, `own_build_drops`, `own_build_counts` | DaoMai and native compilation | `check_ownership.ps1` | verified |
 | `compiler/ownership/checker.tg` | pass/summary scheduling, preserved traversal API, state/borrow primitives, effect summaries and findings | `OwnershipChecker`, `own_m8_countable` | ownership compile stage and runner | strict self-host and ownership fixtures | verified |
 | `compiler/ownership/traversal.tg` | function-run, block, statement and expression traversal, including exceptions, captures, branches, loops and ordered scope drops | `own_traverse_*`, `own_flag`; re-exports temporary-hoisting functions | `OwnershipChecker` forwards the existing signatures and owns the analysis state | Windows/Linux strict self-host and native ownership acceptance |

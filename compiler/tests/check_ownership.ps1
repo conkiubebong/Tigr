@@ -97,7 +97,7 @@ $useImportedPipeline = $FrontEnd -eq ""
 if ($FrontEnd -eq "") {
     # --- ONO-0442: the working-tree front end by default ---
     # The canonical pipeline implementation, not compiler/main.tg.
-    $FrontEnd = Join-Path $selfHosting "pipeline\core.tg"
+    $FrontEnd = Join-Path $selfHosting "pipeline\pipeline.tg"
 } elseif ($FrontEnd -eq "frozen") {
     $FrontEnd = Join-Path $scratch "pipeline_v2_$frozenCommit.tg"
     if (-not (Test-Path $FrontEnd) -or (Get-Item $FrontEnd).Length -eq 0) {
@@ -126,9 +126,9 @@ if ($SelfCheck) {
     # The compiler's own sources as two more cases (written to the scratch directory). The front
     # end checks every function of the modules a case imports.
     $selfFront = Join-Path $scratch "own_test_self_frontend.tg"
-    [IO.File]::WriteAllText($selfFront, "# expect: accept`nfrom pipeline.core import compile_front`n", $utf8)
+    [IO.File]::WriteAllText($selfFront, "# expect: accept`nfrom pipeline.pipeline import compile_front`n", $utf8)
     $selfChecker = Join-Path $scratch "own_test_self_checker.tg"
-    [IO.File]::WriteAllText($selfChecker, "# expect: accept`nfrom pipeline.core import compile_front`nfrom ownership.checker import OwnershipChecker`nfrom ownership.compile import own_compile`n", $utf8)
+    [IO.File]::WriteAllText($selfChecker, "# expect: accept`nfrom pipeline.pipeline import compile_front`nfrom ownership.checker import OwnershipChecker`nfrom ownership.compile import own_compile`n", $utf8)
     $tests += @((Get-Item $selfFront), (Get-Item $selfChecker))
 }
 
