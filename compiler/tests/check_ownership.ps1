@@ -366,13 +366,18 @@ function Invoke-ClassifierChecks([object[]]$cases) {
     # they must load every rt file, with no finding in any of them, and the functions with a manual contract
     # must be exactly those recorded in tests/rt_manual.txt (one name per line, `#` comments). ---
     if ($progs.Count -gt 0) {
-        # A Windows program loads time.tg only: the clocks of the other targets (loader/core.tg,
-        # rt_support_path) are analysed by building the same fixture for them.
-        $clockTargets = @(@("android-arm64", "time_android.tg"), @("android-armv7", "time_android.tg"), @("macos-arm64", "time_macos.tg"))
-        $jobs = @(); foreach ($c in $clockTargets) { $jobs += ,(@("--explain-shared", "--rt-report", "--target", $c[0]) + $pathArgs + @("rt_time_fixture.tg")) }
+        # Cross-target analysis adds the runtime modules that Windows fixtures cannot load.
+        $runtimeTargets = @(
+            @("android-arm64", "time_android.tg", "rt_time_fixture.tg"),
+            @("android-armv7", "time_android.tg", "rt_time_fixture.tg"),
+            @("macos-arm64", "time_macos.tg", "rt_time_fixture.tg"),
+            @("linux-x64", "ffipack_linux.tg", "linux_ffi_packed_leases.tg")
+        )
+        $jobs = @(); foreach ($c in $runtimeTargets) { $jobs += ,(@("--explain-shared", "--rt-report", "--target", $c[0]) + $pathArgs + @($c[2])) }
         $res = Invoke-Many $jobs $workers
-        for ($i = 0; $i -lt $clockTargets.Count; $i++) {
-            $target = $clockTargets[$i][0]; $clock = $clockTargets[$i][1]; $r = $res[$i]; $total++
+        for ($i = 0; $i -lt $runtimeTargets.Count; $i++) {
+            $target = $runtimeTargets[$i][0]; $runtime = $runtimeTargets[$i][1]; $fixture = $runtimeTargets[$i][2]
+            $r = $res[$i]; $total++
             $rtLine = @($r.Out -split "`n" | Where-Object { $_ -match '^rt: files=' }) | Select-Object -Last 1
             $good = $false
             if ($r.Code -eq 0 -and $rtLine -match '^rt: files=\d+ functions=\d+ findings=(\d+) manual=\d+ files:(\S*) manual:(\S*)') {
@@ -380,9 +385,9 @@ function Invoke-ClassifierChecks([object[]]$cases) {
                 $rtFindings += $findings
                 foreach ($f in $files) { $rtFiles[$f] = $true }
                 foreach ($m in $names) { $rtManual[$m] = $true }
-                $good = ($findings -eq 0) -and ($files -contains $clock) -and ($r.Out -match '(?m)^shared: 0 value\(s\) in 0 function\(s\); unique: \d+$')
+                $good = ($findings -eq 0) -and ($files -contains $runtime) -and ($r.Out -match '(?m)^shared: 0 value\(s\) in 0 function\(s\); unique: \d+$')
             }
-            if ($good) { $ok++ } else { $bad++; Write-Host "RT-TARGET-FAIL rt_time_fixture.tg --target $target (needs $clock)  exit=$($r.Code): $(($r.Out -split "`n" | Select-Object -Last 3) -join ' | ')" }
+            if ($good) { $ok++ } else { $bad++; Write-Host "RT-TARGET-FAIL $fixture --target $target (needs $runtime)  exit=$($r.Code): $(($r.Out -split "`n" | Select-Object -Last 3) -join ' | ')" }
         }
         $total++
         $rtAllFull = @(Get-ChildItem (Join-Path $selfHosting "runtime") -Filter "*.tg" | ForEach-Object { $_.Name } | Sort-Object)
