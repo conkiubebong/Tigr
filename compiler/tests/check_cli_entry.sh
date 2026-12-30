@@ -68,6 +68,9 @@ for command in direct explicit; do
   expect_error 2 'source is a directory: input-dir/' "${prefix[@]}" input-dir/
   expect_error 2 'source is a directory: input-dir.tg' "${prefix[@]}" input-dir.tg
 done
+printf 'if :\n' > lam_viec
+expect_error 1 'lam_viec:1: expected an expression' lam_viec
+expect_error 1 'lam_viec:1: expected an expression' run lam_viec
 printf 'print("exact")\n' > lam_viec
 test "$("$compiler" lam_viec)" = exact
 test "$("$compiler" run lam_viec)" = exact
