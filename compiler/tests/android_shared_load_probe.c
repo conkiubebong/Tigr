@@ -74,6 +74,21 @@ int main(int argc, char **argv) {
         dlclose(handle);
         return 8;
     }
+    typedef int32_t (*packed_writeback_fn)(int32_t);
+    packed_writeback_fn packed_writeback = (packed_writeback_fn)dlsym(handle, "packed_writeback");
+    if (!packed_writeback) {
+        fprintf(stderr, "dlsym packed_writeback: %s\n", dlerror());
+        dlclose(handle);
+        return 9;
+    }
+    for (int32_t i = 0; i < 10000; ++i) {
+        if (packed_writeback(i % 256) != 1) {
+            fprintf(stderr, "packed byte writeback failed at iteration %" PRId32 "\n", i);
+            dlclose(handle);
+            return 9;
+        }
+    }
+    puts("ANDROID-PACKED-WRITEBACK OK");
     if (dlclose(handle) != 0) return 6;
     puts("ANDROID-I32-CHECKED-ADD OK");
     puts("ANDROID-U32-SLOTS OK");
