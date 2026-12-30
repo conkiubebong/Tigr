@@ -176,6 +176,19 @@ def linux_rt_file_path_release(a: X64Asm, e: TargetEnv) -> None:
     a.call(e.l_free)
     a.bind(done)
 
+
+def linux_rt_release_file_write_buffer(a: X64Asm, e: TargetEnv) -> None:
+    """Release the writer's optional staging buffer in r12 of length r13."""
+    done: int = a.new_label()
+    a.load(X64_RAX, X64_RBP, -64)
+    a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+    a.jcc(X64_CC_E, done)
+    a.mov_rr(X64_RCX, X64_R12)
+    a.mov_rr(X64_RDX, X64_R13)
+    a.call(e.l_free)
+    a.bind(done)
+
+
 def linux_rt_emit_files(a: X64Asm, e: TargetEnv, native_linux: bool) -> None:
     """LINUXSSA-FILEIO-1: file_open/file_write/fs_read_text/fs_read_bytes/
     fs_write_text/fs_write_bytes/fs_exists -- the Linux counterpart of
@@ -224,7 +237,8 @@ def linux_rt_emit_files(a: X64Asm, e: TargetEnv, native_linux: bool) -> None:
     posix_x64_call(a, e.posix, POSIX_EXIT)
     a.int3()
 
-    # file_open(rcx = path str, rdx = 0 read / 1 write / 2 nontrapping read)
+    # file_open(rcx = path, rdx = 0 read / 1 write / 2 nontrapping read /
+    # 3 nontrapping native Linux write)
     # returns the fd, or a negative error in nontrapping mode. Builds a
     # NUL-terminated copy of the path bytes
     # first (open(2) needs a C string; str objects are length-prefixed,
@@ -241,6 +255,9 @@ def linux_rt_emit_files(a: X64Asm, e: TargetEnv, native_linux: bool) -> None:
     a.mov_rr(X64_RDI, X64_R14)
     a.alu_ri(X64_I_CMP, X64_R12, 1)
     a.jcc(X64_CC_E, o_write)
+    if native_linux:
+        a.alu_ri(X64_I_CMP, X64_R12, 3)
+        a.jcc(X64_CC_E, o_write)
     a.mov_ri(X64_RSI, LINUX_O_RDONLY)
     a.mov_ri(X64_RDX, 0)
     a.jmp(o_go)
@@ -257,26 +274,43 @@ def linux_rt_emit_files(a: X64Asm, e: TargetEnv, native_linux: bool) -> None:
     a.load(X64_RCX, X64_RBP, -56)
     a.alu_ri(X64_I_CMP, X64_RCX, 2)
     a.jcc(X64_CC_E, o_ok)
+    if native_linux:
+        a.alu_ri(X64_I_CMP, X64_RCX, 3)
+        a.jcc(X64_CC_E, o_ok)
     a.mov_rr(X64_RCX, X64_RBX)
     a.jmp(e.l_fail_file)
     a.bind(o_ok)
     win_rt_leave(a)
 
-    # file_write(rcx = path, rdx = bytes, r8 = byte count, r9 = executable):
+    # file_write(rcx = path, rdx = bytes, r8 = byte count, r9 = executable,
+    # r10 = native Linux staging buffer ownership):
     # Write the payload, apply the executable mode on this descriptor, and close.
+    f_bad_path: int = 0
+    f_bad_write: int = 0
+    f_bad_io: int = 0
+    if native_linux:
+        f_bad_path = a.new_label()
+        f_bad_write = a.new_label()
+        f_bad_io = a.new_label()
     a.bind(e.l_file_write)
     win_rt_enter(a)
     if e.l_fs_write_executable != 0:
         a.store(X64_RBP, -56, X64_R9)
+    if native_linux or e.l_fs_write_executable != 0:
         a.mov_rr(X64_R14, X64_RCX)
+    if native_linux:
+        a.store(X64_RBP, -64, X64_R10)
     a.mov_rr(X64_R12, X64_RDX)  # r12 = data pointer
     a.mov_rr(X64_R13, X64_R8)  # r13 = byte count
-    a.mov_ri(X64_RDX, 1)
+    a.mov_ri(X64_RDX, 3 if native_linux else 1)
     a.call(e.l_file_open)  # rcx (path) is still the original argument here
+    if native_linux:
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        a.jcc(X64_CC_S, f_bad_path)
     a.mov_rr(X64_RBX, X64_RAX)  # rbx = fd
     a.mov_rr(X64_RSI, X64_R12)
     a.mov_rr(X64_RDX, X64_R13)
-    linux_rt_emit_write_loop_dyn(a, e.posix, X64_RBX)
+    linux_rt_emit_write_loop_dyn(a, e.posix, X64_RBX, f_bad_write)
     if e.l_fs_write_executable != 0:
         skip_mode: int = a.new_label()
         a.load(X64_RAX, X64_RBP, -56)
@@ -289,13 +323,32 @@ def linux_rt_emit_files(a: X64Asm, e: TargetEnv, native_linux: bool) -> None:
         a.jcc(X64_CC_E, skip_mode)
         a.mov_rr(X64_RDI, X64_RBX)
         posix_x64_call(a, e.posix, POSIX_CLOSE)
-        a.mov_rr(X64_RCX, X64_R14)
-        a.jmp(e.l_fail_file)
+        if native_linux:
+            a.jmp(f_bad_path)
+        else:
+            a.mov_rr(X64_RCX, X64_R14)
+            a.jmp(e.l_fail_file)
         a.bind(skip_mode)
     a.mov_rr(X64_RDI, X64_RBX)
     posix_x64_call(a, e.posix, POSIX_CLOSE)
+    if native_linux:
+        # A failed Linux close can already have released this descriptor.
+        a.alu_rr(X64_TEST, X64_RAX, X64_RAX)
+        a.jcc(X64_CC_S, f_bad_io)
+        linux_rt_release_file_write_buffer(a, e)
     a.mov_ri(X64_RAX, 0)
     win_rt_leave(a)
+    if native_linux:
+        a.bind(f_bad_path)
+        linux_rt_release_file_write_buffer(a, e)
+        a.mov_rr(X64_RCX, X64_R14)
+        a.jmp(e.l_fail_file)
+        a.bind(f_bad_write)
+        a.mov_rr(X64_RDI, X64_RBX)
+        posix_x64_call(a, e.posix, POSIX_CLOSE)
+        a.bind(f_bad_io)
+        linux_rt_release_file_write_buffer(a, e)
+        linux_rt_fail_trap(a, e)
 
     linux_rt_emit_file_read(a, e, False, native_linux)
     if native_linux:
@@ -310,6 +363,8 @@ def linux_rt_emit_files(a: X64Asm, e: TargetEnv, native_linux: bool) -> None:
     a.alu_ri(X64_I_ADD, X64_RDX, 16)
     if e.l_fs_write_executable != 0:
         a.mov_ri(X64_R9, 0)
+    if native_linux:
+        a.mov_ri(X64_R10, 0)
     a.jmp(e.l_file_write)
 
     # fs_write_bytes(rcx = path str, rdx = list of ints 0..255). Returns
@@ -335,6 +390,8 @@ def linux_rt_emit_files(a: X64Asm, e: TargetEnv, native_linux: bool) -> None:
     # An empty list still creates or truncates the file. The zero-count
     # file writer never dereferences the pointer or calls write.
     a.mov_ri(X64_RDX, 0)
+    if native_linux:
+        a.mov_ri(X64_R10, 0)
     a.jmp(e.l_file_write)
     a.bind(y_nonempty)
     win_rt_enter(a)
@@ -364,13 +421,20 @@ def linux_rt_emit_files(a: X64Asm, e: TargetEnv, native_linux: bool) -> None:
     a.load(X64_R8, X64_R12, 8)
     if e.l_fs_write_executable != 0:
         a.load(X64_R9, X64_RBP, -56)
+    if native_linux:
+        a.mov_ri(X64_R10, 1)
     a.call(e.l_file_write)
-    a.mov_rr(X64_RCX, X64_RSI)
-    a.load(X64_RDX, X64_R12, 8)  # Linux's l_free needs (ptr, length)
-    a.call(e.l_free)
+    if not native_linux:
+        a.mov_rr(X64_RCX, X64_RSI)
+        a.load(X64_RDX, X64_R12, 8)
+        a.call(e.l_free)
     a.mov_ri(X64_RAX, 0)
     win_rt_leave(a)
     a.bind(y_bad)
+    if native_linux:
+        a.mov_rr(X64_RCX, X64_RSI)
+        a.load(X64_RDX, X64_R12, 8)
+        a.call(e.l_free)
     linux_rt_fail_trap(a, e)
 
     # fs_exists(rcx = path str) -> 1 when the path can be open(2)'d for
