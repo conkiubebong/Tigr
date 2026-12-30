@@ -15,7 +15,7 @@ $tests = $PSScriptRoot
 New-Item -ItemType Directory -Force $Work | Out-Null
 $Work = (Resolve-Path $Work).Path
 
-$folders = "compiler", "compiler/native", "compiler/pipeline", "compiler/interp", "compiler/rt",
+$folders = "compiler", "compiler/native", "compiler/pipeline", "compiler/interp", "compiler/runtime",
     "compiler/modules/tigr_pe", "compiler/modules/tigr_bytesutil", "compiler/modules/tigr_sha256"
 $paths = @()
 foreach ($folder in $folders) { $paths += "--path"; $paths += (Join-Path $root $folder) }
