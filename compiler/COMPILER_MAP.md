@@ -174,6 +174,7 @@ remains the user-facing wrapper.
 | `pipeline/compilation.tg`, `pipeline/driver.tg` | `Compilation`, `compile_front`, `compile_lower`, `compile_program` | pipeline facade, CLI, ownership | strict Windows/Linux self-build and 104 Windows negative front-end cases | moved |
 | `pipeline/codegen_ir.tg` | `Codegen.emit` | pipeline source evaluation | Cranelift IR JSON smoke | moved |
 | `ffi/checker.tg` | `ffi_convention_is_c`, `ffi_mem_width`, `ffi_plain_name` | `typeck/core.tg` | Windows FFI fixture parity, strict self-build | moved |
+| `ffi/call_check.tg` | Generic FFI call checks for extern arguments, callback addresses and integer and float `mem.*` operations | `typeck/calls.tg` and the typed wrappers in `typeck/core.tg` | Unchanged check bodies, Windows/Linux strict fixed point, exact rejection and callback MIR parity, stock raw-memory and native `qsort` fixtures | verified |
 
 ### Canonical gate/import map
 
