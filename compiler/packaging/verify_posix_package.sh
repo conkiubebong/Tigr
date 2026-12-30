@@ -22,7 +22,10 @@ esac
 [[ $(uname -m) == "$arch" ]] || fail "runner is not $arch"
 [[ -f "$home/daomai" && -x "$home/daomai" && ! -L "$home/daomai" ]] || fail 'missing packaged executable'
 if [[ $target == linux-x64 ]]; then
-  header=$(LC_ALL=C readelf -h "$home/daomai") || fail 'could not read packaged compiler ELF header'
+  header=$(LC_ALL=C readelf -W -h -l -S -d "$home/daomai" 2>&1) || fail "$header"
+  if grep -Eq '^(readelf:|Error:|Warning:)' <<<"$header"; then
+    fail "$header"
+  fi
   grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64$' <<<"$header" &&
     grep -Eq '^[[:space:]]*Machine:[[:space:]]+Advanced Micro Devices X86-64$' <<<"$header" ||
     fail 'packaged compiler is not x86-64 ELF64'

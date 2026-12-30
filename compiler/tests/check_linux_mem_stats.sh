@@ -45,7 +45,21 @@ for profile in debug release; do
         stem="$fixture-$profile"
         build "$baseline" "$fixture" "$profile" "$stem.base"
         build "$candidate" "$fixture" "$profile" "$stem.default"
-        cmp "$stem.base" "$stem.default"
+        if [[ "$fixture" == threads ]] && ! cmp -s "$stem.base" "$stem.default"; then
+            # Older emitters described just the null and section-name sections.
+            # Only accept the transition from that layout to four sections.
+            read -r old_count old_names < <(od -An -tu2 -j 60 -N 4 "$stem.base")
+            read -r new_count new_names < <(od -An -tu2 -j 60 -N 4 "$stem.default")
+            [[ "$old_count $old_names" == '2 1' && "$new_count $new_names" == '4 3' ]]
+            section_offset=$(od -An -tu8 -j 40 -N 8 "$stem.base")
+            (( section_offset >= 64 ))
+            cmp -n 60 "$stem.base" "$stem.default"
+            cmp -i 64 -n "$((section_offset - 64))" "$stem.base" "$stem.default"
+            readelf -W -h -l -S -d "$stem.default" >"$stem.headers" 2>"$stem.readelf.err"
+            test ! -s "$stem.readelf.err"
+        else
+            cmp "$stem.base" "$stem.default"
+        fi
         build "$candidate" "$fixture" "$profile" "$stem.stats" --mem-stats
         if cmp -s "$stem.default" "$stem.stats"; then
             echo "$stem --mem-stats did not change the image" >&2
@@ -84,8 +98,8 @@ CASES
     thread="threads-$profile.stats"
     check_run "$thread.exit-trace" 0 joined 'mem: alloc=514 free=514 live=0' \
         strace -f -qq -e trace=exit,exit_group -o "$thread.exit.trace" "./$thread"
-    test "$(grep -c 'exit(17)' "$thread.exit.trace")" = 4
-    test "$(grep -c 'exit(0)' "$thread.exit.trace")" = 1
+    test "$(grep -Ec '^[[:space:]]*[0-9]+[[:space:]]+exit\(17(\)|[[:space:]]+<unfinished \.\.\.>)' "$thread.exit.trace")" = 4
+    test "$(grep -Ec '^[[:space:]]*[0-9]+[[:space:]]+exit\(0(\)|[[:space:]]+<unfinished \.\.\.>)' "$thread.exit.trace")" = 1
     if grep -q 'exit_group(' "$thread.exit.trace"; then
         echo 'the runtime used process-wide exit' >&2
         exit 1
