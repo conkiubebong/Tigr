@@ -444,6 +444,7 @@ Build `compiler/tests/projected_finalizer_soak.tg` with the same flags. Run the 
 
 ## Refactor gates
 
+- [Same-process native build measurements](../docs/development/compiler-baseline-2026-12-19.md#same-process-build-replay-on-2026-12-30) cover repeated driver teardown, debug and release image identity, peak RSS, ownership reports and MIR cache retention on Windows and Linux.
 - [Checker retirement](tests/check_discarded_checker_node_tables.tg) exercises the public type tables, diagnostics and MIR after repeated front-end checks. Use the [Windows launcher](tests/check_discarded_checker_node_tables.ps1) for requested-live bytes and the [Linux launcher](tests/check_discarded_checker_node_tables.sh) for live blocks.
 
 - Before each move: record commit, affected importers and baseline tests.
