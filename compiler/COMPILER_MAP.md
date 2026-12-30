@@ -286,6 +286,7 @@ Build `compiler/tests/projected_finalizer_soak.tg` with the same flags. Run the 
 
 | Current source | Target responsibility | Planned file(s) | Status |
 | --- | --- | --- | --- |
+| `runtime/float_round.tg`, `runtime/float_big.tg` | Round binary64 values to a decimal place with ties to even. Preserve signed zero and report overflow. | `tests/leakmatrix/cases/d_round_ndigits.tg`, `tests/win_test_float_trap_round.tg` | Native and interpreted on Windows and Linux x64 |
 | `interp/mir_interp.tg` | machine and interpreter session state | `interp/machine_state.tg` (`Machine`); Windows repeated-session and FFI tests | moved |
 | `interp/mir_interp.tg` | source compilation, run options and MIR session preparation | `interp/compile_session.tg`; Windows cache and invalid-input fixtures | moved |
 | `interp/compile_session.tg`, `pipeline/compilation.tg` | `interp_compile_and_run`, `Compilation.retire_ast`, `Compilation.retire_mir` | Source runs retire syntax before invoking the MIR runner and release temporary instruction entries after it returns. Windows and WSL self-host, cache, and diagnostic parity checks | verified |
