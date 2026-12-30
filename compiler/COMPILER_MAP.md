@@ -476,3 +476,4 @@ Build `compiler/tests/projected_finalizer_soak.tg` with the same flags. Run the 
 - `mir/lowering/calls.tg` and `units.tg` emit checked-interpreter call result kinds. `interp/mir_loader.tg` resolves inherited method declarations and `interp/mir_decoder.tg` tracks returned operands across exception cleanup. `tests/mir_interp_call_result_metadata.tg` checks acceptance and rejection of result metadata.
 - `tests/check_leakmatrix.ps1` runs the native cases in `tests/leakmatrix/`. It owns the worker pool, child processes and per-run temporary directory.
 - `interp/mir_literals.tg` decodes fixed-width MIR type names, typed buffer operands and byte literals. `interp/mir_decoder.tg` calls and re-exports its eight helpers.
+- `tests/leakmatrix/cases/c_tuple_dict_alias_unwind.tg` checks a dictionary value alias after deleting its entry and tuple owner, then raising during a second tuple projection.
