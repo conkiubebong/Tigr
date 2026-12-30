@@ -1247,7 +1247,9 @@ The ordinary interpreter emits `sys_argv index` for `sys.argv[i]` and `sys_argv 
 
 Bare `sys_argv` and `list_index` retain their legacy MIR behavior.
 
-### Opcodes of the interpreter (`mi_registry` of `interp/mir_interp.tg`)
+### Opcodes of the interpreter
+
+[`mi_registry`](interp/opcode/registry.tg) maps instruction names to interpreter opcodes.
 
 0 `halt`, 1 `iconst`, 2 `load_local`, 3 `store_local`, 4 `load_global`, 5 `store_global`, 6 `iadd`, 7 `isub`,
 8 `cmp_lt`, 9 `branch_false`, 10 `jump`, 11 `call`, 12 `return`, 13 `list_index`, 14 `get_attr`, 15 `imul`,

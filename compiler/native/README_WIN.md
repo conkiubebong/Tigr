@@ -965,8 +965,9 @@ where they disagree with this one, this one is the state of the code.
 
 ### What changed against the branches
 
-- **Interpreter instruction numbers** (`interp/mir_interp.tg`: `mi_registry`,
-  the dispatch group `mi_exec_g5`). Every branch had taken 83..: now
+- **Interpreter instruction numbers** are registered by
+  [`mi_registry`](../interp/opcode/registry.tg) and dispatched by
+  [`mi_exec_g5`](../interp/opcode/dispatch.tg). Each branch used opcodes starting at 83.
 
   | 83 `tuple_new` | 84 `tuple_get` | 85 `str_byte` | 86 `str_concat_list` |
   |---|---|---|---|
