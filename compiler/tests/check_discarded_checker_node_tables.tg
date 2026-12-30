@@ -1,0 +1,205 @@
+"""Tigr worker and receipt checks for the checker-retirement gate.
+
+Run check_discarded_checker_node_tables.ps1 -Compiler DAOMAI for the current
+smoke. Use -HistoricalBefore, -HistoricalAfter and -HistoricalCompiler to
+replay the original comparison with the original-era compiler.
+Run check_discarded_checker_node_tables.sh [DAOMAI] for the Linux current
+smoke. The host launchers handle process status and capture receipts.
+"""
+
+import fs
+import sys
+
+PROBE: str = """
+import fs
+import sys
+from @FACADE@ import Compilation, compile_front, compile_lower, mir_text_line
+
+def check(source: str, paths: list[str], mode: str, output: str) -> None:
+    comp: Compilation = compile_front(source, paths)
+    if mode == "error":
+        assert len(comp.errors) == 1
+        assert comp.errors[0] == source + ':3: cannot assign str to ' + chr(96) + 'broken' + chr(96) + ' of type int'
+        print(comp.errors[0])
+        return
+    assert len(comp.errors) == 0
+    if mode == "control":
+        assert len(comp.loader.@MODULE_FILES@) == comp.files
+    else:
+        assert len(comp.loader.@MODULE_FILES@) > comp.files
+    size: int = len(comp.loader.parser.ast.nodes)
+    assert len(comp.checker.info.@NODE_TABLE@node_type) >= size
+    assert len(comp.checker.info.@NODE_TABLE@node_cast) == len(comp.checker.info.@NODE_TABLE@node_type)
+    assert comp.checker.info.find_fn("<module>") >= 0
+    if mode == "mir":
+        compile_lower(comp)
+        assert len(comp.errors) == 0 and len(comp.mir.instrs) > 0
+        text: str = ""
+        for instr in comp.mir.instrs:
+            text = text + mir_text_line(instr) + "\\n"
+        fs.write_text(output, text)
+
+def main() -> None:
+    args: list[str] = sys.argv
+    runs: int = int(args[-3])
+    mode: str = args[-2]
+    assert runs > 0
+    assert mode == "error" or mode == "control" or mode == "recheck" or mode == "mir"
+    paths: list[str] = @PATHS@
+    for _ in range(runs):
+        check(args[-4], paths, mode, args[-1])
+    print("OK " + mode)
+
+main()
+"""
+
+
+def file(folder: str, name: str) -> str:
+    return folder + "/" + name
+
+
+def probe(historical: bool) -> str:
+    source: str = PROBE
+    if historical:
+        source = source.replace("@FACADE@", "pipeline")
+        source = source.replace("@MODULE_FILES@", "mod_files")
+        source = source.replace("@NODE_TABLE@", "")
+        return source.replace("@PATHS@", '["compiler/pipeline", "compiler/rt"]')
+    source = source.replace("@FACADE@", "pipeline.pipeline")
+    source = source.replace("@MODULE_FILES@", "modules.files")
+    source = source.replace("@NODE_TABLE@", "syntax.")
+    return source.replace("@PATHS@", '["compiler", "compiler/runtime"]')
+
+
+def setup(folder: str, historical: bool) -> None:
+    entries: list[str] = fs.list_dir(folder)
+    assert len(entries) == 0
+    source: str = probe(historical)
+    fs.write_text(file(folder, "probe.tg"), source)
+    fs.write_text(file(folder, "error.tg"), 'items: dict[str, int] = {}\nitems["key"] = 1\nbroken: int = "text"\n')
+
+
+def receipt(folder: str, label: str, mode: str, runs: int, suffix: str) -> str:
+    return file(folder, label + "-" + mode + "-" + str(runs) + suffix)
+
+
+def output(folder: str, label: str, mode: str, runs: int) -> str:
+    text: str = fs.read_text(receipt(folder, label, mode, runs, ".out"))
+    lines: list[str] = text.split("\n")
+    end: str = "OK " + mode
+    for line in lines:
+        if line.strip() == end:
+            return text
+    assert False
+    return ""
+
+
+def live_bytes(folder: str, label: str, mode: str, runs: int) -> int:
+    output(folder, label, mode, runs)
+    report: str = fs.read_text(receipt(folder, label, mode, runs, ".mem"))
+    lines: list[str] = report.split("\n")
+    key: str = "live-requested="
+    for line in lines:
+        if line.startswith("mem: heap-model "):
+            fields: list[str] = line.strip().split(" ")
+            for field in fields:
+                if field.startswith(key):
+                    return int(field[len(key):])
+    assert False
+    return 0
+
+
+def growth(folder: str, label: str, mode: str) -> int:
+    return live_bytes(folder, label, mode, 11) - live_bytes(folder, label, mode, 1)
+
+
+def check_historical(folder: str) -> None:
+    before_diag: str = output(folder, "before", "error", 1)
+    after_diag: str = output(folder, "after", "error", 1)
+    assert before_diag == after_diag, "fixture diagnostics differ between snapshots"
+    output(folder, "before", "mir", 1)
+    output(folder, "after", "mir", 1)
+    before_mir: list[int] = fs.read_bytes(file(folder, "before.mir"))
+    after_mir: list[int] = fs.read_bytes(file(folder, "after.mir"))
+    assert len(before_mir) > 0 and before_mir == after_mir, "fixture MIR differs between snapshots"
+    before_control: int = growth(folder, "before", "control")
+    after_control: int = growth(folder, "after", "control")
+    before_recheck: int = growth(folder, "before", "recheck")
+    after_recheck: int = growth(folder, "after", "recheck")
+    print("Additional requested-live bytes over ten compilations")
+    print("control", before_control, after_control)
+    print("recheck", before_recheck, after_recheck)
+    assert abs(before_control - after_control) <= 2560, "control requested-live slope changed"
+    assert before_recheck - after_recheck >= 81920, "recheck requested-live improvement below 8192 bytes per compile"
+    print("PASS public TypeInfo, diagnostic, MIR, and recheck retention")
+
+
+def check_current(folder: str) -> None:
+    modes: list[str] = ["control", "recheck"]
+    for mode in modes:
+        assert live_bytes(folder, "current", mode, 1) == 0
+        assert live_bytes(folder, "current", mode, 11) == 0
+    assert live_bytes(folder, "current", "error", 1) == 0
+    assert live_bytes(folder, "current", "mir", 1) == 0
+    mir: list[int] = fs.read_bytes(file(folder, "current.mir"))
+    assert len(mir) > 0
+    print("PASS current TypeInfo, diagnostics, lowering, and live-byte checks")
+
+
+def check_blocks(folder: str, mode: str, runs: int) -> None:
+    path: str = receipt(folder, "current", mode, runs, ".mem")
+    lines: list[str] = fs.read_text(path).split("\n")
+    reports: int = 0
+    for line in lines:
+        if line.startswith("mem: alloc="):
+            reports += 1
+            fields: list[str] = line.strip().split(" ")
+            assert len(fields) == 4, "malformed memory report " + path
+            assert fields[2].startswith("free=") and fields[3].startswith("live="), "malformed memory report " + path
+            allocated: int = int(fields[1][6:])
+            freed: int = int(fields[2][5:])
+            live: int = int(fields[3][5:])
+            assert allocated > 0 and allocated == freed and live == 0, "unbalanced memory report " + path
+            print(mode, runs, line.strip())
+    assert reports == 1, "expected one memory report in " + path
+
+
+def check_current_blocks(folder: str) -> None:
+    modes: list[str] = ["control", "recheck", "error", "mir"]
+    for mode in modes:
+        once: str = output(folder, "current", mode, 1)
+        repeated: str = output(folder, "current", mode, 11)
+        if mode == "error":
+            lines: list[str] = once.split("\n")
+            assert len(lines) == 3 and lines[0] != "" and lines[1] == "OK error" and lines[2] == "", "invalid diagnostic receipt"
+            diagnostic: str = lines[0] + "\n"
+            assert repeated == diagnostic * 11 + "OK error\n", "fixture diagnostics differ between run counts"
+        else:
+            assert once == repeated, "worker output differs between run counts"
+        check_blocks(folder, mode, 1)
+        check_blocks(folder, mode, 11)
+    once_mir: list[int] = fs.read_bytes(file(folder, "current-1.mir"))
+    repeated_mir: list[int] = fs.read_bytes(file(folder, "current-11.mir"))
+    assert len(once_mir) > 0 and once_mir == repeated_mir, "fixture MIR differs between run counts"
+    print("PASS current TypeInfo, diagnostics, lowering, and live-block checks")
+
+
+def main() -> None:
+    args: list[str] = sys.argv
+    assert len(args) >= 2
+    if len(args) >= 3 and args[-1] == "--live-blocks":
+        assert args[-3] == "check-current"
+        check_current_blocks(args[-2])
+        return
+    action: str = args[-2]
+    folder: str = args[-1]
+    if action == "check-current":
+        check_current(folder)
+    elif action == "check-historical":
+        check_historical(folder)
+    else:
+        assert action == "setup-current" or action == "setup-historical"
+        setup(folder, action == "setup-historical")
+
+
+main()
