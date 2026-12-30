@@ -5,7 +5,9 @@ managed by string_interner; the destruction walk owns guest free counts.
 """
 
 import sys
+from typing import Callable
 from interp.machine_state import Machine
+from pipeline.exception_rules import EXC_BORROWED_MESSAGE
 from interp.string_interner import MI_GC_IMMORTAL, mi_str_new, mi_str_arena_init, mi_str_recycle
 
 def mi_arenas_init(m: Machine) -> None:
@@ -24,6 +26,8 @@ def mi_arenas_init(m: Machine) -> None:
     null_object: list[int] = []
     m.object_arena.objs.append(null_object)
     m.object_arena.ocnt.append(0)  # ONO-0495
+    if len(m.object_arena.finalizers) != 0:
+        m.object_arena.finalizer_state.append(0)
     null_fn: list[int] = []
     m.closure_arena.payloads.append(null_fn)
     m.closure_arena.counts.append(0)  # ONO-0495
@@ -74,9 +78,13 @@ def mi_obj_new(m: Machine, items: list[int]) -> int:
         idx: int = m.object_arena.obj_free.pop()
         m.object_arena.objs[idx] = items.copy()
         m.object_arena.ocnt[idx] = 0
+        if len(m.object_arena.finalizers) != 0:
+            m.object_arena.finalizer_state[idx] = 0
         return idx
     m.object_arena.objs.append(items.copy())
     m.object_arena.ocnt.append(0)
+    if len(m.object_arena.finalizers) != 0:
+        m.object_arena.finalizer_state.append(0)
     return len(m.object_arena.objs) - 1
 
 def mi_fn_new(m: Machine, items: list[int], desc: int) -> int:
@@ -121,11 +129,70 @@ def mi_gc_uaf(m: Machine) -> None:
     eprint("trap: use after free")
     sys.exit(70)
 
+MI_FINALIZING: int = 1
+MI_FINALIZED: int = 2
+
+
+def mi_gc_finalizer_error(m: Machine, instance: int, error: int) -> None:
+    """Report an ignored destructor exception without making another guest call."""
+    owner: int = m.object_arena.objs[instance][0]
+    error_class: int = m.object_arena.objs[error][0]
+    text: str = "Exception ignored in " + m.classes.cls_names[owner] + ".__del__: " + m.classes.cls_names[error_class]
+    field: int = m.classes.exc_message_field
+    if field >= 0:
+        slot: int = m.classes.fslot[error_class * m.nfn + field]
+        if slot < len(m.object_arena.objs[error]):
+            message: int = m.object_arena.objs[error][slot]
+            if message != 0 and m.string_arena.strs[message] != "":
+                text += ": " + m.string_arena.strs[message]
+    eprint(text)
+
+
+def mi_gc_object_dead(m: Machine, slot: int) -> bool:
+    """Finalize before releasing fields and preserve objects with another owner."""
+    if len(m.object_arena.finalizers) == 0:
+        return True
+    state: int = m.object_arena.finalizer_state[slot]
+    if state == MI_FINALIZING:
+        return False
+    if state == MI_FINALIZED:
+        return True
+    fn: int = m.classes.cls_del[m.object_arena.objs[slot][0]]
+    if fn < 0:
+        return True
+    m.object_arena.finalizer_state[slot] = MI_FINALIZING
+    saved_exception: int = m.exc
+    owner_slot: int = m.exc_owner_slot
+    saved_owner: int = 0
+    if owner_slot >= 0:
+        saved_owner = m.execution.globals[owner_slot]
+        m.execution.globals[owner_slot] = 0
+    m.exc = 0
+    run: Callable[[Machine, int, int], None] = m.object_arena.finalizers[0]
+    run(m, fn, slot)
+    ignored: int = m.exc
+    m.exc = 0
+    if ignored != 0:
+        mi_gc_finalizer_error(m, slot, ignored)
+    if owner_slot >= 0:
+        owner: int = m.execution.globals[owner_slot]
+        m.execution.globals[owner_slot] = 0
+        if ignored != 0 and owner != 0:
+            mi_arena_release(m, 4, ignored, 1, owner == EXC_BORROWED_MESSAGE)
+        m.execution.globals[owner_slot] = saved_owner
+    m.exc = saved_exception
+    m.object_arena.finalizer_state[slot] = MI_FINALIZED
+    if m.object_arena.ocnt[slot] > 0:
+        m.object_arena.ocnt[slot] -= 1
+        return False
+    return True
+
+
 def mi_gc_destroy_value(m: Machine, kind0: int, p0: int, partial_dict: bool = False) -> None:
     """Walk owned children without recursing on the host stack.
 
     The worklist uses arena indexes. Native code threads its worklist through
-    object headers (MEMORY.md section 4). Interpreter finalization is a no-op.
+    object headers (MEMORY.md section 4). Checked sessions also run guest finalizers.
     """
     wk_kind: list[int] = [kind0]
     wk_idx: list[int] = [p0]
@@ -137,6 +204,11 @@ def mi_gc_destroy_value(m: Machine, kind0: int, p0: int, partial_dict: bool = Fa
         k: int = wk_kind[top]
         idx: int = wk_idx[top]
         cur: int = wk_cur[top]
+        if k == 4 and cur == 0 and not mi_gc_object_dead(m, idx):
+            wk_kind.pop()
+            wk_idx.pop()
+            wk_cur.pop()
+            continue
         child_kind: int = 0
         child_idx: int = 0
         have: bool = False
@@ -201,15 +273,15 @@ def mi_gc_destroy_value(m: Machine, kind0: int, p0: int, partial_dict: bool = Fa
                 fid4: str = str(names4[pos4])
                 if fid4 in m.class_fields.kinds_by_name:
                     child_kind = max(0, m.class_fields.kinds_by_name[fid4])
-                have = child_idx != 0
+                have = child_idx != 0 or len(m.object_arena.finalizers) != 0
                 next_cur = pos4 + 1
             else:
                 next_cur = nf4 + 1
         # A string has no children.
         wk_cur[top] = next_cur
         if have:
-            # An erased word has no arena slot. Continue with the remaining siblings.
-            if child_kind == 0:
+            # Null and erased words have no slot to release.
+            if child_kind == 0 or child_idx == 0:
                 continue
             if m.mem_debug:
                 cc: int = mi_gc_cnt_get(m, child_kind, child_idx)
@@ -253,14 +325,14 @@ def mi_gc_destroy_value(m: Machine, kind0: int, p0: int, partial_dict: bool = Fa
             wk_cur.pop()
 
 def mi_gc_on(m: Machine) -> bool:
-    """Enable the ownership destruction walk only for diagnostic runs.
+    """Enable reclamation for diagnostics and checked finalizer sessions.
 
     The compiler's own interpreter corpus still contains unclassified host
     references, so ordinary runs keep the historical non-reclaiming behavior
     until that root set is complete. Diagnostic runs exercise slot reuse and
     poison/UAF checks explicitly.
     """
-    return m.mem_stats or m.mem_debug
+    return m.mem_stats or m.mem_debug or len(m.object_arena.finalizers) != 0
 
 def mi_arena_retain(m: Machine, kind: int, p: int, unpublished: bool = False) -> None:
     """Add a guest owner in diagnostics or for a certified private value."""

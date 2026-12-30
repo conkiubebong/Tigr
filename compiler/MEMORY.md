@@ -246,6 +246,21 @@ exception or a built-in arithmetic fault when the handler keeps no reference
 to it. The owner saved on a throw distinguishes private text from a borrowed
 message. Rethrows in nested handlers carry their own share until they unwind.
 
+For public `daomai run --interpret`, a linked program with a supported instance
+destructor uses checked drops when it passes strict ownership analysis. The
+route works with or without `--strict`. The flag also reports ownership findings
+before execution. A permissive invocation whose plan is rejected uses the
+ordinary interpreter path and can still execute borrowed aliases. It has no
+checked destructor timing guarantee, including for a rejected resurrection
+pattern. A cached interpreter plan carries the same selection as a source
+compile.
+
+Checked interpreter destruction and native Windows/Linux x64 destruction run
+the method before releasing its fields. A destructor exception is reported and
+discarded while any travelling exception keeps its owner. An explicit
+`obj.__del__()` call follows normal exception handling and leaves the object's
+lifetime in the caller's hands.
+
 Ordinary interpreter source runs still lack the complete ownership root plan. At d9949af7 the mixed owned-values fixture reported 255,000 tracked live guest blocks at 10,000 iterations, with 26,608 KiB peak RSS on Linux x64.
 
 Direct indexed and length reads of `sys.argv` avoid temporary list allocation in ordinary interpreter source runs. A mutable snapshot allocates a separate list and shares only its immutable argument strings for the lifetime of the session. The regression compares actual arena slots at 100 and 10,000 iterations because legacy argument snapshots were absent from the allocation counter.

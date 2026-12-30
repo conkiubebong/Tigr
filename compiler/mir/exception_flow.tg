@@ -58,7 +58,7 @@ class MirExceptionFlow:
         self.groups[key] = g
         return g
 
-    def analyze(self, info: TypeInfo, instrs: list[str], library: bool) -> None:
+    def analyze(self, info: TypeInfo, instrs: list[str], library: bool, implicit_finalizers: bool) -> None:
         """Resolves the markers. Function 0 is the module level, function k the k-th
         `func_begin`. Two properties are computed for every function, to a fixed point:
 
@@ -82,8 +82,9 @@ class MirExceptionFlow:
         i: int = 0
         while i < n:
             if mir_op_of(instrs[i]) == "func_begin":
-                fn_index[mir_op_of(mir_arg_of(instrs[i]))] = len(under)
-                under.append(False)
+                name: str = mir_op_of(mir_arg_of(instrs[i]))
+                fn_index[name] = len(under)
+                under.append(implicit_finalizers and mir_exc_finalizer_method(info, name))
                 can.append(False)
             i += 1
         i = 0
@@ -235,9 +236,124 @@ def mir_exc_die[L](self: L, status: int, out: list[str], owned: bool = False) ->
 
 def mir_exc_finish[L](self: L, info: TypeInfo, instrs: list[str]) -> list[str]:
     """Analyze the marked stream and return its rewritten instructions."""
+    target: str = PIPELINE_RUNTIME_CONFIG.target
+    native_finalizers: bool = not self.interpreter and (target == "windows" or target == "linux")
     flow: MirExceptionFlow = MirExceptionFlow()
-    flow.analyze(info, instrs, self.library)
-    return self.exc_rewrite(info, instrs, flow)
+    interpreter_finalizers: bool = self.interpreter and self.drops.m8_on
+    flow.analyze(info, instrs, self.library, native_finalizers or interpreter_finalizers)
+    rewritten: list[str] = self.exc_rewrite(info, instrs, flow)
+    if native_finalizers and self.error == "":
+        emitted: bool = False
+        for cls in range(len(info.classes.cls_name)):
+            fi: int = info.find_method(cls, "__del__")
+            if fi >= 0:
+                name: str = info.functions.fn_name[fi]
+                if name in flow.fn_index and flow.can_raise[flow.fn_index[name]]:
+                    mir_exc_finalizer_wrapper(info.classes.cls_name[cls], name, self.exc_discards, rewritten)
+                    emitted = True
+        if emitted:
+            mir_exc_finalizer_report(info, rewritten)
+    return rewritten
+
+
+def mir_exc_finalizer_method(info: TypeInfo, name: str) -> bool:
+    """Recognize class methods eligible for implicit finalization."""
+    if not name.endswith(".__del__"):
+        return False
+    fi: int = info.find_fn(name)
+    if fi < 0:
+        return False
+    cls: int = info.functions.fn_class[fi]
+    return cls >= 0 and name == info.classes.cls_name[cls] + ".__del__"
+
+
+def mir_exc_finalizer_wrapper(cls: str, name: str, discards: bool, out: list[str]) -> None:
+    """Only the native descriptor calls this boundary; explicit calls target the method."""
+    wrapper: str = "__finalize:" + cls + ".__del__"
+    out.append("func_begin " + wrapper + " instance")
+    out.append("load instance")
+    out.append("call " + name + " 1")
+    out.append("exc_check finalizer_error")
+    out.append("pop")
+    out.append("jump finalizer_done")
+    out.append("exc_label finalizer_error")
+    out.append("exc_take")
+    out.append("store exc")
+    if discards:
+        out.append("load __exc_pending#fresh")
+        out.append("store owned")
+        out.append("iconst 0")
+        out.append("store_global __exc_pending#fresh")
+    out.append("load exc")
+    out.append("sconst Exception ignored in " + mod_bare_name(cls) + ".__del__: ")
+    out.append("call __finalize:report 2")
+    out.append("pop")
+    if discards:
+        out.append("load owned")
+        out.append("branch_false finalizer_done")
+        out.append("load exc")
+        out.append("release")
+    out.append("label finalizer_done")
+    out.append("none")
+    out.append("return")
+    out.append("func_end " + wrapper)
+
+
+def mir_exc_finalizer_report(info: TypeInfo, out: list[str]) -> None:
+    """Report the stored exception message without running user code during cleanup."""
+    out.append("func_begin __finalize:report exc prefix")
+    out.append("sconst BaseException")
+    out.append("store kind")
+    for c in range(len(info.classes.cls_name)):
+        if c != info.exc_root and info.exc_is_class(c):
+            name: str = info.classes.cls_name[c]
+            next_label: str = "finalizer_type_" + int_to_str(c)
+            out.append("load exc")
+            out.append("exc_match " + name)
+            out.append("branch_false " + next_label)
+            out.append("sconst " + mod_bare_name(name))
+            out.append("store kind")
+            out.append("jump finalizer_named")
+            out.append("label " + next_label)
+    out.append("label finalizer_named")
+    out.append("load prefix")
+    out.append("load kind")
+    out.append("str_concat")
+    out.append("store heading")
+    out.append("load exc")
+    out.append("get_attr BaseException.__exc_msg")
+    out.append("store message")
+    out.append("load message")
+    out.append("branch_false finalizer_bare")
+    out.append("load message")
+    out.append("str_len")
+    out.append("branch_false finalizer_bare")
+    out.append("load heading")
+    out.append("sconst : ")
+    out.append("str_concat")
+    out.append("store separated")
+    out.append("load separated")
+    out.append("load message")
+    out.append("str_concat")
+    out.append("store full")
+    out.append("load full")
+    out.append("eprint_str")
+    out.append("pop")
+    out.append("load full")
+    out.append("release")
+    out.append("load separated")
+    out.append("release")
+    out.append("jump finalizer_printed")
+    out.append("label finalizer_bare")
+    out.append("load heading")
+    out.append("eprint_str")
+    out.append("pop")
+    out.append("label finalizer_printed")
+    out.append("load heading")
+    out.append("release")
+    out.append("none")
+    out.append("return")
+    out.append("func_end __finalize:report")
 
 
 def mir_exc_flush_site_pads[L](self: L, out: list[str], site_pads: list[str], fallthrough: bool = False) -> None:
