@@ -411,6 +411,10 @@ A child with other owners only loses one owner. The order is depth first, so `[A
   and runtime scratch cleanup follow. See [M7 exit cleanup](#m7-exit-cleanup).
 - **`sys.exit(n)`** and an **uncaught exception**: the exit walk runs, then the process ends with the
   status. Values owned only by frames that are still active are not finalized (D4).
+- **Mutation during native list sorting.** A key that modifies the list raises `ValueError`.
+  A handler can catch it and continue. If it terminates the process with status 70,
+  module cleanup runs. On Linux x64, `--mem-stats` includes allocations still held by
+  active frames. Windows x64 omits the counter line for this exit status.
 - **Trap** (overflow, index, `None`, stack): nothing runs, no destructor, no report (ADR-0021 decision 5).
 - **Exception unwinding:** when an exception leaves a function, the values the function owns are
   released, locals in order of first binding, innermost function first, before the handler runs (D2).
