@@ -9,6 +9,8 @@ unauthenticated API request is rate-limited, a pinned version falls back to the
 tag's raw `update.json` and deterministic release ZIP URL. The ZIP SHA-256,
 module identity and archive layout are still verified before publication.
 
+Run a source file with `daomai lam_viec` or `daomai run lam_viec`. Both look for a file named `lam_viec` in the current directory, then `lam_viec.tg`. You can also specify a relative or absolute path. To run a file named after a command, use an explicit path such as `daomai ./run`.
+
 On Linux x64, use `daomai run --native app.tg -- args` to build and execute a
 temporary native image in the working directory. The program inherits the
 environment and standard streams. DaoMai passes each argument through
