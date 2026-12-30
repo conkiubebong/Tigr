@@ -295,6 +295,7 @@ Build `compiler/tests/projected_finalizer_soak.tg` with the same flags. Run the 
 
 | Current source | Target responsibility | Planned file(s) | Status |
 | --- | --- | --- | --- |
+| `ownership/ordinary_strings.tg`, `mir/lowering/ordinary_strings.tg` | Release proven frame-local string owners on overwrite and unwind. | `tests/fixtures/interp_ordinary_string_locals.tg` covers local producers, aliases and loop exits. | verified on Windows and Linux |
 | `runtime/float_round.tg`, `runtime/float_big.tg` | Round binary64 values to a decimal place with ties to even. Preserve signed zero and report overflow. | `tests/leakmatrix/cases/d_round_ndigits.tg`, `tests/win_test_float_trap_round.tg` | Native and interpreted on Windows and Linux x64 |
 | `interp/mir_interp.tg` | machine and interpreter session state | `interp/machine_state.tg` (`Machine`); Windows repeated-session and FFI tests | moved |
 | `interp/mir_interp.tg` | source compilation, run options and MIR session preparation | `interp/compile_session.tg`; Windows cache and invalid-input fixtures | moved |
