@@ -35,7 +35,6 @@ $compilerDir = Split-Path -Parent $Compiler
 $runtimeRoot = if (Test-Path -LiteralPath (Join-Path $compilerDir "runtime/str.tg") -PathType Leaf) { $compilerDir } else { "" }
 $suite = Join-Path $PSScriptRoot "leakmatrix"
 $work = Join-Path ([IO.Path]::GetTempPath()) ("tigr-leak-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force $work | Out-Null
 if ($Jobs -le 0) { $Jobs = [Math]::Max(1, [Math]::Min(8, [Environment]::ProcessorCount)) }
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 
@@ -62,19 +61,30 @@ $runCase = {
         $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
         $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
         $p = [Diagnostics.Process]::Start($psi)
-        $out = $p.StandardOutput.ReadToEndAsync()
-        $err = $p.StandardError.ReadToEndAsync()
-        $watch = [Diagnostics.Stopwatch]::StartNew()
-        while (-not $p.WaitForExit(50)) {
-            $p.Refresh()
-            if ($watch.Elapsed.TotalSeconds -gt $seconds -or $p.PrivateMemorySize64 -gt 1GB) {
-                try { $p.Kill() } catch { }
-                $p.WaitForExit()
-                return @{ Hung = $true; Code = -1; Out = ""; Err = "" }
+        try {
+            $out = $p.StandardOutput.ReadToEndAsync()
+            $err = $p.StandardError.ReadToEndAsync()
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while (-not $p.WaitForExit(50)) {
+                $p.Refresh()
+                if ($watch.Elapsed.TotalSeconds -gt $seconds -or $p.PrivateMemorySize64 -gt 1GB) {
+                    try { $p.Kill() } catch { }
+                    $p.WaitForExit()
+                    return @{ Hung = $true; Code = -1; Out = ""; Err = "" }
+                }
+            }
+            $p.WaitForExit()
+            return @{ Hung = $false; Code = $p.ExitCode; Out = $out.Result; Err = $err.Result }
+        } finally {
+            try {
+                if (!$p.HasExited) {
+                    $p.Kill()
+                    $p.WaitForExit()
+                }
+            } finally {
+                $p.Dispose()
             }
         }
-        $p.WaitForExit()
-        return @{ Hung = $false; Code = $p.ExitCode; Out = $out.Result; Err = $err.Result }
     }
 
     function ConvertTo-Line([string]$text) { return ($text.TrimEnd() -replace "`r", "") -replace "`n", "|" }
@@ -158,40 +168,57 @@ $runCase = {
 $cases = @(Get-ChildItem (Join-Path $suite "cases") -Filter *.tg | Sort-Object Name)
 if ($Only.Count -gt 0) { $cases = @($cases | Where-Object { $Only -contains $_.BaseName }) }
 $clock = [Diagnostics.Stopwatch]::StartNew()
-$pool = [RunspaceFactory]::CreateRunspacePool(1, $Jobs)
-$pool.Open()
-$pending = @(foreach ($case in $cases) {
-    $shell = [PowerShell]::Create()
-    $shell.RunspacePool = $pool
-    [void]$shell.AddScript($runCase).AddArgument($case.FullName).AddArgument($Compiler).AddArgument($work).AddArgument((Join-Path $suite "modules")).AddArgument($runtimeRoot)
-    @{ Name = $case.BaseName; Shell = $shell; Handle = $shell.BeginInvoke() }
-})
+$pool = $null
+$pending = [System.Collections.Generic.List[object]]::new()
+$shells = [System.Collections.Generic.HashSet[PowerShell]]::new()
+$directory = New-Item -ItemType Directory -Path $work -ErrorAction Stop
+try {
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, $Jobs)
+    $pool.Open()
+    foreach ($case in $cases) {
+        $shell = [PowerShell]::Create()
+        [void]$shells.Add($shell)
+        $shell.RunspacePool = $pool
+        [void]$shell.AddScript($runCase).AddArgument($case.FullName).AddArgument($Compiler).AddArgument($work).AddArgument((Join-Path $suite "modules")).AddArgument($runtimeRoot)
+        $pending.Add(@{ Name = $case.BaseName; Shell = $shell; Handle = $shell.BeginInvoke() })
+    }
 
-$pass = 0
-$expected = 0
-$fail = 0
-foreach ($job in $pending) {
-    try { $result = @($job.Shell.EndInvoke($job.Handle))[-1] }
-    catch { $result = @{ Status = "ERROR"; Note = "$_" } }
-    $job.Shell.Dispose()
-    $name = $job.Name
-    $status = $result.Status
-    $note = ($result.Note -replace '\s+', ' ')
-    if ($note.Length -gt 300) { $note = $note.Substring(0, 300) }
-    if ($known.ContainsKey($name)) {
-        if ($status -ceq $known[$name]) { $expected++ }
-        elseif ($status -eq "PASS") { $fail++; Write-Host "FIXED $name : passes now; remove it from leakmatrix\known_failures.txt" }
-        else { $fail++; Write-Host "CHANGED $name : $($known[$name]) -> $status : $note" }
-    } elseif ($status -eq "PASS") { $pass++ }
-    else { $fail++; Write-Host "FAIL $name $status : $note" }
+    $pass = 0
+    $expected = 0
+    $fail = 0
+    foreach ($job in $pending) {
+        try { $result = @($job.Shell.EndInvoke($job.Handle))[-1] }
+        catch { $result = @{ Status = "ERROR"; Note = "$_" } }
+        $job.Shell.Dispose()
+        [void]$shells.Remove($job.Shell)
+        $name = $job.Name
+        $status = $result.Status
+        $note = ($result.Note -replace '\s+', ' ')
+        if ($note.Length -gt 300) { $note = $note.Substring(0, 300) }
+        if ($known.ContainsKey($name)) {
+            if ($status -ceq $known[$name]) { $expected++ }
+            elseif ($status -eq "PASS") { $fail++; Write-Host "FIXED $name : passes now; remove it from leakmatrix\known_failures.txt" }
+            else { $fail++; Write-Host "CHANGED $name : $($known[$name]) -> $status : $note" }
+        } elseif ($status -eq "PASS") { $pass++ }
+        else { $fail++; Write-Host "FAIL $name $status : $note" }
+    }
+} finally {
+    try {
+        foreach ($shell in $shells) {
+            $shell.Dispose()
+        }
+        if ($null -ne $pool) { $pool.Dispose() }
+    } finally {
+        # Only remove the unique directory created by this invocation.
+        if ($directory.FullName -ne [IO.Path]::GetFullPath($work)) { throw "Unexpected test directory: $directory" }
+        Remove-Item -LiteralPath $directory.FullName -Recurse -Force -ErrorAction Stop
+    }
 }
-$pool.Close()
 if ($Only.Count -eq 0) {
     foreach ($name in $known.Keys) {
         if (-not (Test-Path (Join-Path $suite "cases\$name.tg"))) { $fail++; Write-Host "STALE $name : listed as known, but there is no such case" }
     }
 }
-Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 Write-Host ("SUMMARY cases={0} pass={1} known={2} fail={3} seconds={4:F0}" -f $cases.Count, $pass, $expected, $fail, $clock.Elapsed.TotalSeconds)
 if ($fail -gt 0 -or $cases.Count -eq 0) { exit 1 }
 exit 0
