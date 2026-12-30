@@ -7,6 +7,7 @@
 #   # N: <n>                   scaled case: run at n and 10n; `live` at exit must not grow
 #   # EXPECT: <expression>     its output, a PowerShell expression in $n
 #   # EACH: <expression>       its output is the sum over i < n of the expression in $k = i % 10
+#   # expect-live-zero         require zero live blocks at each measured size
 #   # ARGV                     n is the program argument (otherwise __N__ is replaced by n)
 #   # linux-feature: <name>     enable one fixture feature on Linux native builds
 #   # expect-out: <line>       fixed case: one line of output, in order; exit status 0
@@ -83,6 +84,7 @@ $runCase = {
     $linuxFeature = if ($IsLinux -and $source -match '(?m)^# linux-feature: ([A-Za-z0-9_-]+)[ \t]*\r?$') { $Matches[1] } else { "" }
     $base = 0
     if ($source -match '(?m)^# N: (\d+)') { $base = [long]$Matches[1] }
+    $expectLiveZero = $source -match '(?m)^# expect-live-zero[ \t]*\r?$'
     $argv = $source -match '(?m)^# ARGV\b'
     $each = if ($source -match '(?m)^# EACH: ([^\r\n]+)') { $Matches[1] } else { "" }
     $formula = if ($source -match '(?m)^# EXPECT: ([^\r\n]+)') { $Matches[1] } else { "" }
@@ -124,7 +126,7 @@ $runCase = {
                 continue
             }
             if ($run.Code -ne 0) { return @{ Name = $name; Status = "CRASH"; Note = $message } }
-            if ($base -gt 0) {
+            if ($base -gt 0 -or $expectLiveZero) {
                 if ($each -ne "") {
                     $sum = [long]0
                     for ($k = 0; $k -lt 10; $k++) { $sum += [long](Invoke-Expression $each) }
@@ -137,9 +139,13 @@ $runCase = {
                 $want = $lines -join "|"
             }
             if ($got -cne $want) { return @{ Name = $name; Status = "WRONG"; Note = "$mode n=$n output '$got' want '$want'" } }
-            if ($base -gt 0) {
+            if ($base -gt 0 -or $expectLiveZero) {
                 if ($run.Err -notmatch '(?m)^mem: alloc=\d+ free=\d+ live=(\d+)(?=\s|$)') { return @{ Name = $name; Status = "CRASH"; Note = "$message (no mem line)" } }
-                $live += [long]$Matches[1]
+                $blocks = [long]$Matches[1]
+                if ($expectLiveZero -and $blocks -ne 0) {
+                    return @{ Name = $name; Status = "LEAK"; Note = "$mode n=$n expected zero live blocks, got $blocks" }
+                }
+                $live += $blocks
             }
         }
         if ($live.Count -eq 2 -and $live[1] -gt $live[0]) {

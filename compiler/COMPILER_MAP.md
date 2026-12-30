@@ -369,6 +369,7 @@ Build `compiler/tests/projected_finalizer_soak.tg` with the same flags. Run the 
 - `native/linux/ffi/call.tg` → `native/linux/ffi/call_frame.tg`: prepare and restore x64 foreign call frames. Linux ELF byte parity covers up to eight arguments, stack alignment, and preservation of older operands.
 - `mir/lowering/formatting.tg`, `mir/lowering/numeric.tg` and `interp/opcode/handlers.tg` manage float-rendering temporaries in interpreter print calls. `tests/mir_interp_float_print_temps.tg` checks arena reuse and shadowed conversions.
 - `native/arm64/video_transforms.tg` and `native/armv7/video_transforms.tg` emit the forward 4×4 DCT and the inverse DCT with destination add. Each backend dispatches these routines through `video_kernels.tg`.
+- `runtime/random.tg` and `runtime/random_posix.tg` keep the generator state in a scalar u64. `tests/fixtures/native_random_state_soak.tg` repeats five seeded streams for the duration given in seconds.
 - `tests/android_video_transforms/` verifies Android ARM video transform exports through an NDK caller with padded buffers and signed coefficients.
 - `tests/check_android_shared_qemu.sh` runs the Android shared-library loader under Bionic. With `--check-overflow` it verifies signed i8, i16 and both i32 overflow diagnostics and exit status.
 - `native/win/rtlib/core.tg` → `native/win/rtlib/model.tg`: `TargetEnv`, `WinFloat`, `WinRtFix` and object layout; Windows strict self-build and Linux callback fixture passed.
