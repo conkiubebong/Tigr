@@ -76,6 +76,25 @@ the ABI argument to `arm64-v8a`, `armeabi-v7a`, or `x86_64`. ARMv7 requires
 bash compiler/tests/check_android_shared_qemu.sh --check-overflow arm64-v8a "$bionic_root" "$loader" "$library"
 ```
 
+### ARM video transforms
+
+Build the Tigr probe and an external C caller with the Android NDK. From the
+repository root, for ARM64 on a Linux build host with the NDK tools on PATH:
+
+```sh
+fixture=compiler/tests/android_video_transforms
+daomai build --manifest-path "$fixture/tigr.toml" --lib --frozen --target=android-arm64 --strict --release -o libvideo_transforms.so
+aarch64-linux-android24-clang "$fixture/probe.c" -O2 -ldl -o video-probe
+```
+
+For ARMv7 use `--target=android-armv7` and `armv7a-linux-androideabi24-clang`.
+Copy both outputs to a directory on a matching device, make the caller executable
+and run `./video-probe ./libvideo_transforms.so`. It prints
+`ANDROID-VIDEO-TRANSFORMS OK` after checking signed DC coefficients, inverse
+clipping, independent row strides, untouched padding and quantization.
+For Bionic under QEMU pass that marker as the fifth argument to
+`check_android_shared_qemu.sh`.
+
 | Recorded `.so` smoke coverage | ARM64 | ARMv7 | x86_64 |
 | --- | --- | --- | --- |
 | Booted Android | Physical device, API 36 | Physical device, API 36 | Android emulator, API 35 |
