@@ -1233,6 +1233,14 @@ For a checked `list[str]` subscript, `list_index 1` gives the decoder the
 string result kind. It still reads a borrowed element. A separate `retain`
 gives a binding its own reference when the ownership plan calls for it.
 
+During a checked collection copy or extension, `list_index retain_element` reads
+one element and retains it using the source list's element arena kind. The
+generated copy loop discards the resulting operand after acquiring that share.
+A slice records the source element kind and produces a new list owner.
+`mark_refs K` records the declared element arena (1 for strings, 2 for lists,
+4 for objects) so an initially empty list can release elements added later.
+Bare `mark_refs` uses the kind inferred at construction.
+
 The ordinary interpreter emits `sys_argv index` for `sys.argv[i]` and `sys_argv length` for `len(sys.argv)`. These instructions read the session arguments without making a list. The index instruction consumes the index and keeps list indexing semantics, including bounds and negative indexes.
 
 `sys_argv snapshot` produces a new mutable list. Its immutable strings reuse session-owned slots, so changes to one list do not change another snapshot. Bare legacy MIR and explicit ownership-plan MIR keep their existing behavior.
