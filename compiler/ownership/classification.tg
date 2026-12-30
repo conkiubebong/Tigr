@@ -4,7 +4,7 @@ from pipeline.core import Ast, TypeInfo, kind_name, mod_display, stdmod_pick
 from pipeline.core import TK_CLASS, TK_LIST, TK_DICT, TK_MODULE, TK_PRIM, TK_NULLABLE, TK_TUPLE, FK_PLAIN
 from pipeline.core import N_INT, N_STR, N_BOOL, N_NONE, N_NAME, N_BINOP, N_BOOLOP, N_COMPARE, N_UNARYOP
 from pipeline.core import N_CALL, N_ATTR, N_SUBSCRIPT, N_SLICE, N_LIST, N_DICT, N_TUPLE, N_LAMBDA
-from pipeline.core import N_LISTCOMP, N_DICTCOMP, N_FOR, N_ASSIGN, N_ANNASSIGN, N_IFEXP
+from pipeline.core import N_LISTCOMP, N_DICTCOMP, N_FOR, N_COMPFOR, N_ASSIGN, N_ANNASSIGN, N_IFEXP
 from pipeline.core import N_FUNCDEF, N_RETURN, N_KWARG, T_FIRST_COMPOUND, T_INT, T_STR
 from typeck.model import FK_CLASSMETHOD, FK_GETTER
 from typeck.calls import dflt_const
@@ -363,7 +363,7 @@ class OwnershipClassification(OwnCheckerScalars):
                 self.cl_pend_type(info.nonnull(t), self.first_line(ast, node), "a conditional expression may alias the value of either arm")
 
     def cl_escaping_projections(self, ast: Ast, info: TypeInfo) -> None:
-        """Count fresh owners and their projections at bindings, returns and direct calls."""
+        """Count proven fresh projection owners for values that must outlive the projection."""
         for fi in range(len(info.functions.fn_node)):
             owner: int = info.functions.fn_node[fi]
             if fi != 0 and (ast.nodes[owner].kind != N_FUNCDEF or own_runtime_file(self.file_of(owner))):
@@ -375,7 +375,7 @@ class OwnershipClassification(OwnCheckerScalars):
                 if fi == 0 and own_runtime_file(self.file_of(stmt)):
                     continue
                 kind: int = ast.nodes[stmt].kind
-                if kind == N_RETURN:
+                if kind == N_RETURN or kind == N_FOR:
                     self.cl_keep_projection(ast, info, ast.nodes[stmt].a)
                 elif (kind == N_ASSIGN or kind == N_ANNASSIGN) and ast.nodes[ast.nodes[stmt].a].kind == N_NAME:
                     self.cl_keep_projection(ast, info, ast.nodes[stmt].b)
@@ -384,15 +384,73 @@ class OwnershipClassification(OwnCheckerScalars):
                 for expr in expressions:
                     own_scan_expr_nodes(ast, expr, nodes)
                 for node in nodes:
-                    if ast.nodes[node].kind != N_CALL or ast.nodes[node].n1 == 0:
+                    if ast.nodes[node].kind == N_COMPFOR:
+                        self.cl_keep_projection(ast, info, ast.nodes[node].a)
+                    elif ast.nodes[node].kind == N_SLICE:
+                        source: int = ast.nodes[node].a
+                        t: int = info.syntax.node_type[source]
+                        if info.kind(t) == TK_LIST and not info.is_array(t):
+                            # The copy can outlive the anonymous receiver.
+                            self.cl_keep_projection(ast, info, source)
+                    if ast.nodes[node].kind != N_CALL:
                         continue
+                    self.cl_keep_projection_receiver(ast, info, node)
                     for k in range(ast.nodes[node].n1):
                         arg: int = ast.kid1(node, k)
                         if ast.nodes[arg].kind == N_KWARG:
                             arg = ast.nodes[arg].a
                         arg_kind: int = ast.nodes[arg].kind
-                        if (arg_kind == N_ATTR or arg_kind == N_SUBSCRIPT) and self.node_owned(info, arg) and self.cl_projection_named_fn(ast, info, node, fi) >= 0:
+                        if (arg_kind == N_ATTR or arg_kind == N_SUBSCRIPT) and self.node_owned(info, arg) and self.cl_projection_user_call(ast, info, node, fi):
                             self.cl_keep_projection(ast, info, arg)
+
+    def cl_keep_projection_receiver(self, ast: Ast, info: TypeInfo, call: int) -> None:
+        """Count the owner and projection used as an instance method receiver."""
+        fn: int = ast.nodes[call].a
+        if ast.nodes[fn].kind != N_ATTR:
+            return
+        receiver: int = ast.nodes[fn].a
+        kind: int = ast.nodes[receiver].kind
+        if kind != N_ATTR and kind != N_SUBSCRIPT:
+            return
+        t: int = info.nonnull(info.syntax.node_type[receiver])
+        if t < T_FIRST_COMPOUND:
+            return
+        name: str = ast.nodes[fn].text
+        if info.kind(t) == TK_LIST:
+            if info.is_array(t) or (name != "append" and name != "count" and name != "index" and name != "pop"):
+                return
+        elif info.kind(t) == TK_CLASS:
+            ci: int = info.elem(t)
+            method: int = info.find_method(ci, name)
+            if method < 0 or info.callables.fn_kind[method] != FK_PLAIN or info.find_field(ci, name) >= 0 or ffi_is_extern(info, method):
+                return
+        else:
+            return
+        self.cl_keep_projection(ast, info, receiver, "a method uses a projection of a fresh temporary")
+
+    def cl_projection_user_call(self, ast: Ast, info: TypeInfo, call: int, scope: int) -> bool:
+        """Recognize a direct user function or an ordinary, unoverridden method."""
+        callee: int = ast.nodes[call].a
+        if ast.nodes[callee].kind == N_NAME:
+            return self.cl_projection_named_fn(ast, info, call, scope) >= 0
+        if ast.nodes[callee].kind != N_ATTR:
+            return False
+        receiver: int = info.syntax.node_type[ast.nodes[callee].a]
+        if info.kind(receiver) != TK_CLASS:
+            return False
+        ci: int = info.elem(receiver)
+        name: str = ast.nodes[callee].text
+        target: int = info.find_method(ci, name)
+        if target < 0 or info.find_field(ci, name) >= 0 or info.callables.fn_kind[target] != FK_PLAIN:
+            return False
+        node: int = info.functions.fn_node[target]
+        if ast.nodes[node].kind != N_FUNCDEF or ffi_is_extern(info, target) or own_runtime_file(self.file_of(node)):
+            return False
+        for derived in range(len(info.classes.cls_name)):
+            if derived != ci and info.is_subclass(derived, ci) and info.find_method(derived, name) != target:
+                return False
+        return True
+
 
     def cl_projection_named_fn(self, ast: Ast, info: TypeInfo, call: int, scope: int) -> int:
         """Resolve an unshadowed user function by name; exclude dynamic and runtime calls."""
@@ -463,7 +521,7 @@ class OwnershipClassification(OwnCheckerScalars):
                 return False
         return True
 
-    def cl_keep_projection(self, ast: Ast, info: TypeInfo, value: int) -> None:
+    def cl_keep_projection(self, ast: Ast, info: TypeInfo, value: int, why: str = "an escaping projection keeps part of a fresh temporary") -> None:
         """Keep an owned projection when its fresh class or list root is anonymous."""
         if value < 0 or not self.node_owned(info, value):
             return
@@ -488,7 +546,6 @@ class OwnershipClassification(OwnCheckerScalars):
                 return
         self.result.diagnostics.file = self.file_of(value)
         line: int = self.first_line(ast, value)
-        why: str = "an escaping projection keeps part of a fresh temporary"
         self.cl_pend_type(info.syntax.node_type[root], line, why)
         self.cl_pend_type(info.nonnull(info.syntax.node_type[value]), line, why)
 
