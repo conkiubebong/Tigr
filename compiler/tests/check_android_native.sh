@@ -161,6 +161,27 @@ expect_status() {
   fi
 }
 
+build_probe android_random_probe
+expect_status 0 ./probe >random.out
+grep -Fxq 'random and time: PASS' random.out
+grep '^seed ' random.out >random-seeds.out
+tr -d '\r' <"$src/tests/android_random_probe.expected.txt" >random-seeds.expected
+cmp random-seeds.expected random-seeds.out
+echo 'Android random clock and seeded vectors: PASS'
+
+if [ "$target" = android-armv7 ]; then
+  build_probe armv7_unsigned_remainder_probe
+  expect_status 0 ./probe >remainder.out 2>remainder.err
+  test "$(cat remainder.out)" = 'ARMv7 unsigned remainder: PASS'
+  test ! -s remainder.err
+  for mode in unsigned-zero signed-zero; do
+    expect_status 1 ./probe "$mode" >"remainder-$mode.out" 2>"remainder-$mode.err"
+    test ! -s "remainder-$mode.out"
+    test "$(cat "remainder-$mode.err")" = 'ZeroDivisionError: integer modulo by zero'
+  done
+  echo 'ARMv7 unsigned remainder and modulo-zero controls: PASS'
+fi
+
 test "$(./stage3 run --no-cache --mem-stats --mem-debug "$src/tests/mir_interp_pop_nested_list.tg" 2>nested-pop.err)" = 'pop ownership: PASS'
 grep -E '^mem: alloc=[0-9]+ free=[0-9]+ live=[0-9]+ ' nested-pop.err
 expect_status 1 ./stage3 run --no-cache --timings "$src/tests/arm64_bionic_probe.tg" >guest-ffi.out 2>guest-ffi.err
