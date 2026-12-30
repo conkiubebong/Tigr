@@ -30,11 +30,7 @@ else
   [[ $(lipo -archs "$home/daomai") == "$arch" ]] || fail "packaged compiler is not $arch"
 fi
 
-output=$("$home/daomai" --version)
-grep -Fxq "DaoMai $version" <<<"$output" || fail "expected DaoMai $version: $output"
-reported_commit=$(sed -n 's/^Build commit: //p' <<<"$output")
-[[ $reported_commit == "$source_commit" ]] || fail "expected Build commit: $source_commit; --version reported: $output"
-grep -Exq 'Build source: (clean|dirty)' <<<"$output" || fail "missing build source state: $output"
+bash "$(dirname "$0")/verify_version_provenance.sh" "$home/daomai" "$version" "$source_commit"
 
 [[ -d "$home/runtime" && ! -L "$home/runtime" ]] || fail 'missing packaged runtime directory'
 work=$(mktemp -d "${TMPDIR:-/tmp}/tigr-posix-runtime.XXXXXXXX")

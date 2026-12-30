@@ -34,16 +34,19 @@ if ($packagerText -notmatch 'resolve_revision') {
 }
 
 if ($Tigr -ne "") {
-    $output = (& $Tigr --version 2>&1 | Out-String).Trim()
+    $output = @(& $Tigr --version 2>&1)
     if ($LASTEXITCODE -ne 0) { throw "compiler --version failed: $output" }
-    if ($ExpectedVersion -ne "" -and $output -notmatch [regex]::Escape($ExpectedVersion)) {
-        throw "--version lacks $ExpectedVersion`: $output"
+    $versions = @($output -cmatch '^DaoMai ')
+    $commits = @($output -cmatch '^Build commit: ')
+    $states = @($output -cmatch '^Build source: ')
+    if ($versions.Count -ne 1 -or ($ExpectedVersion -ne "" -and $versions[0] -cne "DaoMai $ExpectedVersion")) {
+        throw "Unexpected compiler version: $output"
     }
-    if ($ExpectedCommit -ne "" -and $output -notmatch [regex]::Escape($ExpectedCommit)) {
-        throw "--version lacks $ExpectedCommit`: $output"
+    if ($commits.Count -ne 1 -or ($ExpectedCommit -ne "" -and $commits[0] -cne "Build commit: $ExpectedCommit")) {
+        throw "Unexpected compiler commit: $output"
     }
-    if ($output -notmatch '(?i)\b(clean|dirty)\b') {
-        throw "--version lacks clean/dirty state: $output"
+    if ($states.Count -ne 1 -or $states[0] -cnotmatch '^Build source: (clean|dirty)$') {
+        throw "Unexpected compiler source state: $output"
     }
     Write-Output $output
 }
