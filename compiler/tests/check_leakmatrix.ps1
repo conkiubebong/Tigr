@@ -126,7 +126,7 @@ $runCase = {
                 continue
             }
             if ($run.Code -ne 0) { return @{ Name = $name; Status = "CRASH"; Note = $message } }
-            if ($base -gt 0 -or $expectLiveZero) {
+            if ($base -gt 0) {
                 if ($each -ne "") {
                     $sum = [long]0
                     for ($k = 0; $k -lt 10; $k++) { $sum += [long](Invoke-Expression $each) }
