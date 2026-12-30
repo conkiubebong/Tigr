@@ -66,12 +66,14 @@ and u32 arguments in registers and on the stack. The device script checks exit 7
 and the diagnostic for both signed i32 overflow directions. Run the loader's
 `i8-overflow` and `i16-overflow` modes separately to check their exit status.
 
+With the stock loader, `--check-overflow` also verifies exit 70 and the expected diagnostic for signed i8, i16 and both directions of i32 overflow. Omit this option for a custom loader that only implements the positive smoke test.
+
 On Linux or WSL, use a Bionic root with the matching linker and libraries. Set
 the ABI argument to `arm64-v8a`, `armeabi-v7a`, or `x86_64`. ARMv7 requires
 `unshare` with user and PID namespaces enabled.
 
 ```sh
-bash compiler/tests/check_android_shared_qemu.sh arm64-v8a "$bionic_root" "$loader" "$library"
+bash compiler/tests/check_android_shared_qemu.sh --check-overflow arm64-v8a "$bionic_root" "$loader" "$library"
 ```
 
 | Recorded `.so` smoke coverage | ARM64 | ARMv7 | x86_64 |

@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+check_overflow=false
+if [[ ${1-} == --check-overflow ]]; then
+    check_overflow=true
+    shift
+fi
+
 if [[ $# != 4 && $# != 5 ]]; then
-    echo "Usage: bash $0 {arm64-v8a|armeabi-v7a|x86_64} BIONIC_ROOT LOADER LIBRARY [EXPECTED_OUTPUT]" >&2
+    echo "Usage: bash $0 [--check-overflow] {arm64-v8a|armeabi-v7a|x86_64} BIONIC_ROOT LOADER LIBRARY [EXPECTED_OUTPUT]" >&2
     exit 2
 fi
 
@@ -44,8 +50,12 @@ for file in "$root/system/bin/$linker" "$libdir/libc.so" "$libdir/libdl.so" "$lo
     fi
 done
 
-if output=$("${namespace[@]}" timeout --foreground --kill-after=2s 15s \
-    "${runner[@]}" -L "$root" -E "LD_LIBRARY_PATH=$libdir" "$loader" "$library" 2>&1); then
+run_probe() {
+    "${namespace[@]}" timeout --foreground --kill-after=2s 15s \
+        "${runner[@]}" -L "$root" -E "LD_LIBRARY_PATH=$libdir" "$loader" "$library" "$@"
+}
+
+if output=$(run_probe 2>&1); then
     printf '%s\n' "$output"
 else
     status=$?
@@ -57,5 +67,21 @@ fi
 if ! grep -Fxq -- "$expected_output" <<< "$output"; then
     echo "Android Bionic probe under QEMU ($abi) did not report success" >&2
     exit 1
+fi
+if [[ $check_overflow == true ]]; then
+    for mode in i8-overflow i16-overflow i32-overflow-positive i32-overflow-negative; do
+        case "$mode" in
+            i8-overflow) expected="trap: integer out of range in i8()" ;;
+            i16-overflow) expected="trap: integer out of range in i16()" ;;
+            *) expected="trap: integer overflow in '+'" ;;
+        esac
+        status=0
+        output=$(run_probe "$mode" 2>&1) || status=$?
+        if [[ $status != 70 ]] || ! grep -Fxq -- "$expected" <<< "$output"; then
+            printf '%s: exit %s, expected exit 70 and %s\n%s\n' "$mode" "$status" "$expected" "$output" >&2
+            exit 1
+        fi
+        printf '%s OK (exit 70)\n' "$mode"
+    done
 fi
 echo "ANDROID-SHARED-QEMU OK $abi"
