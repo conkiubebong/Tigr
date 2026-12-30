@@ -35,6 +35,22 @@ measured directly when no guest code runs between reading the operands and
 producing the length. The interpreter uses the prefix's code-point length and
 the length of the decimal text. Both guest temporaries are avoided.
 
+## Ordinary interpreter fresh call results
+
+Ordinary source interpretation reclaims an ignored direct call result when the
+compiler proves that every normal return transfers an unpublished scalar list.
+The proof uses typed bindings, actual direct-call lowering, list displays and
+starred captures from scalar tuples. It follows direct wrappers and intersects
+local ownership facts where conditional arms rejoin. Aliases among local names
+may die with the callee frame. Stores outside the frame and unknown effects
+discard those facts. A raised exception leaves no result for the caller to drop.
+
+Borrowed and mixed results, recursive return dependencies, complex control flow,
+indirect and foreign calls, assigned caller results, and other object kinds keep
+their existing behavior. This is ordinary interpreter lowering and uses the
+existing forced list-arena release with diagnostics off. Native and checked
+ownership lowering use their existing paths.
+
 ## Conditional dictionary and set results
 
 A counted dictionary or set supplied by either arm makes the native
