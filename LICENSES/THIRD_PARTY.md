@@ -22,11 +22,15 @@ and `str.lower()`, are generated from the behaviour of CPython 3.11.0 and hold
 Unicode 14.0.0 character data. They are distributed under the
 [Unicode License V3](Unicode-License-V3.txt).
 
+The letter and numeric classes in `compiler/runtime/str_class_data.tg` come
+from the Unicode 14.0.0 Character Database's `DerivedGeneralCategory.txt` and
+`DerivedNumericType.txt`. They use the same [Unicode License V3](Unicode-License-V3.txt).
+
 ## Compiled programs
 
 The runtime is compiled into the programs DaoMai builds. When you distribute a
 program that uses float `**`, include [the Arm and musl notice](MIT-Arm-musl.txt);
-when it uses `str.upper()` or `str.lower()`, include
+when it uses `str.upper()`, `str.lower()`, `str.isalpha()` or `str.isalnum()`, include
 [the Unicode license](Unicode-License-V3.txt).
 
 The Linux x64 download that is a single executable carries no license files;
