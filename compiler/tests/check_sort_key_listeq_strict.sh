@@ -9,7 +9,8 @@ case "$(uname -s)" in
 esac
 test "$(uname -m)" = x86_64
 compiler=$(cd "$(dirname "$compiler")" && pwd)/$(basename "$compiler")
-fixture="$(cd "$(dirname "$0")" && pwd)/native_sort_key_listeq_strict.tg"
+tests="$(cd "$(dirname "$0")" && pwd)"
+fixture="$tests/native_sort_key_listeq_strict.tg"
 work=$(mktemp -d)
 image="$work/probe$suffix"
 stats="$work/memory.err"
@@ -17,7 +18,7 @@ trap 'rm -f -- "$image" "$stats"; rmdir -- "$work"' EXIT
 pattern='^mem: alloc=([1-9][0-9]*) free=([0-9]+) live=0([[:space:]]|$)'
 
 for mode in debug release; do
-    "$compiler" build "$fixture" --target "$target" "--$mode" --strict --no-cache --mem-stats -o "$image"
+    "$compiler" build "$fixture" --target "$target" "--$mode" --strict --no-cache --mem-stats --path "$tests/../native" -o "$image"
     for rounds in 1 1000 10000 40000; do
         status=0
         output=$("$image" "$rounds" 2>"$stats") || status=$?
