@@ -484,3 +484,4 @@ Build `compiler/tests/projected_finalizer_soak.tg` with the same flags. Run the 
 - `ownership/fresh_returns.tg` proves when an ignored direct call transfers a private scalar list to the ordinary interpreter. `tests/mir_interp_fresh_returns.tg` checks reuse and surviving aliases.
 - `tests/mir_interp_fresh_returns.tg --soak SECONDS FIXTURE COMPILER_ROOT` exercises returning interpreter sessions with diagnostics off and checks arena bounds and teardown.
 - `tests/native_ui_input_unwind.tg` checks retained text batches across callback exceptions and frame reset. The web-capability workflow builds the native fixture against the locked DaoMaiUI package.
+- `mir/lowering/units.tg` finalizes exception markers for modules that declare an exception subclass, including modules without a raise or handler. `tests/leakmatrix/cases/s_exc_subclass_compare_cleanup.tg` checks temporary string ownership in this case.
