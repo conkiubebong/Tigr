@@ -84,6 +84,10 @@ program built on-device. Use the selected revision's lowercase SHA as
 `SOURCE_COMMIT` for a local archive as well. It requires `arm64-v8a` for
 `android-arm64` and `armeabi-v7a` for `android-armv7`. A device that reports both
 ABIs can run both archives. Pass its serial for both inputs.
+On Windows run the script with Git Bash and pass `DIST` and `SCRATCH` in `/c/...` form,
+with `ADB` naming the adb program. It copies with `push-daomai` when that adb offers it;
+`ADB_PUSH` overrides the copy command.
+
 Record the two `ANDROID-RELEASE-GATE-PASS` lines before manually promoting the
 pre-release to latest. Each line identifies the target, device API, ABI and
 validated source commit. It also records the archive filename in `archive`, its

@@ -2,6 +2,8 @@
 # Smoke-test the exact Android release archives on a real device or an
 # ABI-matching emulator. Hosted GitHub runners do not provide this device.
 set -euo pipefail
+# Git Bash on Windows would rewrite device paths handed to adb.exe.
+export MSYS2_ARG_CONV_EXCL=/data
 
 if [[ $# -lt 5 || $# -gt 7 ]]; then
   echo 'usage: android_release_gate.sh SERIAL DIST VERSION TARGET SOURCE_COMMIT [ANDROID_API] [SCRATCH]' >&2
@@ -32,6 +34,14 @@ fi
 adb=("$adb_bin")
 if [[ -n ${ADB_PORT:-} ]]; then adb+=( -P "$ADB_PORT" ); fi
 adb+=( -s "$serial" )
+# DaoMai's adb copies with push-daomai; stock adb has only push. ADB_PUSH overrides.
+push=${ADB_PUSH:-}
+if [[ -z $push ]]; then
+  case "$("$adb_bin" help 2>&1 || true)" in
+    *push-daomai*) push=push-daomai ;;
+    *) push=push ;;
+  esac
+fi
 state=$("${adb[@]}" get-state 2>/dev/null | tr -d '\r\n')
 [[ $state == device ]] || fail 'selected device is not online'
 api=$("${adb[@]}" shell getprop ro.build.version.sdk | tr -d '\r\n')
@@ -65,7 +75,10 @@ archive="$dist/$archive_name"
 archive_sha256=$("${sha256[@]}" < "$archive")
 tar -xzf "$archive" -C "$work"
 home="$work/tigr-v${version}-${target}"
-[[ -x "$home/daomai" ]] || fail "$target archive has no executable daomai"
+# Read the mode from the archive: Git Bash does not report the execute bit.
+[[ -f "$home/daomai" ]] || fail "$target archive has no daomai"
+tar -tvzf "$archive" | grep -E "^-rwx[^ ]* .* tigr-v${version}-${target}/daomai\$" >/dev/null ||
+  fail "$target archive has no executable daomai"
 read -r magic1 magic2 magic3 magic4 class byte_order <<<"$(od -An -t u1 -N 6 "$home/daomai")"
 read -r machine_low machine_high <<<"$(od -An -t u1 -j 18 -N 2 "$home/daomai")"
 [[ "$magic1 $magic2 $magic3 $magic4 $class $byte_order" == "127 69 76 70 $elf_class 1" &&
@@ -79,11 +92,14 @@ diff -u "$work/source-runtime.sha256" "$work/package-runtime.sha256" ||
 daomai_sha256=$("${sha256[@]}" < "$home/daomai")
 remote=/data/local/tmp/tigr-release-${RANDOM}-${RANDOM}
 "${adb[@]}" shell mkdir -p "$remote"
-"${adb[@]}" push "$home/daomai" "$remote/daomai" >/dev/null
+"${adb[@]}" "$push" "$home/daomai" "$remote/daomai" >/dev/null
 "${adb[@]}" shell mkdir -p "$remote/runtime"
-"${adb[@]}" push "$home/runtime/." "$remote/runtime/" >/dev/null
+for file in "$home"/runtime/*; do
+  "${adb[@]}" "$push" "$file" "$remote/runtime/${file##*/}" >/dev/null
+done
 # Compare the installed payload before using the transferred compiler for smoke.
-(cd "$home" && find ./daomai ./runtime -type f -exec "${sha256[@]}" {} +) |
+# Git Bash marks binary mode with an asterisk before the file name.
+(cd "$home" && find ./daomai ./runtime -type f -exec "${sha256[@]}" {} + | sed 's/ \*/  /') |
   LC_ALL=C sort >"$work/archive-payload.sha256"
 "${adb[@]}" shell "cd '$remote' && find ./daomai ./runtime -type f -exec sha256sum {} +" |
   tr -d '\r' | LC_ALL=C sort >"$work/device-payload.sha256"
@@ -101,19 +117,19 @@ result=$("${adb[@]}" shell "cd '$remote' && ./daomai run hello.tg" | tr -d '\r')
 result=$("${adb[@]}" shell "cd '$remote' && ./hello" | tr -d '\r')
 [[ $result == 42 ]] || fail "$target archive build probe returned: $result"
 
-"${adb[@]}" push "$tests/leakmatrix/cases/s_closure_clear_retained.tg" "$remote/clear.tg" >/dev/null
+"${adb[@]}" "$push" "$tests/leakmatrix/cases/s_closure_clear_retained.tg" "$remote/clear.tg" >/dev/null
 "${adb[@]}" shell "cd '$remote' && ./daomai build clear.tg --release --no-cache -o clear-probe"
 result=$("${adb[@]}" shell "cd '$remote' && ./clear-probe 1000" | tr -d '\r')
 [[ $result == 12000 ]] || fail "$target counted list clear probe returned: $result"
 
-"${adb[@]}" push "$tests/mir_interp_pop_nested_list.tg" "$remote/nested.tg" >/dev/null
+"${adb[@]}" "$push" "$tests/mir_interp_pop_nested_list.tg" "$remote/nested.tg" >/dev/null
 result=$("${adb[@]}" shell "cd '$remote' && ./daomai run --no-cache --timings --mem-stats --mem-debug nested.tg" 2>"$work/nested.err" | tr -d '\r')
 [[ $result == 'pop ownership: PASS' ]] || fail "$target nested-list interpreter probe returned: $result"
 tr -d '\r' <"$work/nested.err" >"$work/nested.normalized"
 grep -E '^mem: alloc=[0-9]+ free=[0-9]+ live=[0-9]+ ' "$work/nested.normalized"
 grep -E '^interp timing phase=reset elapsed_ms=([0-9]+|unavailable)$' "$work/nested.normalized"
 
-"${adb[@]}" push "$tests/$ffi_probe" "$remote/bionic.tg" >/dev/null
+"${adb[@]}" "$push" "$tests/$ffi_probe" "$remote/bionic.tg" >/dev/null
 status=0
 "${adb[@]}" shell "cd '$remote' && ./daomai run --no-cache --timings bionic.tg" >"$work/ffi.out" 2>"$work/ffi.err" || status=$?
 [[ $status == 1 && ! -s "$work/ffi.out" ]] || fail "$target must reject interpreted native FFI before running guest code"
