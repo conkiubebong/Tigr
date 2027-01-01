@@ -19,7 +19,8 @@ from pipeline.pipeline import Compilation, compile_front, compile_lower, compile
 from pipeline.runtime_config import RUNTIME_PATHS_LEGACY_WORKER, pipeline_runtime_path_mode, pipeline_runtime_explicit_paths
 from ownership.core import own_compile
 from ownership.compile import own_prepare
-from typeck.model import FK_PLAIN, T_NONE, TypeInfo
+from typeck.model import FK_PLAIN, T_FIRST_COMPOUND, T_NONE, T_STR, TK_DICT, TK_FUNC, TK_SET, TypeInfo
+from typeck.core import mir_type_is_ref
 from ownership.model import OwnOptions
 from native.build.cache_key import cache_key_digest, cache_key_load, cache_key_mac
 from native.build.cache import build_cache_append, build_cache_compiler, build_cache_file, build_cache_fingerprint
@@ -327,6 +328,55 @@ def mc_only_moved_uses(errors: list[str]) -> bool:
     return True
 
 
+def mc_type_is_counted(info: TypeInfo, t: int) -> bool:
+    """Check for a function value, or a dict or set of counted elements."""
+    if t < T_FIRST_COMPOUND:
+        return False
+    present: int = info.nonnull(t)
+    kind: int = info.kind(present)
+    if kind == TK_FUNC:
+        return True
+    if kind != TK_DICT and kind != TK_SET:
+        return False
+    parts: list[int] = [info.elem(present)]
+    if kind == TK_DICT:
+        parts.append(info.value(present))
+    for part in parts:
+        if info.nonnull(part) == T_STR or mir_type_is_ref(info, part):
+            return True
+    return False
+
+
+def mc_temporaries_only(errors: list[str], comp: Compilation) -> bool:
+    """Check that the findings only concern short-lived values of a simple program.
+
+    A value used in place (E0406), or held across a `raise` (E0390), keeps a
+    sound drop plan when no binding or field of the program holds a function
+    value or a dict or set of counted elements. The interpreted routines behind
+    those do not count their owners.
+    """
+    for error in errors:
+        if error.find(": E0400: ") < 0 and error.find(": E0406: ") < 0 and error.find(": E0390: ") < 0:
+            return False
+    info: TypeInfo = comp.checker.info
+    for fi in range(len(info.functions.fn_name)):
+        name: str = info.functions.fn_name[fi]
+        # Runtime library routines declare function and table types of their own.
+        if name.startswith("rt_") or name.startswith("__rt_") or name.startswith("Rt"):
+            continue
+        start: int = info.functions.fn_var_start[fi]
+        for slot in range(start, start + info.functions.fn_var_count[fi]):
+            if mc_type_is_counted(info, info.bindings.var_type[slot]):
+                return False
+    for ci in range(len(info.classes.cls_name)):
+        if info.classes.cls_name[ci].startswith("Rt"):
+            continue
+        first: int = info.classes.cls_field_start[ci]
+        for field in range(first, first + info.classes.cls_field_count[ci]):
+            if mc_type_is_counted(info, info.classes.fld_type[field]):
+                return False
+    return True
+
 def mc_compile_interpreted(source_path: str, paths: list[str]) -> Compilation:
     """Select checked drops for finalizer-bearing source with an accepted plan."""
     comp: Compilation = compile_front(source_path, paths, False)
@@ -336,7 +386,7 @@ def mc_compile_interpreted(source_path: str, paths: list[str]) -> Compilation:
         opts: OwnOptions = OwnOptions()
         opts.strict = True
         own_prepare(comp, opts)
-        if len(comp.errors) != 0 and mc_only_moved_uses(comp.errors):
+        if len(comp.errors) != 0 and (mc_only_moved_uses(comp.errors) or mc_temporaries_only(comp.errors, comp)):
             # A second use of a moved instance is an alias. The permissive
             # analysis counts such a class, so its finalizer still runs.
             comp.errors.clear()
