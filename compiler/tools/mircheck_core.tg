@@ -1,0 +1,774 @@
+"""Static release-exactly-once analysis of emitted MIR text (`daomai build --emit-mir`).
+
+Every value made by an allocating instruction is an obligation that must be discharged
+(release / destroy / move into an owner) exactly once on every path. The MIR carries no
+types, so ownership is inferred from the instructions; see compiler/tools/MIRCHECK.md.
+"""
+LIVE: int = 1
+GONE: int = 2
+MAYBE: int = 3
+OLD: int = 100000000
+
+class Item:
+    """One operand stack slot: the obligations it may carry and the variable it was read from."""
+
+    objs: list[int]
+    src: str
+    zero: bool
+    site: int
+    back: str
+
+    def __init__(self, objs: list[int], src: str, zero: bool, site: int) -> None:
+        self.objs = objs
+        self.src = src
+        self.zero = zero
+        self.site = site
+        self.back = ""
+
+class State:
+    """Abstract state at one program point. Lists inside are never mutated in place."""
+
+    vars: dict[str, list[int]]
+    status: dict[int, int]
+    stack: list[Item]
+    borrow_raise: bool
+    pending: list[int]
+
+    def __init__(self) -> None:
+        self.vars = {}
+        self.status = {}
+        self.stack = []
+        self.borrow_raise = False
+        self.pending = []
+
+class Unit:
+    """One function body (or the module level) as indexes into the program."""
+
+    name: str
+    code: list[str]
+    labels: dict[str, int]
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.code = []
+        self.labels = {}
+
+class Checker:
+    """Analyses every unit of one MIR program."""
+
+    owned_ret: dict[str, int]
+    classes: dict[str, int]
+    exit_released: dict[str, int]
+    findings: dict[str, str]
+    groups: dict[str, str]
+    unknown: dict[str, int]
+    report: bool
+    changed: bool
+    skipped: int
+    unit: Unit
+    entry: dict[int, State]
+    work: list[int]
+    queued: dict[int, int]
+
+    def __init__(self) -> None:
+        self.owned_ret = {}
+        self.classes = {}
+        self.exit_released = {}
+        self.findings = {}
+        self.groups = {}
+        self.unknown = {}
+        self.report = False
+        self.changed = False
+        self.skipped = 0
+        self.unit = Unit("")
+        self.entry = {}
+        self.work = []
+        self.queued = {}
+
+def op_of(line: str) -> str:
+    k: int = line.find(" ")
+    if k < 0:
+        return line
+    return line[:k]
+
+def arg_of(line: str) -> str:
+    k: int = line.find(" ")
+    if k < 0:
+        return ""
+    return line[k + 1:]
+
+def copy_state(s: State) -> State:
+    d: State = State()
+    for k in s.vars:
+        d.vars[k] = s.vars[k]
+    for o in s.status:
+        d.status[o] = s.status[o]
+    for it in s.stack:
+        copied: Item = Item(it.objs, it.src, it.zero, it.site)
+        copied.back = it.back
+        d.stack.append(copied)
+    d.borrow_raise = s.borrow_raise
+    return d
+
+def union(a: list[int], b: list[int]) -> list[int]:
+    """`a` plus the members of `b`; returns `a` itself when nothing is added."""
+    out: list[int] = a
+    fresh: bool = True
+    for x in b:
+        if not (x in out):
+            if fresh:
+                c: list[int] = []
+                for y in out:
+                    c.append(y)
+                out = c
+                fresh = False
+            out.append(x)
+    return out
+
+def join_into(d: State, s: State) -> bool:
+    """Merges `s` into `d`; True when `d` changed."""
+    changed: bool = False
+    for k in s.vars:
+        if k in d.vars:
+            u: list[int] = union(d.vars[k], s.vars[k])
+            if len(u) != len(d.vars[k]):
+                d.vars[k] = u
+                changed = True
+        elif len(s.vars[k]) > 0:
+            d.vars[k] = s.vars[k]
+            changed = True
+    for o in s.status:
+        if not (o in d.status):
+            d.status[o] = s.status[o]
+            changed = True
+        elif d.status[o] != s.status[o] and d.status[o] != MAYBE:
+            d.status[o] = MAYBE
+            changed = True
+    i: int = 0
+    while i < len(d.stack) and i < len(s.stack):
+        a: Item = d.stack[i]
+        b: Item = s.stack[i]
+        m: list[int] = union(a.objs, b.objs)
+        if len(m) != len(a.objs):
+            a.objs = m
+            changed = True
+        if a.src != b.src and a.src != "":
+            a.src = ""
+            changed = True
+        i += 1
+    return changed
+
+def flow_to(c: Checker, target: int, s: State) -> None:
+    if not (target in c.entry):
+        c.entry[target] = copy_state(s)
+    elif not join_into(c.entry[target], s):
+        return
+    if not (target in c.queued):
+        c.queued[target] = 1
+        c.work.append(target)
+
+def finding(c: Checker, kind: str, site: int, at: int, detail: str) -> None:
+    if not c.report:
+        return
+    base: int = site % OLD
+    text: str = ""
+    if base >= 0 and base < len(c.unit.code):
+        text = c.unit.code[base]
+    key: str = c.unit.name + "|" + str(base)
+    if kind == "double-release":
+        key = key + "|d"
+    if not (key in c.findings):
+        group: str = "leak"
+        if kind == "double-release":
+            group = kind
+        c.groups[key] = c.unit.name + " | " + group + " | " + text
+        c.findings[key] = kind + " fn=" + c.unit.name + " alloc@" + str(base) + " [" + text + "] seen@" + str(at) + " [" + c.unit.code[at] + "] " + detail
+
+def holders(s: State, o: int) -> str:
+    out: str = ""
+    for k in s.vars:
+        if o in s.vars[k]:
+            out = out + k + " "
+    return "held-by: " + out
+
+def leak_item(c: Checker, s: State, it: Item, at: int, kind: str) -> None:
+    """A stack value dies here without being released."""
+    if it.src != "" or len(it.objs) == 0 or ends_process(c, at):
+        return
+    if it.back != "":
+        # A count taken on a variable's value: the later release of the variable gives it up.
+        own_count(s, it.back, it.objs)
+        return
+    for o in it.objs:
+        if o in s.status and s.status[o] != GONE:
+            finding(c, kind, o, at, "")
+            s.status[o] = GONE
+
+def own_count(s: State, name: str, objs: list[int]) -> None:
+    """Variable 
+ame gains the counts objs; an alias of another owner keeps only its own."""
+    if not (name in s.vars):
+        s.vars[name] = objs
+        return
+    alias: bool = True
+    for o in s.vars[name]:
+        shared: bool = False
+        for k in s.vars:
+            if k != name and o in s.vars[k]:
+                shared = True
+        if not shared:
+            alias = False
+    if alias:
+        s.vars[name] = objs
+    else:
+        s.vars[name] = union(s.vars[name], objs)
+
+def discharge(s: State, it: Item) -> None:
+    for o in it.objs:
+        s.status[o] = GONE
+
+def alloc(c: Checker, s: State, i: int) -> Item:
+    """A new obligation made at instruction `i`; an older instance from the same site moves to the summary id."""
+    if i in s.status:
+        old: int = i + OLD
+        if s.status[i] != GONE:
+            if old in s.status and s.status[old] == LIVE:
+                finding(c, "leak-loop", i, i, "previous instances are still owed " + holders(s, old))
+            if old in s.status and s.status[old] != s.status[i]:
+                s.status[old] = MAYBE
+            else:
+                s.status[old] = s.status[i]
+        elif old not in s.status:
+            s.status[old] = GONE
+        names: list[str] = []
+        for k in s.vars:
+            if i in s.vars[k]:
+                names.append(k)
+        for n in names:
+            moved: list[int] = []
+            for x in s.vars[n]:
+                y: int = x
+                if x == i:
+                    y = old
+                if y not in moved:
+                    moved.append(y)
+            s.vars[n] = moved
+        for it in s.stack:
+            if i in it.objs:
+                m2: list[int] = []
+                for x2 in it.objs:
+                    y2: int = x2
+                    if x2 == i:
+                        y2 = old
+                    if y2 not in m2:
+                        m2.append(y2)
+                it.objs = m2
+    s.status[i] = LIVE
+    return Item([i], "", False, i)
+
+def plain(i: int) -> Item:
+    return Item([], "", False, i)
+
+def exit_check(c: Checker, s: State, at: int, why: str) -> None:
+    for o in s.status:
+        st: int = s.status[o]
+        if st != GONE:
+            excused: bool = False
+            if c.unit.name == "<module>":
+                for k in s.vars:
+                    if o in s.vars[k] and k in c.exit_released:
+                        excused = True
+            if not excused:
+                kind: str = "leak-" + why
+                if st == MAYBE:
+                    kind = "maybe-" + why
+                finding(c, kind, o, at, holders(s, o))
+
+def pop_borrow(c: Checker, s: State, n: int, at: int) -> None:
+    """Pops `n` operands that the instruction only borrows."""
+    k: int = 0
+    while k < n:
+        it: Item = s.stack.pop()
+        leak_item(c, s, it, at, "leak-temp")
+        k += 1
+
+def pop_move(s: State, n: int) -> None:
+    """Pops `n` operands whose owner count passes to a container."""
+    k: int = 0
+    while k < n:
+        it: Item = s.stack.pop()
+        discharge(s, it)
+        k += 1
+
+def pop_masked(c: Checker, s: State, n: int, mask: int, at: int) -> None:
+    """Pops 
+ container operands; set bits of mask transfer their count."""
+    k: int = n - 1
+    while k >= 0:
+        it: Item = s.stack.pop()
+        if k < 63 and ((mask >> k) & 1) == 1:
+            discharge(s, it)
+        else:
+            leak_item(c, s, it, at, "leak-temp")
+        k -= 1
+
+def keep_identity(c: Checker, s: State, at: int) -> None:
+    """The false edge of load X; load Y; cmp_ne: X and Y are one object, so Y carries its count."""
+    left: str = c.unit.code[at - 3]
+    right: str = c.unit.code[at - 2]
+    if left.startswith("load ") and right.startswith("load "):
+        x: str = arg_of(left)
+        y: str = arg_of(right)
+        if x in s.vars:
+            if y in s.vars:
+                s.vars[y] = union(s.vars[y], s.vars[x])
+            else:
+                s.vars[y] = s.vars[x]
+
+def ends_process(c: Checker, at: int) -> bool:
+    """The straight-line code from t stops the process: nothing there can leak."""
+    i: int = at
+    while i < len(c.unit.code):
+        line: str = c.unit.code[i]
+        if line.startswith("call sys.exit ") or line == "str_trap":
+            return True
+        if line.startswith("label ") or line.startswith("jump ") or line.startswith("branch") or line == "return":
+            return False
+        i += 1
+    return False
+
+def take(c: Checker, s: State, it: Item, at: int) -> None:
+    """A run-time routine takes the count, but only when it returns normally."""
+    # A value no variable holds cannot be released by the caller's pad: it counts as taken.
+    if it.src != "" and at + 1 < len(c.unit.code) and c.unit.code[at + 1].startswith("exc_check "):
+        s.pending = it.objs
+    else:
+        discharge(s, it)
+
+def drops_next(c: Checker, at: int) -> bool:
+    return at < len(c.unit.code) and (c.unit.code[at].startswith("release") or c.unit.code[at] == "destroy")
+
+def is_declaration(op: str) -> bool:
+    """Instructions without a stack effect that only describe the program."""
+    return op == "class_def" or op == "class_refs" or op == "class_field_kind" or op == "extern_c" or op == "callback_c" or op.startswith("interp_")
+
+def arity(op: str) -> int:
+    """Operands popped by a borrowing instruction that pushes one scalar or borrowed result; -1 unknown."""
+    if op in ARITY:
+        return ARITY[op]
+    return -1
+
+def make_arity() -> dict[str, int]:
+    d: dict[str, int] = {}
+    for n0 in "iconst bconst none sconst fconst bytes_const callback_addr sys_argv".split(" "):
+        d[n0] = 0
+    for n1 in "ineg inot bool_not str_len str_ord str_chr list_len get_attr tuple_get fn_env fneg fabs itof fcall u32_from_int u64_from_int u64_to_int fx_neg fx_wneg fx_from fx_wrap fx_popcnt fx_clz fx_ctz fx_bswap fx_nextpow2 instance_of exc_match c_list_addr dict_len".split(" "):
+        d[n1] = 1
+    for n2 in "iadd isub imul ifloordiv imod iand ior ixor ishl ishr cmp_eq cmp_ne cmp_lt cmp_le cmp_gt cmp_ge cmp_ult cmp_ule cmp_ugt cmp_uge str_eq str_ne str_lt str_le str_gt str_ge str_contains str_index str_byte str_int_concat_len list_index list_contains list_contains_str fadd fsub fmul fdiv fcmp_eq fcmp_ne fcmp_lt fcmp_le fcmp_gt fcmp_ge u32_wshl u32_wshr u64_wshl u64_wshr fx_add fx_sub fx_mul fx_floordiv fx_mod fx_shl fx_shr fx_wadd fx_wsub fx_wmul fx_wshl fx_wshr fx_sadd fx_ssub fx_smul fx_rotl fx_rotr buf_read dict_get dict_get_int dict_contains dict_contains_int dict_key_at dict_value_at".split(" "):
+        d[n2] = 2
+    return d
+
+def void_arity(op: str) -> int:
+    """Operands popped by a borrowing instruction without a result; -1 unknown."""
+    if op in VOID:
+        return VOID[op]
+    return -1
+
+def make_void() -> dict[str, int]:
+    d: dict[str, int] = {}
+    for n1 in "str_trap".split(" "):
+        d[n1] = 1
+    for n2 in "dict_del dict_del_int".split(" "):
+        d[n2] = 2
+    return d
+
+ARITY: dict[str, int] = make_arity()
+VOID: dict[str, int] = make_void()
+
+def step(c: Checker, s: State, i: int) -> bool:
+    """Executes instruction `i` on `s`; False when control does not continue to i + 1."""
+    line: str = c.unit.code[i]
+    op: str = op_of(line)
+    a: str = arg_of(line)
+    if op == "load":
+        objs: list[int] = []
+        if a in s.vars:
+            objs = s.vars[a]
+        s.stack.append(Item(objs, a, False, i))
+    elif op == "store":
+        v: Item = s.stack.pop()
+        if a in s.vars:
+            for o in s.vars[a]:
+                if o not in v.objs and o in s.status and s.status[o] == LIVE:
+                    shared: bool = False
+                    for k in s.vars:
+                        if k != a and o in s.vars[k]:
+                            shared = True
+                    for it in s.stack:
+                        if o in it.objs:
+                            shared = True
+                    if not shared:
+                        finding(c, "leak-overwrite", o, i, "")
+                        s.status[o] = GONE
+        if i >= 2 and c.unit.code[i - 1] == "none" and c.unit.code[i - 2] == "load " + a and not drops_next(c, i + 1):
+            # load x; none; store x: the count moves to whoever consumes the stack value.
+            discharge(s, s.stack[len(s.stack) - 1])
+        s.vars[a] = v.objs
+    elif op == "pop":
+        leak_item(c, s, s.stack.pop(), i, "leak-temp")
+    elif op == "release" or op == "destroy":
+        r: Item = s.stack.pop()
+        if len(r.objs) > 0:
+            all_gone: bool = True
+            for o2 in r.objs:
+                if not (o2 in s.status and s.status[o2] == GONE):
+                    all_gone = False
+            if all_gone and op == "release":
+                finding(c, "double-release", r.objs[0], i, "value of " + r.src)
+            discharge(s, r)
+        elif r.site >= 0 and r.src == "":
+            prev: str = c.unit.code[r.site]
+            if op_of(prev) == "call":
+                callee: str = arg_of(prev)
+                callee = callee[:callee.rfind(" ")]
+                if callee.startswith("rt_") and callee not in c.owned_ret:
+                    c.owned_ret[callee] = 1
+                    c.changed = True
+    elif op == "retain":
+        t: Item = s.stack.pop()
+        if t.src == "" and i + 1 < len(c.unit.code) and c.unit.code[i + 1] == "pop":
+            # A count handed to the owner the value was read from.
+            discharge(s, t)
+            s.stack.append(plain(i))
+            return True
+        n: Item = alloc(c, s, i)
+        if t.src == "":
+            discharge(s, t)
+        # A retained read owns a count of its own: it is not covered by the variable.
+        n.src = ""
+        n.back = t.src
+        if i + 1 < len(c.unit.code) and c.unit.code[i + 1] == "pop" and t.src != "":
+            own_count(s, t.src, n.objs)
+            n.src = t.src
+        s.stack.append(n)
+    elif op == "label":
+        pass
+    elif op == "jump":
+        flow_to(c, c.unit.labels[a], s)
+        return False
+    elif op == "branch_false" or op == "branch_true":
+        cond: Item = s.stack.pop()
+        if op == "branch_false" and cond.src.endswith("#fresh"):
+            other: State = copy_state(s)
+            base: str = cond.src[:len(cond.src) - 6]
+            if base in other.vars:
+                for o3 in other.vars[base]:
+                    if o3 in other.status:
+                        del other.status[o3]
+                other.vars[base] = []
+            flow_to(c, c.unit.labels[a], other)
+        elif op == "branch_false" and i >= 3 and c.unit.code[i - 1] == "cmp_ne":
+            same: State = copy_state(s)
+            keep_identity(c, same, i)
+            flow_to(c, c.unit.labels[a], same)
+        else:
+            flow_to(c, c.unit.labels[a], s)
+    elif op == "exc_check":
+        pad: State = copy_state(s)
+        pad.pending = []
+        for done in s.pending:
+            s.status[done] = GONE
+        s.pending = []
+        if len(pad.stack) > 0:
+            res: Item = pad.stack.pop()
+            if res.src == "":
+                for o4 in res.objs:
+                    if o4 in pad.status:
+                        del pad.status[o4]
+        for it2 in pad.stack:
+            leak_item(c, pad, it2, i, "leak-raise")
+        pad.stack = []
+        flow_to(c, c.unit.labels[a], pad)
+    elif op == "exc_throw":
+        e: Item = s.stack.pop()
+        if not s.borrow_raise:
+            discharge(s, e)
+        s.borrow_raise = False
+        for it3 in s.stack:
+            leak_item(c, s, it3, i, "leak-raise")
+        s.stack = []
+        flow_to(c, c.unit.labels[a], s)
+        return False
+    elif op == "exc_label":
+        s.stack = []
+    elif op == "exc_take":
+        s.stack.append(alloc(c, s, i))
+    elif op == "store_global":
+        g: Item = s.stack.pop()
+        if a == "__exc_pending#fresh":
+            s.borrow_raise = g.zero
+        else:
+            discharge(s, g)
+    elif op == "return":
+        if len(s.stack) > 0:
+            ret: Item = s.stack.pop()
+            if len(ret.objs) > 0 and c.unit.name not in c.owned_ret:
+                c.owned_ret[c.unit.name] = 1
+                c.changed = True
+            discharge(s, ret)
+        why: str = "return"
+        if i >= 2 and c.unit.code[i - 2].startswith("exc_label exc_unwind_"):
+            why = "unwind"
+        exit_check(c, s, i, why)
+        return False
+    elif op == "call" or op == "call_virtual":
+        cut: int = a.rfind(" ")
+        name: str = a[:cut]
+        argc: int = int(a[cut + 1:])
+        if name == "__exc_report":
+            pop_move(s, argc)
+            return False
+        if name.startswith("rt_coll_hd_set") and argc == 3:
+            # The table takes the count of the value; key and table are borrowed.
+            pop_borrow(c, s, 2, i)
+            take(c, s, s.stack.pop(), i)
+        elif name == "rt_coll_list_insert" and argc == 3:
+            take(c, s, s.stack.pop(), i)
+            pop_borrow(c, s, 2, i)
+        else:
+            pop_borrow(c, s, argc, i)
+        if name == "sys.exit":
+            return False
+        if name == "__exit_walk":
+            if c.unit.name == "<module>":
+                exit_check(c, s, i, "exit")
+            return False
+        if name in c.classes or name == "str" or name == "fs.read_text" or name == "fs.read_bytes" or name in c.owned_ret:
+            s.stack.append(alloc(c, s, i))
+        else:
+            s.stack.append(plain(i))
+    elif op == "fn_call":
+        pop_borrow(c, s, int(a) + 1, i)
+        s.stack.append(plain(i))
+    elif op == "list_new" or op == "list_new_u8":
+        if i + 1 < len(c.unit.code) and c.unit.code[i + 1] == "mark_refs":
+            pop_move(s, int(a))
+        else:
+            pop_borrow(c, s, int(a), i)
+        s.stack.append(alloc(c, s, i))
+    elif op == "tuple_new":
+        parts: list[str] = a.split(" ")
+        mask: int = 0
+        if len(parts) > 1:
+            mask = int(parts[1])
+        pop_masked(c, s, int(parts[0]), mask, i)
+        s.stack.append(alloc(c, s, i))
+    elif op == "new_dict":
+        pop_move(s, int(a) * 2)
+        s.stack.append(alloc(c, s, i))
+    elif op == "fn_make":
+        parts2: list[str] = a.split(" ")
+        mask2: int = 0
+        if len(parts2) > 2:
+            mask2 = int(parts2[2])
+        pop_masked(c, s, int(parts2[1]), mask2, i)
+        s.stack.append(alloc(c, s, i))
+    elif op == "str_concat" or op == "str_repeat" or op == "str_slice_from" or op == "list_slice_from":
+        pop_borrow(c, s, 2, i)
+        s.stack.append(alloc(c, s, i))
+    elif op == "str_slice" or op == "list_slice":
+        pop_borrow(c, s, 3, i)
+        s.stack.append(alloc(c, s, i))
+    elif op == "str_concat_list" or op == "buf_new":
+        pop_borrow(c, s, 1, i)
+        s.stack.append(alloc(c, s, i))
+    elif op == "mark_refs":
+        # A list marked right after a call is a new one the caller owns.
+        if i > 0 and c.unit.code[i - 1].startswith("call rt_"):
+            s.stack.pop()
+            s.stack.append(alloc(c, s, i - 1))
+    elif op == "list_append":
+        pop_move(s, 1)
+        pop_borrow(c, s, 1, i)
+        s.stack.append(plain(i))
+    elif op == "list_set" or op == "dict_set" or op == "dict_set_int" or op == "set_attr" or op == "list_swap" or op == "swap_attr":
+        width: int = 3
+        if op == "set_attr" or op == "swap_attr":
+            width = 2
+        pop_borrow(c, s, width - 1, i)
+        pop_move(s, 1)
+        if op == "list_swap" or op == "swap_attr":
+            s.stack.append(alloc(c, s, i))
+    elif op == "list_pop":
+        pop_borrow(c, s, 1, i)
+        s.stack.append(plain(i))
+    elif op == "list_clear" or op == "dict_clear":
+        pop_borrow(c, s, 1, i)
+        s.stack.append(plain(i))
+    elif op == "print_str" or op == "print_raw" or op == "eprint_str" or op == "print_bool":
+        pop_borrow(c, s, 1, i)
+        s.stack.append(plain(i))
+    elif op == "print_parts":
+        pop_borrow(c, s, len(a) + 2, i)
+        s.stack.append(plain(i))
+    elif op == "c_str_args":
+        pop_borrow(c, s, 1, i)
+        s.stack.append(plain(i))
+        s.stack.append(plain(i))
+    elif op == "call_c" or op == "call_c_indirect":
+        cp: list[str] = a.split(" ")
+        cn: int = int(cp[1])
+        if op == "call_c_indirect":
+            cn += 1
+        pop_borrow(c, s, cn, i)
+        s.stack.append(plain(i))
+    elif op == "buf_write":
+        pop_borrow(c, s, 3, i)
+        s.stack.append(plain(i))
+    elif op == "buf_fill" or op == "buf_copy" or op == "buf_resize":
+        pop_borrow(c, s, 2, i)
+        s.stack.append(plain(i))
+    elif op == "buf_fill_range":
+        pop_borrow(c, s, 4, i)
+        s.stack.append(plain(i))
+    elif op == "buf_copy_range":
+        pop_borrow(c, s, 5, i)
+        s.stack.append(plain(i))
+    elif is_declaration(op):
+        pass
+    else:
+        ar: int = arity(op)
+        if ar >= 0:
+            pop_borrow(c, s, ar, i)
+            it4: Item = plain(i)
+            if op == "iconst" and a == "0":
+                it4.zero = True
+            s.stack.append(it4)
+        else:
+            v2: int = void_arity(op)
+            if v2 < 0:
+                c.unknown[op] = 1
+                return False
+            pop_borrow(c, s, v2, i)
+            if op == "str_trap":
+                return False
+    return True
+
+def run_block(c: Checker, start: int) -> None:
+    s: State = copy_state(c.entry[start])
+    i: int = start
+    n: int = len(c.unit.code)
+    while i < n:
+        if not step(c, s, i):
+            return
+        i += 1
+        if i < n and (c.unit.code[i].startswith("label ") or c.unit.code[i].startswith("exc_label ")):
+            flow_to(c, i, s)
+            return
+    if c.unit.name == "<module>":
+        exit_check(c, s, n - 1, "exit")
+
+def analyse(c: Checker, u: Unit, report: bool) -> None:
+    c.unit = u
+    c.entry = {}
+    c.work = []
+    c.queued = {}
+    c.report = False
+    flow_to(c, 0, State())
+    # Sweep the block leaders in code order until none is dirty.
+    order: list[int] = [0]
+    i: int = 0
+    while i < len(u.code):
+        if i > 0 and (u.code[i].startswith("label ") or u.code[i].startswith("exc_label ")):
+            order.append(i)
+        i += 1
+    sweeps: int = 0
+    again: bool = True
+    while again:
+        again = False
+        for at in order:
+            if at in c.queued:
+                del c.queued[at]
+                run_block(c, at)
+                again = True
+        sweeps += 1
+        if sweeps > 60:
+            c.skipped += 1
+            if report:
+                print("SKIPPED " + u.name + " labels=" + str(len(u.labels)) + " instrs=" + str(len(u.code)))
+            return
+    if not report:
+        return
+    c.report = True
+    leaders: list[int] = []
+    for lead in c.entry:
+        leaders.append(lead)
+    for at2 in leaders:
+        run_block(c, at2)
+
+def load_units(lines: list[str], c: Checker) -> list[Unit]:
+    module: Unit = Unit("<module>")
+    units: list[Unit] = [module]
+    cur: Unit = module
+    inside: bool = False
+    for line in lines:
+        if line == "":
+            continue
+        op: str = op_of(line)
+        if op == "func_begin":
+            parts: list[str] = line.split(" ")
+            cur = Unit(parts[1])
+            units.append(cur)
+            inside = True
+            continue
+        if op == "func_end":
+            cur = module
+            inside = False
+            continue
+        if op == "class_def":
+            cp: list[str] = line.split(" ")
+            c.classes[cp[1]] = 1
+        if op == "label" or op == "exc_label":
+            cur.labels[arg_of(line)] = len(cur.code)
+        if inside and cur.name == "__exit_walk" and op == "load":
+            c.exit_released[arg_of(line)] = 1
+        cur.code.append(line)
+    return units
+
+def skip_unit(name: str) -> bool:
+    """Runtime routines count by hand; the exit walk and reporter end the process."""
+    return name.startswith("rt_") or name.startswith("__finalize:") or name == "__exit_walk" or name == "__exc_report"
+
+def parse_allow(text: str) -> dict[str, int]:
+    """Reads an allow list: `program | function | kind | instruction | count | class | reason`.
+    Returns the allowed count for `program | function | kind | instruction`.
+    Raises ValueError for a line without all seven fields or without a reason."""
+    out: dict[str, int] = {}
+    for raw in text.split("\n"):
+        line: str = raw.strip()
+        if line == "" or line.startswith("#"):
+            continue
+        f: list[str] = line.split(" | ")
+        if len(f) != 7 or f[6].strip() == "" or (f[5] != "debt" and f[5] != "latent" and f[5] != "unverified"):
+            raise ValueError("bad allow line: " + line)
+        out[f[0] + " | " + f[1] + " | " + f[2] + " | " + f[3]] = int(f[4])
+    return out
+
+def check_lines(lines: list[str]) -> Checker:
+    """Checks one MIR program given as its text lines; the result holds the findings."""
+    c: Checker = Checker()
+    units: list[Unit] = load_units(lines, c)
+    rounds: int = 0
+    while rounds < 4:
+        c.changed = False
+        for u in units:
+            if not skip_unit(u.name):
+                analyse(c, u, False)
+        rounds += 1
+        if not c.changed:
+            break
+    c.skipped = 0
+    for u2 in units:
+        if not skip_unit(u2.name):
+            analyse(c, u2, True)
+    return c
