@@ -158,7 +158,7 @@ def mi_ks_plain(ks: list[int], op: str) -> None:
     """The effect on the kind stack of an instruction without a case of its own."""
     if op == "exc_check":
         return  # The exception edge clears operands. The success edge leaves them in place.
-    if op == "class_def" or op == "class_refs" or op == "class_field_kind" or op == "extern_c" or op == "callback_c" or op == "interp_param_kind" or op == "interp_result_kind":
+    if op == "class_def" or op == "class_refs" or op == "class_field_kind" or op == "extern_c" or op == "callback_c" or op == "interp_param_kind" or op == "interp_result_kind" or op == "interp_local_kind":
         return  # declarations
     if op == "pop":
         mi_ks_popn_raw(ks, 1)
@@ -332,6 +332,14 @@ def mi_prepass_kinds(m: Machine, d: Decoder, instrs: list[str]) -> str:
             result: list[str] = mi_words(arg, 32)
             if not in_fn or result[0] != pfn:
                 return s
+        elif op == "interp_local_kind":
+            local: list[str] = mi_words(arg, 32)
+            if len(local) != 2 or mi_list_element_kind(local[1]) == 0:
+                return s
+            if in_fn:
+                mi_kv_note(d.kv_loc, pfn + ":" + local[0], mi_list_element_kind(local[1]))
+            else:
+                mi_kv_note(d.kv_glob, local[0], mi_list_element_kind(local[1]))
         elif op == "interp_param_kind":
             fields: list[str] = mi_words(arg, 32)
             if not in_fn or len(fields) != 2 or fields[0] not in params or fields[0] in declared_params:
@@ -545,6 +553,22 @@ def mi_sx_decode(m: Machine, code: int, op: str, arg: str) -> bool:
     else:
         mi_emit(m, code, mi_sx_type(arg), 0)
     return True
+
+def mi_stored_kind(d: Decoder, fkey: str, instrs: list[str], at: int, in_func: bool) -> int:
+    """Return the kind of the binding that the value on top is about to enter.
+
+    `at` indexes the instruction after a `retain`: a `store`, possibly after
+    the release of the value the binding held.
+    """
+    i: int = at
+    if i + 2 < len(instrs) and mi_op(instrs[i]) == "load" and instrs[i + 1] == "release" and mi_op(instrs[i + 2]) == "store" and mi_arg(instrs[i + 2]) == mi_arg(instrs[i]):
+        i += 2
+    if i >= len(instrs) or mi_op(instrs[i]) != "store":
+        return 0
+    name: str = mi_arg(instrs[i])
+    if in_func and name in d.names.lmap:
+        return mi_kv_get(d.kv_loc, fkey + ":" + name)
+    return mi_kv_get(d.kv_glob, name)
 
 def mi_decode(m: Machine, instrs: list[str]) -> str:
     """Load a MIR program. Return the first unsupported instruction or an empty string."""
@@ -783,7 +807,11 @@ def mi_decode(m: Machine, instrs: list[str]) -> str:
             elif arg != "" and arg != "1":
                 return s
             else:
-                mi_emit(m, reg[op], 1 if arg == "1" else mi_ks_peek1(d), 0)
+                held_kind: int = 1 if arg == "1" else mi_ks_peek1(d)
+                if held_kind == 0 and d.checked:
+                    # A borrowed call result takes the kind of the binding it enters.
+                    held_kind = mi_stored_kind(d, fkey, instrs, i, in_func)
+                mi_emit(m, reg[op], held_kind, 0)
         elif op == "release":  # ONO-0495 (step M3): `v ->`
             release_kind: int = mi_ks_pop1(d)
             if arg == "partial_list":
@@ -801,7 +829,7 @@ def mi_decode(m: Machine, instrs: list[str]) -> str:
                 mi_emit(m, reg[op], release_kind, 0)
         elif op == "destroy":  # ONO-0495 (step M3): `v ->`
             mi_emit(m, reg[op], mi_ks_pop1(d), 0)
-        elif op == "class_refs" or op == "class_field_kind" or op == "interp_param_kind" or op == "interp_result_kind" or op == "interp_finalizer_plan":
+        elif op == "class_refs" or op == "class_field_kind" or op == "interp_param_kind" or op == "interp_result_kind" or op == "interp_local_kind" or op == "interp_finalizer_plan":
             skip_cr: int = 0  # mi_scan already recorded the declaration.
         elif op == "fn_make":
             # --- ONO-0421: `fn_make F K` -> a = function index of F, b = K.
@@ -853,7 +881,12 @@ def mi_decode(m: Machine, instrs: list[str]) -> str:
             mi_ks_popn(d, 2)
             if arg != "" and arg != "1" and arg != "retain_element":
                 return s
-            mi_emit(m, reg[op], int(arg == "retain_element"), 0)
+            retained: bool = arg == "retain_element"
+            if d.checked and arg == "" and i < n and instrs[i] == "retain" and mi_stored_kind(d, fkey, instrs, i + 1, in_func) == 0:
+                # The list knows its element kind, which this operand does not.
+                retained = True
+                i += 1
+            mi_emit(m, reg[op], int(retained), 0)
             mi_ks_push(d, 1 if arg == "1" else 0)
         elif op == "list_new" or op == "list_new_byte":
             # An untyped `mark_refs` relies on the constructor's inferred kind,
@@ -896,7 +929,10 @@ def mi_decode(m: Machine, instrs: list[str]) -> str:
             mi_ks_push(d, 3)
         elif op == "tuple_get":
             mi_ks_pop1(d)
-            mi_emit(m, reg[op], mi_int(arg), 0)
+            owned_part: bool = d.checked and i < n and instrs[i] == "retain" and mi_stored_kind(d, fkey, instrs, i + 1, in_func) == 0
+            if owned_part:
+                i += 1  # The descriptor knows the component's kind.
+            mi_emit(m, reg[op], mi_int(arg), int(owned_part))
             mi_ks_push(d, 0)
         elif op == "store_global":
             mi_emit(m, reg["store_global"], mi_global(d, arg), 0)

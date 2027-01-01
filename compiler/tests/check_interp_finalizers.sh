@@ -54,7 +54,8 @@ done
 
 record containers --no-cache --mem-stats --mem-debug "$tests/fixtures/interp_checked_containers.tg"
 record aliases --no-cache --mem-stats --mem-debug "$tests/fixtures/interp_moved_alias_finalizers.tg"
-record shared-element --no-cache --mem-debug "$tests/fixtures/interp_alias_shared_element.tg"
+record shared-element --no-cache --mem-stats --mem-debug "$tests/fixtures/interp_alias_shared_element.tg"
+record borrowed-strings --no-cache --mem-debug "$tests/fixtures/interp_borrowed_string_owners.tg"
 
 fallback=$tests/fixtures/interp_rejected_finalizer_plan.tg
 record fallback --no-cache "$fallback"
