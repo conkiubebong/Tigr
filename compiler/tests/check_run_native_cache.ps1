@@ -2,9 +2,9 @@
 #
 # The __tgcache__ files (docs/caching.md). Every native `run` here must behave
 # like a fresh compile: after an edit, after a file appears that takes precedence,
-# and after the image is damaged. `run --interpret`, `build` and `run` keep one file
-# each per entry: repeated edits add none, earlier versions' files are removed,
-# and parallel processes leave no temporary files.
+# and after the image is damaged. `run --interpret`, `build` and `run` keep one fixed
+# file per entry and mode: repeated edits and other options add none, earlier
+# versions' files of that source are removed, and parallel processes leave no temporary files.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File check_run_native_cache.ps1 -Compiler <daomai.exe>
 #
@@ -59,12 +59,17 @@ try {
         Test-Run "truncated image" "two"
     }
 
-    # One stable file per entry and configuration, whatever changed.
+    # One fixed file per entry and mode, whatever changed.
     Remove-Item __tgcache__ -Recurse -Force
     New-Item -ItemType Directory -Force __tgcache__ | Out-Null
     $legacy = @("0123456789abcdef0123456789abcdef.mir", "fedcba9876543210fedcba9876543210.img",
-        "0123456789abcdef0123456789abcdef.mir.tmp-1-2")
-    $others = @("notes.txt", "0123456789abcdef.mir", "0123456789abcdef0123456789abcdeg.mir")
+        "0123456789abcdef0123456789abcdef.mir.tmp-1-2",
+        "main.tg.build-0123456789abcdef.mir", "main.tg.interp-fedcba9876543210.mir",
+        "main.tg.memrun-0123456789abcdef.img", "other.tg.build-0123456789abcdef.mir.tmp-3-4")
+    $others = @("notes.txt", "0123456789abcdef.mir", "0123456789abcdef0123456789abcdeg.mir",
+        "main.tg.build-0123456789abcde.mir", "main.tg.build-0123456789abcdef.mir.bak",
+        "main.tg.build-1123456789abcdeF.mir", "main.tg.mine-0123456789abcdef.mir",
+        "main.tg.build-copy.mir", "lib.tg.build-0123456789abcdef.mir", "main.tg.build.mir.tmp-notes")
     foreach ($name in $legacy + $others) { [IO.File]::WriteAllText((Join-Path "$work\__tgcache__" $name), "x") }
     Copy-Item main.tg other.tg
 
@@ -97,20 +102,25 @@ try {
         $checks++
         if ((Get-CacheNames) -ne $names) { $failed++; Write-Host "FAIL files changed after edit '$word': $(Get-CacheNames)" }
     }
-    # per entry: interp, build, build-strict, memrun manifests and one image
+    # per entry: interp, build (strict or not) and memrun manifests, and one image
     $checks++
     $mine = @(Get-ChildItem __tgcache__ -Force | Where-Object { $others -notcontains $_.Name })
-    if ($mine.Count -ne 10) { $failed++; Write-Host "FAIL wanted 10 cache files, got $($mine.Count): $(Get-CacheNames)" }
+    if ($mine.Count -ne 8) { $failed++; Write-Host "FAIL wanted 8 cache files, got $($mine.Count): $(Get-CacheNames)" }
     $checks++
     foreach ($name in $legacy) { if (Test-Path "__tgcache__\$name") { $failed++; Write-Host "FAIL kept $name"; break } }
     $checks++
     foreach ($name in $others) { if (-not (Test-Path "__tgcache__\$name")) { $failed++; Write-Host "FAIL removed $name"; break } }
 
-    # A second configuration must not evict the first: nothing is rewritten.
-    $stamps = (Get-ChildItem __tgcache__ | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks)" }) -join ";"
-    Test-All "five"
-    $checks++
-    if ((Get-ChildItem __tgcache__ | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks)" }) -join ";" -ne $stamps) { $failed++; Write-Host "FAIL a warm run rewrote the cache" }
+    # Each mode keeps its own entry: repeating a command rewrites nothing.
+    function Get-Stamps { (Get-ChildItem __tgcache__ | ForEach-Object { "$($_.Name) $($_.LastWriteTimeUtc.Ticks)" }) -join ";" }
+    foreach ($command in "run --interpret main.tg a b", "run --native main.tg a b", "build main.tg -o out.exe") {
+        $parts = $command.Split(" ")
+        & $Compiler @parts | Out-Null
+        $stamps = Get-Stamps
+        & $Compiler @parts | Out-Null
+        $checks++
+        if ((Get-Stamps) -ne $stamps) { $failed++; Write-Host "FAIL a warm '$command' rewrote the cache" }
+    }
 
     # Parallel processes replacing the same files.
     foreach ($round in "six", "seven", "eight") {

@@ -1,7 +1,7 @@
 """On-disk cache of lowered MIR for `daomai run` and `daomai build` (docs/caching.md).
 
-There is one file per entry source and build configuration (mode flags and
-`--path` folders), replaced in place. Inside it, a key covers everything known
+There is one file per entry source and mode (interpreted run, build, native
+run), replaced in place. Inside it, a key covers everything known
 before the front end runs: the compiler image and its invocation directory, the
 working directory, the source path, the `--path` folders in order and the mode
 flags. It records a digest of every file the module loader read and every path
@@ -41,8 +41,10 @@ class MirCacheProbe:
     cache_dir: str
     cache_path: str
     secret: str
+    source_name: str
 
     def __init__(self) -> None:
+        self.source_name = ""
         self.secret = ""
         self.key = ""
         self.cache_dir = ""
@@ -79,26 +81,65 @@ def mc_probe(source_path: str, paths: list[str], flags: str, no_cache: bool) -> 
     build_cache_append(encoded, paths)
     out.key = build_cache_fingerprint(encoded)
     out.cache_dir = path_join(path_dir(source_path), "__tgcache__")
-    out.cache_path = path_join(out.cache_dir, mc_entry_name(source_path, paths, flags) + ".mir")
+    out.source_name = mc_source_name(source_path)
+    out.cache_path = path_join(out.cache_dir, mc_entry_name(source_path, flags) + ".mir")
     return out
 
 
-def mc_entry_name(source_path: str, paths: list[str], flags: str) -> str:
-    """`<source file>.<mode>-<16 hex digits>`: stable across edits and compiler
-    updates, different for every mode, option set and `--path` list."""
+def mc_source_name(source_path: str) -> str:
+    """The file name of the entry source, without its folders."""
     start: int = 0
     for i in range(len(source_path)):
         if source_path[i] == "/" or source_path[i] == "\\":
             start = i + 1
-    configuration: list[int] = []
-    head: list[str] = [flags]
-    build_cache_append(configuration, head)
-    build_cache_append(configuration, paths)
+    return source_path[start:len(source_path)]
+
+
+def mc_entry_name(source_path: str, flags: str) -> str:
+    """`<source file>.<mode>`: one fixed name per mode. The target, options,
+    `--path` folders and compiler are only in the key inside the file, so a
+    different configuration rewrites the entry instead of adding one."""
     fields: list[str] = flags.split(";")
     pair: list[str] = fields[0].split("=")
-    mode: str = pair[1]
-    return source_path[start:len(source_path)] + "." + mode + "-" + build_cache_fingerprint(configuration)[0:16]
+    return mc_source_name(source_path) + "." + pair[1]
 
+
+def mc_digits(text: str, allowed: str) -> bool:
+    """Check that `text` is not empty and holds only characters of `allowed`."""
+    for i in range(len(text)):
+        if text[i] not in allowed:
+            return False
+    return text != ""
+
+
+def mc_staging_suffix(text: str) -> bool:
+    """`.tmp-<pid>-<milliseconds>`, the name host_lock_stage adds, possibly with
+    the `.d` of its folder probe."""
+    if not text.startswith(".tmp-"):
+        return False
+    end: int = len(text) - 2 if text.endswith(".d") else len(text)
+    numbers: list[str] = text[5:end].split("-")
+    return len(numbers) == 2 and mc_digits(numbers[0], "0123456789") and mc_digits(numbers[1], "0123456789")
+
+
+def mc_hashed_name(source_name: str, found: str) -> bool:
+    """A file of this source from a version that put the configuration in the
+    name: `<source file>.<mode>-<16 hex digits>.mir` or `.img`, possibly still
+    under its staging name."""
+    if source_name == "" or not found.startswith(source_name + "."):
+        return False
+    rest: str = found[len(source_name) + 1:len(found)]
+    dash: int = rest.find("-")
+    if dash < 0:
+        return False
+    mode: str = rest[0:dash]
+    if mode != "interp" and mode != "build" and mode != "memrun":
+        return False
+    tail: str = rest[dash + 1:len(rest)]
+    if len(tail) < 20 or not mc_digits(tail[0:16], "0123456789abcdef"):
+        return False
+    kind: str = tail[16:20]
+    return (kind == ".mir" or kind == ".img") and (len(tail) == 20 or mc_staging_suffix(tail[20:len(tail)]))
 
 def mc_legacy_name(name: str) -> bool:
     """A file of an earlier version: 32 hex digits, then `.mir` or `.img`,
@@ -113,13 +154,15 @@ def mc_legacy_name(name: str) -> bool:
 
 
 def mc_sweep(probe: MirCacheProbe, path: str) -> None:
-    """Remove the files of earlier versions, and staging files a stopped process
-    left for `path`. A file that cannot be removed stays. Hosts built without
-    directory listing (macOS, Android) keep them."""
+    """Remove the files of earlier versions for this source, and staging files a
+    stopped process left for `path`. Current entries are only ever replaced, so a
+    parallel compile never loses one. A file that cannot be removed stays. Hosts
+    built without directory listing (macOS, Android) keep them."""
 #if not feature("portable-host-interp")
     name: str = path[len(probe.cache_dir) + 1:len(path)]
     for found in fs.list_dir(probe.cache_dir):
-        if mc_legacy_name(found) or found.startswith(name + ".tmp-"):
+        staged: bool = found.startswith(name) and mc_staging_suffix(found[len(name):len(found)])
+        if staged or mc_legacy_name(found) or mc_hashed_name(probe.source_name, found):
             left: str = path_join(probe.cache_dir, found)
             if found.endswith(".d"):
                 host_install_path(left, "", 3)

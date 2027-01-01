@@ -131,13 +131,13 @@ function Test-PlantedCache {
     Write-Program "other" "print(`"planted`")`n"
     foreach ($n in @("benign", "other")) { $r = Invoke-Daomai @("run", "--native", "$n.tg") "plant-$n" }
     $cache = Join-Path $work "__tgcache__"
-    $mir = @(Get-ChildItem $cache -Filter "benign.tg.memrun-*.mir")
+    $mir = @(Get-ChildItem $cache -Filter "benign.tg.memrun.mir")
     $key = Join-Path (Split-Path $Compiler -Parent) "cache.key"
     Assert-That "planted cache setup" ($mir.Count -eq 1 -and (Test-Path $key)) "no entry or no cache.key"
     if ($mir.Count -ne 1) { return }
     $mir = $mir[0].FullName
     $img = $mir -replace '\.mir$', '.img'
-    $planted = [IO.File]::ReadAllBytes(@(Get-ChildItem $cache -Filter "other.tg.memrun-*.img")[0].FullName)
+    $planted = [IO.File]::ReadAllBytes(@(Get-ChildItem $cache -Filter "other.tg.memrun.img")[0].FullName)
     $utf = New-Object Text.UTF8Encoding($false)
     $lines = [IO.File]::ReadAllText($mir, $utf).Split("`n")
     $sha = [Security.Cryptography.SHA256]::Create()

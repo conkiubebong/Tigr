@@ -19,17 +19,18 @@ MIR and cache that. `--native` asks for the native path explicitly.
 ## Storage
 
 A `__tgcache__/` folder next to the entry source file (already in
-`.gitignore`), one file per entry and build configuration, named
-`<source file>.<mode>-<config>.mir`, for example `main.tg.interp-<config>.mir`.
-`<config>` is a digest of the mode options and the `--path` folders, not of any
-source or of the compiler, so a later compile replaces the same file. Other
-entries and configurations keep their own files. A native `run` adds the image
-under the same name with `.img`, and its `.mir` holds the image's digest in place
-of MIR.
+`.gitignore`), one file per entry and mode with a fixed name:
+`<source file>.interp.mir`, `<source file>.build.mir` or
+`<source file>.memrun.mir`. A native `run` adds `<source file>.memrun.img`, and
+its `.mir` holds the image's digest in place of MIR. A later compile replaces the
+same file. The target, options and `--path` folders are only in the key inside
+it, so switching between two of them recompiles each time.
 
-Publishing also removes the files that earlier versions named with 32 hex digits
-and staging files a stopped process left behind. Compilers for macOS and Android
-have no directory listing and leave them.
+Publishing also removes the files that earlier versions made for the same source,
+`<source file>.<mode>-<16 hex digits>` and names of 32 hex digits, and staging
+files a stopped process left behind. Only those exact patterns are removed.
+Compilers for macOS and Android have no directory listing and leave them.
+
 ## Key and validation
 
 The key stored in the file includes a digest of the compiler executable, the directory

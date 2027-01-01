@@ -65,7 +65,7 @@ record strict-fallback --no-cache --strict "$fallback"
 cp -- "$tests/fixtures/interp_return_drop.tg" cache.tg
 record cache-cold --mem-stats cache.tg 10000
 shopt -s nullglob
-entries=(__tgcache__/cache.tg.interp-*.mir)
+entries=(__tgcache__/cache.tg.interp.mi[r])
 if (( ${#entries[@]} == 1 )); then
     entry=${entries[0]}
     cp -- "$entry" cache-cold.mir
