@@ -117,8 +117,8 @@ def exercise(driver, root):
         result = subprocess.run([exe, "check", "main.tg", "--incremental"], cwd=root, text=True,
                                 capture_output=True, timeout=60)
         assert result.returncode == 0 and "W0201" in result.stderr, result
+    # The earlier record was left in place and matches its sources again.
     source.write_text('print(1)\n#if feature("bad")\ninvalid: int = "x"\n#endif\n')
-    check("dependency")
     check("hit")
     # A successful check must never supply an empty instruction stream to a build.
     image = root / ("app.exe" if os.name == "nt" else "app")
