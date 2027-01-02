@@ -111,14 +111,14 @@ def exercise(driver, root):
     check("dependency")
     check("key", "--features=bad", code=1)
     check("hit")
-    # Warnings cannot be replayed from a record, so every run repeats the analysis.
+    # A hit on the record prints the warnings of the analysis it replaces.
     source.write_text("def f(n: int) -> int:\n    if n > 0:\n        x: int = 1\n    return x\n\nprint(f(1))\n")
-    for _ in range(2):
-        result = subprocess.run([exe, "check", "main.tg", "--incremental"], cwd=root, text=True,
-                                capture_output=True, timeout=60)
-        assert result.returncode == 0 and "W0201" in result.stderr, result
-    # The earlier record was left in place and matches its sources again.
+    warned = [subprocess.run([exe, "check", "main.tg", "--incremental"], cwd=root, text=True,
+                             capture_output=True, timeout=60) for _ in range(2)]
+    assert all(r.returncode == 0 and "W0201" in r.stderr for r in warned), warned
+    assert warned[0].stderr == warned[1].stderr, warned
     source.write_text('print(1)\n#if feature("bad")\ninvalid: int = "x"\n#endif\n')
+    check("dependency")
     check("hit")
     # A successful check must never supply an empty instruction stream to a build.
     image = root / ("app.exe" if os.name == "nt" else "app")
