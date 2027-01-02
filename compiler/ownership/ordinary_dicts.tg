@@ -1,0 +1,163 @@
+"""Prove frame-private uses of ordinary interpreter int-to-int hash tables."""
+
+from ast.kind import *
+from ast.model import Ast
+from ownership.exception_borrows import own_unshadowed_builtin
+from typeck.model import TypeInfo, T_INT, T_BOOL, T_FIRST_COMPOUND, TK_DICT
+
+
+def ordinary_int_dict(info: TypeInfo, t: int) -> bool:
+    return t >= T_FIRST_COMPOUND and info.kind(t) == TK_DICT and info.elem(t) == T_INT and info.value(t) == T_INT
+
+
+def _int_expr(ast: Ast, info: TypeInfo, expr: int) -> bool:
+    """Only builtin integer operations can run while the factory constructs this table."""
+    if info.syntax.node_type[expr] != T_INT or info.syntax.node_cast[expr] == 1:
+        return False
+    k: int = ast.nodes[expr].kind
+    if k == N_INT or k == N_NAME:
+        return True
+    if k == N_UNARYOP:
+        return _int_expr(ast, info, ast.nodes[expr].a)
+    return k == N_BINOP and _int_expr(ast, info, ast.nodes[expr].a) and _int_expr(ast, info, ast.nodes[expr].b)
+
+
+def _display(ast: Ast, info: TypeInfo, expr: int) -> bool:
+    if expr < 0 or ast.nodes[expr].kind != N_DICT or not ordinary_int_dict(info, info.syntax.node_type[expr]):
+        return False
+    for i in range(ast.nodes[expr].n1):
+        if not _int_expr(ast, info, ast.kid1(expr, i)) or not _int_expr(ast, info, ast.kid2(expr, i)):
+            return False
+    return True
+
+
+def ordinary_dict_factory(ast: Ast, info: TypeInfo, fi: int) -> bool:
+    """A direct display, or a local initialized by a display and then returned.
+
+    The optional failing arm must leave the function. Its test is a scalar
+    name; nothing on the path to the normal return can publish the local.
+    """
+    if not ordinary_int_dict(info, info.functions.fn_ret[fi]):
+        return False
+    body: int = info.functions.fn_node[fi]
+    if body < 0 or ast.nodes[body].kind != N_FUNCDEF or ast.nodes[body].c >= 0:
+        return False
+    n: int = ast.nodes[body].n2
+    if n < 1 or n > 3:
+        return False
+    last: int = ast.kid2(body, n - 1)
+    if ast.nodes[last].kind != N_RETURN or ast.nodes[last].a < 0:
+        return False
+    value: int = ast.nodes[last].a
+    if n == 1:
+        return _display(ast, info, value)
+    first: int = ast.kid2(body, 0)
+    if ast.nodes[first].kind != N_ANNASSIGN and ast.nodes[first].kind != N_ASSIGN:
+        return False
+    target: int = ast.nodes[first].a
+    rhs: int = ast.nodes[first].b
+    if (ast.nodes[first].n1 != 0 or not _display(ast, info, rhs) or ast.nodes[target].kind != N_NAME
+            or ast.nodes[value].kind != N_NAME or ast.nodes[target].text != ast.nodes[value].text):
+        return False
+    name: str = ast.nodes[target].text
+    slot: int = info.resolve_name(fi, name)
+    if slot < 0 or info.bindings.var_fn[slot] != fi or info.is_global_in(fi, name):
+        return False
+    if n == 2:
+        return True
+    arm: int = ast.kid2(body, 1)
+    if ast.nodes[arm].kind != N_IF or ast.nodes[arm].n1 != 0 or ast.nodes[arm].c >= 0 or ast.nodes[arm].n2 != 1:
+        return False
+    test: int = ast.nodes[arm].a
+    raised: int = ast.kid2(arm, 0)
+    return ast.nodes[test].kind == N_NAME and info.syntax.node_type[test] == T_BOOL and ast.nodes[raised].kind == N_RAISE
+
+
+class OrdinaryDictLocals:
+    names: dict[str, bool]
+    stores: dict[int, str]
+    moves: dict[int, str]
+
+    def __init__(self) -> None:
+        self.names = {}
+        self.stores = {}
+        self.moves = {}
+
+    def local(self, ast: Ast, node: int) -> bool:
+        return node >= 0 and ast.nodes[node].kind == N_NAME and ast.nodes[node].text in self.names
+
+    def safe(self, ast: Ast, info: TypeInfo, fi: int, node: int) -> bool:
+        """Reject a function if a tracked handle can escape its frame or be implicitly overwritten."""
+        if node < 0:
+            return True
+        kind: int = ast.nodes[node].kind
+        a: int = ast.nodes[node].a
+        b: int = ast.nodes[node].b
+        if kind == N_NAME:
+            return not self.local(ast, node)
+        if kind == N_ASSIGN or kind == N_ANNASSIGN:
+            if ast.nodes[node].n1 != 0:
+                return False
+            if self.local(ast, a):
+                if b >= 0:
+                    self.stores[node] = ast.nodes[a].text
+                    return self.local(ast, b) or self.safe(ast, info, fi, b)
+                return True
+        if kind == N_RETURN and self.local(ast, a):
+            self.moves[node] = ast.nodes[a].text
+            return True
+        if kind == N_SUBSCRIPT and self.local(ast, a):
+            return info.syntax.node_type[b] == T_INT and self.safe(ast, info, fi, b)
+        if kind == N_CALL:
+            if ast.nodes[a].kind == N_ATTR and ast.nodes[a].text == "clear" and self.local(ast, ast.nodes[a].a):
+                return ast.nodes[node].n1 == 0
+            if ast.nodes[node].n1 == 1 and self.local(ast, ast.kid1(node, 0)):
+                return own_unshadowed_builtin(ast, info, fi, node, "len")
+        if (kind == N_FOR or kind == N_EXCEPT) and ast.nodes[node].text in self.names:
+            return False
+        if kind == N_TRY and ast.nodes[node].c >= 0:
+            return False
+        if not (kind in [N_INT, N_BOOL, N_STR, N_NONE, N_TYPE, N_DICT, N_BINOP, N_UNARYOP, N_BOOLOP, N_COMPARE,
+                         N_CALL, N_ATTR, N_SUBSCRIPT, N_ANNASSIGN, N_ASSIGN, N_AUGASSIGN, N_EXPR, N_RETURN, N_DEL,
+                         N_FOR, N_WHILE, N_IF, N_ELIF, N_ELSE, N_BREAK, N_CONTINUE, N_PASS, N_RAISE, N_ASSERT, N_TRY, N_EXCEPT]):
+            return False
+        if not self.safe(ast, info, fi, a) or not self.safe(ast, info, fi, b) or not self.safe(ast, info, fi, ast.nodes[node].c):
+            return False
+        for i in range(ast.nodes[node].n1):
+            if not self.safe(ast, info, fi, ast.kid1(node, i)):
+                return False
+        for i in range(ast.nodes[node].n2):
+            if not self.safe(ast, info, fi, ast.kid2(node, i)):
+                return False
+        return True
+
+    def analyze(self, ast: Ast, info: TypeInfo, fi: int, body: int) -> None:
+        start: int = info.functions.fn_var_start[fi]
+        for slot in range(start, start + info.functions.fn_var_count[fi]):
+            name: str = info.bindings.var_name[slot]
+            if ordinary_int_dict(info, info.bindings.var_type[slot]) and not info.is_global_in(fi, name):
+                self.names[name] = True
+        for i in range(ast.nodes[body].n1):
+            arg: int = ast.kid1(body, i)
+            param: str = ast.nodes[arg].text
+            if param in self.names:
+                del self.names[param]
+        if len(self.names) == 0:
+            return
+        for i in range(ast.nodes[body].n2):
+            if not self.safe(ast, info, fi, ast.kid2(body, i)):
+                self.names.clear()
+                self.stores.clear()
+                self.moves.clear()
+                return
+
+    def leave(self, stmt: int, out: list[str]) -> None:
+        if stmt in self.moves:
+            out.append("none")
+            out.append("store " + self.moves[stmt] + "#interp_dict")
+        self.retire(out)
+
+    def retire(self, out: list[str]) -> None:
+        for name in self.names:
+            out.append("load " + name + "#interp_dict")
+            out.append("release partial_dict")

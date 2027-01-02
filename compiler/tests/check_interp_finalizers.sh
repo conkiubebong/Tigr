@@ -66,6 +66,12 @@ for mode in factory alias field; do
 done
 record sorted-dict --no-cache --mem-stats --mem-debug "$tests/interp_sorted_dict_keys_lifetime.tg" -- 1000
 
+ordinary_dict=$tests/fixtures/interp_ordinary_scalar_dict_factory.tg
+record ordinary-dict --no-cache --mem-stats --mem-debug "$ordinary_dict" -- churn 1000
+record ordinary-dict-plain --no-cache "$ordinary_dict" -- churn 1000
+record ordinary-dict-borrow --no-cache --mem-debug "$ordinary_dict" -- borrow 100
+record checked-string-snapshots --no-cache --mem-debug "$tests/fixtures/interp_checked_string_snapshots.tg" -- 100
+
 fallback=$tests/fixtures/interp_rejected_finalizer_plan.tg
 record fallback --no-cache "$fallback"
 record strict-fallback --no-cache --strict "$fallback"
