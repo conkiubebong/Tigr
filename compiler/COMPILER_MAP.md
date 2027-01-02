@@ -37,7 +37,7 @@ remains the user-facing wrapper.
 
 | Source before extraction | Target responsibility | Current file(s) | Main consumers | Status |
 | --- | --- | --- | --- | --- |
-| `pipeline/core.tg` | feature flags and conditional source | `pipeline/config.tg` | CLI, pipeline driver | moved |
+| `pipeline/core.tg` | feature flags and cache key | `pipeline/config.tg` | CLI, pipeline driver | moved |
 | `pipeline/core.tg` | source feature directives | `source/features.tg` | lexer, parser, driver | moved |
 | `pipeline/core.tg` | character and shared text helpers | `lexer/text_utils.tg` | lexer, parser | moved |
 | `pipeline/core.tg` | integer literal normalization | `lexer/numeric_literals.tg` | lexer, parser | moved |
@@ -512,3 +512,7 @@ Build `compiler/tests/projected_finalizer_soak.tg` with the same flags. Run the 
 - `mir/lowering/units.tg` finalizes exception markers for modules that declare an exception subclass, including modules without a raise or handler. `tests/leakmatrix/cases/s_exc_subclass_compare_cleanup.tg` checks temporary string ownership in this case.
 - `mir/lowering/calls.tg` identifies the built-in exception message accessor when native virtual `__str__` also reaches an owned override. `mir/lowering/expr.tg` retains the inherited accessor result on that branch. `mir/ownership_context.tg` classifies the result as owned. `tests/leakmatrix/cases/k_exc_virtual_str_result.tg` covers inherited messages, overrides, escaped text and reraises. The timed fixture in `tests/fixtures/native_exception_text_soak.tg` checks saved string aliases across slot replacement and a nested render failure.
 - `runtime/ffipack_linux.tg` owns native Linux x64 packed argument leases. The optional list-header slot mirrors the current block. MIR forgets each lease before releasing its list, including when later argument evaluation raises. Older blocks stay alive for active callers and skip copyback after replacement. Release probes cover unused declarations, distinct and repeated arguments, and nested staging.
+
+## Native wide integer regression
+
+Run `tests/fixtures/native_wide_ownership.tg` with `--release --mem-stats` for casts, multiplication, returned aliases, exception cleanup and high limbs. Each mode accepts a round count and checks its result.
