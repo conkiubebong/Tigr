@@ -59,6 +59,7 @@ On Windows use `-o hello.exe`, then run `.\hello.exe`.
 | `daomai check app.tg --incremental` | [Reuse a successful check when all inputs still match](docs/caching.md#repeating-a-check). |
 | `daomai build app.tg --incremental --timings-detail -o app` | [Inspect cache decisions and phase timings](docs/caching.md#measuring-a-build). |
 | `daomai build app.tg -o app` | Produce a native executable. Use an `.exe` output on Windows. |
+| `daomai build app.tg --target=windows --windows-gui -o app.exe` | Build a Windows GUI executable that opens without a console. Omit `--windows-gui` for a console executable. |
 | `daomai build app.tg --release --target linux-x64 -o app-linux` | Build an optimized native executable for an explicit target. |
 | `daomai install tigr-base64` | Install the latest published module and its dependencies. Use `tigr-base64-0.1.3` to select a version. |
 | `daomai install modules.txt` | Read one module ID, versioned ID or release ZIP URL per line. |
