@@ -33,6 +33,7 @@ and ownership analysis for the entire program.
 
 The front end checks imports together. Any mismatch requires a full check,
 even if only one module changed. A failed analysis never replaces a success.
+A check that prints warnings is not recorded, so every repeat shows them again.
 If the key or compiler identity is unavailable, checking still works.
 `check-store` reports publication after a successful miss, including
 `unwritable` if storage fails. Use `--no-cache` to force a fresh check even
