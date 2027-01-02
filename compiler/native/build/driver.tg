@@ -14,8 +14,8 @@ from __rt_host_artifact import host_write_executable
 from __rt_native_run import host_write_run_image
 from wasm.codegen import WasmBuild, wasm_build_module
 from native.uefi.x64 import UefiBuild, uefi_entry_valid, uefi_build_x64
-from native.build.cache import build_cache_compiler, build_cache_key, build_cache_matches, build_cache_record
-from native.build.mir_cache import mc_own_compile
+from native.build.cache import build_cache_compiler, build_cache_key, build_cache_status, build_cache_record
+from native.build.mir_cache import MirCacheProbe, mc_build_probe, mc_own_compile
 from __rt_host_lock import host_install_path
 from ffi.target_check import ffi_ilp32_int_error, ffi_ilp32_signatures
 
@@ -66,6 +66,7 @@ class BuildInvocationScalars:
     incremental: bool
     private_run: bool
     no_cache: bool
+    compiler_checked: bool
     web: bool
     runtime_explicit_paths: int
 
@@ -104,11 +105,18 @@ class BuildInvocation(BuildInvocationScalars):
         self.incremental = False
         self.private_run = False
         self.compiler_digest = ""
+        self.compiler_checked = False
         self.no_cache = False
         self.runtime_explicit_paths = RUNTIME_PATHS_ALL
         self.features = []
         self.web = False
         self.web_mode = ""
+
+    def resolve_compiler(self, reporting: BuildReporting) -> None:
+        """An empty result also completes the lookup for this invocation."""
+        if not self.compiler_checked:
+            self.compiler_digest = build_cache_compiler(reporting)
+            self.compiler_checked = True
 
 
 # --- WebAssembly: the run time (runtime/wasm_rt.tg) is compiled with the same front end and linked ---
@@ -312,7 +320,7 @@ def compile_native_product_scoped(source_path: str, output: str, paths: list[str
     structured: bool = reporting.format == "json"
     emit_drops: str = invocation.emit_drops
     emit_mir: str = invocation.emit_mir
-    if verbose:
+    if verbose or reporting.details:
         reporting.started(target_name, profile, output)
     arm_target: bool = target_name == "macos-arm64" or target_name == "android-arm64" or target_name == "android-armv7"
     if target == "uefi":
@@ -385,7 +393,10 @@ def compile_native_product_scoped(source_path: str, output: str, paths: list[str
     # ARMv7 code generation needs C widths from the type table, which a cached
     # MIR entry does not hold.
     checked_again: bool = invocation.no_cache or target_name == "android-armv7"
-    comp: Compilation = mc_own_compile(source_path, paths, opts, target, checked_again, invocation.rt_report)
+    probe: MirCacheProbe = mc_build_probe(source_path, opts, target, checked_again, invocation.rt_report)
+    if probe.secret != "":
+        invocation.resolve_compiler(reporting)
+    comp: Compilation = mc_own_compile(source_path, paths, opts, target, probe, invocation.compiler_digest, reporting)
     reporting.phase("frontend", frontend_start)
     if invocation.own_notes:
         tigrc_print_lines(opts.note_lines)
@@ -433,10 +444,9 @@ def compile_native_product_scoped(source_path: str, output: str, paths: list[str
             if option == "--backend-stats" or option == "--ssa-live-check" or option.startswith("--ssa-dump=") or option.startswith("--ssa-live-dump="):
                 diagnostics = True
         if not diagnostics:
-            if invocation.compiler_digest == "":
-                invocation.compiler_digest = build_cache_compiler()
+            invocation.resolve_compiler(reporting)
             flags: list[str] = [target_name, profile, str(invocation.library), str(invocation.mem_stats),
-                                str(invocation.mem_table), str(invocation.mem_debug), str(invocation.trace_ownership), invocation.trace_ownership_site, str(invocation.trace_ownership_sample), str(invocation.trace_ownership_kind), str(bootstrap_compiler)]
+                                str(invocation.profile_alloc), str(invocation.mem_table), str(invocation.mem_debug), str(invocation.trace_ownership), invocation.trace_ownership_site, str(invocation.trace_ownership_sample), str(invocation.trace_ownership_kind), str(bootstrap_compiler)]
             for option in ssa_args:
                 flags.append(option)
             # Signatures that MIR does not carry change the image too.
@@ -445,14 +455,17 @@ def compile_native_product_scoped(source_path: str, output: str, paths: list[str
             for signature in callback_signatures:
                 flags.append(signature)
             key = build_cache_key(invocation.compiler_digest, flags, comp.mir.instrs)
-        fresh: bool = build_cache_matches(output, key)
+        status: str = "diagnostics" if diagnostics else build_cache_status(output, key)
+        reporting.detail("image-cache", status, cache_start)
         reporting.phase("cache", cache_start)
-        if fresh:
+        if status == "hit":
             retire_driver_compilation(comp)
             reporting.cache_hit(output, quiet)
             reporting.artifact(target_name, profile, output)
             reporting.finished(True)
             return 0
+    else:
+        reporting.detail("image-cache", "disabled", -1, 0)
     codegen_start: int = reporting.timestamp()
     if arm_target:
         comp.retire_ast()

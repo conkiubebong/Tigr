@@ -6,7 +6,7 @@
 | Write and port code | [Tigr style](style.md) · [AI skills](../skills/) · [Python-to-Tigr mapping](../skills/tigr-development/references/python-port.md) |
 | Modules | [Import and install](modules.md) · [Author and publish](../module/) |
 | Language and targets | [Specifications](../specs/) |
-| Compiler development | [Source layout](repository-layout.md) · [Build the compiler](self-hosting.md) · [Packaging](../compiler/packaging/README.md) |
+| Compiler development | [Source layout](repository-layout.md) · [Build the compiler](self-hosting.md) · [Packaging](../compiler/packaging/README.md) · [Incremental builds](caching.md) |
 | Technical references | [Native interop](ffi.md) · [Tigr DB file format](tigr-db-format.md) · [Language and IR notes](reference/) |
 | Project policies | [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) |
 

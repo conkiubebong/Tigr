@@ -68,12 +68,35 @@ function Invoke-Probe([string]$Binary, [string]$Mode, [int]$ExitCode) {
     Get-Content -LiteralPath $stderr
 }
 
+function Test-IncrementalProfile([string]$First, [string]$Second) {
+    # Each sequence starts empty, then reuses one output and its sidecar.
+    $binary = Join-Path $scratch "incremental-$First.exe"
+    foreach ($option in $First, $First, $Second, $Second, $First) {
+        $build = & $Compiler build $source --target=windows-x64 --incremental $option -o $binary
+        if ($LASTEXITCODE -ne 0) { throw "$option incremental build failed: $build" }
+        $lines = @(Invoke-Probe $binary $option 0)
+        if ($lines[0] -cne 'mem: alloc=1 free=1 live=0 peak=32 bytes=32') {
+            throw "Unexpected incremental counters for ${option}: $lines"
+        }
+        if ($option -eq '--profile-alloc') {
+            $rows = @($lines | Where-Object { $_ -like 'mem: site *' })
+            if ($lines -cnotcontains $complete -or $rows.Count -ne 1 -or
+                $rows[0] -cnotmatch '^mem: site id=[1-9][0-9]* alloc=1 free=1 bytes=32 freed=32$') {
+                throw "Unexpected incremental allocation profile: $lines"
+            }
+        } elseif ($lines.Count -ne 1) {
+            throw "Plain incremental memstats produced a profile: $lines"
+        }
+    }
+}
+
 try {
+    $singleCell = 'assert count_cell(3) == 3'
     $profile = Build-Probe 'parallel' 'parallel()' @('--profile-alloc')
-    $debugProfile = Build-Probe 'quarantine' 'assert count_cell(3) == 3' @('--profile-alloc', '--mem-debug')
+    $debugProfile = Build-Probe 'quarantine' $singleCell @('--profile-alloc', '--mem-debug')
     $capacity = Build-Probe 'capacity' 'fill()' @('--profile-alloc')
     $trap = Build-Probe 'trap' 'assert count_cell(3) == 4' @('--profile-alloc')
-    $stats = Build-Probe 'stats' 'assert count_cell(3) == 3' @('--mem-stats')
+    $stats = Build-Probe 'stats' $singleCell @('--mem-stats')
     $complete = 'mem: profile scope=windows-common-heap id=return-rva free=physical status=complete'
 
     # The only profiled block is Cell. The separate raw mem.alloc for the
@@ -104,12 +127,15 @@ try {
     if (@($lines | Where-Object { $_ -like 'mem: *' }).Count -ne 0) {
         throw "Trap produced a memory report: $lines"
     }
-    $lines = @(Invoke-Probe $stats 'quarantine' 0)
+    $lines = @(Invoke-Probe $stats 'stats' 0)
     if ($lines.Count -ne 1 -or $lines[0] -cnotmatch '^mem: alloc=1 free=1 live=0 peak=32 bytes=32$') {
         throw "Plain memstats output changed: $lines"
     }
+    # Use the same single-cell entry as the clean stats probe.
+    [IO.File]::WriteAllText($source, "$program`n$singleCell`n")
+    Test-IncrementalProfile '--mem-stats' '--profile-alloc'
+    Test-IncrementalProfile '--profile-alloc' '--mem-stats'
     Write-Output 'Windows allocation profile: OK'
 } finally {
-    Get-ChildItem -LiteralPath $scratch -File | Remove-Item
-    Remove-Item -LiteralPath $scratch
+    Remove-Item -LiteralPath $scratch -Recurse -Force
 }

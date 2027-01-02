@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Exercise opt-in native timing events with a private, writable installation."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def check(driver):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        exe = Path(shutil.copy2(driver, root))
+        (root / "main.tg").write_text("from terms import value\nprint(value())\n")
+        terms = root / "terms.tg"
+        terms.write_text("def value() -> int:\n    return 1\n")
+        out = root / ("app.exe" if os.name == "nt" else "app")
+
+        def build(*flags, reads=1):
+            log = subprocess.check_output(
+                [exe, "build", "main.tg", "-o", out, "--message-format=json",
+                 "--timings-detail", *flags], cwd=root, text=True, timeout=60)
+            events = [json.loads(line) for line in log.splitlines()]
+            assert events[-1] == {"reason": "build-finished", "success": True}, events
+            details = [e for e in events if e["reason"] == "build-detail"]
+            assert sum(e["phase"] == "compiler-read" for e in details) == reads, details
+            assert all(e["elapsed_ms"] is None or e["elapsed_ms"] >= 0 for e in details)
+            result = {e["phase"]: e for e in details}
+            assert len(result) == len(details), details
+            if reads:
+                assert result["compiler-read"]["bytes"] == exe.stat().st_size
+                assert result["compiler-hash"]["bytes"] == exe.stat().st_size
+            return result
+
+        first = build("--incremental")
+        assert first["mir-cache"]["status"] == "absent"
+        assert first["image-cache"]["status"] == "absent"
+        assert first["typecheck"]["count"] >= 1
+        assert "ownership" in first and "lower" in first
+        original = out.read_bytes()
+        plain = subprocess.check_output(
+            [exe, "build", "main.tg", "-o", out, "--timings", "--no-cache", "--message-format=json"],
+            cwd=root, text=True, timeout=60)
+        events = [json.loads(line) for line in plain.splitlines()]
+        assert [e["reason"] for e in events] == ["build-timing"] * 3 + ["compiler-artifact", "build-finished"]
+        assert [e["phase"] for e in events[:3]] == ["frontend", "codegen", "write"]
+        assert out.read_bytes() == original
+        repeat = build("--incremental")
+        assert repeat["mir-cache"]["status"] == repeat["image-cache"]["status"] == "hit"
+        assert repeat["mir-cache"]["count"] >= 2
+        assert not {"typecheck", "ownership", "lower"} & repeat.keys()
+        out.unlink()
+        assert build("--incremental")["image-cache"]["status"] == "absent"
+        assert out.read_bytes() == original
+        sidecar = root / (out.name + ".daomai-cache")
+        sidecar.write_bytes(b"previous-format\n" + sidecar.read_bytes().splitlines()[1] + b"\n")
+        assert build("--incremental")["image-cache"]["status"] == "key"
+        terms.write_text("def value() -> int:\n    return 2\n")
+        edit = build("--incremental")
+        assert edit["mir-cache"]["status"] == "dependency"
+        assert edit["image-cache"]["status"] == "key"
+        assert out.read_bytes() != original
+        out.write_bytes(b"broken")
+        assert build("--incremental")["image-cache"]["status"] == "contents"
+        entry, = (root / "__tgcache__").glob("*.mir")
+        data = entry.read_bytes()
+        entry.write_bytes(data[:-1] + b"?")
+        assert build("--incremental")["mir-cache"]["status"] == "authentication"
+        assert build("--incremental", "--no-cache")["mir-cache"]["status"] == "disabled"
+        forced = build("--no-cache", reads=0)
+        assert forced["mir-cache"]["status"] == forced["image-cache"]["status"] == "disabled"
+        (root / "cache.key").write_bytes(b"")
+        assert build(reads=0)["mir-cache"]["status"] == "no-secret"
+
+        # All products (including workers) use the parent's one identity.
+        (root / "cache.key").unlink()
+        (root / "tigr.toml").write_text('[workspace]\nmembers = ["one", "two"]\n')
+        for name in ("one", "two"):
+            folder = root / name
+            folder.mkdir()
+            (folder / "main.tg").write_text("def T() -> int:\n    return 42\n\nprint(T())\n")
+            (folder / "tigr.toml").write_text(
+                f'[package]\nname = "{name}"\nversion = "0.1.0"\n[[bin]]\nname = "app"\npath = "main.tg"\n')
+        args = [exe, "build", "--workspace", "--message-format=json", "--target-dir", root]
+        for jobs in ("1", "2"):
+            log = subprocess.check_output([*args, "--jobs", jobs, "--timings-detail", "--incremental"],
+                                          cwd=root, text=True, timeout=60)
+            events = [json.loads(line) for line in log.splitlines()]
+            assert sum(e.get("phase") == "compiler-read" for e in events) == 1, events
+            assert sum(e.get("phase") == "mir-cache" for e in events) == 2, events
+        log = subprocess.check_output([*args, "--jobs=2", "--trace-ownership-site", "T"],
+                                      cwd=root, text=True, timeout=60)
+        assert "build-detail" not in log, log
+
+
+if __name__ == "__main__":
+    check(Path(sys.argv[1]).resolve())
+    print("PASS native build details")

@@ -67,22 +67,10 @@ jobs:
             if ($env:GITHUB_REF_TYPE -eq 'tag' -and $tagCommit -ne $source) { throw "tag points to $tagCommit, checkout is $source" }
           }
           "source_sha=$source" >> $env:GITHUB_OUTPUT
-      - name: Download the latest released compiler as the seed
+      - name: Verify the pinned seed and compiler modules
         if: ${{ !inputs.tag }}
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # A release published by hand may carry no files, so take the newest one that has a compiler.
-          $seedTag = gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select((.draft or .prerelease) | not) | select(any(.assets[]; .name | endswith("-windows-x64-embeddable.zip")))][0].tag_name'
-          if (-not $seedTag) { throw "no release has a Windows compiler to seed the build" }
-          gh release download $seedTag --repo $env:GITHUB_REPOSITORY --pattern "*-windows-x64-embeddable.zip" --pattern SHA256SUMS --dir seed
-          if ($LASTEXITCODE -ne 0) { throw "could not download the compiler seed" }
-          $archive = Get-ChildItem seed/*-windows-x64-embeddable.zip
-          $digest = (Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ("$digest  $($archive.Name)" -cnotin (Get-Content -LiteralPath seed/SHA256SUMS)) { throw "compiler seed checksum mismatch" }
-          Expand-Archive $archive.FullName seed/home
-          & seed/home/daomai.exe --version
+        shell: bash
+        run: bash compiler/packaging/self_host.sh --prepare-only seed
       - name: Download the published assets
         if: ${{ inputs.tag }}
         shell: pwsh
@@ -93,17 +81,37 @@ jobs:
       - name: Install NSIS
         if: ${{ !inputs.tag }}
         run: choco install nsis --yes --no-progress
-      - name: Build all assets
+      - name: Build twice from the pinned seed and compare portable assets
         if: ${{ !inputs.tag }}
         shell: pwsh
         run: |
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { @("--tag", $env:GITHUB_REF_NAME) } else { @() }
-          $tool = "$env:RUNNER_TEMP\build_release.exe"
-          & seed/home/daomai.exe build compiler/packaging/build_release.tg --path compiler/packaging --path compiler/runtime --path compiler/modules/tigr_bytesutil --path compiler/modules/tigr_checksums --path compiler/modules/tigr_sha256 -o $tool
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          & $tool --seed seed/home/daomai.exe --output "$env:RUNNER_TEMP/release" --makensis "${env:ProgramFiles(x86)}\NSIS\makensis.exe" @tag
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # archive_folder creates a Git commit per package. Keep its timestamp
+          # identical across the two fresh exports, including the ZIP comment ID.
+          $env:GIT_AUTHOR_DATE = (git show -s --format=%cI HEAD).Trim()
+          $env:GIT_COMMITTER_DATE = $env:GIT_AUTHOR_DATE
+          Write-Host "source=$env:GITHUB_SHA package-date=$env:GIT_AUTHOR_DATE"
+          foreach ($run in 'release','rebuild') {
+            $tool = "$env:RUNNER_TEMP/build_$run.exe"
+            $work = "$env:RUNNER_TEMP/$run"
+            & seed/home/daomai.exe build compiler/packaging/build_release.tg --path compiler/packaging --path compiler/runtime --path compiler/modules/tigr_bytesutil --path compiler/modules/tigr_checksums --path compiler/modules/tigr_sha256 --no-cache -o $tool
+            if ($LASTEXITCODE -ne 0) { throw "$run packager build failed" }
+            & $tool --seed seed/home/daomai.exe --rev $env:GITHUB_SHA --output $work --makensis "${env:ProgramFiles(x86)}\NSIS\makensis.exe" @tag
+            if ($LASTEXITCODE -ne 0) { throw "$run failed" }
+            Get-FileHash -Algorithm SHA256 -LiteralPath $tool, "$work/boot/stage1.exe", "$work/boot/stage2.exe" |
+              ForEach-Object { Write-Host "$($_.Path) sha256=$($_.Hash)" }
+          }
           Copy-Item "$env:RUNNER_TEMP/release/out" dist -Recurse
+          foreach ($file in Get-ChildItem dist -File) {
+            if ($file.Name -eq 'SHA256SUMS') { continue }
+            $first = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            $second = (Get-FileHash -LiteralPath "$env:RUNNER_TEMP/rebuild/out/$($file.Name)" -Algorithm SHA256).Hash
+            Write-Host "$($file.Name) release=$first rebuild=$second"
+            # The NSIS installer and source tar metadata have separate checks.
+            if ($file.Name -like 'setup-*.exe' -or $file.Name -like '*-source.tar.*') { continue }
+            if ($first -cne $second) { throw "Independent builds differ for $($file.Name)" }
+            Write-Host "REBUILD-OK $($file.Name) sha256=$first"
+          }
       - name: Verify native compiler fixed point
         if: ${{ !inputs.tag }}
         shell: pwsh
@@ -707,6 +715,17 @@ jobs:
           bash compiler/tests/check_sort_key_listeq_strict.sh "$RUNNER_TEMP/zip/daomai.exe"
           bash compiler/tests/check_native_cache.sh "$RUNNER_TEMP/zip/daomai.exe"
           bash compiler/tests/check_interp_finalizers.sh "$RUNNER_TEMP/zip/daomai.exe"
+      - name: Verify Windows incremental histories and analysis
+        if: ${{ !inputs.tag }}
+        shell: pwsh
+        run: |
+          $compiler = "$env:RUNNER_TEMP/zip/daomai.exe"
+          ./compiler/tests/check_win_alloc_profile.ps1 -Compiler $compiler
+          python compiler/tests/check_build_details.py $compiler
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python compiler/tests/check_analysis.py $compiler
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          python compiler/tests/check_incremental.py $compiler --report "$env:RUNNER_TEMP/incremental.json"
       - name: Upload Windows Unicode cache logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -715,6 +734,7 @@ jobs:
           path: |
             ${{ runner.temp }}/unicode-cache-*.out
             ${{ runner.temp }}/unicode-cache-*.err
+            ${{ runner.temp }}/incremental.json
           if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         with:
@@ -789,6 +809,19 @@ jobs:
           mkdir "$RUNNER_TEMP/work"
           (cd "$RUNNER_TEMP/work" && sh "$GITHUB_WORKSPACE/compiler/packaging/smoke.sh" "$home" "$VERSION")
           if [ -z "$ASSET_TAG" ]; then
+            python3 compiler/tests/check_build_details.py "$home/daomai"
+            python3 compiler/tests/check_analysis.py "$home/daomai"
+            python3 compiler/tests/check_incremental.py "$home/daomai" --report "$RUNNER_TEMP/incremental.json"
+            python3 compiler/tests/check_runtime_marker.py "$home/daomai"
+            if [[ "$TARGET" == macos-* ]]; then
+              (
+                cd "$RUNNER_TEMP/work"
+                "$home/daomai" build "$GITHUB_WORKSPACE/compiler/tests/macos_cache_dirs.tg" --path "$home" --path "$GITHUB_WORKSPACE/compiler/native" --strict --release --no-cache -o cache-dirs
+                mkdir -m 0555 cache-readonly
+                test "$(./cache-dirs)" = "PASS macOS cache directories"
+                rmdir cache-readonly
+              )
+            fi
             "$home/daomai" build compiler/tests/win_test_utf8_ascii_cache.tg --release --strict --no-cache -o "$RUNNER_TEMP/utf8-cache"
             test "$("$RUNNER_TEMP/utf8-cache" 30)" = 'UTF8-ASCII-CACHE-OK rounds=30'
             test "$("$RUNNER_TEMP/utf8-cache" 1000)" = 'UTF8-ASCII-CACHE-OK rounds=1000'
@@ -1188,6 +1221,7 @@ jobs:
             ${{ runner.temp }}/work/app.*
             ${{ runner.temp }}/unicode-cache-*.out
             ${{ runner.temp }}/unicode-cache-*.err
+            ${{ runner.temp }}/incremental.json
           if-no-files-found: warn
 
   android-gate:
