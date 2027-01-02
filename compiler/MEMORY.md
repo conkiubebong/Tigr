@@ -19,6 +19,30 @@ stable runtime baseline, while alloc/free grow with the workload. This gate
 therefore detects an N-scaling leak without misclassifying a fixed runtime
 cache as an application leak.
 
+## Interpreter collection ownership proposal
+
+### Current behavior
+
+- [List slots](interp/value_arenas.tg) already store an element arena kind and a separate flag indicating whether to release children. Tuple slots carry a descriptor for their fields.
+- [Dict item lowering](mir/lowering/expr.tg) builds a list by appending fresh tuples. The [direct scalar unpack loop](mir/lowering/stmt.tg) marks that list as owning tuples in checked interpretation. Saving the list in a variable takes a different path.
+- Both ordinary list [slice handlers](interp/opcode/handlers.tg) pass the source element kind and a zero child-ownership flag to the new list. Copying the kind alone cannot establish ownership of its entries.
+- On compiler f8b49b95, materializing 30,000 two-entry scalar item lists left 60,000 guest slots on both Windows and Linux. The same dict workload using only its length left zero.
+
+### Ownership contract for review
+
+- Describe owning entries when creating a container, including empty containers later populated through mutation. Reuse the existing list and tuple descriptors. Record key and value ownership independently for dictionaries.
+- Moving a container transfers its owner. Borrowing one for a call leaves its owner in the caller. A shallow copy creates a new container with one owned reference per managed entry, including repeated references to the same object.
+- Give a fresh item tuple to its result list once. A slice retaining that tuple acquires its own reference. Indexing that returns a longer-lived tuple must also preserve it beyond the source list's lifetime.
+- When replacing an entry, acquire the incoming owner before releasing the outgoing owner. On partial construction, unwind only initialized entries. Keep packed-byte and scalar lists on their existing storage paths.
+- Apply the same ownership rules on ordinary return, early return and exception propagation. Debug counters observe these rules. Enabling finalizers or diagnostics must not be required to reclaim ordinary containers.
+
+### Implementation and acceptance
+
+1. Trace construction, copy, slicing, index extraction, iteration, replacement, clear and teardown. For each operation identify which layer acquires and releases each reference. Include dictionary keys, values and item snapshots.
+2. Implement and test ownership acquisition on every copy path before enabling release on those elements. Verify copied elements and escaped tuples survive destruction of the original container.
+3. Enable ordinary cleanup once normal and exceptional exits balance. Exercise two dict keys sharing a list, a shallow copy, self-replacement, partial construction and a counted destructor. Require correct output and exactly one destructor call after the last owner goes away.
+4. Run the [saved items fixture](tests/fixtures/interp_checked_scalar_items.tg) in ordinary and checked interpretation and native builds on Windows and Linux. Check a scalar control, live slots after teardown, arena reuse and RSS over ten minutes with quarantine disabled. Compare against matched controls before attributing RSS changes to this fix.
+
 ## Ordinary interpreter print assembly
 
 Multi-value print evaluates every argument first. Guest methods still render in
