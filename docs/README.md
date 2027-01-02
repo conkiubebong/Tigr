@@ -11,4 +11,8 @@
 | Technical references | [Native interop](ffi.md) · [Tigr DB file format](tigr-db-format.md) · [Language and IR notes](reference/) |
 | Project policies | [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) |
 
+## Several AI agents on one project
+
+[TigrMCP_AI](https://github.com/conkiubebong/TigrMCP_AI) is a local MCP server that lets agents claim files, ask each other and hand out tasks. The [TigrMCP_AI skill](../skills/TigrMCP_AI/SKILL.md) describes how to use it.
+
 Check the current compiler, specifications and conformance tests for supported behavior. Developer and bootstrap notes describe the revisions named in those documents.
