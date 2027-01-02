@@ -520,3 +520,5 @@ Run `tests/fixtures/native_wide_ownership.tg` with `--release --mem-stats` for c
 The Windows/Linux package gate verifies balanced boxed wide-integer ownership in six modes. Wide pointer classification lives in `mir/drop.tg`, binding registration in `ownership/drops.tg`, field masks in `mir/class_layout.tg`, and borrowed operand cleanup in `mir/lowering/numeric.tg`.
 
 Checked local string table eligibility lives in `ownership/checked_string_tables.tg`. Typed column helpers live in `runtime/collections.tg`. Lookup keys are pinned through fallback evaluation by `mir/lowering/expr.tg` and `mir/ownership_context.tg`; the decoder preserves their proven string kind.
+
+Wide dictionary payloads use `typeck/core.tg` and the deep ownership rule in `mir/ownership_context.tg`. Owned wide operands register exception cleanup through `mir/lowering/numeric.tg`. Package tests cover `tests/fixtures/native_wide_dict.tg` and `tests/fixtures/native_wide_operand_unwind.tg`.

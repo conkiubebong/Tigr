@@ -120,5 +120,11 @@ if [[ $host == Linux || $suffix == .exe ]]; then
     for mode in control local temporary alias unwind high; do
         record wide "$mode" 1000
     done
+    run_timed 120 "$compiler" build "$tests/fixtures/native_wide_operand_unwind.tg" \
+        --release --no-cache --mem-stats -o "$scratch/wide-unwind$suffix"
+    record wide-unwind exceptions 1000
+    run_timed 120 "$compiler" build "$tests/fixtures/native_wide_dict.tg" \
+        --release --no-cache --mem-stats -o "$scratch/wide-dict$suffix"
+    record wide-dict ownership
     validate verify-wide "$scratch"
 fi
