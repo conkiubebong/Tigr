@@ -4,6 +4,8 @@ This map is the refactor index for the self-hosted compiler. Keep the current
 facades buildable while moving one responsibility at a time. Do not mix a
 module move with a semantic or memory-management fix.
 
+- `mir/lowering/units.tg` declares list results for runtime sorting helpers in checked interpretation. `tests/interp_sorted_dict_keys_lifetime.tg` exercises key extraction, sorting, clearing the original, and destroying both lists.
+
 ## Package layout
 
 The compiler is a set of Python-style packages under `compiler/`, imported by dotted path with `compiler` on the search path (`from mir.lowering.expr import *`). The extraction table records old source paths alongside the current files. The former flat files carried the package as a name prefix: `pipeline/mir_lower_expr.tg` is now `mir/lowering/expr.tg` and `native/win_codegen_calls.tg` is `native/win/codegen/calls.tg`. See [README.md](README.md) for the package list.
