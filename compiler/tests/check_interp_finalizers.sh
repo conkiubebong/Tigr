@@ -59,6 +59,7 @@ record temporaries --no-cache --mem-stats --mem-debug "$tests/fixtures/interp_te
 record borrowed-strings --no-cache --mem-debug "$tests/fixtures/interp_borrowed_string_owners.tg"
 record dict-copies --no-cache --mem-debug "$tests/fixtures/interp_checked_dict_copies.tg"
 record text-containers --no-cache --mem-stats --mem-debug "$tests/fixtures/interp_checked_text_containers.tg"
+record scalar-items --no-cache --mem-debug "$tests/fixtures/interp_checked_scalar_items.tg"
 
 fallback=$tests/fixtures/interp_rejected_finalizer_plan.tg
 record fallback --no-cache "$fallback"
