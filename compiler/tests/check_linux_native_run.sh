@@ -42,6 +42,9 @@ cd -- "$work/app"
 source='argv probe.tg'
 cp -- "$tests/linux_native_run/probe.tg" "$source"
 cp -- "$tests/linux_native_run/reject.tg" reject.tg
+# What a stopped run left behind; the first cleanup check fails unless it is swept.
+mkdir .daomai-run.tmp-999999999-1
+: >.daomai-run.tmp-999999999-1/program
 
 fail() {
     printf '%s (captures in %s)\n' "$*" "$work" >&2
