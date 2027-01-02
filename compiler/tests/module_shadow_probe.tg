@@ -1,0 +1,159 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""Report a fresh front-end session. This executable never consults a previous snapshot."""
+
+from graph.store import str_to_bytes
+from sha256 import sha256_hex
+import sys
+from ast.kind import N_ANNASSIGN, N_CLASSDEF, N_EXPR, N_FROM_IMPORT, N_FUNCDEF, N_IMPORT, N_INT
+from ast.model import Ast
+from graph.extract import GraphWriter, REL_MOVES, extract_ownership
+from loader.core import ModuleLoader, top_level_name
+from ownership.checker import OwnershipChecker
+from pipeline.compilation import Compilation
+from pipeline.frontend import compile_front
+from pipeline.runtime_config import pipeline_set_runtime_target
+from runtime.json import rt_json_dumps_str
+from typeck.model import TypeInfo, T_INT
+
+
+def fact(kind: str, file: str, symbol: str = "", value: str = "") -> None:
+    print('["' + kind + '",' + rt_json_dumps_str(file) + ',' + rt_json_dumps_str(symbol) + ',' + rt_json_dumps_str(value) + ']')
+
+
+def inputs(loader: ModuleLoader) -> None:
+    ast: Ast = loader.parser.ast
+    for mi in range(len(loader.modules.files)):
+        kind: str = "runtime" if loader.is_rt(mi) else "source"
+        fact(kind, loader.modules.files[mi], "", sha256_hex(str_to_bytes(loader.inputs.texts[mi])))
+    for marker in loader.inputs.contracts.keys():
+        fact("runtime", marker, "", sha256_hex(str_to_bytes(loader.inputs.contracts[marker])))
+    for path in loader.inputs.absent:
+        fact("absent", path)
+    # graph.extract.extract_imports records spelling. We need the loader's actual
+    # destination, including aliases, nested imports and package children.
+    for i in range(len(loader.imports.nodes)):
+        source: str = loader.modules.files[loader.imports.owner[i]]
+        target: int = loader.imports.targets[i]
+        node: int = loader.imports.nodes[i]
+        if target < 0:
+            fact("unsupported", source)
+        elif ast.nodes[node].kind == N_FROM_IMPORT:
+            for j in range(ast.nodes[node].n1):
+                fact("import", source, loader.modules.files[target], ast.nodes[ast.kid1(node, j)].text)
+        else:
+            fact("import", source, loader.modules.files[target], "*")
+
+
+def signature(ast: Ast, info: TypeInfo, oc: OwnershipChecker, node: int, file: str, symbol: str) -> None:
+    # Only explicitly typed scalar functions without default arguments or
+    # ownership effects are eligible for stopping propagation.
+    fi: int = info.find_fn_node(node)
+    if fi < 0 or ast.nodes[node].c != -1 or ast.nodes[node].a < 0:
+        return
+    if ast.nodes[ast.nodes[node].a].text != "int":
+        return
+    if info.functions.fn_ret[fi] != T_INT or len(oc.fn_effects(fi)) != 0:
+        return
+    if ast.nodes[node].n1 != info.functions.fn_param_count[fi]:
+        return
+    parts: list[str] = ["int"]
+    for index in range(ast.nodes[node].n1):
+        param: int = ast.kid1(node, index)
+        vi: int = info.functions.fn_var_start[fi] + index
+        if ast.nodes[param].a < 0 or ast.nodes[param].b != -1 or ast.nodes[param].c != -1:
+            return
+        if ast.nodes[ast.nodes[param].a].text != "int":
+            return
+        if info.bindings.var_type[vi] != T_INT or oc.flow.scope.consumed[vi] != 0:
+            return
+        parts.append(ast.nodes[param].text + ":int")
+    for part in parts:
+        fact("signature", file, symbol, part)
+
+
+def representation(ast: Ast, info: TypeInfo, oc: OwnershipChecker, name: str, file: str, symbol: str) -> None:
+    ci: int = info.find_class(name)
+    if ci < 0:
+        return
+    for index in range(info.classes.cls_field_count[ci]):
+        field: int = info.classes.cls_field_start[ci] + index
+        fact("layout", file, symbol, info.classes.fld_name[field] + ":" + info.type_name(info.classes.fld_type[field]))
+    fi: int = info.find_fn(name + ".__init__")
+    if fi >= 0:
+        gw: GraphWriter = GraphWriter(file)
+        extract_ownership(ast, info, oc, fi, gw)
+        for edge in gw.edges:
+            if edge.rel == REL_MOVES:
+                fact("moves", file, symbol, edge.src_name[len(name):])
+
+
+def declarations(comp: Compilation, oc: OwnershipChecker) -> None:
+    ast: Ast = comp.loader.parser.ast
+    info: TypeInfo = comp.checker.info
+    for mi in range(comp.files):
+        file: str = comp.loader.modules.files[mi]
+        root: int = comp.loader.modules.roots[mi]
+        prefix: str = comp.loader.modules.qualifiers[mi]
+        for index in range(ast.nodes[root].n2):
+            node: int = ast.kid2(root, index)
+            kind: int = ast.nodes[node].kind
+            if kind == N_IMPORT or kind == N_FROM_IMPORT or kind == N_EXPR:
+                continue
+            # A later write or a conditional initializer can override a literal.
+            if kind != N_ANNASSIGN and kind != N_FUNCDEF and kind != N_CLASSDEF:
+                fact("unsupported", file)
+                continue
+            name: str = top_level_name(ast, node)
+            if name == "" or name[:len(prefix)] != prefix:
+                continue
+            symbol: str = name[len(prefix):]
+            if kind == N_FUNCDEF:
+                signature(ast, info, oc, node, file, symbol)
+            elif kind == N_CLASSDEF:
+                representation(ast, info, oc, name, file, symbol)
+            else:
+                value: int = ast.nodes[node].b
+                if value >= 0 and ast.nodes[value].kind == N_INT and ast.nodes[ast.nodes[node].c].text == "int":
+                    fact("constant", file, symbol, ast.nodes[value].text)
+                else:
+                    fact("unsupported", file)
+
+
+def main() -> None:
+    args: list[str] = sys.argv
+    # ELF omits argv[0]. Other native hosts include the probe path.
+    first: int = 0 if args[0] == "linux" else 1
+    pipeline_set_runtime_target(args[first])
+    entry: str = args[first + 1]
+    paths: list[str] = []
+    for i in range(first + 2, len(args)):
+        paths.append(args[i])
+    comp: Compilation = compile_front(entry, paths)
+    if len(comp.errors) > 0:
+        # compile_front retires failed sessions. Replay the read set for the
+        # report only, never for a successful prediction.
+        failed: ModuleLoader = ModuleLoader()
+        failed.paths = paths
+        failed.load(entry)
+        inputs(failed)
+        fact("error", entry)
+        return
+    inputs(comp.loader)
+    oc: OwnershipChecker = OwnershipChecker()
+    # Match ownership.compile.own_prepare so imported diagnostics use their
+    # original source, including when multiple files share a line number.
+    oc.result.diagnostics.default_file = comp.path
+    oc.result.diagnostics.file = comp.path
+    for index in range(len(comp.loader.sources.names)):
+        oc.result.diagnostics.src_names.append(comp.loader.sources.names[index])
+        oc.result.diagnostics.src_starts.append(comp.loader.sources.starts[index])
+    if oc.check(comp.loader.parser.ast, comp.root, comp.checker.info) != 0:
+        for message in oc.result.diagnostics.errors:
+            fact("ownership", comp.path, "", message)
+        fact("error", entry)
+        return
+    declarations(comp, oc)
+    fact("ok", entry)
+
+
+main()

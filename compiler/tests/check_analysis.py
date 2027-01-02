@@ -25,7 +25,7 @@ def check(driver):
         phases = {e.get("phase") for e in events}
         assert {"typecheck", "ownership"} <= phases, events
         assert not {"lower", "codegen", "write", "compiler-read"} & phases, events
-        for args in (("-o", "app"), ("--target-dir", "."), ("--emit-mir", "x"), ("--incremental",)):
+        for args in (("-o", "app"), ("--target-dir", "."), ("--emit-mir", "x"), ("--incremental", "-o", "app")):
             run("check", *args, expected=2)
 
         moved = Path(__file__).with_name("own_test_moved_in_arg.tg").read_text()

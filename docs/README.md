@@ -7,6 +7,7 @@
 | Modules | [Import and install](modules.md) · [Author and publish](../module/) |
 | Language and targets | [Specifications](../specs/) |
 | Compiler development | [Source layout](repository-layout.md) · [Build the compiler](self-hosting.md) · [Packaging](../compiler/packaging/README.md) · [Incremental builds](caching.md) |
+| Compiler experiments | [Module invalidation checks](development/notes/module-shadow.md) |
 | Technical references | [Native interop](ffi.md) · [Tigr DB file format](tigr-db-format.md) · [Language and IR notes](reference/) |
 | Project policies | [Security](SECURITY.md) · [Code of conduct](CODE_OF_CONDUCT.md) |
 

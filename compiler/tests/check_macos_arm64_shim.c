@@ -9,7 +9,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/if_alg.h>
 #include <stdint.h>
+#include <sys/socket.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,7 +48,37 @@ static void unsupported(void) {
     _Exit(122);
 }
 
+/* Darwin passes opaque context storage. Keep a Linux hash descriptor in it.
+   An unavailable provider has the same failure result as CommonCrypto. */
+static int digest_init(int *ctx) {
+    struct sockaddr_alg algorithm = {
+        .salg_family = AF_ALG, .salg_type = "hash", .salg_name = "sha256"
+    };
+    int provider = socket(AF_ALG, SOCK_SEQPACKET, 0);
+    if (provider < 0) return 0;
+    *ctx = -1;
+    if (bind(provider, (struct sockaddr *)&algorithm, sizeof(algorithm)) == 0)
+        *ctx = accept(provider, NULL, NULL);
+    close(provider);
+    return *ctx >= 0;
+}
+
+static int digest_update(int *ctx, const void *data, uint32_t size) {
+    if (send(*ctx, data, size, MSG_MORE) == (ssize_t)size) return 1;
+    close(*ctx);
+    return 0;
+}
+
+static int digest_final(void *out, int *ctx) {
+    int ok = recv(*ctx, out, 32, 0) == 32;
+    close(*ctx);
+    return ok;
+}
+
 static void *resolve(const char *name) {
+    if (strcmp(name, "_CC_SHA256_Init") == 0) return digest_init;
+    if (strcmp(name, "_CC_SHA256_Update") == 0) return digest_update;
+    if (strcmp(name, "_CC_SHA256_Final") == 0) return digest_final;
     if (strcmp(name, "_open") == 0) return darwin_open;
     if (strcmp(name, "___error") == 0) return darwin_errno;
     if (strcmp(name, "_clock_gettime") == 0) return darwin_clock;

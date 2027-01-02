@@ -6,15 +6,43 @@
 ownership analysis as a single-source build. It accepts `--path`, features,
 target selection and build diagnostics. Use `--strict` to reject the same
 ownership findings as a strict build. Without it the usual permissive rules
-apply. The check skips MIR generation and leaves no executable, dump or
-cache file. A configured output directory is ignored. Explicit output paths
-and `--incremental` are errors.
+apply. The check skips MIR generation and leaves no executable or dump.
+It ignores a configured output directory and rejects explicit output paths.
+By default it performs a full analysis without reading or writing a cache.
 
 Target selection controls runtime imports and frontend checks, including
 the UEFI entry point and ARMv7 integer widths. A successful check cannot
 guarantee lowering, backend support, linking or execution. Use a build for
 those checks. The command handles one entry source and its imports. Use
 `build` for a workspace.
+
+## Repeating a check
+
+```sh
+daomai check app.tg --strict --incremental --timings-detail --message-format=json
+daomai check app.tg --strict --incremental --timings-detail --message-format=json
+```
+
+The first successful check can store a signed record in
+`__tgcache__/app.tg.check.mir`. It contains the inputs to a successful
+analysis and no instructions. A build cannot use it. On an unchanged repeat,
+look for `check-cache` with status `hit`. The compiler verifies the record,
+its own identity, the target, features, strictness, ordered search paths and
+all dependencies, including missing candidates. A hit skips type checking
+and ownership analysis for the entire program.
+
+The front end checks imports together. Any mismatch requires a full check,
+even if only one module changed. A failed analysis never replaces a success.
+If the key or compiler identity is unavailable, checking still works.
+`check-store` reports publication after a successful miss, including
+`unwritable` if storage fails. Use `--no-cache` to force a fresh check even
+with `--incremental`. Text reports that need analysis, UEFI, android-armv7
+and wasm32 checks always take the full path. For small inputs, verifying
+the compiler and dependencies can cost more than repeating the analysis.
+
+To compare clean and incremental checks across reproducible edits, run
+`python compiler/tests/check_analysis_histories.py boot/stage3 --count 1000`
+from the repository root. Replay one history with `--seed N --count 1`.
 
 ## Measuring a build
 
@@ -39,6 +67,7 @@ These are nested measurements. Do not add them to the enclosing
 | --- | --- |
 | `compiler-read`, `compiler-hash` | At most one pair per invocation. Both report the size of the same image. Parallel builds resolve it before starting workers. |
 | `mir-cache` | `hit` skips type checking, ownership and lowering. Count is dependency records examined, including absent paths. Bytes is the size of the encoded entry read. |
+| `mir-decode` | On a MIR hit, `skipped` means the verified artifact needed no instruction decoding. `ran` means the full instruction stream was restored. Its time is included in `mir-cache`. |
 | `typecheck`, `ownership`, `lower` | Frontend loading and checking rounds including runtime imports, ownership pass and MIR instruction count, respectively. Absent phases did no work. |
 | `mir-store` | `stored`, `unwritable` or `skipped` after a miss. |
 | `image-cache` | `hit` skips codegen and writing. `contents` means the output failed verification. `diagnostics` requires the backend to run. |
@@ -68,7 +97,7 @@ MIR and cache that. `--native` asks for the native path explicitly.
 
 A `__tgcache__/` folder next to the entry source file (already in
 `.gitignore`), one file per entry and mode with a fixed name:
-`<source file>.interp.mir`, `<source file>.build.mir` or
+`<source file>.check.mir`, `<source file>.interp.mir`, `<source file>.build.mir` or
 `<source file>.memrun.mir`. A native `run` adds `<source file>.memrun.img`, and
 its `.mir` holds the image's digest in place of MIR. A later compile replaces the
 same file. The target, options and `--path` folders are only in the key inside
@@ -83,7 +112,7 @@ Compilers for macOS and Android have no directory listing and leave them.
 
 The key stored in the file includes a digest of the compiler executable, the directory
 from its invocation path, the working directory, the source path, the ordered
-`--path` folders, and the mode (interpreted `run`, `build` with target, library and strict,
+`--path` folders, and the mode (incremental `check`, interpreted `run`, `build` with target, library and strict,
 or native `run` with its memory statistics options). The front end uses the invocation directory as its first runtime
 search base when the host provides it.
 
@@ -104,7 +133,8 @@ adding a module that takes precedence, or reordering `--path` recompiles.
   executable path. Release builds obtain the image path from the system.
 - `--own-notes`, `--own-diff`, `--explain-shared`, `--rt-report`, `--emit-drops`.
 - UEFI builds, whose entry check needs the type information.
-- `check`, `graph`, host compiler bootstraps and builds for wasm32 or android-armv7.
+- `graph`, host compiler bootstraps and builds for wasm32 or android-armv7.
+- `check` never consumes lowered MIR. Its optional analysis record is separate.
 
 A back-end error after a cache hit runs the front end again to report the line.
 
@@ -148,9 +178,30 @@ directory private and rebuild from trusted sources before executing outputs.
 **Reason.** MIR validation tracks imports and unsuccessful searches. Image
 validation also needs backend options and output bytes. Combining the two
 would allow a frontend hit to hide a changed profile. Reusing timestamps
-instead of reading contents would miss same-size edits. Checking the image
-before MIR decoding would need another complete, validated dependency record.
-The current design preserves the existing checks and fallback path.
+instead of reading contents would miss same-size edits. A third, optional line in the sidecar
+links the two cache levels. It is an HMAC-SHA256 over a versioned domain,
+the verified MIR tag, the two original fields and the ordered backend options.
+Only writing a new executable can issue a receipt. An intact receipt lets
+`--incremental` skip instruction decoding after authenticating the complete
+MIR bytes, checking each dependency and unsuccessful search from that same
+snapshot, and fingerprinting the current output. The MIR format is unchanged.
+
+A missing or mismatched receipt takes the existing full-key path. A two-line
+record can still match after decoding. A request for `--emit-mir` always
+needs instructions. Options requiring backend diagnostics still force emission.
+The receipt authenticates metadata. The executable fingerprint remains a
+local change detector, so treat build outputs as private, trusted files.
+
+On a macOS host built with the native bootstrap, the compiler identity is
+a tagged SHA-256 of the full executable. The bootstrap selects the Apple
+system API only for macOS. Other builds retain the portable fingerprint.
+A failed system read disables reuse. The original artifact fingerprints
+and the MIR on-disk format remain unchanged.
+
+Changing a comment can leave the full MIR key unchanged
+but change the snapshot tag. Such a build can still reuse the image after
+decoding. It will follow that slower path until the image is written again.
+On a failed receipt check its cost is included in the frontend measurement.
 
 **Verification.** Run `compiler/tests/check_incremental.py` with a compiler
 path to compare fresh and incremental builds, explicit interpreted runs,
