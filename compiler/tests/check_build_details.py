@@ -95,6 +95,33 @@ def check(driver):
         assert "build-detail" not in log, log
 
 
+def check_search_only_directory(driver):
+    """A negative lookup must inspect the candidate even if its parent cannot be listed."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        exe = Path(shutil.copy2(driver, root))
+        (root / "main.tg").write_text("from lib import value\nprint(value())\n")
+        first, fallback = root / "first", root / "fallback"
+        first.mkdir()
+        fallback.mkdir()
+        (fallback / "lib.tg").write_text("def value() -> int:\n    return 1\n")
+        args = [exe, "build", "main.tg", "--path", "first", "--path", "fallback",
+                "--message-format=json", "-o", "app"]
+        subprocess.run([*args, "--incremental"], cwd=root, check=True, capture_output=True, timeout=60)
+        (first / "lib.tg").write_text('def value() -> int:\n    return "bad"\n')
+        try:
+            first.chmod(0o111)
+            fresh, repeat = [subprocess.run([*args, mode], cwd=root, capture_output=True, timeout=60)
+                             for mode in ("--no-cache", "--incremental")]
+            assert fresh.returncode == repeat.returncode == 1, (fresh, repeat)
+            assert fresh.stdout == repeat.stdout and not fresh.stderr and not repeat.stderr
+        finally:
+            first.chmod(0o700)
+
+
 if __name__ == "__main__":
-    check(Path(sys.argv[1]).resolve())
+    compiler = Path(sys.argv[1]).resolve()
+    check(compiler)
+    if os.name == "posix":
+        check_search_only_directory(compiler)
     print("PASS native build details")
