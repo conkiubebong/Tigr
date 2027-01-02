@@ -416,6 +416,13 @@ flags for Linux and rejects Darwin process-spawn calls. It can run under
 QEMU on Linux x64. The test compiler for the C loader does not
 participate in building the Mach-O images.
 
+The Linux shims also implement the three CommonCrypto SHA-256 calls made
+by macOS compiler builds. The Intel harness uses Python's hashlib. The
+AArch64 harness uses a kernel AF_ALG hash descriptor in the opaque context.
+On kernels without this provider initialization fails and the compiler
+declines reuse. Run `check_macos_compiler_image.py` on a Mac to verify the
+actual system provider.
+
 The macOS ARM64 build route uses the same option check as the Android
 ARM backends. It accepts the SSA backend and profile switches and
 reports unsupported x64 SSA diagnostics instead of silently accepting

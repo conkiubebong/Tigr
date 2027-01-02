@@ -23,6 +23,7 @@ from typeck.model import FK_PLAIN, T_FIRST_COMPOUND, T_NONE, T_STR, TK_DICT, TK_
 from typeck.core import mir_type_is_ref
 from ownership.model import OwnOptions
 from native.build.reporting import BuildReporting
+from native.build.artifact import ArtifactReuse
 from native.build.cache_key import cache_key_digest, cache_key_load, cache_key_mac
 from native.build.cache import build_cache_append, build_cache_compiler, build_cache_file, build_cache_fingerprint
 from __rt_host_environment import host_current_directory
@@ -225,7 +226,39 @@ def mc_dependency_holds(line: str) -> bool:
     return dependency_sum == line[0:32]
 
 
-def mc_lookup(probe: MirCacheProbe) -> MirCacheLookup:
+def mc_dependency_prefix(raw: list[int], start: int) -> list[str]:
+    """Decode only the dependency table from the authenticated byte snapshot."""
+    count: int = 0
+    pos: int = start
+    while pos < len(raw) and raw[pos] != 10:
+        if raw[pos] < 48 or raw[pos] > 57 or count > len(raw):
+            return []
+        count = count * 10 + raw[pos] - 48
+        pos += 1
+    if pos == start or pos >= len(raw) or count > len(raw):
+        return []
+    pos += 1
+    data: list[u8] = []
+    while count > 0 and pos < len(raw):
+        if raw[pos] == 10:
+            count -= 1
+        data.append(u8(raw[pos]))
+        pos += 1
+    if count != 0:
+        return []
+    return data.decode_utf8(len(data)).split("\n")
+
+
+def mc_check_inputs(out: MirCacheLookup, lines: list[str], first: int, end: int) -> bool:
+    out.status = "dependency"
+    for i in range(first, end):
+        out.checked += 1
+        if not mc_dependency_holds(lines[i]):
+            return False
+    return True
+
+
+def mc_lookup(probe: MirCacheProbe, reuse: ArtifactReuse | None = None, reporting: BuildReporting | None = None) -> MirCacheLookup:
     """Read and verify an entry. Any mismatch is a miss. The tag is checked on
     the bytes before the text is decoded, so a damaged entry never traps."""
     out: MirCacheLookup = MirCacheLookup()
@@ -247,6 +280,21 @@ def mc_lookup(probe: MirCacheProbe) -> MirCacheLookup:
     out.status = "authentication"
     if raw_tag != expected:
         return out
+    checked: bool = False
+    if reuse is not None and reuse.output != "":
+        deps_only: list[str] = mc_dependency_prefix(raw, start)
+        if len(deps_only) == 0 or not mc_check_inputs(out, deps_only, 0, len(deps_only) - 1):
+            return out
+        checked = True
+        reuse.tag = tag
+        if reporting is not None:
+            reuse.started = reporting.timestamp()
+        if reuse.matches(probe.secret):
+            reuse.hit = True
+            out.hit = True
+            out.status = "hit"
+            return out
+        reuse.started = -1
     text: str = fs.read_text(probe.cache_path)
     # Another process may have replaced the file since its bytes were checked.
     decoded: list[int] = []
@@ -259,11 +307,8 @@ def mc_lookup(probe: MirCacheProbe) -> MirCacheLookup:
     if len(lines) < 5:
         return out
     deps: int = int(lines[3])
-    out.status = "dependency"
-    for i in range(4, 4 + deps):
-        out.checked += 1
-        if not mc_dependency_holds(lines[i]):
-            return out
+    if not checked and not mc_check_inputs(out, lines, 4, 4 + deps):
+        return out
     for i in range(4 + deps, len(lines) - 1):
         out.instrs.append(mc_unescape_line(lines[i]))
     out.hit = True
@@ -313,7 +358,7 @@ def mc_record_input(deps: list[str], path: str, text: str) -> bool:
     return True
 
 
-def mc_publish(probe: MirCacheProbe, comp: Compilation, body: list[str]) -> None:
+def mc_publish(probe: MirCacheProbe, comp: Compilation, body: list[str], reuse: ArtifactReuse | None = None) -> None:
     """Publish an entry holding `body` and the dependencies of `comp`. Nothing is
     written when a dependency changed during the compile or the folder is not
     writable: a missing entry only costs a recompile."""
@@ -351,6 +396,8 @@ def mc_publish(probe: MirCacheProbe, comp: Compilation, body: list[str]) -> None
     for i in range(len(tag)):
         content[tag_at + i] = ord(tag[i])
     mc_write(probe, probe.cache_path, content)
+    if reuse is not None and probe.publication == "stored":
+        reuse.tag = tag
 
 
 def mc_image_path(probe: MirCacheProbe) -> str:
@@ -504,23 +551,28 @@ def mc_build_probe(source_path: str, opts: OwnOptions, target: str, no_cache: bo
 
 
 def mc_own_compile(source_path: str, paths: list[str], opts: OwnOptions, target: str,
-                   probe: MirCacheProbe, compiler: str, reporting: BuildReporting) -> Compilation:
+                   probe: MirCacheProbe, compiler: str, reporting: BuildReporting, reuse: ArtifactReuse) -> Compilation:
     """Use the same compiler identity as the final artifact lookup."""
     start: int = reporting.detail_start()
     hit: MirCacheLookup = MirCacheLookup()
     if probe.secret != "":
         flags: str = "mode=build;target=" + target + ";library=" + str(opts.library) + ";strict=" + str(opts.strict) + ";features=" + pipeline_features_key()
         mc_identify(probe, source_path, paths, flags, compiler)
-        hit = mc_lookup(probe)
+        hit = mc_lookup(probe, reuse, reporting)
         if compiler == "":
             hit.status = "no-identity"
     else:
         hit.status = "no-secret" if probe.no_secret else "disabled"
-    reporting.detail("mir-cache", hit.status, start, hit.checked, hit.size)
+    reporting.detail("mir-cache", hit.status, start, hit.checked, hit.size, reuse.started)
     if hit.hit:
+        reporting.detail("mir-decode", "skipped" if reuse.hit else "ran", -1)
         out: Compilation = Compilation()
-        out.mir.instrs = hit.instrs.copy()
+        if not reuse.hit:
+            out.mir.instrs = hit.instrs.copy()
         return out
+    # A stale snapshot must never authorize a later output, even when
+    # publication of the new entry fails.
+    reuse.tag = ""
     opts.measure = reporting.details
     start = reporting.detail_start()
     comp: Compilation = own_compile(source_path, paths, opts)
@@ -532,7 +584,7 @@ def mc_own_compile(source_path: str, paths: list[str], opts: OwnOptions, target:
             reporting.detail("lower", "ran", opts.owned_at, len(comp.mir.instrs), 0, opts.lowered_at)
     if len(comp.errors) == 0 and probe.key != "":
         start = reporting.detail_start()
-        mc_store(probe, comp)
+        mc_publish(probe, comp, comp.mir.instrs, reuse)
         reporting.detail("mir-store", probe.publication, start)
     # Only cache publication consumes these source snapshots.
     comp.loader.inputs.texts.clear()

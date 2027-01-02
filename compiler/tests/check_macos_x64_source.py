@@ -5,6 +5,7 @@ The loader, signing policy, and libSystem still require a macOS test.
 """
 
 import ctypes as c
+import hashlib
 import mmap
 import os
 from pathlib import Path
@@ -82,7 +83,25 @@ def run(path: Path, arguments: list[str], extra_imports: dict | None = None) -> 
         os.write(2, b"this probe cannot call a Darwin process helper\n")
         os._exit(122)
 
+    # Darwin passes an opaque context address to CommonCrypto.
+    digests = {}
+
+    def digest_init(ctx):
+        digests[ctx] = hashlib.sha256()
+        return 1
+
+    def digest_update(ctx, data, size):
+        digests[ctx].update(c.string_at(data, size))
+        return 1
+
+    def digest_final(out, ctx):
+        c.memmove(out, digests.pop(ctx).digest(), 32)
+        return 1
+
     overrides = {
+        "_CC_SHA256_Init": c.CFUNCTYPE(c.c_int, c.c_void_p)(digest_init),
+        "_CC_SHA256_Update": c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_uint32)(digest_update),
+        "_CC_SHA256_Final": c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p)(digest_final),
         "__NSGetExecutablePath": c.CFUNCTYPE(c.c_int)(unsupported_process_helper),
         "__NSGetEnviron": c.CFUNCTYPE(c.c_int)(unsupported_process_helper),
         "_open": c.CFUNCTYPE(c.c_int, c.c_char_p, c.c_int, c.c_int)(open_file),

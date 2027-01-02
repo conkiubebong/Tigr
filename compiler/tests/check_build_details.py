@@ -51,10 +51,32 @@ def check(driver):
         assert repeat["mir-cache"]["status"] == repeat["image-cache"]["status"] == "hit"
         assert repeat["mir-cache"]["count"] >= 2
         assert not {"typecheck", "ownership", "lower"} & repeat.keys()
+        assert repeat["mir-decode"]["status"] == "skipped"
+        sidecar = root / (out.name + ".daomai-cache")
+        stamp = sidecar.read_bytes()
+        key, digest, receipt = stamp.splitlines()
+        assert len(key) == len(digest) == 32 and len(receipt) == 64
+        # The fast path requires the whole authenticated stamp. A legacy
+        # stamp still works after decoding and confirming the exact MIR.
+        for changed in (stamp[:66], stamp[:66] + b"0" * 64 + b"\n"):
+            sidecar.write_bytes(changed)
+            fallback = build("--incremental")
+            assert fallback["mir-decode"]["status"] == "ran"
+            assert fallback["image-cache"]["status"] == "hit"
+        sidecar.write_bytes(b"0" * 32 + stamp[32:])
+        assert build("--incremental")["image-cache"]["status"] == "key"
+        emit = build("--incremental", "--emit-mir", "trace.mir")
+        assert emit["mir-decode"]["status"] == "ran"
+        assert (root / "trace.mir").stat().st_size > 0
+        for profile in ("--release", "--debug"):
+            selected = build("--incremental", profile)
+            if profile == "--debug":
+                assert selected["image-cache"]["status"] == "key"
+                assert selected["mir-decode"]["status"] == "ran"
+        build("--incremental")
         out.unlink()
         assert build("--incremental")["image-cache"]["status"] == "absent"
         assert out.read_bytes() == original
-        sidecar = root / (out.name + ".daomai-cache")
         sidecar.write_bytes(b"previous-format\n" + sidecar.read_bytes().splitlines()[1] + b"\n")
         assert build("--incremental")["image-cache"]["status"] == "key"
         terms.write_text("def value() -> int:\n    return 2\n")

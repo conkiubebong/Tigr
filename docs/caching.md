@@ -39,6 +39,7 @@ These are nested measurements. Do not add them to the enclosing
 | --- | --- |
 | `compiler-read`, `compiler-hash` | At most one pair per invocation. Both report the size of the same image. Parallel builds resolve it before starting workers. |
 | `mir-cache` | `hit` skips type checking, ownership and lowering. Count is dependency records examined, including absent paths. Bytes is the size of the encoded entry read. |
+| `mir-decode` | On a MIR hit, `skipped` means the verified artifact needed no instruction decoding. `ran` means the full instruction stream was restored. Its time is included in `mir-cache`. |
 | `typecheck`, `ownership`, `lower` | Frontend loading and checking rounds including runtime imports, ownership pass and MIR instruction count, respectively. Absent phases did no work. |
 | `mir-store` | `stored`, `unwritable` or `skipped` after a miss. |
 | `image-cache` | `hit` skips codegen and writing. `contents` means the output failed verification. `diagnostics` requires the backend to run. |
@@ -148,9 +149,30 @@ directory private and rebuild from trusted sources before executing outputs.
 **Reason.** MIR validation tracks imports and unsuccessful searches. Image
 validation also needs backend options and output bytes. Combining the two
 would allow a frontend hit to hide a changed profile. Reusing timestamps
-instead of reading contents would miss same-size edits. Checking the image
-before MIR decoding would need another complete, validated dependency record.
-The current design preserves the existing checks and fallback path.
+instead of reading contents would miss same-size edits. A third, optional line in the sidecar
+links the two cache levels. It is an HMAC-SHA256 over a versioned domain,
+the verified MIR tag, the two original fields and the ordered backend options.
+Only writing a new executable can issue a receipt. An intact receipt lets
+`--incremental` skip instruction decoding after authenticating the complete
+MIR bytes, checking each dependency and unsuccessful search from that same
+snapshot, and fingerprinting the current output. The MIR format is unchanged.
+
+A missing or mismatched receipt takes the existing full-key path. A two-line
+record can still match after decoding. A request for `--emit-mir` always
+needs instructions. Options requiring backend diagnostics still force emission.
+The receipt authenticates metadata. The executable fingerprint remains a
+local change detector, so treat build outputs as private, trusted files.
+
+On a macOS host built with the native bootstrap, the compiler identity is
+a tagged SHA-256 of the full executable. The bootstrap selects the Apple
+system API only for macOS. Other builds retain the portable fingerprint.
+A failed system read disables reuse. The original artifact fingerprints
+and the MIR on-disk format remain unchanged.
+
+Changing a comment can leave the full MIR key unchanged
+but change the snapshot tag. Such a build can still reuse the image after
+decoding. It will follow that slower path until the image is written again.
+On a failed receipt check its cost is included in the frontend measurement.
 
 **Verification.** Run `compiler/tests/check_incremental.py` with a compiler
 path to compare fresh and incremental builds, explicit interpreted runs,

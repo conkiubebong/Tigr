@@ -14,7 +14,8 @@ from __rt_host_artifact import host_write_executable
 from __rt_native_run import host_write_run_image
 from wasm.codegen import WasmBuild, wasm_build_module
 from native.uefi.x64 import UefiBuild, uefi_entry_valid, uefi_build_x64
-from native.build.cache import build_cache_compiler, build_cache_key, build_cache_status, build_cache_record
+from native.build.cache import build_cache_compiler, build_cache_key
+from native.build.artifact import ArtifactReuse, build_cache_status, build_cache_record
 from native.build.mir_cache import MirCacheProbe, mc_build_probe, mc_own_compile
 from __rt_host_lock import host_install_path
 from ffi.target_check import ffi_ilp32_int_error, ffi_ilp32_signatures
@@ -396,8 +397,33 @@ def compile_native_product_scoped(source_path: str, output: str, paths: list[str
     probe: MirCacheProbe = mc_build_probe(source_path, opts, target, checked_again, invocation.rt_report)
     if probe.secret != "":
         invocation.resolve_compiler(reporting)
-    comp: Compilation = mc_own_compile(source_path, paths, opts, target, probe, invocation.compiler_digest, reporting)
-    reporting.phase("frontend", frontend_start)
+    reuse: ArtifactReuse = ArtifactReuse()
+    diagnostics: bool = False
+    incremental: bool = invocation.incremental and not invocation.private_run and output != ""
+    if incremental:
+        # Diagnostics that inspect the backend require executing it.
+        for option in ssa_args:
+            if option == "--backend-stats" or option == "--ssa-live-check" or option.startswith("--ssa-dump=") or option.startswith("--ssa-live-dump="):
+                diagnostics = True
+        if not diagnostics:
+            reuse.flags = [target_name, profile, str(invocation.library), str(invocation.mem_stats),
+                           str(invocation.profile_alloc), str(invocation.mem_table), str(invocation.mem_debug),
+                           str(invocation.trace_ownership), invocation.trace_ownership_site,
+                           str(invocation.trace_ownership_sample), str(invocation.trace_ownership_kind), str(bootstrap_compiler)]
+            for option in ssa_args:
+                reuse.flags.append(option)
+            if emit_mir == "" and probe.secret != "":
+                reuse.output = output
+    comp: Compilation = mc_own_compile(source_path, paths, opts, target, probe, invocation.compiler_digest, reporting, reuse)
+    reporting.phase("frontend", frontend_start, reuse.started)
+    if reuse.hit:
+        reporting.detail("image-cache", "hit", reuse.started)
+        reporting.phase("cache", reuse.started)
+        retire_driver_compilation(comp)
+        reporting.cache_hit(output, quiet)
+        reporting.artifact(target_name, profile, output)
+        reporting.finished(True)
+        return 0
     if invocation.own_notes:
         tigrc_print_lines(opts.note_lines)
     if invocation.own_diff:
@@ -436,25 +462,16 @@ def compile_native_product_scoped(source_path: str, output: str, paths: list[str
         reporting.finished(True)
         return 0
     key: str = ""
-    if invocation.incremental and not invocation.private_run:
+    if incremental:
         cache_start: int = reporting.timestamp()
-        # Diagnostics that inspect the backend require executing it.
-        diagnostics: bool = False
-        for option in ssa_args:
-            if option == "--backend-stats" or option == "--ssa-live-check" or option.startswith("--ssa-dump=") or option.startswith("--ssa-live-dump="):
-                diagnostics = True
         if not diagnostics:
             invocation.resolve_compiler(reporting)
-            flags: list[str] = [target_name, profile, str(invocation.library), str(invocation.mem_stats),
-                                str(invocation.profile_alloc), str(invocation.mem_table), str(invocation.mem_debug), str(invocation.trace_ownership), invocation.trace_ownership_site, str(invocation.trace_ownership_sample), str(invocation.trace_ownership_kind), str(bootstrap_compiler)]
-            for option in ssa_args:
-                flags.append(option)
             # Signatures that MIR does not carry change the image too.
             for signature in indirect_signatures:
-                flags.append(signature)
+                reuse.flags.append(signature)
             for signature in callback_signatures:
-                flags.append(signature)
-            key = build_cache_key(invocation.compiler_digest, flags, comp.mir.instrs)
+                reuse.flags.append(signature)
+            key = build_cache_key(invocation.compiler_digest, reuse.flags, comp.mir.instrs)
         status: str = "diagnostics" if diagnostics else build_cache_status(output, key)
         reporting.detail("image-cache", status, cache_start)
         reporting.phase("cache", cache_start)
@@ -493,7 +510,7 @@ def compile_native_product_scoped(source_path: str, output: str, paths: list[str
             return reporting.fail("daomai: " + source_path + ": " + mod_display(arm_error), 1)
         arm_write_start: int = reporting.timestamp()
         host_write_executable(output, arm_image)
-        build_cache_record(output, key, arm_image)
+        build_cache_record(output, key, arm_image, reuse, probe.secret)
         reporting.phase("write", arm_write_start)
         reporting.artifact(target_name, profile, output)
         reporting.finished(True)
@@ -522,7 +539,7 @@ def compile_native_product_scoped(source_path: str, output: str, paths: list[str
                 return reporting.fail("cannot create the native run image (errno " + str(-write_status) + ")", 1)
         else:
             host_write_executable(output, posix_image)
-        build_cache_record(output, key, posix_image)
+        build_cache_record(output, key, posix_image, reuse, probe.secret)
         reporting.phase("write", linux_write_start)
         reporting.artifact(target_name, profile, output)
         reporting.finished(True)
@@ -546,7 +563,7 @@ def compile_native_product_scoped(source_path: str, output: str, paths: list[str
             ssa_backend_report(result.ssa)
     win_write_start: int = reporting.timestamp()
     fs.write_bytes(output, image)
-    build_cache_record(output, key, image)
+    build_cache_record(output, key, image, reuse, probe.secret)
     del image
     reporting.phase("write", win_write_start)
     reporting.artifact(target_name, profile, output)
