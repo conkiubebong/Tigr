@@ -61,9 +61,11 @@ function Build-Probe([string]$Name, [string]$Entry, [string[]]$Options) {
 
 function Invoke-Probe([string]$Binary, [string]$Mode, [int]$ExitCode) {
     $stderr = Join-Path $scratch 'report.txt'
-    & $Binary 2> $stderr
-    if ($LASTEXITCODE -ne $ExitCode) {
-        throw "$Mode exit was $LASTEXITCODE, expected $ExitCode"
+    # Windows PowerShell 5.1 turns a redirected `2>` line into a terminating
+    # error and rewrites the text, so let the process write the file itself.
+    $process = Start-Process -FilePath $Binary -NoNewWindow -Wait -PassThru -RedirectStandardError $stderr
+    if ($process.ExitCode -ne $ExitCode) {
+        throw "$Mode exit was $($process.ExitCode), expected $ExitCode"
     }
     Get-Content -LiteralPath $stderr
 }
