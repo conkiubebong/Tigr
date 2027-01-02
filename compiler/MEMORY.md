@@ -28,6 +28,17 @@ cache as an application leak.
 - Both ordinary list [slice handlers](interp/opcode/handlers.tg) pass the source element kind and a zero child-ownership flag to the new list. Copying the kind alone cannot establish ownership of its entries.
 - On compiler f8b49b95, materializing 30,000 two-entry scalar item lists left 60,000 guest slots on both Windows and Linux. The same dict workload using only its length left zero.
 
+At compiler `c4a6f82`, the [managed snapshot regression](tests/managed_items_alias_unwind.tg) returns the expected checksum on native and interpreted Windows and Linux x64. Interpretation with `--mem-stats` retains 12 guest slots per iteration. Controls below ran 100 calls with no finalizer. Each dictionary case constructs a fresh local dictionary on every call. Counts refer to guest slots at exit.
+
+| Interpreted function body | Live slots on each host |
+| --- | ---: |
+| Build one dynamic string and return | 0 |
+| Construct a one-entry dictionary with literal string key and value | 500 |
+| Construct it with a dynamic key and value | 700 |
+| Construct that dynamic dictionary and clear it | 700 |
+| Save its items, then clear it | 900 |
+| Run the full alias and exception regression | 1200 |
+
 ### Ownership contract for review
 
 - Describe owning entries when creating a container, including empty containers later populated through mutation. Reuse the existing list and tuple descriptors. Record key and value ownership independently for dictionaries.
