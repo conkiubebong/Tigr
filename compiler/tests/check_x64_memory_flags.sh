@@ -73,8 +73,9 @@ build() {
 
 record() {
     local binary=$1 mode=$2 status=0
+    shift 2
     local sample="$scratch/$binary-$mode"
-    run_timed 10 "$scratch/$binary$suffix" "$mode" >"$sample.out" 2>"$sample.err" || status=$?
+    run_timed 10 "$scratch/$binary$suffix" "$mode" "$@" >"$sample.out" 2>"$sample.err" || status=$?
     printf '%s\n' "$status" >"$sample.status"
 }
 
@@ -100,3 +101,17 @@ done < <(tr -d '\r' <"$scratch/inline-plan")
 reference=none
 if [[ -n $seed ]]; then reference=seed; fi
 validate verify "$depth" "$scratch" "$reference"
+
+# Heap statistics are available on the Windows and Linux x64 backends.
+if [[ $host == Linux || $suffix == .exe ]]; then
+    for variant in default escaping-item; do
+        features=()
+        if [[ $variant == escaping-item ]]; then features=(--features escaping-item); fi
+        run_timed 120 "$compiler" build "$tests/fixtures/native_iter_object_matrix.tg" \
+            --release --no-cache --mem-stats "${features[@]}" -o "$scratch/$variant$suffix"
+        for mode in plain named rev sort exits; do
+            record "$variant" "$mode" 1000
+        done
+    done
+    validate verify-iterators "$scratch"
+fi
