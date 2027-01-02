@@ -19,6 +19,22 @@ stable runtime baseline, while alloc/free grow with the workload. This gate
 therefore detects an N-scaling leak without misclassifying a fixed runtime
 cache as an application leak.
 
+### Native iteration over temporary object lists
+
+Build [the object-list matrix](tests/fixtures/native_iter_object_matrix.tg) with `--release --mem-stats`. Run the binary with a mode and an iteration count, for example `rev 100`. Repeat the build with `--features escaping-item` to enable a function that returns an element of the list.
+
+On compiler source `a330fd5`, Windows and Linux x64 produced these final live-block counts at 100 iterations. Every case returned its expected checksum.
+
+| Mode | Workload | Default | With escaping item |
+| --- | --- | ---: | ---: |
+| `plain` | Iterate a factory result | 400 | 0 |
+| `rev` | Iterate its reversed copy | 600 | 0 |
+| `sort` | Iterate its sorted copy with a key callback | 600 | 0 |
+| `named` | Reverse a list held in a local variable | 200 | 0 |
+| `exits` | Break from reversed iteration, preserve an alias, catch a sort key exception | 600 | 0 |
+
+In a separate control, declaring the function returning an item without calling it also changed `rev 100` from 600 to zero. The default MIR passed the factory result directly to the reversal helper. The control MIR held the input, retained the copied elements and held the result over iteration.
+
 ## Interpreter collection ownership proposal
 
 ### Current behavior
