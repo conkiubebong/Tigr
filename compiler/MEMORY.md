@@ -35,6 +35,25 @@ On compiler source `a330fd5`, Windows and Linux x64 produced these final live-bl
 
 In a separate control, declaring the function returning an item without calling it also changed `rev 100` from 600 to zero. The default MIR passed the factory result directly to the reversal helper. The control MIR held the input, retained the copied elements and held the result over iteration.
 
+The default `rev` case left six blocks per iteration through 300,000 iterations. Each row below is a fresh native process running the same loop. Windows sampled the peak working-set counter every 2 ms; Linux measured maximum RSS with GNU time. Quarantine was off.
+
+| Iterations | Final live blocks | Windows peak working set (MiB) | Linux maximum RSS (MiB) |
+| ---: | ---: | ---: | ---: |
+| 10,000 | 60,000 | 5.66 | 2.25 |
+| 100,000 | 600,000 | 30.54 | 24.19 |
+| 300,000 | 1,800,000 | 85.77 | 73.13 |
+
+On this compiler, binding both the input and the copy gives a strict-compatible alternative:
+
+```tg
+src: list[Item] = pair(i)
+ordered: list[Item] = reversed(src)
+for item in ordered:
+    total += item.n
+```
+
+The same pattern with `sorted(src, key=key)` also passed. A control performing both operations for 1,000 iterations had zero live blocks on Windows and Linux. Binding only `src` still leaked in the `named` row above.
+
 ## Interpreter collection ownership proposal
 
 ### Current behavior
