@@ -61,6 +61,11 @@ record dict-copies --no-cache --mem-debug "$tests/fixtures/interp_checked_dict_c
 record text-containers --no-cache --mem-stats --mem-debug "$tests/fixtures/interp_checked_text_containers.tg"
 record scalar-items --no-cache --mem-debug "$tests/fixtures/interp_checked_scalar_items.tg"
 
+for mode in factory alias field; do
+    record "scalar-dict-$mode" --no-cache --mem-stats --mem-debug "$tests/fixtures/interp_scalar_dict_factory_arena.tg" -- "$mode" 1000
+done
+record sorted-dict --no-cache --mem-stats --mem-debug "$tests/interp_sorted_dict_keys_lifetime.tg" -- 1000
+
 fallback=$tests/fixtures/interp_rejected_finalizer_plan.tg
 record fallback --no-cache "$fallback"
 record strict-fallback --no-cache --strict "$fallback"
