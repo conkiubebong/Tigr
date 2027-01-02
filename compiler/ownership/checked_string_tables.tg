@@ -1,0 +1,117 @@
+"""Find checked local string tables whose copies and borrowed reads have known owners."""
+
+from ast.kind import *
+from ast.model import Ast
+from ownership.exception_borrows import own_unshadowed_builtin
+from typeck.model import T_STR, TK_DICT, TypeInfo
+
+
+class CheckedStringTables:
+    names: dict[str, bool]
+    sites: list[int]
+    values: list[int]
+
+    def __init__(self) -> None:
+        self.names = {}
+        self.sites = []
+        self.values = []
+
+    def local(self, ast: Ast, n: int) -> bool:
+        return n >= 0 and ast.nodes[n].kind == N_NAME and ast.nodes[n].text in self.names
+
+    def safe(self, ast: Ast, info: TypeInfo, fi: int, n: int) -> bool:
+        if n < 0:
+            return True
+        k: int = ast.nodes[n].kind
+        a: int = ast.nodes[n].a
+        b: int = ast.nodes[n].b
+        if k == N_NAME:
+            return not self.local(ast, n)
+        if k == N_ASSIGN or k == N_ANNASSIGN:
+            if ast.nodes[n].n1 != 0:
+                return False
+            if self.local(ast, a):
+                if b < 0 or self.local(ast, b):
+                    return True
+                if ast.nodes[b].kind == N_CALL and ast.nodes[b].n1 == 0:
+                    method: int = ast.nodes[b].a
+                    if ast.nodes[method].kind == N_ATTR and ast.nodes[method].text == "copy" and self.local(ast, ast.nodes[method].a):
+                        self.sites.append(b)
+                        return True
+                if ast.nodes[b].kind != N_DICT or ast.nodes[b].text == "spread":
+                    return False
+                for i in range(ast.nodes[b].n1):
+                    key: int = ast.kid1(b, i)
+                    value: int = ast.kid2(b, i)
+                    if info.syntax.node_type[key] != T_STR or info.syntax.node_type[value] != T_STR:
+                        return False
+                    self.values.append(value)
+                self.sites.append(b)
+                return self.safe(ast, info, fi, b)
+            if ast.nodes[a].kind == N_SUBSCRIPT and self.local(ast, ast.nodes[a].a):
+                if b < 0 or info.syntax.node_type[b] != T_STR:
+                    return False
+                self.values.append(b)
+        if k == N_SUBSCRIPT and self.local(ast, a):
+            self.sites.append(n)
+            return info.syntax.node_type[b] == T_STR and self.safe(ast, info, fi, b)
+        if k == N_CALL:
+            if ast.nodes[a].kind == N_ATTR and self.local(ast, ast.nodes[a].a):
+                method_name: str = ast.nodes[a].text
+                if method_name == "update" and ast.nodes[n].n1 == 1 and self.local(ast, ast.kid1(n, 0)):
+                    self.sites.append(n)
+                    return True
+                if method_name == "get" or method_name == "pop" or method_name == "setdefault":
+                    for i in range(ast.nodes[n].n1):
+                        argument: int = ast.kid1(n, i)
+                        if info.syntax.node_type[argument] != T_STR or not self.safe(ast, info, fi, argument):
+                            return False
+                    self.sites.append(n)
+                    return True
+                if method_name != "clear" or ast.nodes[n].n1 != 0:
+                    return False
+                self.sites.append(n)
+                return True
+            if ast.nodes[n].n1 == 1:
+                arg: int = ast.kid1(n, 0)
+                materialize: bool = own_unshadowed_builtin(ast, info, fi, n, "list")
+                if self.local(ast, arg):
+                    return materialize or own_unshadowed_builtin(ast, info, fi, n, "sorted") or own_unshadowed_builtin(ast, info, fi, n, "len")
+                if materialize and ast.nodes[arg].kind == N_CALL and ast.nodes[arg].n1 == 0:
+                    method: int = ast.nodes[arg].a
+                    if ast.nodes[method].kind == N_ATTR and self.local(ast, ast.nodes[method].a):
+                        return ast.nodes[method].text == "keys" or ast.nodes[method].text == "values"
+        # Unsupported iteration, captures, compound stores and implicit bindings
+        # must retain their previous column lifetime for the whole function.
+        if k == N_FOR and (ast.nodes[n].text in self.names or ast.nodes[n].c >= 0):
+            return False
+        if not (k in [N_TYPE, N_STR, N_INT, N_BOOL, N_NONE, N_DICT, N_LIST, N_TUPLE, N_BINOP, N_COMPARE,
+                      N_BOOLOP, N_UNARYOP, N_ATTR, N_SUBSCRIPT, N_CALL, N_SLICE, N_ASSIGN, N_ANNASSIGN,
+                      N_EXPR, N_RETURN, N_DEL, N_IF, N_ELIF, N_ELSE, N_FOR, N_WHILE, N_BREAK, N_CONTINUE, N_ASSERT, N_PASS]):
+            return False
+        if not self.safe(ast, info, fi, a) or not self.safe(ast, info, fi, b) or not self.safe(ast, info, fi, ast.nodes[n].c):
+            return False
+        for i in range(ast.nodes[n].n1):
+            if not self.safe(ast, info, fi, ast.kid1(n, i)):
+                return False
+        for i in range(ast.nodes[n].n2):
+            if not self.safe(ast, info, fi, ast.kid2(n, i)):
+                return False
+        return True
+
+    def collect(self, ast: Ast, info: TypeInfo, fi: int, body: int, result: dict[int, bool], inputs: dict[int, bool]) -> None:
+        start: int = info.functions.fn_var_start[fi]
+        for slot in range(start + info.functions.fn_param_count[fi], start + info.functions.fn_var_count[fi]):
+            t: int = info.bindings.var_type[slot]
+            name: str = info.bindings.var_name[slot]
+            if info.kind(t) == TK_DICT and info.elem(t) == T_STR and info.value(t) == T_STR and not info.is_global_in(fi, name):
+                self.names[name] = True
+        if len(self.names) == 0:
+            return
+        for i in range(ast.nodes[body].n2):
+            if not self.safe(ast, info, fi, ast.kid2(body, i)):
+                return
+        for site in self.sites:
+            result[site] = True
+        for value in self.values:
+            inputs[value] = True

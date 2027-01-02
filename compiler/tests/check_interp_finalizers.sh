@@ -71,6 +71,11 @@ record ordinary-dict --no-cache --mem-stats --mem-debug "$ordinary_dict" -- chur
 record ordinary-dict-plain --no-cache "$ordinary_dict" -- churn 1000
 record ordinary-dict-borrow --no-cache --mem-debug "$ordinary_dict" -- borrow 100
 record checked-string-snapshots --no-cache --mem-debug "$tests/fixtures/interp_checked_string_snapshots.tg" -- 100
+for mode in tables items erased; do
+    flags=(--mem-debug)
+    if [[ $mode == tables ]]; then flags+=(--mem-stats); fi
+    record "checked-string-table-$mode" --no-cache "${flags[@]}" "$tests/fixtures/interp_checked_string_table.tg" -- "$mode"
+done
 
 fallback=$tests/fixtures/interp_rejected_finalizer_plan.tg
 record fallback --no-cache "$fallback"

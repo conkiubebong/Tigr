@@ -518,3 +518,5 @@ Build `compiler/tests/projected_finalizer_soak.tg` with the same flags. Run the 
 Run `tests/fixtures/native_wide_ownership.tg` with `--release --mem-stats` for casts, multiplication, returned aliases, exception cleanup and high limbs. Each mode accepts a round count and checks its result.
 
 The Windows/Linux package gate verifies balanced boxed wide-integer ownership in six modes. Wide pointer classification lives in `mir/drop.tg`, binding registration in `ownership/drops.tg`, field masks in `mir/class_layout.tg`, and borrowed operand cleanup in `mir/lowering/numeric.tg`.
+
+Checked local string table eligibility lives in `ownership/checked_string_tables.tg`. Typed column helpers live in `runtime/collections.tg`. Lookup keys are pinned through fallback evaluation by `mir/lowering/expr.tg` and `mir/ownership_context.tg`; the decoder preserves their proven string kind.
