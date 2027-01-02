@@ -16,6 +16,7 @@ The compiler is a set of Python-style packages under `compiler/`, imported by do
 | --- | --- | --- | --- |
 | `compiler/main.tg` | canonical compiler coordinator | self-host and release bootstrap | verified |
 | `cli/daomai.tg` | user-facing DaoMai wrapper | remains compatible with the compiler entry | verified |
+| `compiler/packaging/self_host.sh` | verify pinned modules and seed, then bootstrap | local self-host and release CI | [host requirements](../docs/self-hosting.md) |
 
 The historical embedded demo at `compiler/pipeline/main.tg` was removed in `57f9b6ac`. The compiler facade `compiler/pipeline/pipeline.tg` re-exports the pipeline API and can evaluate literal source text when run directly.
 

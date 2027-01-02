@@ -3,7 +3,7 @@
 Run these commands from a Git checkout on macOS (Apple Silicon or Intel),
 Linux x64 or Windows x64 (Git Bash). Use a native shell on macOS. The
 [helper](../compiler/packaging/self_host.sh) uses Bash, Git, curl, SHA-256
-tools and tar (unzip on Windows).
+tools and tar. On Windows it uses the tar.exe supplied with Windows to extract the seed ZIP.
 
 ```sh
 git clone https://github.com/conkiubebong/Tigr.git

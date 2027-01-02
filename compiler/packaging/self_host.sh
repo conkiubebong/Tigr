@@ -67,7 +67,7 @@ if [[ -z $seed ]]; then
   echo "archive=$archive sha256=$actual"
   mkdir "$out/home"
   if [[ $target == windows-x64 ]]; then
-    unzip -q "$out/$archive" -d "$out/home"
+    "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$out/$archive" -C "$out/home"
   else
     tar -xzf "$out/$archive" --strip-components=1 -C "$out/home"
   fi
