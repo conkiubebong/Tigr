@@ -56,6 +56,7 @@ On Windows use `-o hello.exe`, then run `.\hello.exe`.
 | `daomai run --interpret app.tg` | Run Tigr source with the interpreter. |
 | `daomai run --strict app.tg` | Check ownership before running. |
 | `daomai check app.tg --strict` | Check types and ownership without generating code. |
+| `daomai check app.tg --incremental` | [Reuse a successful check when all inputs still match](docs/caching.md#repeating-a-check). |
 | `daomai build app.tg --incremental --timings-detail -o app` | [Inspect cache decisions and phase timings](docs/caching.md#measuring-a-build). |
 | `daomai build app.tg -o app` | Produce a native executable. Use an `.exe` output on Windows. |
 | `daomai build app.tg --release --target linux-x64 -o app-linux` | Build an optimized native executable for an explicit target. |

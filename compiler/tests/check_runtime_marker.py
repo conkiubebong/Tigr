@@ -40,6 +40,12 @@ def check(driver, root):
             marker.unlink()
         else:
             marker.write_text(value)
+        for decision in ("dependency" if i else "absent", "hit"):
+            log = subprocess.check_output(
+                [exe, "check", "app.tg", "--path", "a", "--path", "b", "--timings-detail",
+                 "--message-format=json", "--incremental"], cwd=root, text=True, timeout=60)
+            events = [json.loads(line) for line in log.splitlines()]
+            assert [e["status"] for e in events if e.get("phase") == "check-cache"] == [decision], events
         clean, _ = build(f"reference-{i}", "--no-cache")
         actual, status = build("app", "--incremental")
         assert clean == expected, (i, clean, expected)
