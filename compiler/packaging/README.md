@@ -12,6 +12,26 @@ Before tagging, commit `docs/releases/vX.Y.Z.md` with at least one bullet in eac
 
 The release workflow copies these notes to GitHub. Update verification on the release page after the final package checks.
 
+## Seed and reproducibility
+
+For new builds CI runs `bash compiler/packaging/self_host.sh --prepare-only seed`
+from the checkout. This uses the same [seed pins](seed.SHA256SUMS) and module
+checks as the [local self-build](../../docs/self-hosting.md). To rotate the seed,
+verify all four desktop downloads against the selected upstream release's
+`SHA256SUMS` and replace the four lines together in a reviewed change. The tag
+comes from each filename. Testing an existing release by tag skips bootstrapping.
+
+CI builds the packager and the release twice from the same seed and source SHA
+in separate directories. Both runs use the source commit date for
+`GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE` so the generated package commits
+and archive timestamps are stable. Logs show compiler and asset hashes. CI
+requires matching SHA-256 values for each portable archive and the standalone
+Linux compiler. It also checks the native stage2/stage3 fixed point. Installer
+and source archive hashes are logged separately, with their own smoke and
+content checks. These comparisons precede any distribution signing.
+
+## Local packaging
+
 To build the same assets locally on Windows:
 
 ```sh

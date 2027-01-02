@@ -10,7 +10,8 @@ version=0.0.1
 root=tigr-v$version
 dist=$work/dist
 repo=$work/repo
-mkdir -p "$dist" "$repo/cli" "$repo/compiler/packaging"
+mkdir -p "$dist" "$repo/cli" "$repo/compiler/packaging" "$repo/compiler/modules/tigr_daomaiui/daomaiui"
+printf '# fixture\n' >"$repo/compiler/modules/tigr_daomaiui/daomaiui/__init__.tg"
 git init -q "$repo"
 git -C "$repo" config core.autocrlf false
 printf 'DAOMAI_VERSION = "%s"\n' "$version" >"$repo/cli/tool_update.tg"

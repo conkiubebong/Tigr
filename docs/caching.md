@@ -1,14 +1,62 @@
-# MIR cache
+# Compiler caches
 
-`daomai run` and `daomai build` recompile a program's whole front end
-(lexing, parsing, type checking, MIR lowering) on every invocation, even
-when nothing changed since the last one. For a short script that cost is
-negligible; for a large one (the compiler's own front end,
-`compiler/pipeline/pipeline.tg` and the packages it imports), about 25,500 lines, takes roughly
-1.9-2.0 seconds every time) it is paid again and again for no reason.
-`compiler/native/build/mir_cache.tg` adds a transparent on-disk cache of the result of that
-front end - the lowered MIR text (`Mir.instrs` from `compiler/mir/model.tg`, the `compiler/MIR.md` on-disk form). A second `run`/`build`
-of an unchanged program skips straight to interpretation or native code generation.
+## Checking code while editing
+
+`daomai check app.tg --strict` runs the same loader, type checker and
+ownership analysis as a single-source build. It accepts `--path`, features,
+target selection and build diagnostics. Use `--strict` to reject the same
+ownership findings as a strict build. Without it the usual permissive rules
+apply. The check skips MIR generation and leaves no executable, dump or
+cache file. A configured output directory is ignored. Explicit output paths
+and `--incremental` are errors.
+
+Target selection controls runtime imports and frontend checks, including
+the UEFI entry point and ARMv7 integer widths. A successful check cannot
+guarantee lowering, backend support, linking or execution. Use a build for
+those checks. The command handles one entry source and its imports. Use
+`build` for a workspace.
+
+## Measuring a build
+
+```sh
+daomai build app.tg --incremental --timings-detail --message-format=json -o app
+daomai build app.tg --incremental --timings-detail --message-format=json -o app
+daomai build app.tg --no-cache --timings --message-format=json -o clean
+```
+
+The first two commands can reuse both levels. The last command forces a
+fresh compile. `--no-cache` disables MIR reuse independently of the final
+image lookup requested with `--incremental`. An existing executable may
+survive a compile error. Always check the exit status before running it.
+
+`--timings` retains its original events. `--timings-detail` adds native
+`build-started` and `build-detail` events. Each detail has a phase, status,
+elapsed whole milliseconds (null when unavailable), count and byte count.
+These are nested measurements. Do not add them to the enclosing
+`build-timing` phases. The codegen phase includes SSA and emission together.
+
+| Detail | What to look for |
+| --- | --- |
+| `compiler-read`, `compiler-hash` | At most one pair per invocation. Both report the size of the same image. Parallel builds resolve it before starting workers. |
+| `mir-cache` | `hit` skips type checking, ownership and lowering. Count is dependency records examined, including absent paths. Bytes is the size of the encoded entry read. |
+| `typecheck`, `ownership`, `lower` | Frontend loading and checking rounds including runtime imports, ownership pass and MIR instruction count, respectively. Absent phases did no work. |
+| `mir-store` | `stored`, `unwritable` or `skipped` after a miss. |
+| `image-cache` | `hit` skips codegen and writing. `contents` means the output failed verification. `diagnostics` requires the backend to run. |
+
+A disabled level reports `disabled`. Other misses include `absent`, `key`
+(configuration or identity changed), `no-identity`, `no-secret`,
+`authentication`, `changed` (inconsistent reads) and `dependency`.
+The detail records omit secrets and source contents. A verified hit still
+reads and fingerprints the compiler. For small inputs, compare the third
+command with the second before choosing a workflow.
+
+## MIR cache
+
+The loader, parser, type checker, ownership analysis and MIR lowering can be
+expensive for a project with many imports. `compiler/native/build/mir_cache.tg`
+stores the lowered MIR text (`Mir.instrs` from `compiler/mir/model.tg`) on disk.
+A verified hit lets a subsequent `run` or `build` proceed directly to
+interpretation or native code generation.
 
 On Windows x64 `daomai run` compiles the program to an executable image in
 memory and runs it in the compiler's process. It keeps that image, not the MIR,
@@ -49,31 +97,64 @@ loader:
 The entry is used only while all of these still hold. Editing a sibling module,
 adding a module that takes precedence, or reordering `--path` recompiles.
 
-## When the cache is not used
+## When the MIR cache is not used
 
 - `--no-cache`.
-- A compiler built from `compiler/main.tg` was started by a bare name found
-  through `PATH` (its own file cannot be identified). Release executables ask
-  the system for their path and use the cache however they were started.
-- `--own-notes`, `--explain-shared`, `--rt-report`, `--emit-drops`.
+- A macOS or Windows compiler built from `compiler/main.tg` lacks an absolute
+  executable path. Release builds obtain the image path from the system.
+- `--own-notes`, `--own-diff`, `--explain-shared`, `--rt-report`, `--emit-drops`.
 - UEFI builds, whose entry check needs the type information.
-- `graph` and `--target wasm32`.
+- `check`, `graph`, host compiler bootstraps and builds for wasm32 or android-armv7.
 
 A back-end error after a cache hit runs the front end again to report the line.
 
 ## Safety and limits
 
+- The loader tracks the runtime contract marker in each candidate directory,
+  including missing and incompatible markers. Changing the first usable runtime
+  invalidates the earlier selection. Publication checks the exact input bytes
+  against the loader's snapshot.
+- An unpackaged Linux compiler reads its own image through `/proc/self/exe`
+  and resolves the link to locate the key beside the executable. An unavailable
+  location disables MIR reuse.
+
 - Each entry carries an HMAC-SHA256 tag under a per-user secret, verified on the
   bytes before they are decoded. A damaged, planted or copied entry is a miss and
   is rebuilt.
-- A cached image is used only when its SHA-256 matches the entry's.
+- A cached native `run` image is used only when its SHA-256 matches the entry's.
 - The secret is `cache.key`, created beside the installed compiler on first use.
   When it can neither be read nor created (an installation folder the user
-  cannot write to), nothing is cached. On Linux and macOS the file gets the
+  cannot write to), the MIR cache is unavailable. On Linux and macOS the file gets the
   default permissions: keep the installation folder private on a shared machine.
 - Entries are published by an atomic rename, and the entry read is checked again
   in case another process replaced it meanwhile. An unwritable cache folder is
   skipped. A write that fails for another reason, such as a full disk, still
   stops the compiler, as any failed file write does.
-- Every invocation reads and digests the compiler executable, which adds under
-  0.1 s to a very small program.
+
+## Decision record — native artifact reuse
+
+**Decision.** Keep the authenticated MIR entry and the opt-in native
+`<output>.daomai-cache` sidecar separate. Share only the running compiler's
+content fingerprint within one invocation. An unavailable identity disables
+reuse. Each new process started by the user checks its own image again.
+
+The sidecar binds the exact MIR, compiler identity, target, profile,
+instrumentation and other code generation inputs to a fingerprint of the
+existing executable. The v2 key distinguishes allocation profiling from
+memory counters. A v1 record therefore misses once. These local fingerprints
+detect changes. They do not authenticate untrusted binaries. Keep the build
+directory private and rebuild from trusted sources before executing outputs.
+
+**Reason.** MIR validation tracks imports and unsuccessful searches. Image
+validation also needs backend options and output bytes. Combining the two
+would allow a frontend hit to hide a changed profile. Reusing timestamps
+instead of reading contents would miss same-size edits. Checking the image
+before MIR decoding would need another complete, validated dependency record.
+The current design preserves the existing checks and fallback path.
+
+**Verification.** Run `compiler/tests/check_incremental.py` with a compiler
+path to compare fresh and incremental builds, explicit interpreted runs,
+program exit codes and diagnostics. Use `--report history.json` to keep the
+histories. Use `check_build_details.py` with a packaged compiler to verify
+cache decisions and a single compiler read across products. On Windows,
+`check_win_alloc_profile.ps1` also checks the executable's memory report.
