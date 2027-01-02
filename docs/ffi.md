@@ -719,6 +719,12 @@ Windows build to compare against (the feature does not exist there by design).
   when the function returns. Writing existing elements (`buf[i] = x`, `fill`, `copy_from`) never
   moves them. Take the address again after any resize; for memory that must outlive a scope,
   use `mem.alloc`.
+* A temporary argument (`mem.address_of(s.encode_utf8z())`, a list display, a call result)
+  is kept until the function that takes the address is left, every one of them in a loop, and
+  is then freed (a module-level one lives until the program ends). Up to DaoMai 0.2.75 such a
+  temporary was never freed: a function that returns the address, stores it in a field or a
+  global, or hands it to a thread or to C that keeps it, must now bind the list to something
+  that lives long enough, or use `mem.alloc`.
 * Memory written through the address is seen by the list, and the other way round.
 * Only buffer lists have an address (`E0302` for a `list[str]` or a list of objects).
 
