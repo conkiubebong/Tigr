@@ -114,4 +114,11 @@ if [[ $host == Linux || $suffix == .exe ]]; then
         done
     done
     validate verify-iterators "$scratch"
+
+    run_timed 120 "$compiler" build "$tests/fixtures/native_wide_ownership.tg" \
+        --release --no-cache --mem-stats -o "$scratch/wide$suffix"
+    for mode in control local temporary alias unwind high; do
+        record wide "$mode" 1000
+    done
+    validate verify-wide "$scratch"
 fi
